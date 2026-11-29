@@ -88,8 +88,12 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
  private:
   friend class HierarchyPoolTestPeer;
 
-  void collect_load_block_transfer_infos(Sequence* sequence);
-  void collect_offload_pairs(Sequence* sequence);
+  // True when this allocation queues a LINEAR restore. The corresponding
+  // front slots are not valid offload operands until that H2D is consumed.
+  bool collect_load_block_transfer_infos(Sequence* sequence);
+  void collect_offload_pairs(Sequence* sequence,
+                             bool releasing_sequence = false,
+                             bool linear_restore_queued = false);
   bool should_probe_prefix_cache(Sequence* sequence) const;
   void transfer_offload_blocks();
 

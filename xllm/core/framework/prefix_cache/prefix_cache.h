@@ -214,6 +214,13 @@ class PrefixCache {
   std::unordered_set<int32_t> blocks_by_id_;
 
   std::atomic<uint64_t> total_blocks_{0}, matched_blocks_{0};
+
+ private:
+  friend class BlockManagerImpl;
+
+  bool contains_block_id(int32_t block_id) const {
+    return blocks_by_id_.contains(block_id);
+  }
 };
 
 }  // namespace xllm

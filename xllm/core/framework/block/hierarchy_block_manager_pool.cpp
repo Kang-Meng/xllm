@@ -571,7 +571,7 @@ void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
       static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
   composite->cache_full_blocks_for_sequence(sequence);
 
-  collect_offload_pairs(sequence);
+  collect_offload_pairs(sequence, /*releasing_sequence=*/true);
 
   // Release the host blocks still held by the sequence. Decode LINEAR source
   // and destination blocks moved into the offload queue remain owned there
@@ -585,7 +585,10 @@ void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
   sequence->reset();
 }
 
-void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
+void HierarchyBlockManagerPool::collect_offload_pairs(
+    Sequence* sequence,
+    bool releasing_sequence,
+    bool linear_restore_queued) {
   const int32_t dp_rank = sequence->dp_rank();
   const auto* composite =
       static_cast<const CompositeBlockManager*>(block_managers_[dp_rank].get());
@@ -630,66 +633,73 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
     CHECK_GT(block_size, 0u);
 
     if (type == BlockType::LINEAR) {
+      // Host may retain an unindexed duplicate fetched from Store. Its ID
+      // does not prove write ownership, and the HBM restore destination is
+      // not ready to act as a D2H source in this allocation either.
+      if (linear_restore_queued) {
+        continue;
+      }
       VLOG(1) << "[HostCache][LinearOffload] seq=" << sequence->seq_id()
               << " stage=" << static_cast<int>(sequence->stage())
               << " hbm_tokens=" << hbm_state.kv_cache_tokens_num()
               << " host_tokens=" << host_state.kv_cache_tokens_num()
               << " hbm_blocks=" << hbm_blocks->size()
               << " host_blocks=" << host_blocks->size();
-      auto two_valid_blocks = [](const std::vector<Block>* blocks) {
-        return blocks->size() == 2 && blocks->front().is_valid() &&
-               blocks->back().is_valid();
-      };
-      if (!two_valid_blocks(hbm_blocks) || !two_valid_blocks(host_blocks)) {
-        continue;
-      }
-
-      // Offload covers tokens already in the HBM cache. Host may already be
-      // ahead from an earlier pair, so the boundary is the HBM cursor.
       const size_t cached_tokens = hbm_state.kv_cache_tokens_num();
       if (cached_tokens < block_size) {
         continue;
       }
       const bool is_prefill = sequence->is_prefill_stage();
-      if (is_prefill) {
-        // Keep intermediate checkpoints in HBM only. Offload the prompt's
-        // last block-aligned checkpoint without rounding down the HBM state.
-        const size_t prompt_tokens = sequence->num_prompt_tokens();
+      if (releasing_sequence && is_prefill) {
+        // A chunked Prefill can stop before the next allocate() rotates the
+        // completed LINEAR slot. The HBM cursor alone does not establish which
+        // slot is safe to publish on this release path.
+        continue;
+      }
+      const bool prefill_handoff = options_.enable_disagg_pd() &&
+                                   !options_.instance_is_decode() &&
+                                   !is_prefill;
+      const size_t prompt_tokens = sequence->num_prompt_tokens();
+      // PREFILL and MIX can enter the logical Decode stage after the final
+      // Prefill forward. The first output is sampled by that forward, even
+      // for max_tokens=1. A local Decode forward on MIX would consume it and
+      // advance the HBM cursor beyond the prompt boundary.
+      // Require that real token, not an overlap placeholder. It also supplies
+      // the MTP hash's lookahead; block_hash_at still validates the key below.
+      if (prefill_handoff &&
+          (!releasing_sequence || cached_tokens != prompt_tokens ||
+           sequence->num_committed_generated_tokens() != 1 ||
+           hbm_blocks->empty() || !hbm_blocks->back().is_valid())) {
+        continue;
+      }
+      if (is_prefill || prefill_handoff) {
+        // As in the normal Prefill path, only persist the last completed,
+        // block-aligned prompt checkpoint. Unaligned tails are collected at
+        // the preceding Prefill boundary, not relabeled after handoff.
         if (cached_tokens > prompt_tokens ||
             prompt_tokens - cached_tokens >= block_size ||
             cached_tokens % block_size != 0) {
           continue;
         }
       }
-
-      auto pair = std::make_shared<OffloadBlockPair>();
-      pair->block_type = BlockType::LINEAR;
-      const size_t checkpoint_index = cached_tokens / block_size - 1;
-      if (is_prefill) {
-        // Prefill copies the completed HBM front and keeps both HBM blocks
-        // valid. Host moves the front into the pair, so that slot becomes
-        // invalid while both vectors stay length 2.
-        pair->src = hbm_blocks->front();
-        pair->dst = std::move(host_blocks->front());
-        pair->checkpoint_row = 0;
-      } else {
-        // Decode with host cache keeps the first block of the crossed
-        // checkpoint through allocate. collect runs after that allocate and
-        // moves the preserved front slot. Each vector keeps the live block.
-        const std::optional<size_t> crossed_row =
-            last_decode_step_checkpoint_row(*sequence, block_size);
-        if (!crossed_row.has_value()) {
+      if (!prefill_handoff) {
+        auto two_valid_blocks = [](const std::vector<Block>* blocks) {
+          return blocks->size() == 2 && blocks->front().is_valid() &&
+                 blocks->back().is_valid();
+        };
+        if (!two_valid_blocks(hbm_blocks) || !two_valid_blocks(host_blocks)) {
           continue;
         }
-        pair->src = std::move(hbm_blocks->front());
-        pair->dst = std::move(host_blocks->front());
-        pair->checkpoint_row = crossed_row.value();
-        hbm_blocks->erase(hbm_blocks->begin());
-        host_blocks->erase(host_blocks->begin());
       }
 
-      // Stamp the sequence chain before enqueue. The D2H callback has no
-      // sequence and reads this value from the destination block.
+      const std::optional<size_t> checkpoint_row =
+          is_prefill || prefill_handoff
+              ? std::optional<size_t>{0}
+              : last_decode_step_checkpoint_row(*sequence, block_size);
+      if (!checkpoint_row.has_value()) {
+        continue;
+      }
+      const size_t checkpoint_index = cached_tokens / block_size - 1;
       const std::optional<const XXH3Key*> checkpoint_hash =
           sequence->block_hash_at(entry.leaf->options().hasher_type(),
                                   checkpoint_index,
@@ -697,7 +707,56 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
       if (!checkpoint_hash.has_value()) {
         continue;
       }
+
+      if (is_prefill || prefill_handoff) {
+        // Deduplicate by key even when we have a private destination. A
+        // published Host copy is usable on its own: Store BatchPut is
+        // best-effort and this path does not retry it for Host hits.
+        const Slice<XXH3Key> hashes(*checkpoint_hash, /*size=*/1);
+        if (!entry.leaf->probe_prefix_hits(hashes).empty()) {
+          continue;
+        }
+      }
+      Block* destination =
+          host_blocks->empty()
+              ? nullptr
+              : &(prefill_handoff ? host_blocks->back() : host_blocks->front());
+      const bool private_destination =
+          destination != nullptr && destination->is_valid() &&
+          !entry.leaf->is_prefix_cache_resident(destination->id());
+      Block private_slot;
+      if (!private_destination) {
+        if (!is_prefill && !prefill_handoff) {
+          // A Decode checkpoint must use its own reserved write slot.
+          continue;
+        }
+        std::vector<Block> blocks = entry.leaf->allocate(/*num_blocks=*/1);
+        if (blocks.empty()) {
+          continue;
+        }
+        private_slot = std::move(blocks.front());
+        destination = &private_slot;
+      }
+
+      auto pair = std::make_shared<OffloadBlockPair>();
+      pair->block_type = BlockType::LINEAR;
+      pair->checkpoint_row = *checkpoint_row;
+      pair->dst = std::move(*destination);
       pair->dst.set_hash_value((*checkpoint_hash)->data);
+      if (prefill_handoff) {
+        // The first real output confirms the final Prefill forward. Batch
+        // inputs write recurrent state to the live back slot; the front slot
+        // is still the input checkpoint and is not the result of that forward.
+        pair->src = hbm_blocks->back();
+      } else if (is_prefill) {
+        // Regular Prefill allocation has already rotated the completed slot
+        // into the front, leaving the back for the next forward.
+        pair->src = hbm_blocks->front();
+      } else {
+        pair->src = std::move(hbm_blocks->front());
+        hbm_blocks->erase(hbm_blocks->begin());
+        host_blocks->erase(host_blocks->begin());
+      }
 
       VLOG(1) << "[HostCache][LinearOffloadEnqueue] seq=" << sequence->seq_id()
               << " src=" << pair->src.id() << " dst=" << pair->dst.id()
@@ -904,14 +963,16 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
     return false;
   }
 
-  collect_load_block_transfer_infos(sequence);
+  const bool linear_restore_queued =
+      collect_load_block_transfer_infos(sequence);
   CHECK_GE(hbm_state.current_max_tokens_capacity(), restore_tokens);
-  collect_offload_pairs(sequence);
+  collect_offload_pairs(
+      sequence, /*releasing_sequence=*/false, linear_restore_queued);
   sequence->clear_host_cache_match();
   return true;
 }
 
-void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
+bool HierarchyBlockManagerPool::collect_load_block_transfer_infos(
     Sequence* sequence) {
   const int32_t dp_rank = sequence->dp_rank();
   const auto* host_manager = host_block_managers_[dp_rank].get();
@@ -921,8 +982,9 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
   const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
   const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
   if (host_cached_tokens <= hbm_cached_tokens) {
-    return;
+    return false;
   }
+  bool linear_restore_queued = false;
   std::vector<BlockTransferInfo>& load_infos =
       load_block_transfer_infos_[dp_rank];
   const size_t load_info_begin = load_infos.size();
@@ -981,6 +1043,7 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
                               (*checkpoint_hash)->data,
                               TransferType::H2D,
                               BlockType::LINEAR);
+      linear_restore_queued = true;
       continue;
     }
 
@@ -1026,6 +1089,7 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
   if (load_infos.size() != load_info_begin) {
     hbm_state.set_kv_cache_tokens_num(host_cached_tokens);
   }
+  return linear_restore_queued;
 }
 
 void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {

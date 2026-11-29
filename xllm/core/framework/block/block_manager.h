@@ -124,6 +124,12 @@ class BlockManager {
 
   virtual std::vector<Block> allocate(size_t num_blocks) = 0;
 
+  // Physical block IDs are local to this leaf. Residency is distinct from
+  // the number of references held by callers or in-flight transfers.
+  virtual bool is_prefix_cache_resident(int32_t /*block_id*/) const {
+    return false;
+  }
+
   virtual std::vector<uint8_t> probe_prefix_hits(const Slice<XXH3Key>&) const {
     return {};
   }

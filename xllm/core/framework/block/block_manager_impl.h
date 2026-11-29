@@ -44,6 +44,11 @@ class BlockManagerImpl : public BlockManager {
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
+  bool is_prefix_cache_resident(int32_t block_id) const override {
+    return prefix_cache_ != nullptr &&
+           prefix_cache_->contains_block_id(block_id);
+  }
+
   // allocate shared blocks when enable prefix cache
   std::vector<uint8_t> probe_prefix_hits(
       const Slice<XXH3Key>& hashes) const override;

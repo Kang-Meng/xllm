@@ -267,9 +267,12 @@ if(USE_NPU)
     "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
     "-Wl,--no-whole-archive")
 
+  # Every case in this target initializes logical NPU 0 in global SetUp.
+  # Run each case alone so unrelated NPU tests do not compete for its context.
   cc_test(
     NAME
       acl_graph_task_update_test
+    RUN_SERIAL
     SRCS
       acl_graph_task_update_test.cpp
     DEPS
@@ -297,12 +300,6 @@ if(USE_NPU)
     "-Wl,--whole-archive"
     "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
     "-Wl,--no-whole-archive")
-
-  # This case captures and replays an ACL graph on NPU 0. Running it
-  # alongside hundreds of torch_npu test processes can stall graph cleanup.
-  set_tests_properties(
-    AclGraphTaskUpdateTest.FiaSpecVerifyDeclinesStaticPrepareAndReplaysDynamically
-    PROPERTIES RUN_SERIAL TRUE)
 endif()
 
 cc_test(

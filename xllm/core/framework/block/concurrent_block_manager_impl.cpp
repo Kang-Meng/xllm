@@ -60,6 +60,12 @@ size_t ConcurrentBlockManagerImpl::num_evictable_blocks() const {
   return inner_->num_evictable_blocks();
 }
 
+bool ConcurrentBlockManagerImpl::is_prefix_cache_resident(
+    int32_t block_id) const {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->is_prefix_cache_resident(block_id);
+}
+
 std::vector<uint8_t> ConcurrentBlockManagerImpl::probe_prefix_hits(
     const Slice<XXH3Key>& hashes) const {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
