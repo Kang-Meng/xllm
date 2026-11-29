@@ -473,6 +473,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "mtp_prepare_next_draft_test",
             "fused_gdn_gating_wrapper_test",
         )
+        cpu_targets += ("embedding_receive_pool_test",)
         self.assertTrue(set(cpu_targets).isdisjoint(device_targets))
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir)

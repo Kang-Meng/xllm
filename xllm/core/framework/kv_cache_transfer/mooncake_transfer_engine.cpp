@@ -34,6 +34,95 @@ namespace xllm {
 
 namespace {
 
+std::vector<const mooncake::TransferMetadata::BufferDesc*> kv_memory_buffers(
+    const std::vector<mooncake::TransferMetadata::BufferDesc>& registered) {
+  std::vector<const mooncake::TransferMetadata::BufferDesc*> buffers;
+  buffers.reserve(registered.size());
+  for (const auto& buffer : registered) {
+    if (buffer.name != kNonKvNpuLocation) {
+      buffers.emplace_back(&buffer);
+    }
+  }
+  return buffers;
+}
+
+}  // namespace
+
+namespace mooncake_transfer_internal {
+
+Status build_kv_transfer_requests(
+    const std::vector<mooncake::TransferMetadata::BufferDesc>& local_registered,
+    const std::vector<mooncake::TransferMetadata::BufferDesc>&
+        remote_registered,
+    const std::vector<ByteRegion>& regions,
+    mooncake::TransferRequest::OpCode opcode,
+    mooncake::SegmentHandle remote_handle,
+    std::vector<mooncake::TransferRequest>* requests,
+    uint64_t* total_bytes) {
+  // Manifest IDs count KV registrations in registration order. Some
+  // transports resolve the KV wildcard before publishing the metadata.
+  const auto local_buffers = kv_memory_buffers(local_registered);
+  const auto remote_buffers = kv_memory_buffers(remote_registered);
+  std::vector<TransferRequest> entries;
+  entries.reserve(regions.size());
+  uint64_t bytes = 0;
+  for (const ByteRegion& region : regions) {
+    if (region.local_buffer_id >= local_buffers.size() ||
+        region.remote_buffer_id >= remote_buffers.size()) {
+      return Status(
+          StatusCode::INVALID_ARGUMENT,
+          "MoonCake KV region buffer id out of range, local_id=" +
+              std::to_string(region.local_buffer_id) +
+              ", remote_id=" + std::to_string(region.remote_buffer_id) +
+              ", local_count=" + std::to_string(local_buffers.size()) +
+              ", remote_count=" + std::to_string(remote_buffers.size()));
+    }
+    if (region.length == 0) {
+      return Status(StatusCode::INVALID_ARGUMENT,
+                    "MoonCake region length must be positive");
+    }
+
+    const auto& local_buffer = *local_buffers[region.local_buffer_id];
+    const auto& remote_buffer = *remote_buffers[region.remote_buffer_id];
+    if (region.local_offset > local_buffer.length ||
+        region.length > local_buffer.length - region.local_offset ||
+        region.remote_offset > remote_buffer.length ||
+        region.length > remote_buffer.length - region.remote_offset) {
+      return Status(
+          StatusCode::INVALID_ARGUMENT,
+          "MoonCake byte region is outside registered KV memory, local_buf=" +
+              std::to_string(region.local_buffer_id) +
+              ", local_offset=" + std::to_string(region.local_offset) +
+              ", remote_buf=" + std::to_string(region.remote_buffer_id) +
+              ", remote_offset=" + std::to_string(region.remote_offset) +
+              ", length=" + std::to_string(region.length));
+    }
+    if (region.length > std::numeric_limits<uint64_t>::max() - bytes) {
+      return Status(StatusCode::INVALID_ARGUMENT,
+                    "MoonCake transfer byte count overflow");
+    }
+    bytes += region.length;
+
+    TransferRequest entry;
+    entry.opcode = opcode;
+    entry.length = region.length;
+    entry.source = reinterpret_cast<void*>(
+        reinterpret_cast<char*>(local_buffer.addr) + region.local_offset);
+    entry.target_id = remote_handle;
+    entry.target_offset = remote_buffer.addr + region.remote_offset;
+    entry.advise_retry_cnt = 0;
+    entries.emplace_back(std::move(entry));
+  }
+
+  *requests = std::move(entries);
+  *total_bytes = bytes;
+  return Status();
+}
+
+}  // namespace mooncake_transfer_internal
+
+namespace {
+
 Status check_active_plan_requirement(
     const std::optional<ReshardPlanTemplate>& plan,
     CachePeerMode mode,
@@ -1179,54 +1268,18 @@ bool MooncakeTransferEngine::move_memory_regions(
   }
 
   std::vector<TransferRequest> entries;
-  entries.reserve(regions.size());
   uint64_t total_bytes = 0;
-  for (const ByteRegion& region : regions) {
-    if (region.local_buffer_id >= local_segment_desc->buffers.size() ||
-        region.remote_buffer_id >= remote_segment_desc->buffers.size()) {
-      LOG(ERROR) << "MoonCake region buffer id out of range, local_id="
-                 << region.local_buffer_id
-                 << ", remote_id=" << region.remote_buffer_id
-                 << ", local_count=" << local_segment_desc->buffers.size()
-                 << ", remote_count=" << remote_segment_desc->buffers.size();
-      return false;
-    }
-    if (region.length == 0) {
-      LOG(ERROR) << "MoonCake region length must be positive.";
-      return false;
-    }
-
-    const auto& local_buffer =
-        local_segment_desc->buffers[region.local_buffer_id];
-    const auto& remote_buffer =
-        remote_segment_desc->buffers[region.remote_buffer_id];
-    if (region.local_offset > local_buffer.length ||
-        region.length > local_buffer.length - region.local_offset ||
-        region.remote_offset > remote_buffer.length ||
-        region.length > remote_buffer.length - region.remote_offset) {
-      LOG(ERROR) << "MoonCake byte region is outside registered memory, "
-                 << "local_buf=" << region.local_buffer_id
-                 << ", local_offset=" << region.local_offset
-                 << ", remote_buf=" << region.remote_buffer_id
-                 << ", remote_offset=" << region.remote_offset
-                 << ", length=" << region.length;
-      return false;
-    }
-    if (region.length > std::numeric_limits<uint64_t>::max() - total_bytes) {
-      LOG(ERROR) << "MoonCake transfer byte count overflow";
-      return false;
-    }
-    total_bytes += region.length;
-
-    TransferRequest entry;
-    entry.opcode = opcode;
-    entry.length = region.length;
-    entry.source = reinterpret_cast<void*>(
-        reinterpret_cast<char*>(local_buffer.addr) + region.local_offset);
-    entry.target_id = remote_handle;
-    entry.target_offset = remote_buffer.addr + region.remote_offset;
-    entry.advise_retry_cnt = 0;
-    entries.emplace_back(std::move(entry));
+  const Status status = mooncake_transfer_internal::build_kv_transfer_requests(
+      local_segment_desc->buffers,
+      remote_segment_desc->buffers,
+      regions,
+      opcode,
+      remote_handle,
+      &entries,
+      &total_bytes);
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
+    return false;
   }
 
   constexpr size_t kMaxRegionsPerBatch = 4096;

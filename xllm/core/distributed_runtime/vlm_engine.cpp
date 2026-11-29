@@ -52,6 +52,7 @@ limitations under the License.
 #include "framework/model_loader.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "framework/parallel_state/parallel_state.h"
+#include "models/model_registry.h"
 #include "platform/platform.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/params_utils.h"

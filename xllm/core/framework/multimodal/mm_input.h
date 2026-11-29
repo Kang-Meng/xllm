@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,10 +24,11 @@ limitations under the License.
 
 #include "core/common/message.h"
 #include "core/common/types.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/embedding_output.h"
+#include "core/framework/multimodal/mm_type.h"
 #include "core/util/binary_payload.h"
 #include "core/util/hash_util.h"
-#include "mm_type.h"
 
 namespace xllm {
 

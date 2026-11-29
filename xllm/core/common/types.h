@@ -162,6 +162,7 @@ class InstanceRole {
     PREFILL = 1,
     DECODE = 2,
     MIX = 3,
+    ENCODER = 4,
     INVALID = -1,
   };
 
@@ -173,6 +174,8 @@ class InstanceRole {
       role_ = PREFILL;
     } else if (role == "DECODE") {
       role_ = DECODE;
+    } else if (role == "ENCODER") {
+      role_ = ENCODER;
     } else if (role == "MIX") {
       role_ = MIX;
     } else {
@@ -196,6 +199,8 @@ class InstanceRole {
       return "PREFILL";
     } else if (this->role_ == DECODE) {
       return "DECODE";
+    } else if (this->role_ == ENCODER) {
+      return "ENCODER";
     } else if (this->role_ == MIX) {
       return "MIX";
     } else {
@@ -290,6 +295,8 @@ struct InstanceInfo {
       json_val["type"] = 1;
     } else if (InstanceRole(type) == InstanceRole::DECODE) {
       json_val["type"] = 2;
+    } else if (InstanceRole(type) == InstanceRole::ENCODER) {
+      json_val["type"] = 4;
     } else if (InstanceRole(type) == InstanceRole::MIX) {
       json_val["type"] = 3;
     } else {

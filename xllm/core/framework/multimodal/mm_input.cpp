@@ -13,17 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mm_input.h"
+#include "core/framework/multimodal/mm_input.h"
 
 #include <algorithm>
 #include <atomic>
 
 #include "core/common/metrics.h"
+#include "core/framework/multimodal/mm_handler.h"
 #include "core/util/blocking_counter.h"
 #include "core/util/threadpool.h"
-#include "mm_handler.h"
-
 namespace xllm {
+
 namespace {
 
 struct ProcessTask {

@@ -21,7 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 
-#include "stream.h"
+#include "core/platform/stream.h"
 
 namespace xllm {
 

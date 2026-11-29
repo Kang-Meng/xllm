@@ -41,6 +41,7 @@ enum InstanceType {
   PREFILL = 1;
   DECODE = 2;
   MIX = 3;
+  ENCODER = 4;
 }
 
 message InstanceMetaInfo {

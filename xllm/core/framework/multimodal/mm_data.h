@@ -17,17 +17,21 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include "core/common/message.h"
+#include "core/common/types.h"
+#include "core/framework/multimodal/embedding_span.h"
+#include "core/framework/multimodal/mm_data_item.h"
+#include "core/framework/multimodal/mm_type.h"
 #include "core/util/binary_payload.h"
 #include "core/util/tensor_helper.h"
-#include "mm_data_item.h"
-#include "mm_type.h"
 
 namespace xllm {
 
@@ -40,6 +44,15 @@ class IVisitor {
 }  // namespace MMDictItem
 
 using MMItemVec = std::vector<MMDataItem>;
+
+struct EmbeddingTransferRole {
+  enum class Kind : uint8_t { NONE, ENCODE, RECEIVE };
+
+  Kind kind = Kind::NONE;
+  // ENCODE carries the local encoder request ID. RECEIVE carries the
+  // Service-assigned ID used to look up the Prefill receive.
+  std::string request_id;
+};
 
 class MMData {
  public:
@@ -62,8 +75,8 @@ class MMData {
 
  public:
   MMData() = default;
-  MMData(uint32_t type, const MMItemVec& items);
-  MMData(uint32_t type, const MMDict& items);
+  MMData(uint32_t type, MMItemVec items);
+  MMData(uint32_t type, MMDict items);
 
   bool has(uint32_t type) const { return (type & type_) != 0; }
   bool has(MMType type) const { return (type & type_) != 0; }
@@ -72,8 +85,19 @@ class MMData {
   bool valid() const { return type_ != MMType::NONE; }
   bool empty() const { return size() == 0; }
 
+  const EmbeddingTransferRole& embedding_transfer_role() const {
+    return embedding_transfer_role_;
+  }
+  void set_embedding_transfer_role(EmbeddingTransferRole role) {
+    embedding_transfer_role_ = std::move(role);
+  }
+
   uint32_t type() const { return type_; }
   size_t size() const;
+
+  // Returns sorted, non-overlapping spans on success.
+  Status collect_embedding_spans(size_t num_prompt_tokens,
+                                 std::vector<EmbeddingSpan>& output) const;
 
   bool add(MMType type, const MMDataItem& item);
   MMDataItem& add(MMType type);
@@ -187,6 +211,7 @@ class MMData {
  private:
   uint32_t type_ = MMType::NONE;
   MMItems items_;
+  EmbeddingTransferRole embedding_transfer_role_;
 };
 
 struct PreparedMultimodalInput {
@@ -195,6 +220,9 @@ struct PreparedMultimodalInput {
   MMContentVec media;
   BinaryPayload payload;
   std::optional<std::string> prompt;
+  // Sorted, nonoverlapping prompt spans of received embeddings. Set only with
+  // embedding sources.
+  std::vector<EmbeddingSpan> embedding_spans;
 };
 
 }  // namespace xllm

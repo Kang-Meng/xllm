@@ -35,6 +35,24 @@ namespace xllm {
 
 using namespace mooncake;
 
+namespace mooncake_transfer_internal {
+
+Status build_kv_transfer_requests(
+    const std::vector<mooncake::TransferMetadata::BufferDesc>& local_registered,
+    const std::vector<mooncake::TransferMetadata::BufferDesc>&
+        remote_registered,
+    const std::vector<ByteRegion>& regions,
+    mooncake::TransferRequest::OpCode opcode,
+    mooncake::SegmentHandle remote_handle,
+    std::vector<mooncake::TransferRequest>* requests,
+    uint64_t* total_bytes);
+
+}  // namespace mooncake_transfer_internal
+
+// Ascend requires an npu-prefixed location. These registrations are outside
+// the KV layout and do not consume a KV buffer index.
+inline constexpr char kNonKvNpuLocation[] = "npu:xllm";
+
 class MooncakeTransferEngineService;
 
 enum class CachePeerMode : int8_t {

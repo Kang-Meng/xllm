@@ -36,5 +36,14 @@ std::string get_model_type(const JsonReader& reader,
 std::string get_model_type(const std::filesystem::path& model_path,
                            std::optional<std::string> backend = std::nullopt);
 
+// Backend resolution consults the Native model registry; keep its
+// implementation out of headers shared with host-only protocol and tensor
+// consumers.
+std::string get_model_backend(const std::filesystem::path& model_path);
+
+bool should_enable_mla(
+    const std::filesystem::path& model_path,
+    const std::optional<std::string>& backend = std::nullopt);
+
 }  // namespace util
 }  // namespace xllm

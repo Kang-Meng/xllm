@@ -289,27 +289,23 @@ bool mmitem_state_to_proto(const xllm::MMItemState& cpp_state,
 }
 
 bool proto_to_mmitem_state(const proto::MMItemState& pb_state,
-                           xllm::MMItemState* cpp_state) {
-  if (!cpp_state) {
-    LOG(ERROR) << "Struct MMItemState pointer is null";
-    return false;
-  }
+                           xllm::MMItemState& cpp_state,
+                           bool decode_token_mask) {
+  cpp_state.mutable_mm_token_num() = pb_state.mm_token_num();
+  cpp_state.mutable_token_pos().offset = pb_state.token_pos_offset();
+  cpp_state.mutable_token_pos().length = pb_state.token_pos_length();
 
-  cpp_state->mutable_mm_token_num() = pb_state.mm_token_num();
-  cpp_state->mutable_token_pos().offset = pb_state.token_pos_offset();
-  cpp_state->mutable_token_pos().length = pb_state.token_pos_length();
-
-  if (pb_state.has_mm_token_mask()) {
+  if (decode_token_mask && pb_state.has_mm_token_mask()) {
     torch::Tensor mm_token_mask =
         util::proto_to_torch(pb_state.mm_token_mask());
     if (!mm_token_mask.defined()) {
       LOG(ERROR) << "Failed to convert PB MMItemState mm_token_mask";
       return false;
     }
-    cpp_state->mutable_mm_token_mask() = std::move(mm_token_mask);
+    cpp_state.mutable_mm_token_mask() = std::move(mm_token_mask);
   }
 
-  std::memset(cpp_state->mutable_schedule_data().key.data,
+  std::memset(cpp_state.mutable_schedule_data().key.data,
               0,
               XXH3_128BITS_HASH_VALUE_LEN);
   const std::string& schedule_data_key = pb_state.schedule_data_key();
@@ -319,13 +315,13 @@ bool proto_to_mmitem_state(const proto::MMItemState& pb_state,
                  << schedule_data_key.size();
       return false;
     }
-    std::memcpy(cpp_state->mutable_schedule_data().key.data,
+    std::memcpy(cpp_state.mutable_schedule_data().key.data,
                 schedule_data_key.data(),
                 XXH3_128BITS_HASH_VALUE_LEN);
   }
-  cpp_state->mutable_schedule_data().start_pos =
+  cpp_state.mutable_schedule_data().start_pos =
       pb_state.schedule_data_start_pos();
-  cpp_state->mutable_schedule_data().end_pos = pb_state.schedule_data_end_pos();
+  cpp_state.mutable_schedule_data().end_pos = pb_state.schedule_data_end_pos();
 
   return true;
 }
@@ -343,6 +339,9 @@ bool mmdata_item_to_proto(const xllm::MMDataItem& cpp_item,
   pb_item->Clear();
   pb_item->set_type(cpp_item.type());
   pb_item->set_seq_index(cpp_item.state().seq_index());
+  if (cpp_item.state().mm_item_index().has_value()) {
+    pb_item->set_mm_item_index(*cpp_item.state().mm_item_index());
+  }
   if (include_tensors &&
       !mmdict_to_proto(cpp_item.data(), pb_item->mutable_dict())) {
     LOG(ERROR) << "Failed to convert MMDataItem dict";
@@ -357,8 +356,11 @@ bool mmdata_item_to_proto(const xllm::MMDataItem& cpp_item,
   return true;
 }
 
-std::optional<xllm::MMDataItem> proto_to_mmdata_item(
-    const proto::MMDataItem& pb_item) {
+namespace {
+
+std::optional<xllm::MMDataItem> decode_mmdata_item(
+    const proto::MMDataItem& pb_item,
+    bool decode_token_mask) {
   auto dict_opt = proto_to_mmdict(pb_item.dict());
   if (!dict_opt) {
     LOG(ERROR) << "Failed to convert PB MMDataItem dict";
@@ -369,11 +371,22 @@ std::optional<xllm::MMDataItem> proto_to_mmdata_item(
   xllm::MMDataItem cpp_item(type);
   cpp_item.mutable_data() = std::move(*dict_opt);
   cpp_item.mutable_state().mutable_seq_index() = pb_item.seq_index();
-  if (!proto_to_mmitem_state(pb_item.state(), &cpp_item.mutable_state())) {
+  if (pb_item.has_mm_item_index()) {
+    cpp_item.mutable_state().mutable_mm_item_index() = pb_item.mm_item_index();
+  }
+  if (!proto_to_mmitem_state(
+          pb_item.state(), cpp_item.mutable_state(), decode_token_mask)) {
     return std::nullopt;
   }
 
   return cpp_item;
+}
+
+}  // namespace
+
+std::optional<xllm::MMDataItem> proto_to_mmdata_item(
+    const proto::MMDataItem& pb_item) {
+  return decode_mmdata_item(pb_item, /*decode_token_mask=*/true);
 }
 
 bool mmdata_entry_to_proto(const xllm::MMData& cpp_entry,
@@ -414,11 +427,17 @@ bool mmdata_entry_to_proto(const xllm::MMData& cpp_entry,
 
 std::optional<xllm::MMData> proto_to_mmdata_entry(
     const proto::MMDataEntry& pb_entry) {
+  return proto_to_mmdata_entry(pb_entry, /*decode_token_mask=*/true);
+}
+
+std::optional<xllm::MMData> proto_to_mmdata_entry(
+    const proto::MMDataEntry& pb_entry,
+    bool decode_token_mask) {
   if (pb_entry.is_item_vec()) {
     xllm::MMItemVec cpp_items;
     cpp_items.reserve(pb_entry.items_size());
     for (const auto& pb_item : pb_entry.items()) {
-      auto cpp_item_opt = proto_to_mmdata_item(pb_item);
+      auto cpp_item_opt = decode_mmdata_item(pb_item, decode_token_mask);
       if (!cpp_item_opt) {
         LOG(ERROR) << "Failed to convert PB MMDataEntry item";
         return std::nullopt;

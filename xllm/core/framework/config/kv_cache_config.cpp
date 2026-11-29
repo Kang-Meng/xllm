@@ -35,7 +35,8 @@ DEFINE_int64(max_cache_size,
 DEFINE_double(max_memory_utilization,
               0.8,
               "The fraction of GPU memory to be used for model inference, "
-              "including model weights and kv cache.");
+              "including model weights and KV cache. On ENCODER, this budgets "
+              "the send pool and encoder cache after model loading.");
 
 DEFINE_string(
     kv_cache_dtype,

@@ -17,7 +17,8 @@ limitations under the License.
 
 #include <torch/torch.h>
 
-#include <string>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "core/util/hash_util.h"
@@ -48,6 +49,13 @@ struct MMItemState {
   const ScheduleData& schedule_data() const { return schedule_data_; }
   ScheduleData& mutable_schedule_data() { return schedule_data_; }
 
+  // Request-local multimodal item identity; absence differs from the first
+  // item (zero).
+  const std::optional<uint32_t>& mm_item_index() const {
+    return mm_item_index_;
+  }
+  std::optional<uint32_t>& mutable_mm_item_index() { return mm_item_index_; }
+
   int32_t seq_index() const { return seq_index_; }
   int32_t& mutable_seq_index() { return seq_index_; }
 
@@ -57,6 +65,7 @@ struct MMItemState {
   int32_t mm_token_num_ = 0;
   ScheduleData schedule_data_;
   int32_t seq_index_ = -1;
+  std::optional<uint32_t> mm_item_index_;
 };
 
 }  // namespace xllm

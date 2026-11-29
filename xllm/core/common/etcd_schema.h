@@ -25,12 +25,13 @@ namespace xllm::etcd_schema {
 // PD-link journal, placement) stay in xllm-service/common/etcd_schema.h.
 //
 // kDefaultInstancePrefix, kPrefillInstancePrefix, kDecodeInstancePrefix,
-// kMixInstancePrefix: registration key prefix chosen by InstanceType in
-// XServiceClient::register_instance().
+// kMixInstancePrefix, kEncoderInstancePrefix: registration key prefix chosen by
+// InstanceType in XServiceClient::register_instance().
 inline constexpr char kDefaultInstancePrefix[] = "XLLM:DEFAULT:";
 inline constexpr char kPrefillInstancePrefix[] = "XLLM:PREFILL:";
 inline constexpr char kDecodeInstancePrefix[] = "XLLM:DECODE:";
 inline constexpr char kMixInstancePrefix[] = "XLLM:MIX:";
+inline constexpr char kEncoderInstancePrefix[] = "XLLM:ENCODER:";
 
 // Default master endpoint. XServiceClient::master_service_key_ starts here.
 // init() replaces it through master_service_key_for_shard().

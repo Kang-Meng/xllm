@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -133,6 +134,38 @@ TEST(ConcurrentBlockManagerTest, ReadOnlyProbeDoesNotPinEvictableBlocks) {
   EXPECT_EQ(manager.num_evictable_blocks(), evictable);
   EXPECT_EQ(manager.num_used_blocks(), 0u);
   release_prefix_cache(&manager);
+}
+
+TEST(ConcurrentBlockManagerTest, AvailableCapacityDuringPrefixChurn) {
+  constexpr int32_t kIterations = 1000;
+  BlockManager::Options options;
+  options.num_blocks(3)
+      .block_size(2)
+      .enable_prefix_cache(true)
+      .enable_disagg_pd(true);
+  CompositeBlockManager manager(build_composite_leaves(options), options);
+  BlockManager* leaf = manager.leaf_entries().at(BlockType::KV).leaf.get();
+  const size_t total = manager.num_total_blocks();
+  const std::vector<int32_t> token_ids{11, 12, 13, 14};
+  std::atomic<bool> finished{false};
+
+  // The same blocks repeatedly move between the free list and prefix cache.
+  // Any valid snapshot counts each block at most once.
+  std::thread writer([&] {
+    for (int32_t iteration = 0; iteration < kIterations; ++iteration) {
+      auto blocks = leaf->allocate(total);
+      PrefixCache::compute_hash_keys(token_ids, blocks);
+      leaf->cache(blocks);
+    }
+    finished.store(true, std::memory_order_release);
+  });
+  size_t max_available = 0;
+  do {
+    max_available = std::max(max_available, manager.num_available_blocks());
+  } while (!finished.load(std::memory_order_acquire));
+  writer.join();
+  EXPECT_LE(max_available, total);
+  EXPECT_EQ(manager.num_available_blocks(), total);
 }
 
 class LinearConcurrentAllocationTest

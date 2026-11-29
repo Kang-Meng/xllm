@@ -9,6 +9,7 @@ cc_library(
     platform
   HDRS
     stream.h
+    stream_event.h
     model_stream_registry.h
     device.h
     platform.h

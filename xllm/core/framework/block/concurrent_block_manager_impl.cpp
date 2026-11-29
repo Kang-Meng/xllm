@@ -132,6 +132,12 @@ size_t ConcurrentBlockManagerImpl::num_free_blocks() const {
   return inner_->num_free_blocks();
 }
 
+size_t ConcurrentBlockManagerImpl::num_available_blocks() const {
+  // A prefix eviction can move a block between the two counts.
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  return inner_->num_available_blocks();
+}
+
 size_t ConcurrentBlockManagerImpl::num_used_blocks() const {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   return inner_->num_used_blocks();

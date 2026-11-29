@@ -20,10 +20,13 @@ limitations under the License.
 
 #include <cstdint>
 #include <filesystem>
+#include <utility>
 
 #include "core/framework/model/model_args.h"
 #include "core/util/dit_model_discovery.h"
 #include "core/util/json_reader.h"
+#include "core/util/utils.h"
+#include "models/model_registry.h"
 
 namespace xllm::util {
 
@@ -105,6 +108,44 @@ std::string get_model_type(const std::filesystem::path& model_path,
   }
 
   return get_model_type(reader, model_path, std::move(backend));
+}
+
+std::string get_model_backend(const std::filesystem::path& model_path) {
+  JsonReader reader;
+  std::filesystem::path model_index_json_path = model_path / "model_index.json";
+
+  if (std::filesystem::exists(model_index_json_path)) {
+    reader.parse(model_index_json_path);
+    if (reader.value<std::string>("_diffusers_version").has_value()) {
+      return "dit";
+    }
+    // DiT models that are not diffusers-based (e.g. Cola-DLM) may have
+    // _class_name but no _diffusers_version. Treat them as dit backend.
+    if (reader.value<std::string>("_class_name").has_value()) {
+      return "dit";
+    }
+    LOG(FATAL) << "Please check model_index.json file in model path: "
+               << model_path << ", it should contain _diffusers_version key.";
+  }
+
+  // Component-subdirectory layout (e.g. Cola-DLM with cola_dit/cola_vae).
+  if (auto components = discover_dit_components(model_path)) {
+    if (!components->empty()) {
+      return "dit";
+    }
+  }
+
+  return ModelRegistry::get_model_backend(get_model_type(model_path));
+}
+
+bool should_enable_mla(const std::filesystem::path& model_path,
+                       const std::optional<std::string>& backend) {
+  const std::string resolved_backend =
+      backend.has_value() ? backend.value() : get_model_backend(model_path);
+  if (resolved_backend == "dit") {
+    return false;
+  }
+  return is_mla_model_type(get_model_type(model_path, backend));
 }
 
 }  // namespace xllm::util

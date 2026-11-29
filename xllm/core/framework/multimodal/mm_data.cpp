@@ -13,16 +13,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "mm_data.h"
+#include "core/framework/multimodal/mm_data.h"
 
-#include "core/util/tensor_helper.h"
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <utility>
 
 namespace xllm {
 
-MMData::MMData(uint32_t type, const MMItemVec& items)
+MMData::MMData(uint32_t type, MMItemVec items)
     : type_(type), items_(std::move(items)) {}
 
-MMData::MMData(uint32_t type, const MMDict& items)
+MMData::MMData(uint32_t type, MMDict items)
     : type_(type), items_(std::move(items)) {}
 
 bool MMData::has(const MMKey& key) const {
@@ -54,6 +57,53 @@ size_t MMData::size() const {
     return std::get<MMItemVec>(items_).size();
   }
   return 0;
+}
+
+Status MMData::collect_embedding_spans(
+    size_t num_prompt_tokens,
+    std::vector<EmbeddingSpan>& output) const {
+  if (!hold<MMItemVec>() || empty()) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Invalid multimodal metadata for embedding sources"};
+  }
+  const auto& mm_items = items<MMItemVec>();
+  std::vector<EmbeddingSpan> spans;
+  spans.reserve(mm_items.size());
+  for (const auto& item : mm_items) {
+    const auto& state = item.state();
+    const auto& token_pos = state.token_pos();
+    if (!state.mm_item_index()) {
+      return {StatusCode::INVALID_ARGUMENT, "Missing mm_item_index"};
+    }
+    const int64_t end_token =
+        static_cast<int64_t>(token_pos.offset) + token_pos.length;
+    if (token_pos.offset < 0 || token_pos.length <= 0 ||
+        static_cast<uint64_t>(end_token) > num_prompt_tokens) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Embedding token span is outside the prompt"};
+    }
+    spans.emplace_back(EmbeddingSpan{
+        .mm_item_index = *state.mm_item_index(),
+        .first_token = static_cast<size_t>(token_pos.offset),
+        .end_token = static_cast<size_t>(end_token),
+    });
+  }
+  std::sort(spans.begin(),
+            spans.end(),
+            [](const EmbeddingSpan& left, const EmbeddingSpan& right) {
+              return left.first_token < right.first_token;
+            });
+  const auto overlap = std::adjacent_find(
+      spans.begin(),
+      spans.end(),
+      [](const EmbeddingSpan& left, const EmbeddingSpan& right) {
+        return right.first_token < left.end_token;
+      });
+  if (overlap != spans.end()) {
+    return {StatusCode::INVALID_ARGUMENT, "Embedding token spans overlap"};
+  }
+  output = std::move(spans);
+  return {};
 }
 
 bool MMData::add(MMType type, const MMDataItem& item) {

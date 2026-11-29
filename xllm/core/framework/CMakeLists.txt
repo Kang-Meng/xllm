@@ -18,6 +18,7 @@ add_subdirectory(prefix_cache)
 add_subdirectory(multimodal)
 add_subdirectory(encoder_cache)
 add_subdirectory(constraint)
+add_subdirectory(embedding_transfer)
 add_subdirectory(state_dict)
 add_subdirectory(tokenizer)
 add_subdirectory(sampling)
@@ -27,6 +28,23 @@ add_subdirectory(dit_cache)
 add_subdirectory(speculative)
 add_subdirectory(lora)
 
+
+cc_library(
+  NAME
+    encoder_result
+  HDRS
+    encoder_result.h
+  SRCS
+    encoder_result.cpp
+  DEPS
+    torch
+    :platform
+    :multimodal
+    :util
+    proto::xllm_proto
+    glog::glog
+    xxHash
+)
 
 cc_library(
   NAME

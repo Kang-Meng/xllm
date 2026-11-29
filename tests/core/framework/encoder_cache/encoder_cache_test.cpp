@@ -37,11 +37,33 @@ TEST(EncoderCacheTest, InsertAndLookup) {
   torch::Tensor embedding = make_embedding(1.0);
   EncoderCache cache(/*max_bytes=*/tensor_bytes(embedding));
 
-  cache.insert(hash_string("IMAGE_0"), embedding);
+  const auto inserted = cache.insert(hash_string("IMAGE_0"), embedding);
   std::optional<torch::Tensor> cached = cache.lookup(hash_string("IMAGE_0"));
 
   ASSERT_TRUE(cached.has_value());
   EXPECT_TRUE(torch::equal(cached.value(), embedding));
+  ASSERT_TRUE(inserted.has_value());
+  EXPECT_EQ(inserted->data_ptr(), cached->data_ptr());
+}
+
+TEST(EncoderCacheTest, ReadOnlyInsertSharesOnlyDenseStandaloneStorage) {
+  const auto embedding = make_embedding(1.0);
+  const auto parent = torch::ones({4, 3});
+  const auto view = parent.slice(/*dim=*/0, /*start=*/1, /*end=*/3);
+  EncoderCache cache(/*max_bytes=*/2 * tensor_bytes(embedding));
+
+  const XXH3Key dense_key = hash_string("dense");
+  const XXH3Key view_key = hash_string("view");
+  cache.insert_read_only(dense_key, embedding);
+  cache.insert_read_only(view_key, view);
+
+  const auto dense = cache.lookup(dense_key);
+  ASSERT_TRUE(dense);
+  EXPECT_EQ(dense->data_ptr(), embedding.data_ptr());
+  const auto cached_view = cache.lookup(view_key);
+  ASSERT_TRUE(cached_view);
+  EXPECT_NE(cached_view->data_ptr(), view.data_ptr());
+  EXPECT_TRUE(torch::equal(*cached_view, view));
 }
 
 TEST(EncoderCacheTest, LookupOnEmpty) {
@@ -88,6 +110,7 @@ TEST(EncoderCacheTest, SingleEntryLargerThanCapacityIsSkipped) {
 
   cache.insert(hash_string("IMAGE_0"), embedding);
 
+  EXPECT_FALSE(cache.insert(hash_string("IMAGE_0"), embedding).has_value());
   EXPECT_FALSE(cache.lookup(hash_string("IMAGE_0")).has_value());
 }
 

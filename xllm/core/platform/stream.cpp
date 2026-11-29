@@ -60,6 +60,20 @@ PlatformStream get_stream_from_pool(const c10::Device& device) {
 
 }  // namespace
 
+#if defined(USE_NPU)
+StreamEventQueryStatus StreamEvent::query() const {
+  aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+  const aclError ret = aclrtQueryEventStatus(npu_event_, &status);
+  if (ret != ACL_SUCCESS) {
+    LOG(ERROR) << "aclrtQueryEventStatus failed: " << ret;
+    return StreamEventQueryStatus::ERROR;
+  }
+  return status == ACL_EVENT_RECORDED_STATUS_COMPLETE
+             ? StreamEventQueryStatus::COMPLETE
+             : StreamEventQueryStatus::PENDING;
+}
+#endif
+
 bool StreamEvent::synchronize() {
 #if defined(USE_NPU)
   const aclError ret = aclrtSynchronizeEvent(npu_event_);

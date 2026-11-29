@@ -20,6 +20,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -65,6 +66,7 @@ class MMBatchData {
 
   void replace(const MMDict& data) { data_ = std::move(data); }
   const std::vector<MMData>& mm_data_vec() const { return mm_datas_; }
+  std::vector<MMData> take_entries() && { return std::move(mm_datas_); }
 
   bool foreach (MMData::IVisitor& v) {
     for (auto& item : mm_datas_) {
@@ -89,8 +91,9 @@ class MMBatchData {
   std::vector<MMData> mm_datas_;
 };
 
-// Basic item/entry codec shared by batch transport and typed prompt consumers.
-// Metadata-only encoding retains identity, spans and counts, but no tensors.
+// Basic item/entry codec shared by batch transport and multimodal prompt
+// consumers. Metadata-only encoding retains identity, spans and counts, but no
+// tensors.
 bool mmdata_item_to_proto(const MMDataItem& item,
                           proto::MMDataItem* output,
                           bool include_tensors = true);
@@ -99,6 +102,8 @@ bool mmdata_entry_to_proto(const MMData& entry,
                            proto::MMDataEntry* output,
                            bool include_tensors = true);
 std::optional<MMData> proto_to_mmdata_entry(const proto::MMDataEntry& entry);
+std::optional<MMData> proto_to_mmdata_entry(const proto::MMDataEntry& entry,
+                                            bool decode_token_mask);
 // Metadata RPC projection carries only positive image grid, content key and
 // request-local identity. Text-relative positions/counts remain unbound.
 bool media_metadata_to_proto(const MMDataItem& item,

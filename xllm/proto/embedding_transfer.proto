@@ -1,0 +1,152 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xllm.proto;
+
+option cc_generic_services = true;
+
+message EmbeddingDeliveryIdentity {
+  string request_uid = 1;
+  // Zero-based index of the multimodal item within this request, in input order.
+  uint32 mm_item_index = 2;
+}
+
+message EmbeddingWriteTarget {
+  uint32 rank = 1;
+  uint64 address = 2;
+  uint64 length = 3;
+  string endpoint = 4;
+}
+
+message EmbeddingTensorLayout {
+  repeated int64 shape = 1;
+  string datatype = 2;
+}
+
+message EmbeddingDeliveryPlan {
+  EmbeddingDeliveryIdentity identity = 1;
+  string report_endpoint = 2;
+  // Each target length must equal the source output byte count.
+  repeated EmbeddingWriteTarget targets = 3;
+  // Required output layout, identical to the one used for Prepare.
+  EmbeddingTensorLayout tensor = 4;
+  // Positive remaining receiver wait at submission, measured on its clock.
+  uint32 remaining_budget_ms = 5;
+}
+
+enum EmbeddingAcceptCode {
+  EMBEDDING_ACCEPT_CODE_UNSPECIFIED = 0;
+  EMBEDDING_ACCEPT_CODE_ACCEPTED = 1;
+  // The source never wrote the targets.
+  EMBEDDING_ACCEPT_CODE_REJECTED = 2;
+  reserved 3;
+  reserved "EMBEDDING_ACCEPT_CODE_CONFLICT";
+  // The outcome is unknown; the source may have written the targets.
+  EMBEDDING_ACCEPT_CODE_UNKNOWN = 4;
+}
+
+// A terminal write state guarantees that no target write remains.
+enum EmbeddingTargetWriteState {
+  EMBEDDING_TARGET_WRITE_STATE_UNSPECIFIED = 0;
+  EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED = 2;
+  EMBEDDING_TARGET_WRITE_STATE_FAILED = 3;
+  EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN = 4;
+}
+
+message AcceptEmbeddingDeliveryRequest {
+  EmbeddingDeliveryPlan plan = 1;
+}
+
+message AcceptEmbeddingDeliveryResponse {
+  EmbeddingAcceptCode code = 1;
+  string detail = 2;
+}
+
+message EmbeddingTargetReport {
+  EmbeddingDeliveryIdentity identity = 1;
+  EmbeddingTargetWriteState write_state = 2;
+  // Global worker rank (index into worker_clients_).
+  uint32 rank = 3;
+}
+
+message ReportEmbeddingDeliveryRequest {
+  repeated EmbeddingTargetReport reports = 1;
+}
+
+message EmbeddingTargetReportAck {
+  uint32 rank = 1;
+  EmbeddingDeliveryIdentity identity = 2;
+  // UNSPECIFIED acknowledges the report without an associated receive item.
+  EmbeddingTargetWriteState write_state = 3;
+}
+
+message ReportEmbeddingDeliveryResponse {
+  repeated EmbeddingTargetReportAck acknowledged_targets = 1;
+}
+
+message EmbeddingReceiveTensor {
+  EmbeddingTensorLayout tensor = 1;
+  optional uint32 mm_item_index = 2;
+}
+
+message PrepareEmbeddingReceiveRequest {
+  repeated EmbeddingReceiveTensor tensors = 1;
+  string request_uid = 2;
+  // Prepare is rejected after this deadline. A Finish that arrives first
+  // fences a late Prepare for this UID until the deadline.
+  int64 prepare_deadline_unix_ms = 3;
+}
+
+enum EmbeddingReceiveCode {
+  // Failed RPCs clear the response to this default; the outcome is unknown.
+  EMBEDDING_RECEIVE_CODE_UNSPECIFIED = 0;
+  EMBEDDING_RECEIVE_CODE_OK = 1;
+  EMBEDDING_RECEIVE_CODE_INVALID = 2;
+  EMBEDDING_RECEIVE_CODE_RESOURCE_EXHAUSTED = 3;
+  EMBEDDING_RECEIVE_CODE_DEADLINE_EXCEEDED = 4;
+  EMBEDDING_RECEIVE_CODE_UNAVAILABLE = 5;
+}
+
+message PrepareEmbeddingReceiveResponse {
+  EmbeddingReceiveCode code = 1;
+  string detail = 2;
+  // Target order matches the request manifest.
+  repeated EmbeddingWriteTarget targets = 3;
+  // False when the worker rejects this Prepare without reserving memory for
+  // it. When absent, the coordinator still sends Finish.
+  optional bool may_hold_allocation = 4;
+}
+
+message FinishEmbeddingReceiveRequest {
+  string request_uid = 1;
+  // Items that will never be written: their deliveries were never submitted or
+  // were rejected. The worker records them as NOT_WRITTEN without a Report.
+  repeated uint32 not_written_mm_item_indices = 2;
+  int64 prepare_deadline_unix_ms = 3;
+}
+
+message FinishEmbeddingReceiveResponse {
+  // The worker closed acquisition and all possible target writes have ended.
+  bool writes_drained = 1;
+}
+
+service EmbeddingControlService {
+  rpc ReportEmbeddingDelivery(ReportEmbeddingDeliveryRequest)
+      returns (ReportEmbeddingDeliveryResponse);
+  rpc AcceptEmbeddingDelivery(AcceptEmbeddingDeliveryRequest)
+      returns (AcceptEmbeddingDeliveryResponse);
+}

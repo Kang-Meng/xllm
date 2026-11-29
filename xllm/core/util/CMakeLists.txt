@@ -33,6 +33,7 @@ cc_library(
     net.h
     pretty_print.h
     pybind_helper.h
+    registered_slab_pool.h
     scope_guard.h
     slice.h
     spin_lock.h
@@ -48,6 +49,7 @@ cc_library(
     verbose_trace_logger.h
     shared_memory_manager.h
   SRCS
+    registered_slab_pool.cpp
     binary_payload.cpp
     cpu_affinity.cpp
     env_var.cpp

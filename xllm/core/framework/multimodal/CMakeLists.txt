@@ -15,6 +15,7 @@ cc_library(
     mm_input.h
     mm_item_state.h
     mm_type.h
+    embedding_span.h
   SRCS
     mm_batch_data.cpp
     mm_codec.cpp

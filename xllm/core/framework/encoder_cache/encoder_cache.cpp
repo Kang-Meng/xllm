@@ -35,28 +35,45 @@ std::optional<torch::Tensor> EncoderCache::lookup(const XXH3Key& key) {
   return it->second.tensor;
 }
 
-void EncoderCache::insert(const XXH3Key& key, torch::Tensor embedding) {
+std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
+                                                  torch::Tensor embedding) {
+  return insert(key, std::move(embedding), /*share_storage=*/false);
+}
+
+std::optional<torch::Tensor> EncoderCache::insert_read_only(
+    const XXH3Key& key,
+    torch::Tensor embedding) {
+  const bool share_storage = embedding.defined() && embedding.is_contiguous() &&
+                             embedding.storage_offset() == 0 &&
+                             embedding.storage().nbytes() == embedding.nbytes();
+  return insert(key, std::move(embedding), share_storage);
+}
+
+std::optional<torch::Tensor> EncoderCache::insert(const XXH3Key& key,
+                                                  torch::Tensor embedding,
+                                                  bool share_storage) {
   if (!embedding.defined() || embedding.numel() == 0) {
-    return;
+    return std::nullopt;
   }
   EntryMap::iterator it = entries_.find(key);
   if (it != entries_.end()) {
     touch(it);
-    return;
+    return it->second.tensor;
   }
 
-  torch::Tensor owned = embedding.clone();
-  const int64_t size = static_cast<int64_t>(owned.nbytes());
+  const int64_t size = static_cast<int64_t>(embedding.nbytes());
   if (size > max_size_) {
-    return;
+    return std::nullopt;
   }
 
+  torch::Tensor owned =
+      share_storage ? std::move(embedding) : embedding.clone();
   evict_until_fit(size);
 
   lru_keys_.push_back(key);
-  entries_.emplace(key,
-                   Entry{std::move(owned), size, std::prev(lru_keys_.end())});
+  entries_.emplace(key, Entry{owned, size, std::prev(lru_keys_.end())});
   current_size_ += size;
+  return owned;
 }
 
 void EncoderCache::clear() {
@@ -99,8 +116,8 @@ std::optional<MMSideOutputCache::SideOutput> MMSideOutputCache::lookup(
 }
 
 void MMSideOutputCache::insert(const XXH3Key& key,
-                              torch::Tensor ids,
-                              torch::Tensor conf) {
+                               torch::Tensor ids,
+                               torch::Tensor conf) {
   // Empty but defined IDs are valid for all-blank CTC output.
   if (!ids.defined() || !conf.defined() || max_size_ == 0) {
     return;

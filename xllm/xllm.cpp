@@ -73,6 +73,7 @@ limitations under the License.
 #include "core/util/utils.h"
 #include "core/util/verbose_trace_logger.h"
 #include "function_call/function_call_parser.h"
+#include "models/model_registry.h"
 #include "parser/reasoning_parser.h"
 #include "server/xllm_server_registry.h"
 using namespace xllm;

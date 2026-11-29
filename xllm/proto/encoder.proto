@@ -1,0 +1,54 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xllm.proto;
+
+option cc_generic_services = true;
+
+import "multimodal.proto";
+import "provider.proto";
+
+message EncoderRequest {
+  string model_revision = 1;
+  string image_url = 2;
+  string request_uid = 3;
+  // Zero-based index of the multimodal item within this request, in input order.
+  uint32 mm_item_index = 4;
+  // Reuse preprocessing for this media hash. Reject a fresh result with a
+  // different hash.
+  bytes mm_hash = 5;
+  // Optional identity of the selected encoder, which can come from Preprocess.
+  // Encode rejects the request if the registered identity differs.
+  ProviderEngineKey expected_engine = 6;
+}
+
+enum EncoderStatusCode {
+  ENCODER_STATUS_CODE_UNSPECIFIED = 0;
+  ENCODER_STATUS_CODE_OK = 1;
+  ENCODER_STATUS_CODE_INVALID = 2;
+  ENCODER_STATUS_CODE_RESOURCE_EXHAUSTED = 3;
+  ENCODER_STATUS_CODE_ENCODING_FAILED = 4;
+}
+
+message EncoderResponse {
+  EncoderStatusCode code = 1;
+  string message = 2;
+  MMDataItem media_item = 3;
+  // Encoder features are contiguous; shape and datatype determine the byte count.
+  repeated int64 shape = 4;
+  string datatype = 5;
+}

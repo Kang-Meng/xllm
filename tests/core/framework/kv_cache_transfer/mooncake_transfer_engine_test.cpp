@@ -529,6 +529,55 @@ TEST(KvRoleAxisTest, KeyValueAndIndexCarryIndependentShardDescriptors) {
   EXPECT_NE(index_bytes, key_bytes);
 }
 
+TEST(MooncakeTransferEngineTest, KeepsKvBufferIdsWithTransportLocationNames) {
+  using Buffer = mooncake::TransferMetadata::BufferDesc;
+  std::array<char, 32> local_storage{};
+  const uint64_t base = reinterpret_cast<uintptr_t>(local_storage.data());
+  const auto buffer = [](const char* name, uint64_t addr) {
+    Buffer desc;
+    desc.name = name;
+    desc.addr = addr;
+    desc.length = 8;
+    return desc;
+  };
+  std::vector<Buffer> local = {buffer("cpu:0", base),
+                               buffer("local-host", base + 8)};
+  std::vector<Buffer> remote = {buffer("remote-host", 100), buffer("*", 200)};
+  ByteRegion first;
+  first.remote_buffer_id = 1;
+  first.local_offset = 1;
+  first.remote_offset = 2;
+  first.length = 3;
+  ByteRegion second;
+  second.local_buffer_id = 1;
+  second.length = 4;
+  const auto check_requests = [&] {
+    std::vector<mooncake::TransferRequest> requests;
+    uint64_t bytes = 0;
+    const Status status =
+        mooncake_transfer_internal::build_kv_transfer_requests(
+            local,
+            remote,
+            {first, second},
+            mooncake::TransferRequest::WRITE,
+            /*remote_handle=*/7,
+            &requests,
+            &bytes);
+    ASSERT_TRUE(status.ok()) << status.message();
+    ASSERT_EQ(requests.size(), 2U);
+    EXPECT_EQ(requests[0].source, local_storage.data() + 1);
+    EXPECT_EQ(requests[0].target_offset, 202U);
+    EXPECT_EQ(requests[1].source, local_storage.data() + 8);
+    EXPECT_EQ(requests[1].target_offset, 100U);
+    EXPECT_EQ(bytes, 7U);
+  };
+
+  check_requests();
+  local.insert(local.begin(), buffer(kNonKvNpuLocation, base + 16));
+  remote.insert(remote.begin() + 1, buffer(kNonKvNpuLocation, 300));
+  check_requests();
+}
+
 TEST(MooncakeTransferEngineTest,
      ShutdownBeforeInitializationClearsLayoutAndAllowsRepeatedCleanup) {
   MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();

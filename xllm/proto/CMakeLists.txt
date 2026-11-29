@@ -16,6 +16,8 @@ proto_library(
     worker.proto
     multimodal_preprocess.proto
     provider.proto
+    encoder.proto
+    embedding_transfer.proto
     observability.proto
     disagg_pd.proto
     xllm_service.proto

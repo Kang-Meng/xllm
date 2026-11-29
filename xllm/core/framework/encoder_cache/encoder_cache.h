@@ -33,7 +33,13 @@ class EncoderCache {
   ~EncoderCache() = default;
 
   std::optional<torch::Tensor> lookup(const XXH3Key& key);
-  void insert(const XXH3Key& key, torch::Tensor embedding);
+  // Both inserts return the cached tensor, or nullopt when it is not cached.
+  std::optional<torch::Tensor> insert(const XXH3Key& key,
+                                      torch::Tensor embedding);
+  // The caller keeps the output read-only. Views of larger storage are copied
+  // so the cache budget counts the bytes kept alive by the entry.
+  std::optional<torch::Tensor> insert_read_only(const XXH3Key& key,
+                                                torch::Tensor embedding);
   void clear();
 
  private:
@@ -48,6 +54,9 @@ class EncoderCache {
   using EntryMap = std::
       unordered_map<XXH3Key, Entry, FixedStringKeyHash, FixedStringKeyEqual>;
 
+  std::optional<torch::Tensor> insert(const XXH3Key& key,
+                                      torch::Tensor embedding,
+                                      bool share_storage);
   void touch(EntryMap::iterator it);
   void erase(EntryMap::iterator it);
   void evict_until_fit(int64_t size);

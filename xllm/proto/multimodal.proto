@@ -50,6 +50,7 @@ message MMDataItem {
   MMItemState state = 3;
   int32 seq_index = 4;
   reserved 5;
+  optional uint32 mm_item_index = 7;
 }
 
 // Preserve the original per-request MMData item vector over brpc/proto.

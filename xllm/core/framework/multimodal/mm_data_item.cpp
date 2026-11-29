@@ -13,19 +13,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/util/tensor_helper.h"
-#include "mm_data.h"
+#include "core/framework/multimodal/mm_data_item.h"
+
+#include <glog/logging.h>
+
+#include <utility>
 
 namespace xllm {
 
 MMDataItem::MMDataItem(MMType type) : type_(type) {}
 
-MMDataItem::MMDataItem(MMType type, const MMDict& data)
+MMDataItem::MMDataItem(MMType type, MMDict data)
     : type_(type), data_(std::move(data)) {}
 
-MMDataItem::MMDataItem(MMType type,
-                       const MMDict& data,
-                       const MMMetadata& metadata)
+MMDataItem::MMDataItem(MMType type, MMDict data, MMMetadata metadata)
     : type_(type), data_(std::move(data)), metadata_(std::move(metadata)) {}
 
 bool MMDataItem::has(const MMKey& key) const {

@@ -55,6 +55,7 @@ limitations under the License.
 #include "framework/model/mtp_utils.h"
 #include "framework/model_loader.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
+#include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/params_utils.h"
 #include "runtime/prefill_layerwise_eligibility.h"

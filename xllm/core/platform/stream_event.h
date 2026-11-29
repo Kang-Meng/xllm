@@ -28,6 +28,8 @@ limitations under the License.
 
 namespace xllm {
 
+enum class StreamEventQueryStatus : uint8_t { PENDING, COMPLETE, ERROR };
+
 class StreamEvent final {
  public:
 #if defined(USE_NPU)
@@ -40,6 +42,7 @@ class StreamEvent final {
   }
 
   aclrtEvent npu_event() const { return npu_event_; }
+  [[nodiscard]] StreamEventQueryStatus query() const;
 #else
   explicit StreamEvent(c10::DeviceType device_type) : c10_event_(device_type) {}
 
