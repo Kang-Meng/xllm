@@ -1319,7 +1319,9 @@ class MiniMaxH3Transformer3DModelImpl final
 };
 TORCH_MODULE(MiniMaxH3Transformer3DModel);
 
-REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel, [&] {
+namespace minimax_h3 {
+
+inline void load_transformer_args(const JsonReader& json, ModelArgs* args) {
   LOAD_ARG_OR(dtype, "dtype", "bfloat16");
   LOAD_ARG_OR(n_heads, "num_attention_heads", 56);
   LOAD_ARG_OR(head_dim, "attention_head_dim", 128);
@@ -1339,6 +1341,14 @@ REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel, [&] {
   LOAD_ARG_OR(norm_eps, "norm_eps", 1e-5f);
   LOAD_ARG_OR(qk_norm_eps, "qk_norm_eps", 1e-5f);
   LOAD_ARG_OR(final_norm_eps, "final_norm_eps", 1e-5f);
-});
+}
+
+}  // namespace minimax_h3
+
+REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel,
+                    [&] { minimax_h3::load_transformer_args(json, args); });
+
+REGISTER_MODEL_ARGS(MiniMaxH3DiTModel,
+                    [&] { minimax_h3::load_transformer_args(json, args); });
 
 }  // namespace xllm
