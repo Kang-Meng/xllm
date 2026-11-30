@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/platform/platform.h"
 
 namespace xllm {
 namespace {
@@ -97,24 +98,20 @@ TEST(GraphCaptureConfigTest, RejectsInvalidJsonAndMalformedFlags) {
   }
 }
 
-#if defined(USE_NPU)
-TEST(GraphCaptureConfigTest, RejectsNoPaddingCombination) {
+TEST(GraphCaptureConfigTest, ValidatesConfiguredSizesForPlatform) {
   ExecutionConfig config;
   config.graph_capture_sizes({3, 7, 10});
+  if (Platform::graph_capture_size_unit() ==
+      GraphCaptureSizeUnit::UNSUPPORTED) {
+    EXPECT_DEATH(config.validate(), "graph_capture_sizes is unsupported");
+    return;
+  }
   EXPECT_DEATH(config.validate(), "requires enable_graph=true");
   config.enable_graph(true);
   EXPECT_NO_FATAL_FAILURE(config.validate());
   config.enable_graph_mode_decode_no_padding(true);
   EXPECT_DEATH(config.validate(), "cannot be combined");
 }
-
-#else
-TEST(GraphCaptureConfigTest, RejectsUnsupportedPlatform) {
-  ExecutionConfig config;
-  config.graph_capture_sizes({3, 7, 10});
-  EXPECT_DEATH(config.validate(), "only supported on NPU");
-}
-#endif
 
 TEST(ModelConfigJsonTest, SwaBoundedReplayFlagAndHelp) {
   google::FlagSaver flag_saver;

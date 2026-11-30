@@ -19,7 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 #include <unistd.h>
 
-#include <array>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -32,15 +32,18 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/model/causal_vlm.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/layers/common/dp_utils.h"
 #include "core/runtime/executor.h"
 #include "core/runtime/mlu_graph_executor_impl.h"
 #include "core/runtime/options.h"
 #include "models/llm/mlu/mtp_topk_state.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "scheduler/profile/decode_graph_warmup_plan.h"
 #include "util/net.h"
 
 namespace xllm::mlu {
@@ -62,6 +65,9 @@ enum class Scenario : int8_t {
   MTP_SCHEMA_MISMATCH,
   MTP_FIELD_BOUNDARY_MISMATCH,
   MTP_PARTIAL_HIT,
+  CONFIGURED_DECODE_BUCKETS,
+  PARTIAL_DECODE_WARMUP,
+  DSPARK_REQUEST_BUCKETS,
   VLM_ALL_SUPPORTED,
   VLM_ONE_REJECTED,
   VLM_PARTIAL_HIT,
@@ -72,18 +78,35 @@ enum class ChildOutcome : int8_t { PASSED, SKIPPED, FAILED };
 class CountingModel final : public CausalVLM {
  public:
   explicit CountingModel(const torch::TensorOptions& options,
-                         bool share_topk = false)
-      : options_(options), share_topk_(share_topk) {}
+                         bool share_topk = false,
+                         const ParallelArgs* expert_parallel = nullptr)
+      : options_(options),
+        share_topk_(share_topk),
+        expert_parallel_(expert_parallel) {}
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
                       const ModelInputParams& params) override {
     ++forward_count_;
-    const torch::Tensor input =
+    last_graph_rows_ = params.enable_graph ? tokens.size(0) : 0;
+    torch::Tensor input =
         params.embedding.input_embedding.defined()
             ? params.embedding.input_embedding
             : torch::zeros({params.meta.num_sequences, kHiddenSize}, options_);
+    if (expert_parallel_ != nullptr) {
+      // Route each row to one expert rank, combine the contributions and
+      // return the local slice using the same gather layout as native MoE.
+      auto gathered = layer::gather_dp_tokens(input, params, *expert_parallel_);
+      auto owner = gathered.select(/*dim=*/1, /*index=*/0)
+                       .to(torch::kInt32)
+                       .remainder(expert_parallel_->ep_size());
+      auto contribution =
+          gathered * owner.eq(expert_parallel_->rank()).unsqueeze(1);
+      expert_parallel_->moe_ep_group_->allreduce(contribution);
+      input =
+          layer::get_dp_local_slice(contribution, params, *expert_parallel_);
+    }
     if (!share_topk_) {
       return ModelOutput(input + 1);
     }
@@ -127,11 +150,14 @@ class CountingModel final : public CausalVLM {
   void update_expert_weight(int32_t /*layer_id*/) override {}
   const torch::TensorOptions& options() const override { return options_; }
   int32_t forward_count() const { return forward_count_; }
+  int64_t last_graph_rows() const { return last_graph_rows_; }
 
  private:
   torch::TensorOptions options_;
   int32_t forward_count_ = 0;
+  int64_t last_graph_rows_ = 0;
   bool share_topk_ = false;
+  const ParallelArgs* expert_parallel_;
 };
 
 struct StepInput {
@@ -232,10 +258,11 @@ void verify_group(ProcessGroup& group,
                   const torch::Device& device) {
   const auto ints = torch::TensorOptions().dtype(torch::kInt64).device(device);
   const torch::Tensor local = torch::full({1}, rank, ints);
-  const torch::Tensor gathered =
-      group.allgather_base_sync(local).to(torch::kCPU).reshape({kWorldSize});
-  CHECK_EQ(gathered[0].item<int64_t>(), 0);
-  CHECK_EQ(gathered[1].item<int64_t>(), 1);
+  const torch::Tensor gathered = group.allgather_base_sync(local)
+                                     .to(torch::kCPU)
+                                     .reshape({group.world_size()});
+  CHECK(torch::equal(gathered,
+                     torch::arange(group.world_size(), gathered.options())));
 }
 
 void set_topk_input(StepInput& input,
@@ -343,10 +370,213 @@ void run_topk_scenario(Scenario scenario,
   }
 }
 
+void run_decode_request_buckets(Scenario scenario,
+                                int32_t rank,
+                                const torch::Device& device,
+                                ProcessGroup& group) {
+  const int32_t size = group.world_size();
+  auto& config = ExecutionConfig::get_instance();
+  const bool partial = scenario == Scenario::PARTIAL_DECODE_WARMUP;
+  config.enable_graph(true).graph_capture_sizes(
+      partial ? std::vector<int32_t>{} : std::vector<int32_t>{10, 12, 24, 32});
+  runtime::Options options;
+  options.block_size(16)
+      .max_seqs_per_batch(256)
+      .dp_size(size)
+      .ep_size(size)
+      .world_size(size)
+      .enable_graph(true);
+  ParallelArgs parallel(rank, size, &group, &group, size);
+  parallel.ep_size(size);
+  parallel.moe_ep_group_ = &group;
+  ModelArgs args;
+  args.model_type("qwen3_5_text")
+      .dtype("bfloat16")
+      .hidden_size(kHiddenSize)
+      .max_position_embeddings(8192);
+  const auto hidden =
+      torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+
+  for (bool skip_warmup : {false, true}) {
+    config.disable_graph_warmup(skip_warmup);
+    CountingModel model(hidden, /*share_topk=*/false, &parallel);
+    MluGraphExecutorImpl executor(&model, args, device, options);
+    executor.set_dp_process_group(&group);
+    if (!skip_warmup) {
+      const auto plan = build_decode_graph_warmup_plan(
+          build_decode_graph_warmup_config(options),
+          /*configured_max_global_batch_size=*/200,
+          size,
+          /*allocatable_sequences=*/partial ? 70 : 200);
+      const std::vector<int32_t> expected =
+          partial ? std::vector<int32_t>{8, 16, 32, 64, 70}
+                  : std::vector<int32_t>{80, 96, 192};
+      CHECK(plan.batch_sizes == expected);
+      for (auto iter = plan.batch_sizes.rbegin();
+           iter != plan.batch_sizes.rend();
+           ++iter) {
+        // ProfileManager distributes synthetic requests round-robin.
+        std::vector<int32_t> counts(size, *iter / size);
+        std::fill_n(counts.begin(), *iter % size, counts.front() + 1);
+        StepInput input = make_input(rank, device, counts[rank]);
+        input.params.meta.is_graph_warmup = true;
+        input.params.parallel.dp_global_token_nums = counts;
+        input.params.parallel.dp_is_decode.assign(size, /*value=*/1);
+        run_step(executor, input);
+        CHECK_EQ(model.last_graph_rows(),
+                 *iter % size == 0 ? counts.front() : 12);
+      }
+    }
+    std::vector<int32_t> requests = {3, 4, 5, 5, 6, 6, 7, 9};
+    StepInput live = make_input(rank, device, requests[rank]);
+    live.params.parallel.dp_global_token_nums = requests;
+    live.params.parallel.dp_is_decode.assign(size, /*value=*/1);
+    const int32_t warmup_captures = partial ? 5 : 3;
+    const int32_t expected_captures = skip_warmup ? 1 : warmup_captures;
+    run_step(executor, live);
+    CHECK_EQ(model.forward_count(), expected_captures);
+    if (skip_warmup) {
+      CHECK_EQ(model.last_graph_rows(), partial ? 12 : 10);
+    }
+    set_embedding(live, rank, /*step=*/1);
+    run_step(executor, live);
+    CHECK_EQ(model.forward_count(), expected_captures);
+    if (partial) {
+      continue;
+    }
+    // Above the configured request buckets, the existing token policy
+    // still captures a 48-row graph and reuses it on the next decode step.
+    requests.back() = 33;
+    StepInput larger = make_input(rank, device, requests[rank]);
+    larger.params.parallel.dp_global_token_nums = requests;
+    larger.params.parallel.dp_is_decode.assign(size, /*value=*/1);
+    run_step(executor, larger);
+    CHECK_EQ(model.last_graph_rows(), 48);
+    set_embedding(larger, rank, /*step=*/1);
+    run_step(executor, larger);
+    CHECK_EQ(model.forward_count(), skip_warmup ? 2 : 4);
+  }
+}
+
+void run_dspark_request_buckets(int32_t rank,
+                                const torch::Device& device,
+                                ProcessGroup& group) {
+  const int32_t size = group.world_size();
+  auto& config = ExecutionConfig::get_instance();
+  config.enable_graph(true);
+  MtpModelCapabilities capabilities;
+  capabilities.supports_grouped_mtp_graph = true;
+  ModelRegistry::register_mtp_capabilities("test_dspark_buckets", capabilities);
+  ModelArgs args;
+  args.model_type("test_dspark_buckets")
+      .dtype("bfloat16")
+      .hidden_size(kHiddenSize)
+      .max_position_embeddings(8192);
+  runtime::Options options;
+  options.block_size(16)
+      .dp_size(size)
+      .ep_size(size)
+      .world_size(size)
+      .enable_graph(true)
+      .enable_speculative_decode(true)
+      .speculative_algorithm("DSpark")
+      .num_speculative_tokens(5)
+      .max_seqs_per_batch(200);
+  ParallelArgs parallel(rank, size, &group, &group, size);
+  parallel.ep_size(size);
+  parallel.moe_ep_group_ = &group;
+  for (bool draft : {true, false}) {
+    options.is_draft_engine(draft);
+    const int32_t width = draft ? 5 : 6;
+    CountingModel model(
+        torch::TensorOptions().dtype(torch::kBFloat16).device(device),
+        /*share_topk=*/false,
+        &parallel);
+    const auto step = [rank, &device, size, width, draft](
+                          MluGraphExecutorImpl& executor,
+                          int32_t requests,
+                          bool warmup) {
+      const int32_t rows = requests * width;
+      StepInput input = make_input(rank, device, rows);
+      input.params.parallel.dp_global_token_nums.assign(size, rows);
+      input.params.parallel.dp_is_decode.assign(size, /*value=*/1);
+      input.params.meta.is_graph_warmup = warmup;
+      if (draft) {
+        input.params.meta.num_sequences = requests;
+        input.params.meta.q_max_seq_len = width;
+        auto& attention = input.params.attention;
+        auto& offsets = attention.host.q_seq_lens;
+        offsets.resize(requests + 1);
+        for (int32_t i = 0; i <= requests; ++i) {
+          offsets[i] = i * width;
+        }
+        attention.host.kv_seq_lens = offsets;
+        attention.device.q_seq_lens =
+            torch::tensor(offsets, input.tokens.options());
+        attention.device.kv_seq_lens = attention.device.q_seq_lens.clone();
+        attention.device.block_tables = attention.device.block_tables.narrow(
+            /*dim=*/0, /*start=*/0, requests);
+      } else {
+        // Flat verify carries one attention row per token.
+        input.params.meta.num_speculative_tokens = width - 1;
+      }
+      if (!warmup) {
+        set_embedding(input, rank, /*step=*/1);
+      }
+      run_step(executor, input);
+    };
+    config.graph_capture_sizes({});
+    MluGraphExecutorImpl executor(&model, args, device, options);
+    executor.set_dp_process_group(&group);
+    const auto plan = build_decode_graph_warmup_plan(
+        build_decode_graph_warmup_config(options),
+        options.max_seqs_per_batch(),
+        size);
+    CHECK_EQ(plan.batch_sizes.size(), 17);
+    CHECK_EQ(plan.batch_sizes.back(), 25 * size);
+    for (auto bucket = plan.batch_sizes.rbegin();
+         bucket != plan.batch_sizes.rend();
+         ++bucket) {
+      const int32_t requests = *bucket / size;
+      step(executor, requests, /*warmup=*/true);
+      CHECK_EQ(model.last_graph_rows(), requests * width);
+    }
+    const int32_t captures = model.forward_count();
+    CHECK_EQ(captures, 17);
+    step(executor, /*requests=*/11, /*warmup=*/false);
+    CHECK_EQ(model.forward_count(), captures);
+    step(executor, /*requests=*/26, /*warmup=*/false);
+    CHECK_EQ(model.last_graph_rows(), 32 * width);
+    CHECK_EQ(model.forward_count(), captures + 1);
+    step(executor, /*requests=*/26, /*warmup=*/false);
+    CHECK_EQ(model.forward_count(), captures + 1);
+
+    config.graph_capture_sizes({11, 27});
+    MluGraphExecutorImpl explicit_buckets(&model, args, device, options);
+    explicit_buckets.set_dp_process_group(&group);
+    for (int32_t requests : {11, 27}) {
+      step(explicit_buckets, requests, /*warmup=*/false);
+      CHECK_EQ(model.last_graph_rows(), requests * width);
+      const int32_t count = model.forward_count();
+      step(explicit_buckets, requests, /*warmup=*/false);
+      CHECK_EQ(model.forward_count(), count);
+    }
+  }
+}
+
 int32_t run_device_scenario(Scenario scenario,
                             int32_t rank,
                             const torch::Device& device,
                             ProcessGroup& group) {
+  if (scenario == Scenario::DSPARK_REQUEST_BUCKETS) {
+    run_dspark_request_buckets(rank, device, group);
+    return 0;
+  }
+  if (scenario == Scenario::CONFIGURED_DECODE_BUCKETS ||
+      scenario == Scenario::PARTIAL_DECODE_WARMUP) {
+    run_decode_request_buckets(scenario, rank, device, group);
+    return 0;
+  }
   if (scenario == Scenario::MTP_MODE_MISMATCH ||
       scenario == Scenario::MTP_SCHEMA_MISMATCH ||
       scenario == Scenario::MTP_FIELD_BOUNDARY_MISMATCH ||
@@ -479,9 +709,10 @@ int32_t run_device_scenario(Scenario scenario,
 
 int32_t run_child(const std::vector<Scenario>& scenarios,
                   int32_t rank,
-                  int32_t port) {
+                  int32_t port,
+                  int32_t world_size) {
   try {
-    if (Platform::device_count() < kWorldSize) {
+    if (Platform::device_count() < world_size) {
       return kSkip;
     }
     Device xllm_device(rank);
@@ -489,8 +720,8 @@ int32_t run_child(const std::vector<Scenario>& scenarios,
     const torch::Device device = xllm_device.unwrap();
     auto group =
         create_process_group(rank,
-                             kWorldSize,
-                             kWorldSize,
+                             world_size,
+                             world_size,
                              port,
                              /*trans=*/false,
                              /*host=*/"127.0.0.1",
@@ -514,14 +745,15 @@ int32_t run_child(const std::vector<Scenario>& scenarios,
 }
 
 ChildOutcome wait_children(const std::vector<pid_t>& pids) {
-  std::array<bool, kWorldSize> finished{};
-  int32_t remaining = kWorldSize;
+  const int32_t world_size = static_cast<int32_t>(pids.size());
+  std::vector<bool> finished(world_size);
+  int32_t remaining = world_size;
   int32_t skipped = 0;
   bool failed = false;
   const auto deadline = std::chrono::steady_clock::now() + kChildTimeout;
   while (remaining > 0 && !failed &&
          std::chrono::steady_clock::now() < deadline) {
-    for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    for (int32_t rank = 0; rank < world_size; ++rank) {
       if (finished[rank]) {
         continue;
       }
@@ -544,7 +776,7 @@ ChildOutcome wait_children(const std::vector<pid_t>& pids) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   }
-  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+  for (int32_t rank = 0; rank < world_size; ++rank) {
     if (finished[rank]) {
       continue;
     }
@@ -557,21 +789,22 @@ ChildOutcome wait_children(const std::vector<pid_t>& pids) {
     int status = 0;
     ::waitpid(pids[rank], &status, 0);
   }
-  if (failed || (skipped != 0 && skipped != kWorldSize)) {
+  if (failed || (skipped != 0 && skipped != world_size)) {
     return ChildOutcome::FAILED;
   }
-  return skipped == kWorldSize ? ChildOutcome::SKIPPED : ChildOutcome::PASSED;
+  return skipped == world_size ? ChildOutcome::SKIPPED : ChildOutcome::PASSED;
 }
 
-void run_scenarios(const std::vector<Scenario>& scenarios) {
+void run_scenarios(const std::vector<Scenario>& scenarios,
+                   int32_t world_size = kWorldSize) {
   const int32_t port = net::get_local_free_port();
   ASSERT_GT(port, 0);
   std::vector<pid_t> pids;
-  pids.reserve(kWorldSize);
-  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+  pids.reserve(world_size);
+  for (int32_t rank = 0; rank < world_size; ++rank) {
     const pid_t pid = ::fork();
     if (pid == 0) {
-      _exit(run_child(scenarios, rank, port));
+      _exit(run_child(scenarios, rank, port, world_size));
     }
     if (pid < 0) {
       for (const pid_t child : pids) {
@@ -586,7 +819,7 @@ void run_scenarios(const std::vector<Scenario>& scenarios) {
   }
   const ChildOutcome outcome = wait_children(pids);
   if (outcome == ChildOutcome::SKIPPED) {
-    GTEST_SKIP() << "Requires two visible MLU devices";
+    GTEST_SKIP() << "Requires " << world_size << " visible MLU devices";
   }
   EXPECT_EQ(outcome, ChildOutcome::PASSED);
 }
@@ -605,6 +838,18 @@ TEST(MluGraphDpCollectiveTest, MtpRanksAgreeOnSchemaAndCacheActions) {
                  Scenario::MTP_SCHEMA_MISMATCH,
                  Scenario::MTP_FIELD_BOUNDARY_MISMATCH,
                  Scenario::MTP_PARTIAL_HIT});
+}
+
+TEST(MluGraphDpCollectiveTest, EightRanksReplayConfiguredDecodeRequestBuckets) {
+  run_scenarios({Scenario::CONFIGURED_DECODE_BUCKETS}, /*world_size=*/8);
+}
+
+TEST(MluGraphDpCollectiveTest, EightRanksReplayPartialDecodeWarmup) {
+  run_scenarios({Scenario::PARTIAL_DECODE_WARMUP}, /*world_size=*/8);
+}
+
+TEST(MluGraphDpCollectiveTest, EightRanksReplayDsparkRequestBuckets) {
+  run_scenarios({Scenario::DSPARK_REQUEST_BUCKETS}, /*world_size=*/8);
 }
 
 TEST(MluGraphDpCollectiveTest, VlmRanksAgreeOnCaptureReplayAndFallback) {

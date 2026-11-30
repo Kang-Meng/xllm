@@ -162,41 +162,44 @@ TEST(MluGraphPlannerTest, AcceptsBackendIndependentTopkGraphContract) {
 
 TEST(MluGraphPlannerTest, DFlash2AdmitsOnlyCompleteProposalBlocks) {
   GraphPlannerConfig config = topk_reuse_config();
-  config.options.speculative_algorithm(/*value=*/"DFlash2")
-      .num_speculative_tokens(
-          /*num_speculative_tokens=*/5);
-  ModelInputParams params = grouped_input();
+  config.options.speculative_algorithm("DFlash2").num_speculative_tokens(5);
+  config.configured_request_buckets = {9};
+  ModelInputParams params = grouped_input(/*rows=*/9);
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.q_max_seq_len = 6;
-  params.attention.host.q_seq_lens = {0, 6, 12, 18};
-  params.attention.device.new_cache_slots = torch::zeros({18}, torch::kInt32);
-  params.parallel.dp_global_token_nums = {18};
-  const auto decision = MluGraphPlanner(config).plan({18, params});
+  for (int32_t& offset : params.attention.host.q_seq_lens) {
+    offset *= 6;
+  }
+  params.attention.device.q_seq_lens =
+      torch::tensor(params.attention.host.q_seq_lens, torch::kInt32);
+  params.attention.device.new_cache_slots = torch::zeros({54}, torch::kInt32);
+  params.parallel.dp_global_token_nums = {54};
+  const auto decision = MluGraphPlanner(config).plan({54, params});
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
   const auto& layout = std::get<GraphPlan>(decision).layout;
   EXPECT_EQ(layout.tokens_per_request, 6);
-  EXPECT_EQ(layout.padded_num_reqs, 4);
-  EXPECT_EQ(layout.padded_num_tokens, 24);
+  EXPECT_EQ(layout.padded_num_reqs, 9);
+  EXPECT_EQ(layout.padded_num_tokens, 54);
 
   config.options.kv_cache_dtype("int8");
-  expect_eager(MluGraphPlanner(config), 18, params, EagerReason::NON_DECODE);
+  expect_eager(MluGraphPlanner(config), 54, params, EagerReason::NON_DECODE);
   config.options.kv_cache_dtype("auto").dp_size(2);
-  expect_eager(MluGraphPlanner(config), 18, params, EagerReason::NON_DECODE);
+  expect_eager(MluGraphPlanner(config), 54, params, EagerReason::NON_DECODE);
   config.options.dp_size(1).cp_size(2);
-  expect_eager(MluGraphPlanner(config), 18, params, EagerReason::NON_DECODE);
+  expect_eager(MluGraphPlanner(config), 54, params, EagerReason::NON_DECODE);
   config.options.cp_size(1).world_size(1);
   params.prefill_without_cache = true;
   expect_eager(
-      MluGraphPlanner(config), 18, params, EagerReason::UNSUPPORTED_INPUT);
+      MluGraphPlanner(config), 54, params, EagerReason::UNSUPPORTED_INPUT);
   params.prefill_without_cache = false;
   params.meta.q_max_seq_len = 5;
-  expect_eager(MluGraphPlanner(config), 18, params, EagerReason::NON_DECODE);
+  expect_eager(MluGraphPlanner(config), 54, params, EagerReason::NON_DECODE);
   params.meta.q_max_seq_len = 6;
   config.capabilities.supports_grouped_mtp_graph = false;
-  expect_eager(MluGraphPlanner(config), 18, params, EagerReason::NON_DECODE);
+  expect_eager(MluGraphPlanner(config), 54, params, EagerReason::NON_DECODE);
   config.capabilities.supports_grouped_mtp_graph = true;
   config.options.speculative_algorithm("DFlash");
-  expect_eager(MluGraphPlanner(config), 18, params, EagerReason::NON_DECODE);
+  expect_eager(MluGraphPlanner(config), 54, params, EagerReason::NON_DECODE);
 }
 
 // Data-parallel ranks compare the whole key in one fixed-size packet, so a key
@@ -300,6 +303,105 @@ TEST(MluGraphPlannerTest, OrdinaryDpRejectsCountsOutsideConfiguredGroup) {
   params.parallel.dp_global_token_nums = {3, 3, 3};
   params.parallel.dp_is_decode = {1, 1, 1};
   expect_eager(planner, 3, params, EagerReason::UNSUPPORTED_INPUT);
+}
+
+TEST(MluGraphPlannerTest, FlatMtpVerifyUsesBusiestRankRequestCount) {
+  constexpr int32_t kTokensPerRequest = 3;
+  GraphPlannerConfig config = qwen_config();
+  config.options.enable_speculative_decode(true)
+      .num_speculative_tokens(kTokensPerRequest - 1)
+      .dp_size(2)
+      .world_size(2);
+  ModelInputParams params = decode_input(/*history=*/16, /*rows=*/24);
+  params.execution_batch.num_reqs = 8;
+  params.execution_batch.num_tokens = 24;
+  params.execution_batch.num_scheduled_tokens.assign(
+      params.execution_batch.num_reqs, kTokensPerRequest);
+  params.parallel.dp_global_token_nums = {24, 27};
+  params.parallel.dp_is_decode = {1, 1};
+  const auto default_plan = MluGraphPlanner(config).plan({24, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(default_plan));
+  EXPECT_EQ(std::get<GraphPlan>(default_plan).layout.padded_num_tokens, 30);
+
+  config.configured_request_buckets = {9, 28};
+  const MluGraphPlanner planner(config);
+  const auto live = planner.plan({24, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(live));
+  EXPECT_EQ(std::get<GraphPlan>(live).layout.padded_num_tokens, 27);
+
+  auto warmup = decode_input(/*history=*/16, /*rows=*/27);
+  warmup.execution_batch.num_reqs = 9;
+  warmup.execution_batch.num_tokens = 27;
+  warmup.execution_batch.num_scheduled_tokens.assign(
+      warmup.execution_batch.num_reqs, kTokensPerRequest);
+  warmup.parallel.dp_global_token_nums = {27, 27};
+  warmup.parallel.dp_is_decode = {1, 1};
+  warmup.meta.is_graph_warmup = true;
+  const auto captured = planner.plan({27, warmup});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(captured));
+  EXPECT_EQ(std::get<GraphPlan>(live).key, std::get<GraphPlan>(captured).key);
+
+  // A partial request on the busiest rank keeps the default token bucket.
+  params.parallel.dp_global_token_nums.back() = 28;
+  const auto partial = planner.plan({24, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(partial));
+  EXPECT_EQ(std::get<GraphPlan>(partial).layout.padded_num_tokens, 32);
+
+  // Without a uniform width, the 28-request bucket cannot size token rows.
+  params.parallel.dp_global_token_nums.back() = 27;
+  params.execution_batch.num_scheduled_tokens.front() = 2;
+  params.execution_batch.num_scheduled_tokens.back() = 4;
+  const auto mixed = planner.plan({24, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(mixed));
+  EXPECT_EQ(std::get<GraphPlan>(mixed).layout.padded_num_tokens, 32);
+}
+
+TEST(MluGraphPlannerTest, FlatMtpRequestSpansSelectSpeculativeBuckets) {
+  constexpr int32_t kTokensPerRequest = 3;
+  GraphPlannerConfig config = qwen_config();
+  config.options.enable_speculative_decode(true).num_speculative_tokens(
+      kTokensPerRequest - 1);
+  const MluGraphPlanner planner(config);
+  auto params = decode_input(/*history=*/16, /*rows=*/27);
+  params.attention.host.kpool_query_lens.assign(/*count=*/9, kTokensPerRequest);
+  const auto live = planner.plan({27, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(live));
+  EXPECT_EQ(std::get<GraphPlan>(live).layout.padded_num_tokens, 30);
+
+  auto captured = decode_input(/*history=*/16, /*rows=*/30);
+  captured.meta.is_graph_warmup = true;
+  captured.attention.host.kpool_query_lens.assign(/*count=*/10,
+                                                  kTokensPerRequest);
+  captured.execution_batch.num_reqs = 10;
+  captured.execution_batch.num_tokens = 30;
+  captured.execution_batch.num_scheduled_tokens.assign(
+      captured.execution_batch.num_reqs, kTokensPerRequest);
+  const auto warmup = planner.plan({30, captured});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(warmup));
+  EXPECT_EQ(std::get<GraphPlan>(live).key, std::get<GraphPlan>(warmup).key);
+}
+
+TEST(MluGraphPlannerTest, FlatTpPaddingPreservesWholeRequestSpans) {
+  GraphPlannerConfig config = qwen_config();
+  config.options.enable_speculative_decode(true)
+      .num_speculative_tokens(2)
+      .dp_size(2)
+      .world_size(8);
+  config.max_tokens = 96;
+  auto params = decode_input(/*history=*/16, /*rows=*/87);
+  params.attention.host.kpool_query_lens.assign(/*count=*/29, /*value=*/3);
+  params.parallel.dp_global_token_nums = {87, 84};
+  params.parallel.dp_is_decode = {1, 1};
+
+  // The 30-request bucket needs 90 rows. TP=4 and three-row spans need 96.
+  const auto decision = MluGraphPlanner(config).plan({87, params});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
+  const auto& layout = std::get<GraphPlan>(decision).layout;
+  EXPECT_EQ(layout.padded_num_tokens, 96);
+  EXPECT_EQ(layout.padded_num_reqs, 32);
+
+  config.max_tokens = 95;
+  expect_eager(MluGraphPlanner(config), 87, params, EagerReason::TOKEN_LIMIT);
 }
 
 TEST(MluGraphPlannerTest, GroupedStagesAndRestrictionsStayDistinct) {
@@ -409,24 +511,25 @@ TEST(MluGraphPlannerTest, GroupedPaddingKeepsRequestsAndTpAlignment) {
   config.options.is_draft_engine(true).dp_size(2).world_size(12);
   config.capabilities.supports_grouped_mtp_graph = true;
   const MluGraphPlanner planner(config);
-  ModelInputParams params = grouped_input(/*rows=*/12);
-  params.meta.num_sequences = 3;
-  params.attention.host.kpool_query_lens = {4, 4, 4};
-  params.parallel.dp_global_token_nums = {12, 12};
+  ModelInputParams params = grouped_input(/*rows=*/36);
+  params.meta.num_sequences = 9;
+  params.attention.host.kpool_query_lens.assign(params.meta.num_sequences,
+                                                /*value=*/4);
+  params.parallel.dp_global_token_nums = {36, 36};
   params.parallel.dp_is_decode = {1, 1};
-  const GraphDecision decision = planner.plan({12, params});
+  const GraphDecision decision = planner.plan({36, params});
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
   const GraphPlan& plan = std::get<GraphPlan>(decision);
   EXPECT_EQ(plan.layout.tokens_per_request, 4);
-  EXPECT_EQ(plan.layout.num_reqs, 3);
-  EXPECT_EQ(plan.layout.padded_num_reqs, 6);
-  EXPECT_EQ(plan.layout.padded_num_tokens, 24);
+  EXPECT_EQ(plan.layout.num_reqs, 9);
+  EXPECT_EQ(plan.layout.padded_num_reqs, 12);
+  EXPECT_EQ(plan.layout.padded_num_tokens, 48);
 
   config.options.enable_graph_mode_decode_no_padding(true);
-  const GraphDecision no_padding = MluGraphPlanner(config).plan({12, params});
+  const GraphDecision no_padding = MluGraphPlanner(config).plan({36, params});
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(no_padding));
-  EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_reqs, 3);
-  EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_tokens, 12);
+  EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_reqs, 9);
+  EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_tokens, 36);
 }
 
 TEST(MluGraphPlannerTest, NonDecodeAndTokenLimitReturnReasons) {
@@ -457,8 +560,8 @@ TEST(MluGraphPlannerTest, DraftGraphMetadataDoesNotRequireLinearState) {
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
   const auto& plan = std::get<GraphPlan>(decision);
   EXPECT_EQ(plan.layout.tokens_per_request, 5);
-  EXPECT_EQ(plan.layout.padded_num_reqs, 4);
-  EXPECT_EQ(plan.layout.padded_num_tokens, 20);
+  EXPECT_EQ(plan.layout.padded_num_reqs, 3);
+  EXPECT_EQ(plan.layout.padded_num_tokens, 15);
 
   config.linear_state_required = true;
   expect_eager(

@@ -216,6 +216,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `enable_static_kernel` | `bool` | `false` | 在启动校准期间采集算子参数，编译并加载 CANN Static Kernel，然后执行图捕获。仅支持 NPU Python 执行器（`--model_impl=python`）；要求 CANN 提供静态编译和自定义路径重新选核接口。详见 [Static Kernel](/zh/features/static_kernel/)。 |
 | `static_kernel_cache_dir` | `string` | `""` | 私有 Static Kernel 缓存目录；空值使用 `$XDG_CACHE_HOME/xllm/static_kernel`，未设置该环境变量时使用 `~/.cache/xllm/static_kernel`。缓存需与当前模型布局、并行配置和编译环境匹配。 |
 | `enable_graph_double_buffer` | `bool` | `true` | 是否为 NPU schedule-overlap decode 启用双缓冲 ACL graph 持久化参数与 graph 实例。 |
+| `graph_capture_sizes` | `string` | `""` | 原生 MLU 显式配置后仅预热列出的每个 DP rank 请求数。线上 decode 从默认桶和配置桶中选图，未缓存的形状按需捕获。NPU ACL 按每个 DP rank 的 token 行数。CLI 用逗号分隔，JSON 用整数数组。 |
 | `enable_graph_mode_decode_no_padding` | `bool` | `false` | decode 阶段是否按实际 `num_tokens` 捕获 graph，而不是按 padding 后 shape 捕获。 |
 | `enable_prefill_piecewise_graph` | `bool` | `false` | 是否在 prefill 阶段启用 piecewise CUDA graph；attention 使用 eager 模式，其他操作捕获进 CUDA graph。 |
 | `enable_graph_vmm_pool` | `bool` | `true` | 是否启用 VMM-backed CUDA graph memory pool，用于多 shape graph 的显存复用。 |

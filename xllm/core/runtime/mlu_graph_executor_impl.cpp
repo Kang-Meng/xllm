@@ -787,9 +787,7 @@ MluGraphExecutorImpl::MluGraphExecutorImpl(CausalLM* model,
   main_block_table_columns_ =
       (args_.max_position_embeddings() + token_span - 1) / token_span +
       mtp_capabilities_.graph_block_table_extra_columns;
-  const int64_t max_tokens = std::max<int64_t>(
-      ::xllm::ExecutionConfig::get_instance().max_tokens_for_graph_mode(),
-      options_.max_seqs_per_batch());
+  const auto& execution_config = ExecutionConfig::get_instance();
   GraphPlannerConfig planner_config;
   planner_config.options = options_;
   planner_config.capabilities = mtp_capabilities_;
@@ -797,7 +795,13 @@ MluGraphExecutorImpl::MluGraphExecutorImpl(CausalLM* model,
   planner_config.linear_state_required =
       has_linear_attention_layers(args_) ||
       (args_.index_kpool() > 1 && args_.index_kpool_compress());
-  planner_config.max_tokens = max_tokens;
+  planner_config.max_tokens =
+      std::max<int64_t>(execution_config.max_tokens_for_graph_mode(),
+                        options_.max_seqs_per_batch());
+  planner_config.configured_request_buckets =
+      execution_config.graph_capture_sizes();
+  std::sort(planner_config.configured_request_buckets.begin(),
+            planner_config.configured_request_buckets.end());
   planner_ = std::make_unique<MluGraphPlanner>(std::move(planner_config));
 }
 
@@ -968,6 +972,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
           << ", tokens=" << actual_tokens
           << ", tokens_per_request=" << layout.tokens_per_request
           << ", attention_row_query_len=" << layout.attention_row_query_len
+          << ", padded_num_reqs=" << layout.padded_num_reqs
           << ", padded_num_tokens=" << graph_tokens
           << ", kv_max_seq_len=" << params.meta.kv_max_seq_len
           << ", block_columns="

@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "runtime/decode_graph_bucket.h"
@@ -31,21 +32,10 @@ struct DecodeGraphWarmupPlan {
   std::vector<int32_t> batch_sizes;
 };
 
-// Returns the legacy, backend-neutral decode schedule. Keep this schedule for
-// a backend until it explicitly advertises a more precise graph warmup
-// capability through Platform.
-DecodeGraphWarmupPlan get_compatibility_decode_graph_warmup_plan(
-    int32_t max_global_batch_size,
-    int32_t dp_size);
-
-// Builds the decode graph warmup schedule from the Engine's effective warmup
-// configuration. Backends that support MTP token-bucket warmup replace the
-// legacy schedule for padded multi-token decode. With no-padding and an
-// explicit graph limit, the plan also includes intermediate sequence counts
-// needed to warm compatible token-row buckets.
 DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
     const runtime::DecodeGraphWarmupConfig& warmup_config,
-    int32_t max_global_batch_size,
-    int32_t dp_size);
+    int32_t configured_max_global_batch_size,
+    int32_t dp_size,
+    int32_t allocatable_sequences = std::numeric_limits<int32_t>::max());
 
 }  // namespace xllm

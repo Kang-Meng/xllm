@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 #include "core/runtime/decode_graph_bucket.h"
@@ -55,6 +56,7 @@ TEST(DecodeGraphCaptureSizesTest, HandlesInvalidWidthsAndIntegerBoundaries) {
 
 TEST(DecodeGraphCaptureSizesTest, WarmupUsesLocalRowsAndPartialDpBatches) {
   runtime::DecodeGraphWarmupConfig config;
+  config.capture_size_unit = GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK;
   config.graph_capture_sizes = {1, 3, 7, 10};
   config.max_graph_batch_size = 16;
   EXPECT_EQ(build_decode_graph_warmup_plan(config, 30, 4).batch_sizes,
@@ -73,6 +75,44 @@ TEST(DecodeGraphCaptureSizesTest, WarmupUsesLocalRowsAndPartialDpBatches) {
             (std::vector<int32_t>{32, 64, 65}));
   EXPECT_EQ(build_decode_graph_warmup_plan(config, 4, 4).batch_sizes,
             (std::vector<int32_t>{4}));
+}
+
+TEST(AclGraphBucketPolicyUnitTest, PaddedMtpWarmupCoversEveryLiveTokenBucket) {
+  constexpr int32_t kMaxRequests = 40;
+  constexpr int64_t kQueryWidth = 6;
+  runtime::DecodeGraphWarmupConfig config;
+  config.capture_size_unit = GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK;
+  config.num_speculative_tokens = kQueryWidth - 1;
+  config.max_graph_batch_size = kMaxRequests;
+  const auto plan =
+      build_decode_graph_warmup_plan(config, kMaxRequests, /*dp_size=*/1);
+
+  std::unordered_set<int64_t> warmed_token_buckets;
+  for (int32_t batch_size : plan.batch_sizes) {
+    ASSERT_GT(batch_size, 0);
+    ASSERT_LE(batch_size, kMaxRequests);
+    const int64_t bucket = runtime::get_decode_graph_token_bucket(
+        batch_size * kQueryWidth, /*enable_no_padding=*/false);
+    EXPECT_TRUE(warmed_token_buckets.insert(bucket).second);
+  }
+  for (int32_t requests = 1; requests <= kMaxRequests; ++requests) {
+    const int64_t bucket = runtime::get_decode_graph_token_bucket(
+        requests * kQueryWidth, /*enable_no_padding=*/false);
+    EXPECT_EQ(warmed_token_buckets.count(bucket), 1)
+        << requests << " requests need the " << bucket << "-row ACL graph";
+  }
+}
+
+TEST(DecodeGraphCaptureSizesTest,
+     DefaultWarmupCoversReachableTokenBucketsOnce) {
+  runtime::DecodeGraphWarmupConfig config;
+  config.capture_size_unit = GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK;
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 16, 1).batch_sizes,
+            (std::vector<int32_t>{1, 2, 4, 8, 16}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 16, 1, 3).batch_sizes,
+            (std::vector<int32_t>{1, 2, 3}));
+  EXPECT_EQ(build_decode_graph_warmup_plan(config, 17, 2).batch_sizes,
+            (std::vector<int32_t>{2, 4, 8, 16, 17}));
 }
 
 TEST(AclGraphBucketPolicyUnitTest, ConvertsLocalLimitToGlobalDpCapacity) {

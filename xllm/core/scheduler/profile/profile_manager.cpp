@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "profile_manager.h"
 
+#include <absl/strings/str_cat.h>
 #include <absl/time/time.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <random>
 #include <sstream>
 
@@ -77,20 +79,27 @@ int32_t warmup_decode_seq_len(bool fia_enabled, int32_t max_context_len) {
 
 namespace {
 
-int32_t decode_warmup_token_bucket(const DecodeGraphWarmupPlan& plan,
-                                   int32_t global_batch_size,
-                                   int32_t dp_size) {
+std::optional<int64_t> decode_warmup_token_bucket(
+    const DecodeGraphWarmupPlan& plan,
+    int32_t global_batch_size,
+    int32_t dp_size) {
+  if (plan.warmup_config.capture_size_unit ==
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK ||
+      !plan.warmup_config.global_warmup_batch_sizes.empty() ||
+      global_batch_size == 0) {
+    return std::nullopt;
+  }
   CHECK_GT(global_batch_size, 0);
   CHECK_GT(dp_size, 0);
   const int32_t local_sequence_batch_size =
-      (global_batch_size + dp_size - 1) / dp_size;
+      1 + (global_batch_size - 1) / dp_size;
   const int64_t num_token_rows =
       static_cast<int64_t>(local_sequence_batch_size) *
       (static_cast<int64_t>(plan.warmup_config.num_speculative_tokens) + 1);
-  return static_cast<int32_t>(runtime::get_decode_graph_token_bucket(
+  return runtime::get_decode_graph_token_bucket(
       num_token_rows,
       plan.warmup_config.enable_graph_mode_decode_no_padding,
-      plan.warmup_config.graph_capture_sizes));
+      plan.warmup_config.graph_capture_sizes);
 }
 
 }  // namespace
@@ -945,6 +954,12 @@ void ProfileManager::warmup_decode_for_graph() {
                                       .acl_graph_decode_batch_size_limit())),
             static_cast<uint32_t>(std::max<int32_t>(1, options_.dp_size()))));
   }
+  const auto& warmup_config = decode_graph_warmup_plan_.warmup_config;
+  const auto& global_sizes = warmup_config.global_warmup_batch_sizes;
+  if (!global_sizes.empty()) {
+    max_decode_batch_size = static_cast<int32_t>(
+        std::min<int64_t>(max_decode_batch_size, global_sizes.back()));
+  }
   const int32_t decode_seq_len = warmup_decode_seq_len(
       Platform::is_npu() &&
           ::xllm::ExecutionConfig::get_instance().enable_fia_decode(),
@@ -955,19 +970,19 @@ void ProfileManager::warmup_decode_for_graph() {
   const int32_t warmup_capacity =
       std::min(max_decode_batch_size, allocatable_sequences);
   decode_graph_warmup_plan_ =
-      build_decode_graph_warmup_plan(engine_->decode_graph_warmup_config(),
-                                     warmup_capacity,
-                                     options_.dp_size());
+      build_decode_graph_warmup_plan(warmup_config,
+                                     max_decode_batch_size,
+                                     options_.dp_size(),
+                                     allocatable_sequences);
   const std::vector<int32_t>& decode_batch_sizes =
       decode_graph_warmup_plan_.batch_sizes;
   const int32_t decode_bucket_count =
       static_cast<int32_t>(decode_batch_sizes.size());
-  LOG(INFO) << "Graph warmup started: bucket_count=" << decode_bucket_count
+  LOG(INFO) << "Graph warmup started: batch_count=" << decode_bucket_count
             << ", configured_max_batch_size=" << max_decode_batch_size
             << ", allocatable_sequences=" << allocatable_sequences
             << ", decode_seq_len=" << decode_seq_len;
-  const auto& capture_sizes =
-      decode_graph_warmup_plan_.warmup_config.graph_capture_sizes;
+  const auto& capture_sizes = warmup_config.graph_capture_sizes;
   if (!capture_sizes.empty() &&
       decode_batch_sizes.size() < capture_sizes.size()) {
     LOG(WARNING) << "Some effective graph_capture_sizes=" << capture_sizes
@@ -987,11 +1002,11 @@ void ProfileManager::warmup_decode_for_graph() {
        --bucket_index) {
     const int32_t sequence_batch_size =
         decode_batch_sizes[static_cast<size_t>(bucket_index)];
-    const int32_t token_bucket = decode_warmup_token_bucket(
-        decode_graph_warmup_plan_, sequence_batch_size, options_.dp_size());
     std::vector<int32_t> total_length_vec(sequence_batch_size, decode_seq_len);
     const double decode_latency = run_graph_decode_request(total_length_vec);
     decode_total_latency += decode_latency;
+    const auto token_bucket = decode_warmup_token_bucket(
+        decode_graph_warmup_plan_, sequence_batch_size, options_.dp_size());
     LOG(INFO) << graph_warmup_progress(
                      /*completed=*/decode_bucket_count - bucket_index,
                      /*total=*/decode_bucket_count,
@@ -1002,14 +1017,12 @@ void ProfileManager::warmup_decode_for_graph() {
 
   const int32_t max_sequence_batch_size =
       decode_batch_sizes.empty() ? 0 : decode_batch_sizes.back();
-  const int32_t max_token_bucket =
-      max_sequence_batch_size == 0
-          ? 0
-          : decode_warmup_token_bucket(decode_graph_warmup_plan_,
-                                       max_sequence_batch_size,
-                                       options_.dp_size());
-  LOG(INFO) << "Decode warmup completed: bucket_count=" << decode_bucket_count
-            << ", decode_max_token_bucket=" << max_token_bucket
+  const auto max_token_bucket = decode_warmup_token_bucket(
+      decode_graph_warmup_plan_, max_sequence_batch_size, options_.dp_size());
+  LOG(INFO) << "Decode warmup completed: batch_count=" << decode_bucket_count
+            << (max_token_bucket ? absl::StrCat(", decode_max_token_bucket=",
+                                                *max_token_bucket)
+                                 : "")
             << ", decode_max_sequence_batch=" << max_sequence_batch_size
             << ", decode_seq_len=" << decode_seq_len
             << ", decode_total_latency=" << decode_total_latency << " ms";

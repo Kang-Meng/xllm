@@ -89,7 +89,7 @@ TEST(DeepseekV41DSparkGraphTest,
   model->load_model(std::make_unique<test::TensorModelLoader>(
       test::make_deepseek_v41_dspark_weights(args, options)));
   DeepSeekV4KVCacheTensors cache_tensors;
-  cache_tensors.swa_cache = torch::randn({8, 128, 1, 512}, options) * 0.05;
+  cache_tensors.swa_cache = torch::randn({32, 128, 1, 512}, options) * 0.05;
   std::vector<KVCache> caches;
   caches.reserve(1);
   caches.emplace_back(cache_tensors);
@@ -109,9 +109,9 @@ TEST(DeepseekV41DSparkGraphTest,
   const mlu::MluGraphPlanner planner(config);
   std::unique_ptr<mlu::MluGraph> graph;
   for (int32_t step = 0; step < 4; ++step) {
-    // Warm up the padded shape, then capture three requests in a four-request
+    // Warm up the padded shape, then capture 11 requests in the 12-request
     // bucket. Replay grows and shrinks that batch while the SWA ring wraps.
-    const int32_t requests = step % 2 == 0 ? 4 : 3;
+    const int32_t requests = step % 2 == 0 ? 12 : 11;
     const int32_t begin = step == 0 ? 2 : (step == 1 ? 7 : 128 * step + 1);
     ModelInputParams input;
     input.clear_linear_attention_state();
@@ -136,7 +136,7 @@ TEST(DeepseekV41DSparkGraphTest,
         torch::full({requests * 5}, -1, ints);
     // Remap every request onto a different physical ring on each replay.
     input.multi_block_tables = {(torch::arange(requests * 2, ints) + step * 2)
-                                    .remainder(8)
+                                    .remainder(32)
                                     .view({requests, 2})};
     const torch::Tensor tokens = torch::randint(128, {requests * 5}, ints);
     input.attention.host.positions =
@@ -150,7 +150,8 @@ TEST(DeepseekV41DSparkGraphTest,
     const auto decision = planner.plan({tokens.numel(), input});
     ASSERT_TRUE(std::holds_alternative<mlu::GraphPlan>(decision));
     const auto& plan = std::get<mlu::GraphPlan>(decision);
-    ASSERT_EQ(plan.layout.padded_num_tokens, 20);
+    ASSERT_EQ(plan.layout.padded_num_reqs, 12);
+    ASSERT_EQ(plan.layout.padded_num_tokens, 60);
     ModelOutput output;
     if (graph == nullptr) {
       auto buffers = std::make_unique<mlu::GraphPersistentParam>(

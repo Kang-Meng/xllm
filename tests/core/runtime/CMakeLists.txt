@@ -412,6 +412,8 @@ if(USE_MLU)
     SRCS
       mlu_graph_dp_collective_test.cpp
     DEPS
+      :profile
+      :distributed_runtime
       :runtime
       :parallel_state
       :model_loader
@@ -426,6 +428,8 @@ if(USE_MLU)
   set_tests_properties(
     MluGraphDpCollectiveTest.DecodeRanksAgreeOnCaptureReplayAndFallback
     MluGraphDpCollectiveTest.MtpRanksAgreeOnSchemaAndCacheActions
+    MluGraphDpCollectiveTest.EightRanksReplayConfiguredDecodeRequestBuckets
+    MluGraphDpCollectiveTest.EightRanksReplayDsparkRequestBuckets
     MluGraphDpCollectiveTest.VlmRanksAgreeOnCaptureReplayAndFallback
     PROPERTIES RUN_SERIAL TRUE TIMEOUT 150)
 endif()

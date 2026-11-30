@@ -58,7 +58,7 @@ xLLM 支持 Graph Mode，通过预捕获计算图并在后续执行中重放，�
 
 ### 指定 NPU decode capture buckets
 
-Native ACL executor 与 Python ACL runner 支持 `graph_capture_sizes`，用来替换默认 decode token 桶。它不增加模型的图支持，也不改变 CUDA/MLU 或 prefill 的选桶策略。
+Native ACL executor 与 Python ACL runner 支持 `graph_capture_sizes`，用来替换默认 decode token 桶。它不增加模型的图支持，也不改变 prefill 的选桶策略。
 
 ```shell
 --enable_graph=true --graph_capture_sizes=3,7,10
@@ -76,6 +76,12 @@ JSON 配置使用整数数组：
 - 首版不支持与 decode no-padding 或 native packed ATB speculative kernel 组合。其他现有模型能力与通信限制仍然生效。
 - 预热按有效 token 桶构造全局 sequence batch，并保持从大桶到小桶捕获；受 KV 容量限制无法预热的桶会输出警告。设置 `disable_graph_warmup=true` 时仍只允许在有效列表内延迟捕获。图实例数还取决于 slot、模型 variant 和 attention plan，不等于桶数。
 - 启动日志输出 `effective capture token rows` 与 query width；超过列表时有执行前分流日志，并计入现有 eager execution counter。捕获/回放失败仍正常传播，不以失败后切 eager 掩盖错误。此参数不是 `max_tokens_for_graph_mode` 的别名。
+
+### MLU decode 请求桶
+
+原生 MLU 的 `graph_capture_sizes` 指定启动时每个 DP rank 要预热的请求数，适用于普通 decode 以及 MTP、DFlash2 和 DSpark 已支持的图执行阶段。显式配置后，启动时只预热列表中容量允许的批次。省略配置时使用默认预热计划。线上 decode 从默认桶和配置桶中选择能容纳负载的最小桶，再执行 TP 对齐。低于最小配置桶的负载仍可能选中更小的默认桶。符合图执行条件的形状如果尚未缓存，会在首次使用时捕获。设置 `disable_graph_warmup=true` 可跳过启动预热，线上仍可按需捕获。
+
+在八卡 DP=8 的环境中启用图模式和 padding，设置 `--graph_capture_sizes=10` 后，若容量足够，启动时会预热全局 80 个请求。普通单 token decode 按最忙 rank 的请求数选图，因此最忙 rank 有 9 个请求时，可复用预热时捕获的 10 行图。
 
 ## 性能效果
 

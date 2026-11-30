@@ -23,6 +23,12 @@ limitations under the License.
 
 namespace xllm {
 
+enum class GraphCaptureSizeUnit : int8_t {
+  UNSUPPORTED,
+  TOKEN_ROWS_PER_DP_RANK,
+  REQUESTS_PER_DP_RANK,
+};
+
 class Platform final {
  public:
   static std::string type_str();
@@ -103,8 +109,14 @@ class Platform final {
 
   static constexpr bool supports_compact_host_kv_transfer() { return is_mlu(); }
 
-  static constexpr bool supports_mtp_decode_graph_warmup() {
-    return is_mlu() || is_npu();
+  static constexpr GraphCaptureSizeUnit graph_capture_size_unit() {
+    if (is_mlu()) {
+      return GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK;
+    }
+    if (is_npu()) {
+      return GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK;
+    }
+    return GraphCaptureSizeUnit::UNSUPPORTED;
   }
 
   // Block-diffusion drafts use all CP x TP ranks within each DP domain as TP.

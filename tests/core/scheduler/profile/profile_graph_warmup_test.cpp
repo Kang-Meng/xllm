@@ -17,12 +17,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/block/block_manager_pool.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -33,12 +35,16 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "platform/platform.h"
 #include "runtime/decode_graph_bucket.h"
+#include "runtime/options.h"
 #include "scheduler/profile/decode_graph_warmup_plan.h"
 #include "scheduler/profile/graph_warmup.h"
 #include "scheduler/profile/profile_manager.h"
 
 namespace xllm {
 namespace {
+
+constexpr GraphCaptureSizeUnit kCaptureSizeUnit =
+    Platform::graph_capture_size_unit();
 
 TEST(StepTimeProfilePlanTest, NeverExceedsConfiguredSequenceCapacity) {
   const std::vector<int32_t> batch_sizes =
@@ -111,10 +117,12 @@ Sequence make_sequence(size_t index, const std::vector<int32_t>& tokens) {
 }
 
 runtime::DecodeGraphWarmupConfig make_decode_graph_warmup_config(
-    int32_t num_speculative_tokens,
-    bool enable_no_padding,
+    GraphCaptureSizeUnit unit,
+    int32_t num_speculative_tokens = 0,
+    bool enable_no_padding = false,
     int32_t max_graph_batch_size = 0) {
   runtime::DecodeGraphWarmupConfig warmup_config;
+  warmup_config.capture_size_unit = unit;
   warmup_config.num_speculative_tokens = num_speculative_tokens;
   warmup_config.enable_graph_mode_decode_no_padding = enable_no_padding;
   warmup_config.max_graph_batch_size = max_graph_batch_size;
@@ -152,6 +160,7 @@ class RecordingProfileEngine final : public Engine {
   }
 
   ForwardOutput step(std::vector<Batch>& batches) override {
+    const int32_t previous_decode_sequences = decode_sequences_;
     for (Batch& batch : batches) {
       std::vector<int32_t> prefill_lengths;
       prefill_lengths.reserve(batch.get_sequences().size());
@@ -172,6 +181,10 @@ class RecordingProfileEngine final : public Engine {
         prefill_batches_.emplace_back(std::move(prefill_lengths));
       }
     }
+    if (decode_sequences_ > previous_decode_sequences) {
+      decode_batch_sizes_.push_back(decode_sequences_ -
+                                    previous_decode_sequences);
+    }
     return ForwardOutput();
   }
 
@@ -186,8 +199,9 @@ class RecordingProfileEngine final : public Engine {
   const ModelArgs& model_args() const override { return model_args_; }
 
   runtime::DecodeGraphWarmupConfig decode_graph_warmup_config() const override {
-    return make_decode_graph_warmup_config(num_speculative_tokens_,
-                                           /*enable_no_padding=*/false);
+    runtime::Options options;
+    options.num_speculative_tokens(num_speculative_tokens_);
+    return build_decode_graph_warmup_config(options);
   }
 
   std::vector<int64_t> get_active_activation_memory() const override {
@@ -204,6 +218,10 @@ class RecordingProfileEngine final : public Engine {
 
   int32_t decode_sequences() const { return decode_sequences_; }
 
+  const std::vector<int32_t>& decode_batch_sizes() const {
+    return decode_batch_sizes_;
+  }
+
  private:
   std::unique_ptr<BlockManagerPool> block_manager_;
   ModelArgs model_args_;
@@ -212,6 +230,7 @@ class RecordingProfileEngine final : public Engine {
   int32_t num_speculative_tokens_ = 0;
   std::vector<std::vector<int32_t>> prefill_batches_;
   int32_t decode_sequences_ = 0;
+  std::vector<int32_t> decode_batch_sizes_;
 };
 
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
@@ -337,50 +356,79 @@ INSTANTIATE_TEST_SUITE_P(OverlapAndSpeculation,
 #endif
 
 TEST(GraphWarmupTest, BuildsCanonicalBuckets) {
-  const DecodeGraphWarmupPlan plan = get_compatibility_decode_graph_warmup_plan(
-      /*max_global_batch_size=*/64, /*dp_size=*/1);
+  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
+      make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK),
+      /*configured_max_global_batch_size=*/64,
+      /*dp_size=*/1);
 
   EXPECT_EQ(plan.batch_sizes,
-            (std::vector<int32_t>{1, 2, 4, 8, 16, 32, 48, 64}));
+            (std::vector<int32_t>{1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64}));
 }
 
 TEST(GraphWarmupTest, IncludesNonCanonicalMaxBucket) {
-  const DecodeGraphWarmupPlan plan = get_compatibility_decode_graph_warmup_plan(
-      /*max_global_batch_size=*/40, /*dp_size=*/1);
+  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
+      make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK),
+      /*configured_max_global_batch_size=*/41,
+      /*dp_size=*/1);
 
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{1, 2, 4, 8, 16, 32, 40}));
+  EXPECT_EQ(plan.batch_sizes,
+            (std::vector<int32_t>{1, 2, 4, 8, 12, 16, 24, 32, 40, 41}));
 }
 
-TEST(GraphWarmupTest, SkipsBucketsBelowDpSize) {
-  const DecodeGraphWarmupPlan plan = get_compatibility_decode_graph_warmup_plan(
-      /*max_global_batch_size=*/16, /*dp_size=*/4);
+TEST(GraphWarmupTest, AddsPartialDpTailAfterBalancedRequestBuckets) {
+  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
+      make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK),
+      /*configured_max_global_batch_size=*/201,
+      /*dp_size=*/8);
 
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{4, 8, 16}));
+  EXPECT_EQ(plan.batch_sizes,
+            (std::vector<int32_t>{8, 16, 32, 64, 96, 128, 192, 200, 201}));
 }
 
-TEST(GraphWarmupTest, AllowsAllBucketsSkipped) {
-  const DecodeGraphWarmupPlan plan = get_compatibility_decode_graph_warmup_plan(
-      /*max_global_batch_size=*/2, /*dp_size=*/4);
+TEST(GraphWarmupTest, IncreasesBucketStepAtLargeBatchSizes) {
+  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
+      make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK),
+      /*configured_max_global_batch_size=*/552,
+      /*dp_size=*/1);
+  const auto first =
+      std::lower_bound(plan.batch_sizes.begin(), plan.batch_sizes.end(), 248);
+  const std::vector<int32_t> large_batches(first, plan.batch_sizes.end());
+
+  EXPECT_EQ(
+      large_batches,
+      (std::vector<int32_t>{248, 256, 272, 288, 304, 320, 336, 352, 368, 384,
+                            400, 416, 432, 448, 464, 480, 496, 512, 544, 552}));
+}
+
+TEST(GraphWarmupTest, SkipsWarmupWhenCapacityIsBelowDpSize) {
+  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
+      make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK),
+      /*configured_max_global_batch_size=*/2,
+      /*dp_size=*/4);
 
   EXPECT_TRUE(plan.batch_sizes.empty());
 }
 
-TEST(DecodeGraphWarmupPlanTest, CoversEveryPaddedMtpTokenBucket) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/3,
-          /*enable_no_padding=*/false);
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, /*max_global_batch_size=*/64, /*dp_size=*/1);
+TEST(DecodeGraphWarmupPlanTest, SpeculativeBucketsChangeStepAcrossRanges) {
+  const auto warmup_config = make_decode_graph_warmup_config(
+      GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK,
+      /*num_speculative_tokens=*/3,
+      /*enable_no_padding=*/false);
+  const auto plan = build_decode_graph_warmup_plan(
+      warmup_config, /*configured_max_global_batch_size=*/289, /*dp_size=*/1);
 
   EXPECT_EQ(
       plan.batch_sizes,
       (std::vector<int32_t>{
-          1, 2, 3, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61}));
+          1,   2,   3,   4,   5,   6,   7,   8,   10,  12,  14,  16,  18,  20,
+          22,  24,  26,  28,  30,  32,  40,  44,  48,  52,  56,  60,  64,  72,
+          80,  88,  96,  104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184,
+          192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 289}));
 }
 
 TEST(DecodeGraphBucketTest, UsesSharedWidthForActiveDpShards) {
@@ -404,120 +452,78 @@ TEST(DecodeGraphBucketTest, UsesSharedWidthForActiveDpShards) {
             32);
 }
 
-TEST(DecodeGraphWarmupPlanTest, UsesLocalDpBatchesAndKeepsPartialBatch) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
+class DecodeGraphWarmupUnitTest
+    : public ::testing::TestWithParam<GraphCaptureSizeUnit> {};
 
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/3,
-          /*enable_no_padding=*/false);
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, /*max_global_batch_size=*/66, /*dp_size=*/4);
-
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{4, 8, 12, 20, 36, 52, 66}));
-}
-
-TEST(DecodeGraphWarmupPlanTest, Dp32C64UsesLocalGraphBuckets) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/3,
-          /*enable_no_padding=*/false);
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, /*max_global_batch_size=*/64, /*dp_size=*/32);
-
-  // The scheduler batch is global, while graph shapes are keyed by the
-  // largest local DP batch. C64 therefore needs the local-batch-2 bucket.
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{32, 64}));
-}
-
-TEST(DecodeGraphWarmupPlanTest,
-     GraphLimitKeepsCppBatchSemanticsAndCoversMtpBuckets) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/3,
-          /*enable_no_padding=*/false,
-          /*max_graph_batch_size=*/16);
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, /*max_global_batch_size=*/64, /*dp_size=*/1);
-
-  EXPECT_EQ(plan.batch_sizes,
-            (std::vector<int32_t>{1, 2, 4, 8, 12, 16, 32, 48, 64}));
-}
-
-TEST(DecodeGraphWarmupPlanTest,
-     Mtp1GraphLimitPreservesCompatibilityBatchSizes) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/1,
-          /*enable_no_padding=*/false,
-          /*max_graph_batch_size=*/16);
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, /*max_global_batch_size=*/64, /*dp_size=*/1);
-
-  EXPECT_EQ(plan.batch_sizes,
-            (std::vector<int32_t>{1, 2, 4, 8, 16, 32, 48, 64}));
-}
-
-// The graph batch limit caps the DP-local decode batch, not the
-// scheduler-global one, so with dp_size > 1 the sweep must still reach every
-// graph-eligible local batch's token bucket.
-TEST(DecodeGraphWarmupPlanTest, GraphLimitIsLocalAcrossDpGroups) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
-  const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/5,
-          /*enable_no_padding=*/false,
-          /*max_graph_batch_size=*/16);
-  const int32_t dp_size = 4;
-  const int32_t max_global_batch_size = 64;
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, max_global_batch_size, dp_size);
-
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{4, 8, 20, 32, 40, 52, 64}));
-
-  std::vector<int64_t> warmed_buckets;
-  warmed_buckets.reserve(plan.batch_sizes.size());
-  for (const int32_t batch_size : plan.batch_sizes) {
-    const int64_t num_tokens = static_cast<int64_t>(batch_size / dp_size) *
-                               (warmup_config.num_speculative_tokens + 1);
-    warmed_buckets.push_back(runtime::get_decode_graph_token_bucket(
-        num_tokens, /*enable_no_padding=*/false));
-  }
-  for (int32_t local_batch_size = 1;
-       local_batch_size <= std::min(max_global_batch_size / dp_size,
-                                    warmup_config.max_graph_batch_size);
-       ++local_batch_size) {
-    const int64_t num_tokens = static_cast<int64_t>(local_batch_size) *
-                               (warmup_config.num_speculative_tokens + 1);
-    const int64_t bucket = runtime::get_decode_graph_token_bucket(
-        num_tokens, /*enable_no_padding=*/false);
-    EXPECT_NE(std::find(warmed_buckets.begin(), warmed_buckets.end(), bucket),
-              warmed_buckets.end())
-        << "local batch " << local_batch_size
-        << " maps to unwarmed token bucket " << bucket;
+TEST_P(DecodeGraphWarmupUnitTest,
+       SpeculativeKvCapacityFiltersConfiguredBuckets) {
+  const auto warmup_config = make_decode_graph_warmup_config(
+      GetParam(), /*num_speculative_tokens=*/5, /*enable_no_padding=*/false);
+  const auto plan = build_decode_graph_warmup_plan(
+      warmup_config, /*configured_max_global_batch_size=*/201, /*dp_size=*/8);
+  const auto reduced =
+      build_decode_graph_warmup_plan(warmup_config,
+                                     /*configured_max_global_batch_size=*/201,
+                                     /*dp_size=*/8,
+                                     /*allocatable_sequences=*/171);
+  if (GetParam() == GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK) {
+    EXPECT_EQ(plan.batch_sizes,
+              (std::vector<int32_t>{
+                  8, 16, 40, 64, 80, 104, 128, 144, 168, 192, 200}));
+    EXPECT_EQ(
+        reduced.batch_sizes,
+        (std::vector<int32_t>{8, 16, 40, 64, 80, 104, 128, 144, 168, 171}));
+  } else {
+    std::vector<int32_t> expected = {8,
+                                     16,
+                                     24,
+                                     32,
+                                     40,
+                                     48,
+                                     56,
+                                     64,
+                                     80,
+                                     96,
+                                     112,
+                                     128,
+                                     144,
+                                     160,
+                                     176,
+                                     192,
+                                     200};
+    EXPECT_EQ(plan.batch_sizes, expected);
+    expected.erase(std::upper_bound(expected.begin(), expected.end(), 171),
+                   expected.end());
+    EXPECT_EQ(reduced.batch_sizes, expected);
   }
 }
+
+TEST_P(DecodeGraphWarmupUnitTest, GraphLimitIsLocalAcrossDpGroups) {
+  const auto config =
+      make_decode_graph_warmup_config(GetParam(),
+                                      /*num_speculative_tokens=*/5,
+                                      /*enable_no_padding=*/false,
+                                      /*max_graph_batch_size=*/11);
+  const auto plan = build_decode_graph_warmup_plan(
+      config, /*configured_max_global_batch_size=*/64, /*dp_size=*/4);
+  if (GetParam() == GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK) {
+    EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{4, 8, 20, 32, 40, 44}));
+  } else {
+    EXPECT_EQ(plan.batch_sizes,
+              (std::vector<int32_t>{4, 8, 12, 16, 20, 24, 28, 32, 40, 44}));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CaptureUnits,
+    DecodeGraphWarmupUnitTest,
+    ::testing::Values(GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK,
+                      GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK));
 
 TEST(DecodeGraphWarmupPlanTest, NoPaddingKeepsCompatibilityBatches) {
   const runtime::DecodeGraphWarmupConfig warmup_config =
       make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK,
           /*num_speculative_tokens=*/3,
           /*enable_no_padding=*/true);
   const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
@@ -529,12 +535,9 @@ TEST(DecodeGraphWarmupPlanTest, NoPaddingKeepsCompatibilityBatches) {
 
 TEST(DecodeGraphWarmupPlanTest,
      NoPaddingGraphLimitAddsIntermediateMtpTokenBuckets) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
   const runtime::DecodeGraphWarmupConfig warmup_config =
       make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK,
           /*num_speculative_tokens=*/3,
           /*enable_no_padding=*/true,
           /*max_graph_batch_size=*/16);
@@ -544,25 +547,88 @@ TEST(DecodeGraphWarmupPlanTest,
   EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{1, 2, 4, 8, 12, 16}));
 }
 
-TEST(DecodeGraphWarmupPlanTest, NoPaddingMtpKeepsNonDivisibleDpTailBuckets) {
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
-    GTEST_SKIP() << "MTP decode graph warmup is not supported.";
-  }
-
+TEST_P(DecodeGraphWarmupUnitTest, NoPaddingMtpRespectsDpBatchPolicy) {
   const runtime::DecodeGraphWarmupConfig warmup_config =
-      make_decode_graph_warmup_config(
-          /*num_speculative_tokens=*/3,
-          /*enable_no_padding=*/true,
-          /*max_graph_batch_size=*/16);
+      make_decode_graph_warmup_config(GetParam(),
+                                      /*num_speculative_tokens=*/3,
+                                      /*enable_no_padding=*/true,
+                                      /*max_graph_batch_size=*/16);
   const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
       warmup_config, /*max_global_batch_size=*/7, /*dp_size=*/2);
 
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{2, 4, 6, 7}));
+  if (GetParam() == GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK) {
+    EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{2, 4, 6, 7}));
+  } else {
+    EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{2, 4, 6}));
+  }
+}
+
+TEST(GraphWarmupTest, UnconfiguredPlatformKeepsGlobalCompatibilityBatches) {
+  const auto config = make_decode_graph_warmup_config(
+      GraphCaptureSizeUnit::UNSUPPORTED, /*num_speculative_tokens=*/3);
+  const auto plan = build_decode_graph_warmup_plan(
+      config, /*configured_max_global_batch_size=*/35, /*dp_size=*/4);
+  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{4, 8, 16, 32, 35}));
+}
+
+TEST(GraphWarmupTest, RunsEachConfiguredBatchOnlyWhenWarmupIsEnabled) {
+  if (kCaptureSizeUnit == GraphCaptureSizeUnit::UNSUPPORTED) {
+    GTEST_SKIP() << "This platform does not support configured capture sizes.";
+  }
+  auto& config = ExecutionConfig::get_instance();
+  const ExecutionConfig saved = config;
+  config.enable_graph(true).graph_capture_sizes({3, 4});
+  ProfileManager::Options options;
+  options.instance_role(InstanceRole::DECODE).max_seqs_per_batch(4);
+  for (bool disabled : {false, true}) {
+    config.disable_graph_warmup(disabled);
+    RecordingProfileEngine engine;
+    ProfileManager profile_manager(&engine, options);
+    const std::vector<int32_t> expected =
+        disabled ? std::vector<int32_t>{} : std::vector<int32_t>{4, 3};
+    EXPECT_EQ(engine.decode_batch_sizes(), expected);
+  }
+  config = saved;
+}
+
+TEST(DecodeGraphWarmupPlanTest, ConvertsPerRankCaptureSizesToGlobalRequests) {
+  if (kCaptureSizeUnit == GraphCaptureSizeUnit::UNSUPPORTED) {
+    GTEST_SKIP() << "This platform does not support configured capture sizes.";
+  }
+  auto& execution = ExecutionConfig::get_instance();
+  const ExecutionConfig saved = execution;
+  execution.graph_capture_sizes({10, std::numeric_limits<int32_t>::max()});
+  runtime::Options options;
+  options.dp_size(8).num_speculative_tokens(3);
+  const auto config = build_decode_graph_warmup_config(options);
+  execution = saved;
+  const auto plan_at_79 = build_decode_graph_warmup_plan(
+      config, /*max_global_batch_size=*/79, /*dp_size=*/8);
+  const auto plan_at_80 = build_decode_graph_warmup_plan(
+      config, /*max_global_batch_size=*/80, /*dp_size=*/8);
+  if (kCaptureSizeUnit == GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK) {
+    EXPECT_TRUE(plan_at_79.batch_sizes.empty());
+    EXPECT_EQ(plan_at_80.batch_sizes, (std::vector<int32_t>{80}));
+  } else {
+    // At query width 4, 10 token rows round up to 12: 3 requests per rank.
+    EXPECT_EQ(plan_at_79.batch_sizes, (std::vector<int32_t>{24}));
+    EXPECT_EQ(plan_at_80.batch_sizes, (std::vector<int32_t>{24}));
+  }
+}
+
+TEST(DecodeGraphWarmupPlanTest, ExplicitGlobalBatchesRespectCapacity) {
+  runtime::DecodeGraphWarmupConfig config;
+  config.num_speculative_tokens = 3;
+  config.global_warmup_batch_sizes = {64, 80, 96, 256};
+  const auto plan = build_decode_graph_warmup_plan(
+      config, /*max_global_batch_size=*/81, /*dp_size=*/8);
+  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{64, 80}));
 }
 
 TEST(DecodeGraphWarmupPlanTest, PreservesSuppliedWarmupConfig) {
   const runtime::DecodeGraphWarmupConfig warmup_config =
       make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK,
           /*num_speculative_tokens=*/3,
           /*enable_no_padding=*/false);
   const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
@@ -571,22 +637,23 @@ TEST(DecodeGraphWarmupPlanTest, PreservesSuppliedWarmupConfig) {
   EXPECT_EQ(plan.warmup_config.num_speculative_tokens, 3);
   EXPECT_FALSE(plan.warmup_config.enable_graph_mode_decode_no_padding);
   EXPECT_EQ(plan.warmup_config.max_graph_batch_size, 0);
-  if (Platform::supports_mtp_decode_graph_warmup()) {
-    EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{1, 2, 3, 5, 9, 13}));
-  } else {
-    EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{1, 2, 4, 8, 16}));
-  }
+  EXPECT_EQ(plan.batch_sizes,
+            (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}));
 }
 
 TEST(DecodeGraphWarmupPlanTest, RespectsReducedWarmupCapacity) {
   const runtime::DecodeGraphWarmupConfig warmup_config =
       make_decode_graph_warmup_config(
+          GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK,
           /*num_speculative_tokens=*/0,
           /*enable_no_padding=*/false);
-  const DecodeGraphWarmupPlan plan = build_decode_graph_warmup_plan(
-      warmup_config, /*max_global_batch_size=*/15, /*dp_size=*/1);
+  const DecodeGraphWarmupPlan plan =
+      build_decode_graph_warmup_plan(warmup_config,
+                                     /*configured_max_global_batch_size=*/20,
+                                     /*dp_size=*/1,
+                                     /*allocatable_sequences=*/15);
 
-  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{1, 2, 4, 8, 15}));
+  EXPECT_EQ(plan.batch_sizes, (std::vector<int32_t>{1, 2, 4, 8, 12}));
 }
 
 TEST(GraphWarmupTest, PrefillRoleUsesPrefillOnlyPlan) {

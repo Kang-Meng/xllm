@@ -44,8 +44,8 @@ struct DecodeGraphWarmupConfig;
 runtime::Options build_draft_engine_options(const runtime::Options& options,
                                             int64_t world_size);
 
-// Shared by text and multimodal engines so synthetic warmup uses the same
-// NPU decode token shapes as the executor. Other backends keep their policy.
+// Resolves configured sizes to global warmup batches or effective token-row
+// shapes for the shared text and multimodal warmup scheduler.
 runtime::DecodeGraphWarmupConfig build_decode_graph_warmup_config(
     const runtime::Options& options);
 

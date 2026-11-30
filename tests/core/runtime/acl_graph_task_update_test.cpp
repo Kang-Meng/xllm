@@ -1827,7 +1827,8 @@ TEST_F(AclGraphTaskUpdateTest, AtbWorkspaceReusesBucketsAndIsolatesSlots) {
   constexpr uint64_t kMiB = 1024 * 1024;
   ExecutionConfig::get_instance().enable_graph_double_buffer(true);
   model_->enable_atb_workspace();
-  auto kv_graph = create_hybrid_kv_caches();
+  // Empty caches keep FIA workspace allocations out of this ATB scratch test.
+  std::vector<KVCache> kv_graph;
   npu::AclGraphExecutorImpl executor(
       model_.get(), model_args_, *device_, options_);
 
@@ -1844,7 +1845,7 @@ TEST_F(AclGraphTaskUpdateTest, AtbWorkspaceReusesBucketsAndIsolatesSlots) {
                                      model_args_);
     input = input.to(*device_, kDtype);
     populate_query_start_loc(input.input_params);
-    auto kv_eager = clone_kv_caches(kv_graph);
+    std::vector<KVCache> kv_eager;
     const auto actual = executor.run(
         input.token_ids, input.positions, kv_graph, input.input_params);
     const auto expected = model_->forward(

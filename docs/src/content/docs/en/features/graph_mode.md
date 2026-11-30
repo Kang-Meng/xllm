@@ -58,7 +58,7 @@ For a more complete description of the flags, see [CLI Reference](/en/cli_refere
 
 ### Custom NPU decode capture buckets
 
-The native ACL executor and Python ACL runner accept `graph_capture_sizes` to replace the default decode token buckets. This does not add graph support for new models or change CUDA/MLU or prefill bucket policies.
+The native ACL executor and Python ACL runner accept `graph_capture_sizes` to replace the default decode token buckets. This does not add graph support for new models or change prefill bucket policies.
 
 ```shell
 --enable_graph=true --graph_capture_sizes=3,7,10
@@ -76,6 +76,12 @@ JSON configuration uses an integer array:
 - The first implementation rejects decode no-padding and native packed ATB speculative kernels with this option. Existing model and communication capability gates still apply.
 - Warmup maps effective token buckets to global sequence batches and captures largest first. KV-capacity-limited omissions produce a warning. `disable_graph_warmup=true` retains lazy capture only within the effective list. Slot, model variant, and attention-plan keys can create multiple graphs per bucket.
 - Startup logs show `effective capture token rows` and query width. Over-limit requests are routed before execution, logged, and counted by the existing eager execution counter. Capture/replay failures still propagate; they do not trigger failure-to-eager recovery. This option is not an alias for `max_tokens_for_graph_mode`.
+
+### MLU decode request buckets
+
+On native MLU, `graph_capture_sizes` specifies the request counts per DP rank to warm up for ordinary decode and supported MTP, DFlash2, and DSpark graph stages. With an explicit list, startup warms only the listed batches that fit the available capacity. With an empty list, startup uses the default schedule. Live decode selects the smallest eligible bucket from the default and configured buckets, then applies TP alignment. A load below the smallest configured bucket can select a smaller default bucket. Eligible shapes missing from the cache are captured on first use, including when `disable_graph_warmup=true`.
+
+With graph mode and padding enabled on eight devices (DP=8), `--graph_capture_sizes=10` warms up 80 requests if capacity allows. Ordinary single-token decode uses the busiest rank’s request count, so a live step reuses the 10-row graph when that rank has 9 requests.
 
 ## Performance Impact
 

@@ -84,15 +84,33 @@ runtime::DecodeGraphWarmupConfig build_decode_graph_warmup_config(
   warmup_config.num_speculative_tokens = options.num_speculative_tokens();
   warmup_config.enable_graph_mode_decode_no_padding =
       options.enable_graph_mode_decode_no_padding();
-  if (!Platform::is_npu()) {
-    return warmup_config;
-  }
-
   const auto& execution_config = ExecutionConfig::get_instance();
-  warmup_config.max_graph_batch_size =
-      execution_config.acl_graph_decode_batch_size_limit();
-  warmup_config.graph_capture_sizes = runtime::get_decode_graph_capture_sizes(
-      options, static_cast<int64_t>(options.num_speculative_tokens()) + 1);
+  switch (warmup_config.capture_size_unit) {
+    case GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK: {
+      const auto& local_sizes = execution_config.graph_capture_sizes();
+      auto& global_sizes = warmup_config.global_warmup_batch_sizes;
+      global_sizes.reserve(local_sizes.size());
+      for (int32_t requests_per_rank : local_sizes) {
+        global_sizes.emplace_back(static_cast<int64_t>(requests_per_rank) *
+                                  options.dp_size());
+      }
+      if (!global_sizes.empty()) {
+        LOG(INFO) << "Decode warmup requests_per_dp_rank=" << local_sizes
+                  << ", global_batch_sizes=" << global_sizes;
+      }
+      break;
+    }
+    case GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK:
+      warmup_config.max_graph_batch_size =
+          execution_config.acl_graph_decode_batch_size_limit();
+      warmup_config.graph_capture_sizes =
+          runtime::get_decode_graph_capture_sizes(
+              options,
+              static_cast<int64_t>(options.num_speculative_tokens()) + 1);
+      break;
+    case GraphCaptureSizeUnit::UNSUPPORTED:
+      break;
+  }
   return warmup_config;
 }
 

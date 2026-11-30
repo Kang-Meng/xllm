@@ -73,8 +73,8 @@ class ExecutionConfig final {
 
   PROPERTY(bool, disable_graph_warmup) = false;
 
-  // Raw NPU decode token-row sizes. Each runner resolves query alignment and
-  // capacity before capture; empty keeps the existing backend policy.
+  // Per DP rank: decode token rows on NPU, additional request buckets for
+  // warmup and live decode graph selection on native MLU.
   PROPERTY(std::vector<int32_t>, graph_capture_sizes);
 
   PROPERTY(bool, enable_graph_double_buffer) = true;

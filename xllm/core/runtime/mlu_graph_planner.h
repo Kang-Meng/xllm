@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -114,6 +115,8 @@ struct GraphPlannerConfig {
   // Graph metadata (for example, paged SWA tables) need not own linear state.
   bool linear_state_required = false;
   int64_t max_tokens = 0;
+  // Sorted additional request buckets per DP rank for graph capture and replay.
+  std::vector<int32_t> configured_request_buckets;
 };
 
 struct GraphStepMetadata {
@@ -128,7 +131,16 @@ class MluGraphPlanner final {
   GraphDecision plan(const GraphStepMetadata& step) const;
 
  private:
+  int64_t select_graph_bucket(int64_t size,
+                              std::optional<int64_t> units_per_request,
+                              bool speculative) const;
+  std::optional<GraphLayout> get_graph_layout(const GraphStepMetadata& step,
+                                              bool grouped,
+                                              bool speculative) const;
+
   GraphPlannerConfig config_;
+  std::vector<int32_t> decode_request_buckets_;
+  std::vector<int32_t> speculative_request_buckets_;
 };
 
 }  // namespace xllm::mlu

@@ -15,75 +15,96 @@ limitations under the License.
 
 #include "scheduler/profile/decode_graph_warmup_plan.h"
 
-#include <algorithm>
-#include <array>
-#include <cstddef>
-#include <utility>
+#include <glog/logging.h>
 
-#include "platform/platform.h"
+#include <algorithm>
+
 #include "runtime/acl_graph_bucket_policy.h"
 
 namespace xllm {
 namespace {
 
-constexpr int32_t kCompatibilityBatchStep = 16;
-constexpr std::array<int32_t, 5> kCompatibilitySmallBatchSizes = {1,
-                                                                  2,
-                                                                  4,
-                                                                  8,
-                                                                  16};
+std::vector<int32_t> get_balanced_warmup_batches(int32_t configured_limit,
+                                                 int32_t capacity,
+                                                 int32_t dp_size,
+                                                 bool speculative) {
+  auto batches = runtime::get_decode_graph_request_buckets(
+      configured_limit / dp_size, speculative);
+  batches.erase(
+      std::upper_bound(batches.begin(), batches.end(), capacity / dp_size),
+      batches.end());
+  for (int32_t& batch : batches) {
+    batch *= dp_size;
+  }
+  return batches;
+}
+
+// Compatibility warmup uses global batch sizes and includes the capacity tail.
+std::vector<int32_t> get_compatibility_warmup_batches(int32_t capacity,
+                                                      int32_t dp_size) {
+  std::vector<int32_t> batches;
+  for (int64_t size = dp_size; size <= capacity;) {
+    const int64_t batch =
+        std::min<int64_t>(capacity,
+                          runtime::get_decode_graph_token_bucket(
+                              size, /*enable_no_padding=*/false));
+    batches.emplace_back(static_cast<int32_t>(batch));
+    size = batch + 1;
+  }
+  return batches;
+}
+
+std::vector<int32_t> get_padded_token_warmup_batches(int32_t capacity,
+                                                     int32_t dp_size,
+                                                     int64_t verify_width) {
+  std::vector<int32_t> batches;
+  const int32_t max_local_requests = capacity / dp_size;
+  int64_t last_bucket = 0;
+  for (int64_t requests = 1; requests <= max_local_requests;) {
+    last_bucket = runtime::get_decode_graph_token_bucket(
+        requests * verify_width, /*enable_no_padding=*/false);
+    const int64_t last_requests =
+        std::min<int64_t>(last_bucket / verify_width, max_local_requests);
+    batches.emplace_back(static_cast<int32_t>(last_requests * dp_size));
+    requests = last_requests + 1;
+  }
+  // A partial DP batch can reach one more token bucket than a balanced batch.
+  if (capacity % dp_size != 0 &&
+      runtime::get_decode_graph_token_bucket(
+          (static_cast<int64_t>(max_local_requests) + 1) * verify_width,
+          /*enable_no_padding=*/false) != last_bucket) {
+    batches.emplace_back(capacity);
+  }
+  return batches;
+}
 
 }  // namespace
 
-DecodeGraphWarmupPlan get_compatibility_decode_graph_warmup_plan(
-    int32_t max_global_batch_size,
-    int32_t dp_size) {
-  DecodeGraphWarmupPlan plan;
-  if (max_global_batch_size <= 0 || dp_size <= 0) {
-    return plan;
-  }
-
-  const size_t max_bucket_count =
-      kCompatibilitySmallBatchSizes.size() +
-      static_cast<size_t>(max_global_batch_size) /
-          static_cast<size_t>(kCompatibilityBatchStep) +
-      1;
-  plan.batch_sizes.reserve(max_bucket_count);
-  for (int32_t batch_size : kCompatibilitySmallBatchSizes) {
-    if (batch_size >= dp_size && batch_size <= max_global_batch_size) {
-      plan.batch_sizes.emplace_back(batch_size);
-    }
-  }
-
-  for (int32_t batch_size = kCompatibilityBatchStep * 2;
-       batch_size <= max_global_batch_size;
-       batch_size += kCompatibilityBatchStep) {
-    if (batch_size >= dp_size) {
-      plan.batch_sizes.emplace_back(batch_size);
-    }
-  }
-
-  if (max_global_batch_size >= dp_size &&
-      (plan.batch_sizes.empty() ||
-       plan.batch_sizes.back() != max_global_batch_size)) {
-    plan.batch_sizes.emplace_back(max_global_batch_size);
-  }
-
-  return plan;
-}
-
 DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
     const runtime::DecodeGraphWarmupConfig& warmup_config,
-    int32_t max_global_batch_size,
-    int32_t dp_size) {
-  DecodeGraphWarmupPlan plan = warmup_config.graph_capture_sizes.empty()
-                                   ? get_compatibility_decode_graph_warmup_plan(
-                                         max_global_batch_size, dp_size)
-                                   : DecodeGraphWarmupPlan{};
+    int32_t configured_max_global_batch_size,
+    int32_t dp_size,
+    int32_t allocatable_sequences) {
+  const int32_t max_global_batch_size =
+      std::min(configured_max_global_batch_size, allocatable_sequences);
+  DecodeGraphWarmupPlan plan;
   plan.warmup_config = warmup_config;
-
+  const auto& global_sizes = warmup_config.global_warmup_batch_sizes;
+  if (!global_sizes.empty()) {
+    plan.batch_sizes.reserve(global_sizes.size());
+    for (int64_t batch_size : global_sizes) {
+      if (batch_size <= 0 || batch_size > max_global_batch_size) {
+        LOG(WARNING) << "Skipping decode warmup batch_size=" << batch_size
+                     << ", available_global_requests=" << max_global_batch_size;
+        continue;
+      }
+      plan.batch_sizes.emplace_back(static_cast<int32_t>(batch_size));
+    }
+    return plan;
+  }
   const int64_t verify_width =
       static_cast<int64_t>(warmup_config.num_speculative_tokens) + 1;
+  CHECK_GT(verify_width, 0);
   if (!warmup_config.graph_capture_sizes.empty()) {
     if (max_global_batch_size <= 0 || dp_size <= 0) {
       return plan;
@@ -115,102 +136,73 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
     return plan;
   }
 
-  // MTP emits num_decoding_tokens rows per sequence. On supporting backends,
-  // the graph cache is keyed by the padded number of rows rather than the
-  // sequence count. Therefore the compatibility schedule can miss a graph
-  // bucket (for example, batch size 9 with four decode tokens starts the
-  // 48-token bucket). Platform owns this capability decision so this generic
-  // plan does not depend on a device build macro. A backend must not opt in
-  // until its graph keying and MTP replay behavior are covered by tests.
-  if (!Platform::supports_mtp_decode_graph_warmup()) {
+  if (dp_size <= 0 || max_global_batch_size < dp_size) {
     return plan;
   }
 
-  const bool use_mtp_batches =
-      verify_width > 1 && max_global_batch_size >= dp_size && dp_size > 0 &&
-      (!warmup_config.enable_graph_mode_decode_no_padding ||
-       warmup_config.max_graph_batch_size > 0);
-  if (!use_mtp_batches) {
-    return plan;
-  }
-
-  const int32_t max_local_batch_size =
-      static_cast<int32_t>(npu::acl_graph_max_full_local_batch_size(
-          static_cast<uint32_t>(max_global_batch_size),
-          static_cast<uint32_t>(dp_size)));
-
+  const bool no_padding = warmup_config.enable_graph_mode_decode_no_padding;
+  const bool speculative = verify_width > 1;
+  int32_t configured_limit = configured_max_global_batch_size;
   if (warmup_config.max_graph_batch_size > 0) {
-    // The graph batch limit caps the DP-local decode batch: the executor
-    // compares the largest DP-local batch against it before entering graph
-    // mode, so the warmup sweep must apply the limit in local terms as well.
-    const int32_t max_graph_local_batch_size =
-        std::min(max_local_batch_size, warmup_config.max_graph_batch_size);
-    const int32_t max_graph_global_batch_size =
-        max_graph_local_batch_size * dp_size;
-    std::vector<int32_t> graph_batch_sizes;
-    int64_t current_token_bucket = 0;
-    const int64_t max_graph_token_count =
-        static_cast<int64_t>(max_graph_local_batch_size) * verify_width;
-    for (int32_t local_batch_size = 1;
-         local_batch_size <= max_graph_local_batch_size;
-         ++local_batch_size) {
-      const int64_t num_tokens =
-          static_cast<int64_t>(local_batch_size) * verify_width;
-      const int64_t token_bucket = runtime::get_decode_graph_token_bucket(
-          num_tokens, warmup_config.enable_graph_mode_decode_no_padding);
-      if (warmup_config.enable_graph_mode_decode_no_padding &&
-          !npu::is_acl_graph_compatibility_batch_size(
-              static_cast<uint64_t>(token_bucket),
-              static_cast<uint64_t>(max_graph_token_count))) {
-        continue;
+    configured_limit = static_cast<int32_t>(std::min<int64_t>(
+        configured_limit,
+        static_cast<int64_t>(warmup_config.max_graph_batch_size) * dp_size));
+  }
+  switch (warmup_config.capture_size_unit) {
+    case GraphCaptureSizeUnit::REQUESTS_PER_DP_RANK: {
+      plan.batch_sizes = get_balanced_warmup_batches(
+          no_padding ? max_global_batch_size : configured_limit,
+          max_global_batch_size,
+          dp_size,
+          speculative && !no_padding);
+      // A partial DP batch can reach a larger flat decode graph on the busiest
+      // rank.
+      const int32_t capacity =
+          std::min(configured_limit, max_global_batch_size);
+      if (!no_padding && !speculative && capacity % dp_size != 0) {
+        plan.batch_sizes.emplace_back(capacity);
       }
-      const int32_t global_batch_size = local_batch_size * dp_size;
-      if (graph_batch_sizes.empty() || token_bucket != current_token_bucket) {
-        graph_batch_sizes.emplace_back(global_batch_size);
-        current_token_bucket = token_bucket;
-      } else {
-        graph_batch_sizes.back() = global_batch_size;
-      }
+      return plan;
     }
-
-    std::vector<int32_t> batch_sizes;
-    batch_sizes.reserve(plan.batch_sizes.size() + graph_batch_sizes.size());
-    for (int32_t batch_size : plan.batch_sizes) {
-      if (warmup_config.enable_graph_mode_decode_no_padding ||
-          batch_size > max_graph_global_batch_size) {
-        batch_sizes.emplace_back(batch_size);
-      }
-    }
-    batch_sizes.insert(
-        batch_sizes.end(), graph_batch_sizes.begin(), graph_batch_sizes.end());
-    std::sort(batch_sizes.begin(), batch_sizes.end());
-    batch_sizes.erase(std::unique(batch_sizes.begin(), batch_sizes.end()),
-                      batch_sizes.end());
-    plan.batch_sizes = std::move(batch_sizes);
+    case GraphCaptureSizeUnit::UNSUPPORTED:
+      plan.batch_sizes =
+          get_compatibility_warmup_batches(max_global_batch_size, dp_size);
+      return plan;
+    case GraphCaptureSizeUnit::TOKEN_ROWS_PER_DP_RANK:
+      break;
+  }
+  if (!no_padding) {
+    plan.batch_sizes = get_padded_token_warmup_batches(
+        std::min(configured_limit, max_global_batch_size),
+        dp_size,
+        verify_width);
     return plan;
   }
 
-  std::vector<int32_t> batch_sizes;
-  batch_sizes.reserve(static_cast<size_t>(max_local_batch_size) + 1);
-  int64_t last_token_bucket = 0;
-  for (int32_t local_batch_size = 1; local_batch_size <= max_local_batch_size;
+  plan.batch_sizes =
+      get_compatibility_warmup_batches(max_global_batch_size, dp_size);
+  if (!speculative || warmup_config.max_graph_batch_size <= 0) {
+    return plan;
+  }
+
+  // Keep the existing exact token-row warmup for no-padding ACL graphs.
+  const int32_t max_local_batch_size = std::min(
+      max_global_batch_size / dp_size, warmup_config.max_graph_batch_size);
+  const int64_t max_graph_token_count = max_local_batch_size * verify_width;
+  for (int64_t local_batch_size = 1; local_batch_size <= max_local_batch_size;
        ++local_batch_size) {
-    const int64_t num_tokens =
-        static_cast<int64_t>(local_batch_size) * verify_width;
-    const int64_t token_bucket = runtime::get_decode_graph_token_bucket(
-        num_tokens, warmup_config.enable_graph_mode_decode_no_padding);
-    if (batch_sizes.empty() || token_bucket != last_token_bucket) {
-      batch_sizes.emplace_back(local_batch_size * dp_size);
-      last_token_bucket = token_bucket;
+    const int64_t num_tokens = local_batch_size * verify_width;
+    if (npu::is_acl_graph_compatibility_batch_size(
+            static_cast<uint64_t>(num_tokens),
+            static_cast<uint64_t>(max_graph_token_count))) {
+      plan.batch_sizes.emplace_back(
+          static_cast<int32_t>(local_batch_size * dp_size));
     }
   }
-
-  const int32_t max_full_global_batch_size = max_local_batch_size * dp_size;
-  if (max_full_global_batch_size < max_global_batch_size) {
-    batch_sizes.emplace_back(max_global_batch_size);
-  }
-  plan.batch_sizes = std::move(batch_sizes);
-
+  std::sort(plan.batch_sizes.begin(), plan.batch_sizes.end());
+  plan.batch_sizes.erase(
+      std::unique(plan.batch_sizes.begin(), plan.batch_sizes.end()),
+      plan.batch_sizes.end());
   return plan;
 }
 

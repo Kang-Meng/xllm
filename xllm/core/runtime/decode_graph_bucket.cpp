@@ -27,7 +27,44 @@ namespace {
 
 constexpr int64_t kGraphTokenStep = 16;
 
+struct BucketRange {
+  int32_t first;
+  int32_t last;
+  int32_t step;
+};
+
+constexpr BucketRange kDecodeBucketRanges[] = {{1, 2, 1},
+                                               {4, 12, 4},
+                                               {16, 256, 8},
+                                               {272, 496, 16},
+                                               {512, INT32_MAX, 32}};
+constexpr BucketRange kSpeculativeBucketRanges[] = {{1, 8, 1},
+                                                    {10, 32, 2},
+                                                    {40, 64, 4},
+                                                    {72, 256, 8},
+                                                    {272, INT32_MAX, 16}};
+
 }  // namespace
+
+std::vector<int32_t> get_decode_graph_request_buckets(int32_t max_requests,
+                                                      bool speculative) {
+  if (max_requests <= 0) {
+    return {};
+  }
+  const auto& ranges =
+      speculative ? kSpeculativeBucketRanges : kDecodeBucketRanges;
+  constexpr int32_t kInitialBucketCapacity = 64;
+  std::vector<int32_t> buckets;
+  buckets.reserve(std::min(max_requests, kInitialBucketCapacity));
+  for (const auto& [first, last, step] : ranges) {
+    for (int64_t requests = first; requests <= last && requests < max_requests;
+         requests += step) {
+      buckets.emplace_back(static_cast<int32_t>(requests));
+    }
+  }
+  buckets.emplace_back(max_requests);
+  return buckets;
+}
 
 std::vector<int32_t> normalize_decode_graph_capture_sizes(
     const std::vector<int32_t>& raw_sizes,

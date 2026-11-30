@@ -818,7 +818,8 @@ TEST_P(DeepseekV41HashPlacementTest,
   ModelConfig::get_instance().engram_config() =
       std::string("{\"placement\":\"") + GetParam() + "\"}";
   constexpr int32_t kWidth = 6;
-  int32_t requests = 3;
+  constexpr int32_t kCacheBlocks = 16;
+  int32_t requests = 0;
   args_.dtype("bfloat16")
       .hidden_size(5120)
       .hc_mult(4)
@@ -914,11 +915,11 @@ TEST_P(DeepseekV41HashPlacementTest,
   const auto longs = options_.dtype(torch::kInt64);
   const auto make_cache = [&]() {
     DeepSeekV4KVCacheTensors tensors;
-    tensors.swa_cache = torch::zeros({8, 128, 1, 512}, options_);
-    tensors.key_cache = torch::zeros({8, 64, 1, 512}, options_);
-    tensors.index_cache = torch::zeros({8, 64, 1, 128}, options_);
+    tensors.swa_cache = torch::zeros({kCacheBlocks, 128, 1, 512}, options_);
+    tensors.key_cache = torch::zeros({kCacheBlocks, 64, 1, 512}, options_);
+    tensors.index_cache = torch::zeros({kCacheBlocks, 64, 1, 128}, options_);
     tensors.compress_kv_state =
-        torch::zeros({8, 32, 512}, options_.dtype(torch::kFloat32));
+        torch::zeros({kCacheBlocks, 32, 512}, options_.dtype(torch::kFloat32));
     tensors.compress_score_state = torch::zeros_like(tensors.compress_kv_state);
     std::vector<KVCache> caches;
     caches.reserve(1);
@@ -1048,14 +1049,14 @@ TEST_P(DeepseekV41HashPlacementTest,
   std::vector<int32_t> begins;
   for (int32_t round = 0; round < 3; ++round) {
     SCOPED_TRACE(round);
-    requests = round == 1 ? 4 : 3;
+    requests = round == 1 ? 12 : 11;
     begins.clear();
     blocks.clear();
     history.clear();
     std::vector<int32_t> prefix_tokens, prefix_positions;
     for (int32_t seq = 0; seq < requests; ++seq) {
-      begins.emplace_back(2 * seq + 1);
-      blocks.emplace_back((seq + round) % 8);
+      begins.emplace_back(2 * (seq % 4) + 1);
+      blocks.emplace_back((seq + round) % kCacheBlocks);
       history.emplace_back((round + seq + 1) % 8);
       history.emplace_back((7 - round + seq) % 8);
       for (int32_t row = 0; row < begins.back(); ++row) {
@@ -1080,7 +1081,7 @@ TEST_P(DeepseekV41HashPlacementTest,
         std::vector<int32_t>(requests, kWidth), begins, blocks, history);
     if (round == 1) {
       for (auto& table : grouped.multi_block_tables) {
-        table = torch::cat({table, (table + 1).remainder(8)}, 1);
+        table = torch::cat({table, (table + 1).remainder(kCacheBlocks)}, 1);
       }
     }
     auto flat = flatten_verify(grouped, begins);

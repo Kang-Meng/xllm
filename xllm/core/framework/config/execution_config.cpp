@@ -51,19 +51,16 @@ DEFINE_string(
     "Private CANN static kernel cache directory. Empty selects "
     "$XDG_CACHE_HOME/xllm/static_kernel or ~/.cache/xllm/static_kernel.");
 
-DEFINE_string(graph_capture_sizes,
-              "",
-              "Comma-separated positive decode graph capture sizes in "
-              "DP-local token rows, e.g. 1,2,4,8,16. JSON uses an integer "
-              "array. Supported only by native and Python ACL graph "
-              "paths on NPU for LLM/VLM decode, subject to existing model "
-              "graph support. Nonempty values are rejected on other devices; "
-              "prefill graph policy is unchanged. Sizes are rounded up to each "
-              "runner's query width within "
-              "the largest configured size and existing capacity limits. "
-              "Unspecified keeps the default policy; no-padding and adaptive "
-              "speculative decode or native packed ATB speculative kernels "
-              "are not supported with this option.");
+DEFINE_string(
+    graph_capture_sizes,
+    "",
+    "Comma-separated positive decode graph sizes (JSON: integer "
+    "array). Native MLU warms only the listed per-rank request counts when "
+    "configured. Live decode uses both default and configured buckets and "
+    "captures missing shapes on demand. Native and Python "
+    "NPU ACL use token rows per DP rank, rounded to query width "
+    "within configured limits. Empty selects default buckets. "
+    "Requires graph padding and fixed-width decode.");
 
 DEFINE_bool(enable_graph_double_buffer,
             true,
@@ -296,9 +293,9 @@ void ExecutionConfig::validate() const {
   if (graph_capture_sizes().empty()) {
     return;
   }
-  // TODO: Enable MLU after its owners implement and validate
-  // configured capture buckets, graph warmup, and overflow eager routing.
-  CHECK(Platform::is_npu()) << "graph_capture_sizes is only supported on NPU";
+  CHECK(Platform::graph_capture_size_unit() !=
+        GraphCaptureSizeUnit::UNSUPPORTED)
+      << "graph_capture_sizes is unsupported on this platform";
   CHECK(enable_graph()) << "graph_capture_sizes requires enable_graph=true";
   CHECK(!enable_graph_mode_decode_no_padding())
       << "graph_capture_sizes cannot be combined with "
