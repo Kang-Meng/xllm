@@ -813,6 +813,7 @@ Master::Master(const Options& options, EngineType type)
         .ep_size(options_.ep_size())
         .tp_size(options_.tp_size())
         .sp_size(options_.sp_size())
+        .sp_mode(options_.sp_mode())
         .cfg_size(options_.cfg_size())
         .vae_size(options_.vae_size())
         .text_encoder_tp_size(options_.text_encoder_tp_size());

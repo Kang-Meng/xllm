@@ -109,6 +109,9 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
                           << worker_type;
   const bool is_dit_backend = backend == "dit";
   const int32_t effective_sp_size = is_dit_backend ? sp_size : 1;
+  if (is_dit_backend) {
+    runner_options.sp_mode(ParallelConfig::get_instance().sp_mode());
+  }
   const int32_t effective_cfg_size = is_dit_backend ? cfg_size : 1;
   const int32_t effective_text_encoder_tp_size =
       is_dit_backend ? text_encoder_tp_size : 1;

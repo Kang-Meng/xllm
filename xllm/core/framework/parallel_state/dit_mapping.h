@@ -38,6 +38,8 @@ class DiTMapping final {
     PROPERTY(int32_t, dit_vae_size) = -1;
     // text encoder tensor parallel size
     PROPERTY(int32_t, dit_text_encoder_tp_size) = -1;
+    // dit_ep group size, from --ep_size. -1 means 1.
+    PROPERTY(int32_t, dit_ep_size) = -1;
   };
 
   DiTMapping(const int32_t world_size,
@@ -75,5 +77,7 @@ class DiTMapping final {
   ParallelInfo dp_ = ParallelInfo();
   ParallelInfo vae_ = ParallelInfo();
   ParallelInfo text_encoder_tp_ = ParallelInfo();
+  ParallelInfo ep_ = ParallelInfo();
+  ParallelInfo moe_tp_ = ParallelInfo();
 };
 }  // namespace xllm

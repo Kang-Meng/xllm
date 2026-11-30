@@ -20,6 +20,67 @@ import torch
 import torch_npu
 
 
+def supports_qkv_projection_rmsnorm_rope_gate(device: torch.device) -> bool:
+    if device.type != "npu" or not hasattr(torch.ops.xllm_ops, "qkv_projection_rmsnorm_rope_gate"):
+        return False
+    soc = torch.npu.get_device_name(device).upper()
+    return "910C" in soc or "910_93" in soc
+
+
+def qkv_projection_rmsnorm_rope_gate(
+    value: torch.Tensor,
+    weight: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    rope: torch.Tensor,
+    q_heads: int,
+    kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project packed Q/K/V and gate weights, then apply RMSNorm and RoPE."""
+    return torch.ops.xllm_ops.qkv_projection_rmsnorm_rope_gate(value, weight, q_gamma, k_gamma, rope, q_heads, kv_heads)
+
+
+def split_qkv_norm_rope(
+    qkv: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    kv_interleaved: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split packed QKV, RMSNorm Q/K and apply NeoX RoPE in one kernel."""
+    return torch.ops.xllm_ops.split_qkv_norm_rope(
+        qkv,
+        q_gamma,
+        k_gamma,
+        cos,
+        sin,
+        num_q_heads,
+        num_kv_heads,
+        float(eps),
+        False,
+        False,
+        kv_interleaved,
+    )
+
+
+def supports_split_qkv_norm_rope(device: torch.device) -> bool:
+    """Return whether ``split_qkv_norm_rope`` has a kernel for ``device``.
+
+    ``aclnnSplitQkvNormRope`` is built into the Ascend950 (A5) operator
+    package only; this is the single place to update when that support domain
+    changes. The chip query is cached once by ``Platform.is_ascend_a5``.
+    """
+    if device.type != "npu":
+        return False
+    from xllm.python.platform import current_platform
+
+    return current_platform.is_ascend_a5()
+
+
 def has_fused_qk_rotary(head_dim: int) -> bool:
     """Return whether the fused CANN QK-RoPE op supports this head_dim.
 

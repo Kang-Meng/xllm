@@ -26,17 +26,18 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
+#include "core/framework/config/config_utils.h"
+#include "core/framework/config/dit_config.h"
+#include "core/framework/config/load_config.h"
 #include "core/runtime/py_dit_types.h"
+#include "core/runtime/py_runtime_module.h"
 #include "models/py_model_helper.h"
 
 namespace py = pybind11;
 namespace xllm {
 namespace {
-constexpr const char* kGroupKinds[] = {"tp",
-                                       "sp",
-                                       "cfg",
-                                       "vae",
-                                       "text_encoder_tp"};
+constexpr const char* kGroupKinds[] =
+    {"tp", "sp", "cfg", "vae", "text_encoder_tp", "ep", "moe_tp"};
 void clear_python_object(py::object& object) {
   if (!object) {
     return;
@@ -65,6 +66,7 @@ PyDiTExecutor::PyDiTExecutor(const DiTModelContext& context)
          "None.";
   ensure_python_interpreter();
   py::gil_scoped_acquire gil;
+  ensure_xllm_runtime_module();
   ensure_xllm_dit_runtime_module();
   register_python_process_groups();
 }
@@ -113,6 +115,10 @@ void PyDiTExecutor::register_python_process_groups() {
     CHECK_GE(rank_in_group, 0)
         << "python group layout " << group_name
         << " does not contain global rank " << global_rank;
+    // Mirror native MoE TP reuse in c10d; dit_tp is registered first.
+    const bool reuse_tp =
+        group_name == "dit_moe_tp" && parallel_args_.dit_tp_group_ != nullptr &&
+        parallel_args_.moe_tp_group_ == parallel_args_.dit_tp_group_;
     init_group(py::str(group_name),
                parallel_args_.python_rendezvous_host_,
                parallel_args_.python_rendezvous_port_,
@@ -121,7 +127,8 @@ void PyDiTExecutor::register_python_process_groups() {
                device_str,
                global_rank,
                global_world_size,
-               py::arg("timeout") = group_timeout);
+               py::arg("timeout") = group_timeout,
+               py::arg("reuse_group") = (reuse_tp ? "dit_tp" : nullptr));
   }
 }
 
@@ -132,8 +139,29 @@ void PyDiTExecutor::load_model(std::unique_ptr<DiTModelLoader> loader) {
   config["pipeline"] = model_type_;
   config["device"] = c10::str(device_);
   config["dtype"] = dtype_;
-  config["dit_sp_group"] = "dit_sp";
-  config["dit_vae_group"] = "dit_vae";
+  config["global_rank"] = py::int_(parallel_args_.rank());
+#if defined(USE_NPU)
+  const auto& load_config = LoadConfig::get_instance();
+  // -1 selects auto; the native DiT pipelines floor the slot count at two.
+  if (load_config.enable_rolling_load()) {
+    config["rolling_load_slots"] =
+        py::int_(std::max(load_config.rolling_load_num_rolling_slots(), 2));
+  }
+#endif
+  config["dit_cfg_group"] = py::str("dit_cfg");
+  config["dit_sp_group"] = py::str("dit_sp");
+  config["sp_mode"] = py::str(parallel_args_.sp_mode());
+  config["dit_vae_group"] = py::str("dit_vae");
+  config["dit_ep_group"] = py::str("dit_ep");
+  config["dit_moe_tp_group"] = py::str("dit_moe_tp");
+
+  // A Python VAE keeps its component precision unless the user overrides it.
+  const auto& json = config::get_parsed_json_config();
+  if (config::is_flag_specified("dit_vae_dtype") ||
+      (json && json->contains("dit_vae_dtype"))) {
+    config["vae_dtype"] = py::str(DiTConfig::get_instance().dit_vae_dtype());
+  }
+
   config["dit_text_encoder_tp_group"] = "dit_text_encoder_tp";
   py::dict components;
   // StateDict wrappers borrow from these loaders only during synchronous

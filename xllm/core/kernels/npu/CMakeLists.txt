@@ -16,6 +16,9 @@ cc_library(
     paged_attention_graph_operation.cpp
     fused_layernorm.cpp
     npu_adalayernorm.cpp
+    npu_adarmsnorm.cpp
+    npu_rmsnorm_channels.cpp
+    npu_split_qkv_norm_rope.cpp
     matmul.cpp
     matmul_reduce_scatter.cpp
     quantized_all_reduce.cpp

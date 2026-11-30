@@ -48,6 +48,7 @@ class ParallelConfig final {
          "kv_split_size",
          "tp_size",
          "sp_size",
+         "sp_mode",
          "cfg_size",
          "vae_size",
          "text_encoder_tp_size",
@@ -73,6 +74,8 @@ class ParallelConfig final {
   PROPERTY(int64_t, tp_size) = 1;
 
   PROPERTY(int64_t, sp_size) = 1;
+
+  PROPERTY(std::string, sp_mode) = "ulysses";
 
   PROPERTY(int64_t, cfg_size) = 1;
 

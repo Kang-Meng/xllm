@@ -52,6 +52,13 @@ class ProcessGroupImpl : public ProcessGroup {
                    const std::string& group_name,
                    const torch::Device& device);
 
+  ProcessGroupImpl(const c10::intrusive_ptr<c10d::Store>& store,
+                   int32_t local_rank,
+                   int32_t world_size,
+                   const std::vector<int32_t>& group_ranks,
+                   const std::string& group_name,
+                   const torch::Device& device);
+
   // Destructor.
   ~ProcessGroupImpl() override;
 

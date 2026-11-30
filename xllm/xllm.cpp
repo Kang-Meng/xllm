@@ -281,6 +281,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .dp_size(parallel_config.dp_size())
       .cp_size(parallel_config.cp_size())
       .ep_size(parallel_config.ep_size())
+      .sp_mode(parallel_config.sp_mode())
       .tp_size(static_cast<int32_t>(parallel_config.tp_size()))
       .sp_size(static_cast<int32_t>(parallel_config.sp_size()))
       .cfg_size(static_cast<int32_t>(parallel_config.cfg_size()))

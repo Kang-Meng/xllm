@@ -35,6 +35,7 @@ def _stub_stream_creation(monkeypatch: pytest.MonkeyPatch) -> list[SimpleNamespa
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=create_stream), raising=False)
     monkeypatch.setattr(npu_streams, "_SHARED_EXPERT_STREAMS", {})
+    monkeypatch.setattr(npu_streams, "_GATE_STREAMS", {})
     return created
 
 
@@ -73,11 +74,61 @@ def test_release_drops_only_the_requested_device(monkeypatch: pytest.MonkeyPatch
     assert npu_streams.shared_expert_stream(other_device) is other
 
 
+def test_release_of_uncached_device_is_a_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_stream_creation(monkeypatch)
+    npu_streams.release_shared_expert_stream(torch.device("privateuseone:7"))
+    assert npu_streams._SHARED_EXPERT_STREAMS == {}
+
+
+def test_gate_stream_is_cached_per_device_and_separate_from_shared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = _stub_stream_creation(monkeypatch)
+    device = torch.device("privateuseone:0")
+    other_device = torch.device("privateuseone:1")
+
+    gate = npu_streams.gate_stream(device)
+    other_gate = npu_streams.gate_stream(other_device)
+
+    assert npu_streams.gate_stream(device) is gate
+    assert npu_streams.gate_stream(other_device) is other_gate
+    assert gate is not other_gate
+    assert gate is not npu_streams.shared_expert_stream(device)
+    assert [stream.device for stream in created] == [device, other_device, device]
+
+
+def test_release_gate_stream_drops_only_the_requested_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_stream_creation(monkeypatch)
+    device = torch.device("privateuseone:0")
+    other_device = torch.device("privateuseone:1")
+
+    first = npu_streams.gate_stream(device)
+    other = npu_streams.gate_stream(other_device)
+    npu_streams.release_gate_stream(device)
+
+    assert set(npu_streams._GATE_STREAMS) == {(other_device.type, other_device.index)}
+    assert npu_streams.gate_stream(other_device) is other
+    assert npu_streams.gate_stream(device) is not first
+
+
+def test_indexed_and_unindexed_devices_do_not_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    created = _stub_stream_creation(monkeypatch)
+    indexed = npu_streams.shared_expert_stream(torch.device("privateuseone:0"))
+    unindexed = npu_streams.shared_expert_stream(torch.device("privateuseone"))
+
+    assert indexed is not unindexed
+    assert len(created) == 2
+
+
 def test_import_without_npu_does_not_create_streams(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(torch, "npu", raising=False)
     namespace = runpy.run_path(npu_streams.__file__)
     assert namespace["_SHARED_EXPERT_STREAMS"] == {}
+    assert namespace["_GATE_STREAMS"] == {}
     assert callable(namespace["shared_expert_stream"])
+    assert callable(namespace["gate_stream"])
 
 
 def test_stream_creation_failure_propagates_without_caching(

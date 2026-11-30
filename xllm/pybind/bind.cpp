@@ -207,6 +207,7 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("dp_size", &Options::dp_size_)
       .def_readwrite("cp_size", &Options::cp_size_)
       .def_readwrite("ep_size", &Options::ep_size_)
+      .def_readwrite("sp_mode", &Options::sp_mode_)
       .def_readwrite("instance_name", &Options::instance_name_)
       .def_readwrite("enable_disagg_pd", &Options::enable_disagg_pd_)
       .def_readwrite("enable_schedule_overlap",

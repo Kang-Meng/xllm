@@ -28,7 +28,6 @@ limitations under the License.
 #endif
 
 #include "acl/acl.h"
-#include "aclnn_laser_attention.h"
 #include "core/common/macros.h"
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/utils.h"

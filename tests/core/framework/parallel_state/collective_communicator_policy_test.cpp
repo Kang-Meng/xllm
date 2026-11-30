@@ -14,12 +14,49 @@ limitations under the License.
 ==============================================================================*/
 
 #include <gtest/gtest.h>
+#if defined(USE_NPU)
+#include <torch/csrc/distributed/c10d/HashStore.hpp>
+#endif
 
 #include "core/framework/parallel_state/collective_communicator.h"
+#include "core/framework/parallel_state/dit_collective_communicator.h"
 #include "core/framework/parallel_state/parallel_state.h"
 
 namespace xllm {
 namespace {
+
+#if defined(USE_NPU)
+TEST(CollectiveCommunicatorPolicyTest, DiTSubgroupsHaveIndependentStoreKeys) {
+  c10::intrusive_ptr<c10d::Store> world =
+      c10::make_intrusive<c10d::HashStore>();
+  world->set("key", "world");
+  dit_subgroup_store(world, "sp", 0)->set("key", "sp0");
+  dit_subgroup_store(world, "sp", 1)->set("key", "sp1");
+  dit_subgroup_store(world, "ep", 0)->set("key", "ep0");
+  EXPECT_EQ(world->get_to_str("key"), "world");
+  EXPECT_EQ(dit_subgroup_store(world, "sp", 0)->get_to_str("key"), "sp0");
+  EXPECT_EQ(dit_subgroup_store(world, "sp", 1)->get_to_str("key"), "sp1");
+  EXPECT_EQ(dit_subgroup_store(world, "ep", 0)->get_to_str("key"), "ep0");
+}
+#endif
+
+TEST(CollectiveCommunicatorPolicyTest, DiTOmittedCfgSizeIsOneForParallelArgs) {
+  // An omitted --cfg_size arrives as -1. The communicator resolves it to 1
+  // before ParallelArgs and DiTMapping are built, so both describe the same
+  // cfg groups.
+  DiTCollectiveCommunicator communicator(/*global_rank=*/0,
+                                         /*world_size=*/8,
+                                         /*dit_dp_size=*/1,
+                                         /*dit_tp_size=*/1,
+                                         /*dit_sp_size=*/8,
+                                         /*dit_cfg_size=*/-1,
+                                         /*dit_vae_size=*/1,
+                                         /*dit_text_encoder_tp_size=*/1,
+                                         /*ep_size=*/1);
+
+  EXPECT_EQ(communicator.parallel_args()->cfg_size(), 1);
+  EXPECT_EQ(communicator.parallel_args()->get_group_size_by_type("cfg"), 1);
+}
 
 TEST(CollectiveCommunicatorPolicyTest,
      CpIndependentTpPreservesDpAndClearsContextSharding) {

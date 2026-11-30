@@ -151,7 +151,7 @@ struct ParallelArgs {
   // dp size
   PROPERTY(int32_t, dp_size) = 1;
 
-  // ep size
+  // Expert parallel group size.
   PROPERTY(int32_t, ep_size) = 1;
 
   // Public configuration name for PCP size. See ContextParallelTopology for
@@ -211,10 +211,12 @@ struct ParallelArgs {
   // sp size
   PROPERTY(int32_t, sp_size) = 1;
 
+  PROPERTY(std::string, sp_mode) = "ulysses";
+
   // cfg size
   PROPERTY(int32_t, cfg_size) = 1;
 
-  // cfg size
+  // vae size
   PROPERTY(int32_t, vae_size) = 1;
 
   // text encoder tensor parallel size
@@ -282,6 +284,7 @@ struct ParallelArgs {
   ProcessGroup* dit_dp_group_ = nullptr;
   ProcessGroup* dit_vae_group_ = nullptr;
   ProcessGroup* dit_text_encoder_tp_group_ = nullptr;
+  ProcessGroup* dit_ep_group_ = nullptr;
 
   // Global rank layout of every DiT subgroup, keyed by the python group name
   // (e.g. "dit_cfg" -> the member ranks of each cfg group in a deterministic

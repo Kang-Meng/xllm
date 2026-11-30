@@ -32,14 +32,9 @@ from xllm.python.models.dit.pipelines import get_pipeline_class
 _PARALLEL_GROUP_KEY = {
     "transformer": "dit_sp_group",
     "vae": "dit_vae_group",
-    # The audio VAE reuses the image-VAE group slot; the XDAC decoder has no
-    # spatial-parallel path, so it accepts and ignores the group.
     "audio_vae": "dit_vae_group",
 }
 _NEEDS_DTYPE = frozenset(("transformer", "vae", "audio_vae", "text_encoder"))
-# The JoyOV2 transformer resolves its TP shard shapes at construction time
-# (200B weights only fit sharded), so it needs the device to look up the
-# ``dit_tp`` named group before any tensor exists.
 _NEEDS_DEVICE = frozenset(("transformer",))
 
 
@@ -48,7 +43,7 @@ class DiTPipelineExecutor:
 
     def __init__(self, config: dict) -> None:
         if config.get("dit_cache_policy") not in (None, "", "None"):
-            raise ValueError("The Python Joyo V2 backend does not support dit_cache_policy; use None.")
+            raise ValueError("The Python DiT backend does not support dit_cache_policy; use None.")
         self.config = config
         self.device = torch.device(config["device"])
         self.dtype = self._resolve_dtype(config.get("dtype"))
@@ -91,8 +86,6 @@ class DiTPipelineExecutor:
                 keep_fp32()
         # inference_mode disables autograd, but does not switch module behavior.
         self.pipeline.eval()
-        if "text_encoder" in components:
-            components["text_encoder"].set_on_device(False)
 
     @classmethod
     def create(cls, config: dict) -> DiTPipelineExecutor:
@@ -108,10 +101,8 @@ class DiTPipelineExecutor:
     def _resolve_component_dtype(self, spec: dict) -> torch.dtype:
         """Resolve component precision before construction and weight loading."""
         class_name = spec["class_name"]
-        # Both decoders require FP32 weights throughout loading and execution.
-        # Casting back after a pipeline-wide BF16 move loses weight precision.
-        if class_name in ("AutoencoderKLXVAE", "AutoencoderKLXDAC"):
-            return torch.float32
+        if class_name == "AutoencoderKLXVAE" and self.config.get("vae_dtype"):
+            return self._resolve_dtype(self.config["vae_dtype"])
         component_config = spec["config"]
         if class_name == "JoyoTextEncoder":
             text = component_config.get("text_config", component_config)
@@ -123,6 +114,8 @@ class DiTPipelineExecutor:
             )
             return self._resolve_dtype(configured or "bfloat16")
         configured = component_config.get("dtype") or component_config.get("torch_dtype")
+        if class_name in ("AutoencoderKLXVAE", "AutoencoderKLXDAC"):
+            return torch.float32
         if configured:
             return self._resolve_dtype(configured)
         if class_name == "JoyOV2Transformer3DModel":
@@ -152,6 +145,10 @@ class DiTPipelineExecutor:
             # Components that shard at construction time look up their named
             # group by device before any component tensor exists.
             kwargs["device"] = self.device
+        if name == "transformer":
+            parameters = inspect.signature(component_cls.__init__).parameters
+            if "sp_mode" in parameters:
+                kwargs["sp_mode"] = self.config.get("sp_mode", "ulysses")
         group_key = _PARALLEL_GROUP_KEY.get(name)
         if group_key is not None and group_key in self.config:
             kwargs["sp_group" if name == "transformer" else "vae_group"] = self.config[group_key]

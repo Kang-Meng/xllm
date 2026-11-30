@@ -22,7 +22,7 @@ limitations under the License.
 
 DEFINE_int32(dp_size, 1, "Data parallel size for MLA attention.");
 
-DEFINE_int32(ep_size, 1, "Expert parallel size for MoE model.");
+DEFINE_int32(ep_size, 1, "Expert parallel group size.");
 
 DEFINE_int32(cp_size, 1, "Context parallel size for DSA attention.");
 
@@ -46,6 +46,11 @@ DEFINE_int32(kv_split_size,
 DEFINE_int64(tp_size, 1, "Tensor parallelism size, only used for DiT model.");
 
 DEFINE_int64(sp_size, 1, "Sequence parallelism size, only used for DiT model.");
+
+DEFINE_string(sp_mode,
+              "ulysses",
+              "Sequence parallel attention mode: ulysses or kv_allgather "
+              "(sequence sharding with KV AllGather).");
 
 DEFINE_int64(cfg_size,
              1,
@@ -89,6 +94,7 @@ void ParallelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(kv_split_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(tp_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(sp_size);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(sp_mode);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(cfg_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(vae_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(text_encoder_tp_size);
@@ -96,6 +102,8 @@ void ParallelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_multi_stream_parallel);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(micro_batch_num);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_dp_balance);
+  CHECK(sp_mode_ == "ulysses" || sp_mode_ == "kv_allgather")
+      << "sp_mode must be ulysses or kv_allgather";
 }
 
 void ParallelConfig::from_json(const JsonReader& json) {
@@ -106,6 +114,7 @@ void ParallelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(kv_split_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(tp_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(sp_size);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(sp_mode);
   XLLM_CONFIG_ASSIGN_FROM_JSON(cfg_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(vae_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(text_encoder_tp_size);
@@ -113,6 +122,8 @@ void ParallelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_multi_stream_parallel);
   XLLM_CONFIG_ASSIGN_FROM_JSON(micro_batch_num);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_dp_balance);
+  CHECK(sp_mode_ == "ulysses" || sp_mode_ == "kv_allgather")
+      << "sp_mode must be ulysses or kv_allgather";
 }
 
 void ParallelConfig::append_config_json(
@@ -127,6 +138,7 @@ void ParallelConfig::append_config_json(
       config_json, default_config, kv_split_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, tp_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, sp_size);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, sp_mode);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, cfg_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

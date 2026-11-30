@@ -76,7 +76,8 @@ DEFINE_int64(dit_generation_image_area_max,
              "requests. If set to 0, there is no limit.");
 DEFINE_string(dit_vae_dtype,
               "bfloat16",
-              "Qwen-Image-2.1 VAE dtype (e.g. float32 or bfloat16).");
+              "Video or image VAE dtype override (e.g. float32 or bfloat16). "
+              "Defaults to the model-specific precision.");
 
 // --- dit vae tiling ---
 

@@ -205,7 +205,9 @@ void DistManager::setup_multi_node_workers(
               << ", current node rank = " << options.node_rank()
               << ", nnodes = " << options.nnodes() << ", dp_size = " << dp_size
               << ", tp_size = " << tp_size << ", sp_size = " << sp_size
-              << ", cfg_size = " << cfg_size << ", vae_size = " << vae_size
+              << ", cfg_size = " << cfg_size << ", ep_size = " << ep_size
+              << ", sp_mode = " << options.sp_mode()
+              << ", vae_size = " << vae_size
               << ", text_encoder_tp_size = " << text_encoder_tp_size;
   } else {
     LOG(INFO) << "Multi-node serving world_size = " << world_size

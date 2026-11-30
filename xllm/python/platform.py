@@ -68,6 +68,13 @@ class CpuArchEnum(enum.Enum):
     UNSPECIFIED = enum.auto()
 
 
+# torch_npu reports numeric SOC_VERSION values for Ascend generations.
+SOC_VERSION_A3_MIN = 250
+SOC_VERSION_A3_MAX = 255
+SOC_VERSION_A5 = 260
+SOC_VERSION_A5_MIN = 300
+
+
 # CUDA-like backends that share the CUDA kernel package and the ``torch.cuda``
 # runtime API. Detection maps DCU and ILU onto this group; the executor binds
 # the CUDA kernel package for all three through ``initialize_runtime()``.
@@ -126,7 +133,7 @@ def _npu_chip_from_smi() -> str | None:
     """Best-effort lowercase Ascend chip name from ``npu-smi info``, or None.
 
     ``npu-smi`` may be absent or permission-blocked, so this never raises. The
-    chip appears in the per-device rows (e.g. ``910B2C``).
+    chip appears in the per-device rows (e.g. ``910B2C`` or ``950PR``).
     """
     try:
         completed = subprocess.run(
@@ -139,7 +146,7 @@ def _npu_chip_from_smi() -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
 
-    match = re.search(r"910[A-Za-z0-9]*", completed.stdout)
+    match = re.search(r"(?:910|950)[A-Za-z0-9_]*", completed.stdout, re.IGNORECASE)
     if match is None:
         return None
     return match.group(0).lower()
@@ -162,7 +169,7 @@ def _npu_chip_from_acl() -> str | None:
         return None
     if not soc_name:
         return None
-    match = re.search(r"910[A-Za-z0-9]*", soc_name)
+    match = re.search(r"(?:910|950)[A-Za-z0-9_]*", soc_name, re.IGNORECASE)
     if match is None:
         return None
     return match.group(0).lower()
@@ -238,7 +245,7 @@ class Platform:
     @classmethod
     @functools.lru_cache(maxsize=1)
     def get_npu_chip(cls) -> str:
-        """Lowercase NPU chip identifier (e.g. ``910b2c``), or ``"unknown"``.
+        """Lowercase NPU chip identifier (e.g. ``910b2c`` or ``950pr``), or ``"unknown"``.
 
         Prefers ``npu-smi`` (reliable in the launcher) and falls back to
         ``acl``.
@@ -272,6 +279,60 @@ class Platform:
         if chip.startswith("910"):
             return "a2"
         return None
+
+    @classmethod
+    def get_ascend_soc_version(cls) -> int | None:
+        """Runtime Ascend SoC version, or None when unavailable."""
+        if not cls.is_npu():
+            return None
+        try:
+            import torch
+        except ImportError:
+            return None
+
+        npu = getattr(torch, "npu", None)
+        get_soc_version = getattr(npu, "get_soc_version", None) if npu is not None else None
+        if get_soc_version is None:
+            return None
+        try:
+            version = int(get_soc_version())
+        except Exception:
+            return None
+        return version if version > 0 else None
+
+    @classmethod
+    def get_ascend_soc_generation_from_version(cls, version: int | None) -> str | None:
+        """Map a numeric SoC version to ``a3``/``a5``, or None if unknown."""
+        if version is None:
+            return None
+        if SOC_VERSION_A3_MIN <= version <= SOC_VERSION_A3_MAX:
+            return "a3"
+        if version == SOC_VERSION_A5 or version >= SOC_VERSION_A5_MIN:
+            return "a5"
+        return None
+
+    @classmethod
+    @functools.lru_cache(maxsize=1)
+    def is_ascend_a5(cls) -> bool:
+        """Whether the NPU is an Ascend950 (A5) generation part.
+
+        Operator packages are built per SoC, so fused-kernel selection needs
+        the generation of the installed device. The numeric runtime version is
+        authoritative when torch_npu reports one; otherwise the device name and
+        then the npu-smi chip name decide.
+        """
+        version = cls.get_ascend_soc_version()
+        if version is not None:
+            generation = cls.get_ascend_soc_generation_from_version(version)
+            if generation == "a5":
+                return True
+            if generation == "a3":
+                return False
+
+        device_name = cls.get_device_name(0).lower()
+        if "950" in device_name:
+            return True
+        return cls.get_ascend_soc_generation() == "a5"
 
     @classmethod
     def get_device_count(cls) -> int | None:

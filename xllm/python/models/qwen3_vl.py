@@ -745,6 +745,9 @@ class Qwen3VLModel(nn.Module):
     corresponding deepstack embedding is added to the hidden states.
     """
 
+    decoder_layer_cls = Qwen3DecoderLayer
+    rotary_cls = RotaryEmbedding
+
     def __init__(self, cfg: Qwen3Config, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.cfg = cfg
@@ -757,7 +760,7 @@ class Qwen3VLModel(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.rotary = RotaryEmbedding(
+        self.rotary = self.rotary_cls(
             cfg.head_dim,
             cfg.max_position_embeddings,
             cfg.rope_theta,
@@ -784,7 +787,7 @@ class Qwen3VLModel(nn.Module):
             )
         self.layers = cast(
             Sequence[Qwen3DecoderLayer],
-            nn.ModuleList([Qwen3DecoderLayer(cfg, i, dtype, device) for i in range(cfg.n_layers)]),
+            nn.ModuleList([self.decoder_layer_cls(cfg, i, dtype, device) for i in range(cfg.n_layers)]),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 

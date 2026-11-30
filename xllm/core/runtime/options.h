@@ -117,35 +117,30 @@ class Options {
   // the node_rank of current worker process at.
   PROPERTY(int32_t, node_rank) = 0;
 
-  // data parallelism size, currently mainly used for MoE model
-  // default set as 1 for non-MoE model
+  // Data parallel group size.
   PROPERTY(int32_t, dp_size) = 1;
 
-  // expert parallelism size, currently mainly used for MoE model
-  // Default set as 1 for non-MoE model.
+  // Expert parallel group size.
   PROPERTY(int32_t, ep_size) = 1;
 
   // Context parallelism size
   PROPERTY(int32_t, cp_size) = 1;
 
   // tensor parallelism size
-  // Default set as 1
   PROPERTY(int32_t, tp_size) = 1;
 
   // sequence parallelism size
-  // Default set as 1
   PROPERTY(int32_t, sp_size) = 1;
 
+  PROPERTY(std::string, sp_mode) = "ulysses";
+
   // classifier-free guidance parallelism size
-  // Default set as 1
   PROPERTY(int32_t, cfg_size) = 1;
 
   // vae patch parallelism size
-  // Default set as 1
   PROPERTY(int32_t, vae_size) = 1;
 
   // text encoder tensor parallelism size
-  // Default set as 1
   PROPERTY(int32_t, text_encoder_tp_size) = 1;
 
   // enable enable_schedule_overlap to improve runtime execution efficiency.

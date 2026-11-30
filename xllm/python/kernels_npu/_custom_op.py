@@ -306,6 +306,163 @@ def _fused_sigmoid_gating_delta_rule_decode_fake(
     return torch.empty_like(v)
 
 
+def _ada_rms_norm_fake(
+    input: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float,
+) -> torch.Tensor:
+    del scale, shift, weight, eps
+    return torch.empty_like(input)
+
+
+def _rms_norm_channels_fake(
+    value: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    del gamma, eps
+    return torch.empty_like(value)
+
+
+def _split_qkv_norm_rope_fake(
+    qkv: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    gqa_expand: bool,
+    layout_bnsd: bool,
+    kv_interleaved: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del k_gamma, cos, sin, eps, kv_interleaved
+    batch, seq = qkv.shape[0], qkv.shape[1]
+    head_dim = q_gamma.shape[0]
+    kv_out_heads = num_q_heads if gqa_expand else num_kv_heads
+    if layout_bnsd:
+        q = qkv.new_empty((batch, num_q_heads, seq, head_dim))
+        k = qkv.new_empty((batch, kv_out_heads, seq, head_dim))
+        v = qkv.new_empty((batch, kv_out_heads, seq, head_dim))
+    else:
+        q = qkv.new_empty((batch, seq, num_q_heads * head_dim))
+        k = qkv.new_empty((batch, seq, kv_out_heads * head_dim))
+        v = qkv.new_empty((batch, seq, kv_out_heads * head_dim))
+    return q, k, v
+
+
+def _qkv_projection_rmsnorm_rope_gate_fake(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    rope: torch.Tensor,
+    q_heads: int,
+    kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del weight, q_gamma, k_gamma, rope
+    batch, rows, _ = input.shape
+    return (
+        input.new_empty((rows, q_heads, 128)),
+        input.new_empty((rows, kv_heads, 128)),
+        input.new_empty((rows, kv_heads, 128)),
+        input.new_empty((batch, rows, q_heads)),
+    )
+
+
+# LaserAttention limits of xllm/core/kernels/npu/joyo_laser_attention.h.
+_LASER_MAX_ROWS = 147456
+_LASER_MIN_SEQ_LEN = 8192
+
+
+def _laser_attention_tnd_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    query_ends: list[int],
+    kv_ends: list[int] | None = None,
+) -> torch.Tensor:
+    """Mirror the eager ``laser_attention_tnd`` contract.
+
+    BF16 keeps the fused-attention fallback and its dtype. FP16 is served by
+    the Laser kernel only, so every attended segment must satisfy the Laser
+    limits, and the FP16 kernel writes FP32.
+    """
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise RuntimeError(message)
+
+    rectangular = kv_ends is not None
+    keys = kv_ends if kv_ends is not None else query_ends
+    fp16 = query.dtype == torch.float16
+    require(
+        query.dim() == 3 and key.dim() == 3 and key.shape == value.shape,
+        "laser_attention_tnd expects [rows, heads, dim] Q/K/V with equal K and V shapes",
+    )
+    require(
+        not rectangular or (query.is_contiguous() and key.is_contiguous() and value.is_contiguous()),
+        "rectangular laser_attention_tnd expects contiguous Q/K/V",
+    )
+    require(query.device == key.device == value.device, "laser_attention_tnd expects Q/K/V on one device")
+    require(query.dtype == key.dtype == value.dtype, "laser_attention_tnd expects one dtype for Q/K/V")
+    require(
+        query.dtype == torch.bfloat16 or (rectangular and fp16),
+        "FP16 laser_attention_tnd needs separate Q/KV ends; only BF16 has the fused-attention fallback",
+    )
+    require(
+        query.size(2) > 0
+        and query.size(2) == key.size(2)
+        and key.size(1) > 0
+        and query.size(1) > 0
+        and query.size(1) % key.size(1) == 0,
+        "laser_attention_tnd expects a positive head dimension and a whole query heads per key heads ratio",
+    )
+    require(
+        len(query_ends) >= 2
+        and len(keys) == len(query_ends)
+        and query_ends[0] == 0
+        and keys[0] == 0
+        and query_ends[-1] == query.size(0)
+        and keys[-1] == key.size(0)
+        and query_ends == sorted(query_ends)
+        and keys == sorted(keys),
+        "laser_attention_tnd ends must be sorted and cover Q and K",
+    )
+    try:
+        import xllm_runtime
+    except ImportError:
+        laser_device = False
+    else:
+        laser_device = query.size(2) == 128 and bool(xllm_runtime.is_ascend_a3())
+    attended = False
+    for q_start, q_end, k_start, k_end in zip(query_ends[:-1], query_ends[1:], keys[:-1], keys[1:], strict=True):
+        if q_end == q_start:
+            continue
+        attended = True
+        if k_end == k_start:
+            continue
+        require(not rectangular or query.size(2) == 128, "Rectangular LaserAttention expects head dimension 128")
+        require(
+            not fp16
+            or (
+                laser_device
+                and q_end - q_start <= _LASER_MAX_ROWS
+                and _LASER_MIN_SEQ_LEN <= k_end - k_start <= _LASER_MAX_ROWS
+            ),
+            "FP16 LaserAttention needs head dimension 128 on Ascend910_93 and Laser-sized segments; use BF16 otherwise",
+        )
+    require(attended, "LaserAttention requires at least one query row")
+    return torch.empty_like(query, dtype=torch.float32 if fp16 else query.dtype)
+
+
+def _batch_expert_matmul_nz_fake(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return input.new_empty((input.size(0), input.size(1), weight.size(1) * 16))
+
+
 def _fused_add_rms_norm_fake(
     input: torch.Tensor,
     residual: torch.Tensor,
@@ -1449,6 +1606,9 @@ def _kda_replayssm_correction_fold_fake(
     del states, normalized_keys, corrections, decays, state_indices, accepted_lengths
 
 
+register_fake("xllm_ops::qkv_projection_rmsnorm_rope_gate", _qkv_projection_rmsnorm_rope_gate_fake)
+register_fake("xllm_ops::laser_attention_tnd", _laser_attention_tnd_fake)
+register_fake("xllm_ops::batch_expert_matmul_nz", _batch_expert_matmul_nz_fake)
 register_fake("xllm_ops::rms_norm", _rms_norm_fake)
 register_fake("xllm_ops::rms_norm_gated", _rms_norm_gated_fake)
 register_fake("xllm_ops::fused_add_gemma_rms_norm", _fused_add_gemma_rms_norm_fake)
@@ -1464,6 +1624,9 @@ register_fake(
     "xllm_ops::fused_sigmoid_gating_delta_rule_decode",
     _fused_sigmoid_gating_delta_rule_decode_fake,
 )
+register_fake("xllm_ops::ada_rms_norm", _ada_rms_norm_fake)
+register_fake("xllm_ops::rms_norm_channels", _rms_norm_channels_fake)
+register_fake("xllm_ops::split_qkv_norm_rope", _split_qkv_norm_rope_fake)
 register_fake("xllm_ops::fused_add_rms_norm", _fused_add_rms_norm_fake)
 register_fake("xllm_ops::silu_and_mul", _silu_and_mul_fake)
 register_fake("xllm_ops::mega_moe", _mega_moe_fake)

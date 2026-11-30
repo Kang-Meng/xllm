@@ -129,6 +129,7 @@ DECLARE_int32(kv_split_size);
 DECLARE_int64(tp_size);
 
 DECLARE_int64(sp_size);
+DECLARE_string(sp_mode);
 
 DECLARE_int64(cfg_size);
 

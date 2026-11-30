@@ -191,6 +191,33 @@ ProcessGroupImpl::ProcessGroupImpl(int32_t global_rank,
       store, local_rank, rank_size, hccl_pg_options);
 }
 
+// Native DiT groups rendezvous on the store supplied by their communicator.
+ProcessGroupImpl::ProcessGroupImpl(const c10::intrusive_ptr<c10d::Store>& store,
+                                   int32_t local_rank,
+                                   int32_t world_size,
+                                   const std::vector<int32_t>& group_ranks,
+                                   const std::string& group_name,
+                                   const torch::Device& device)
+    : ProcessGroup(local_rank,
+                   group_ranks.empty()
+                       ? world_size
+                       : static_cast<int32_t>(group_ranks.size()),
+                   device),
+      comm_stream_(c10_npu::getNPUStreamFromPool(device.index())) {
+  parallel_state::sync_torch_npu_rank_table_file_env(
+      ::xllm::EPLBConfig::get_instance().rank_tablefile());
+  const int32_t size = this->world_size();
+  auto options = c10d_npu::ProcessGroupHCCL::Options::create();
+  options->group_id = group_name;
+  if (size != world_size) {
+    options->global_ranks_in_group.assign(group_ranks.begin(),
+                                          group_ranks.end());
+  }
+  configure_hccl_aiv_expansion(group_name, size, options);
+  pg_ = std::make_unique<c10d_npu::ProcessGroupHCCL>(
+      store, local_rank, size, options);
+}
+
 // Destructor.
 ProcessGroupImpl::~ProcessGroupImpl() {
   if (pg_) {

@@ -18,25 +18,26 @@ Port of ``xllm/models/dit/autoencoders/autoencoder_kl_xvae.h`` (itself a
 decoder-only port of the SGLang / diffusers XVAE). Spatial compression is
 patch_size * 2^4 = 32x, temporal 4x, z_dim 128. Full-sequence decode only.
 
-All weights and activations stay fp32 (the C++ original forces float32
-regardless of the pipeline-wide DiT dtype); ``keep_fp32_modules`` restores
-that after the executor's device/dtype sweep.
+Weights load in fp32. The executor applies the requested video VAE precision
+to the decoder and its latent statistics before inference.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from xllm.python.models.dit.autoencoders.common import rms_norm_channels
 from xllm.python.models.dit.dit_component_base import DiTComponentBase, prefixed, require_loaded
 from xllm.python.parallel import VaeParallelMixin
 
 
 def _swish(x: torch.Tensor) -> torch.Tensor:
-    return x * torch.sigmoid(x)
+    return F.silu(x)
 
 
 # Temporal-upsample blocks slice over the input T above this size (exact
@@ -49,13 +50,11 @@ SPATIAL_SLICE_FRAMES = 8
 
 
 class CausalConv3d(nn.Module, VaeParallelMixin):
-    """Causal 3D conv: temporal front pad 2*pad_t, H/W pad inside the conv.
+    """Causal 3D conv with padding performed by convolution.
 
-    Unlike the C++ original (which picks between F.pad-everything and
-    conv-side spatial padding based on VAE-parallel state at construction),
-    the spatial padding always lives in the Conv3d here; halo exchange is
-    decided per-forward from the tensor's device. Both layouts zero-pad the
-    same amounts, so results are identical in the single-rank case.
+    Symmetric temporal padding produces the same causal prefix as a left-only
+    pad. Crop its extra suffix to avoid materializing a padded input. Spatial
+    padding and the VAE group's halo exchange keep their original geometry.
     """
 
     def __init__(
@@ -70,23 +69,28 @@ class CausalConv3d(nn.Module, VaeParallelMixin):
         nn.Module.__init__(self)
         VaeParallelMixin.__init__(self, vae_group)
         self.padding = list(padding)
+        self._fold_temporal_pad = stride[0] == 1 and 4 * padding[0] >= kernel_size[0] - 1
         self.conv = nn.Conv3d(
             in_channels,
             out_channels,
             kernel_size=kernel_size,
             stride=stride,
-            padding=(0, padding[1], padding[2]),
+            padding=(2 * padding[0] if self._fold_temporal_pad else 0, padding[1], padding[2]),
             bias=True,
         )
-        # F.pad layout {W_l, W_r, H_l, H_r, T_front, T_back}: temporal only.
-        self._temporal_pad = (0, 0, 0, 0, 2 * padding[0], 0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         use_halo = self.vae_parallel_enabled(x.device) and self.padding[1] == 1 and self.padding[2] == 1
         if use_halo:
             x = self.exchange(x, pad=True)
-        x = F.pad(x, self._temporal_pad)
+        if not self._fold_temporal_pad and self.padding[0]:
+            x = F.pad(x, (0, 0, 0, 0, 2 * self.padding[0], 0))
         out = self.conv(x)
+        if self._fold_temporal_pad and self.padding[0]:
+            output_frames = (
+                x.size(2) + 2 * self.padding[0] - self.conv.dilation[0] * (self.conv.kernel_size[0] - 1) - 1
+            ) // self.conv.stride[0] + 1
+            out = out[:, :, :output_frames]
         if use_halo:
             out = out[..., 1 : out.size(-1) - 1]
         return out
@@ -104,34 +108,45 @@ class CausalConv3d(nn.Module, VaeParallelMixin):
 
 
 class XVAERMSNorm(nn.Module):
-    """Channel-dim RMSNorm with gamma [C, 1, 1, 1], fp32 internal."""
+    """Channel-dim RMSNorm with gamma [C, 1, 1, 1].
+
+    Uses the fused kernel when the device supports it.
+    """
 
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.scale = math.sqrt(dim)
         self.gamma = nn.Parameter(torch.ones(dim, 1, 1, 1), requires_grad=False)
+        # Flattened [C] weight for the kernel contract; initialized lazily by
+        # rms_norm_channels and rebuilt on dtype or device change and on
+        # weight reload.
+        self._gamma_flat: torch.Tensor | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        needs_fp32 = x.dtype in (torch.float16, torch.bfloat16)
-        norm_input = x.to(torch.float32) if needs_fp32 else x
-        normed = F.normalize(norm_input, dim=1, eps=1e-12).to(x.dtype)
-        return normed * self.scale * self.gamma
+        return rms_norm_channels(x, self.gamma, self.scale, self)
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> XVAERMSNorm:
+        # The flattened weight is a plain attribute that nn.Module.to() leaves
+        # behind; drop it so that it is rebuilt from the migrated gamma.
+        self._gamma_flat = None
+        return super()._apply(fn, recurse)
 
     def load_weights(self, state_dicts: list) -> None:
         for state_dict in state_dicts:
             if state_dict.has("gamma"):
                 self.gamma.data.copy_(state_dict.get_tensor("gamma"))
+                self._gamma_flat = None
                 return
         raise RuntimeError(f"weights are not loaded for {type(self).__name__}: ['gamma']")
 
 
-class FP32Upsample(nn.Module):
+class SpatialUpsample(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.interpolate(
-            x.to(torch.float32),
+            x,
             scale_factor=(1.0, 2.0, 2.0),
             mode="nearest-exact",
-        ).to(x.dtype)
+        )
 
 
 class ResidualBlock(nn.Module):
@@ -247,7 +262,7 @@ class UpsampleBlock(nn.Module, VaeParallelMixin):
         else:
             self.temporal = None
         self.spatial = nn.Sequential(
-            FP32Upsample(),
+            SpatialUpsample(),
             nn.Conv3d(in_channels, out_channels, (1, 3, 3), padding=(0, 1, 1), bias=True),
         )
         # (8 if temporal else 4) * out / in
@@ -534,9 +549,9 @@ class AutoencoderKLXVAE(DiTComponentBase, VaeParallelMixin):
         vae_group: str | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
-        # VAE checkpoint and Conv3d weights are fp32; the pipeline-wide DiT
-        # dtype is deliberately ignored (C++ parity: options_.dtype(kFloat)).
-        del dtype
+        self.compute_dtype = dtype if isinstance(dtype, torch.dtype) else torch.float32
+        if self.compute_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"unsupported XVAE compute dtype: {self.compute_dtype}")
         DiTComponentBase.__init__(self)
         VaeParallelMixin.__init__(self, vae_group)
 
@@ -577,9 +592,11 @@ class AutoencoderKLXVAE(DiTComponentBase, VaeParallelMixin):
         )
         self.register_buffer("latents_mean_buf", None)
         self.register_buffer("latents_inv_std_buf", None)
+        self.to(dtype=self.compute_dtype)
 
     def keep_fp32_modules(self) -> None:
-        self.float()
+        """Called by the executor after pipeline.to()."""
+        self.to(dtype=self.compute_dtype)
 
     def load_weights(self, state_dicts: list) -> None:
         self.decoder.load_weights(prefixed(state_dicts, "decoder."))
@@ -590,26 +607,25 @@ class AutoencoderKLXVAE(DiTComponentBase, VaeParallelMixin):
                 self.latents_inv_std_buf = state_dict.get_tensor("latents_inv_std_buf").to(torch.float32).cpu()
 
     def denormalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
+        dtype = self.compute_dtype
         if self.latents_mean_buf is not None and self.latents_inv_std_buf is not None:
-            return latents.to(torch.float32) / self.latents_inv_std_buf.to(latents.device) + self.latents_mean_buf.to(
-                latents.device
-            )
+            inv_std = self.latents_inv_std_buf.to(latents.device, dtype)
+            mean = self.latents_mean_buf.to(latents.device, dtype)
+            return latents.to(dtype) / inv_std + mean
         if not self.latents_mean or not self.latents_std:
             return latents
         if len(self.latents_mean) != latents.size(1) or len(self.latents_std) != latents.size(1):
             raise ValueError("latents_mean/std length must match latent channels")
-        mean = torch.tensor(self.latents_mean, dtype=torch.float32, device=latents.device).view(1, -1, 1, 1, 1)
-        std = torch.tensor(self.latents_std, dtype=torch.float32, device=latents.device).view(1, -1, 1, 1, 1)
-        return latents.to(torch.float32) * std + mean
+        mean = torch.tensor(self.latents_mean, dtype=dtype, device=latents.device).view(1, -1, 1, 1, 1)
+        std = torch.tensor(self.latents_std, dtype=dtype, device=latents.device).view(1, -1, 1, 1, 1)
+        return latents.to(dtype) * std + mean
 
     def decode(self, latent: torch.Tensor, slice_frames: int = 16) -> torch.Tensor:
         if latent.dim() != 5:
             raise ValueError(f"XVAE decode expects [B,C,T,H,W], got {latent.shape}")
         if latent.size(1) != self.latent_channels:
             raise ValueError(f"XVAE decode channel mismatch: {latent.size(1)} vs {self.latent_channels}")
-        # fp32 to match Conv3d weight dtype; DiT bf16 latents would fall back
-        # to CPU aten kernels.
-        z = latent.to(torch.float32)
+        z = latent.to(self.compute_dtype)
         z = self.split(z)
         decoder = self.decoder
         if decoder.tail_start is None:

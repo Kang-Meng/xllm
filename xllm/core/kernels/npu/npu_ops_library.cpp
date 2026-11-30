@@ -32,6 +32,9 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "core/kernels/npu/joyo_expert_bmm_nz.h"
+#include "core/kernels/npu/joyo_laser_attention.h"
+#include "core/kernels/npu/joyo_qkv_frontend_fusion.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/util/tensor_helper.h"
 #include "kernels/npu/xllm_ops/xllm_ops_api.h"
@@ -952,6 +955,17 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def(
       "npu_inplace_partial_rotary_mul(Tensor(a!) x, Tensor r1, Tensor r2, "
       "str rotary_mode, int[] partial_slice) -> ()");
+  m.def(
+      "ada_rms_norm(Tensor input, Tensor scale, Tensor shift, Tensor? "
+      "weight, float eps) -> Tensor");
+  m.def(
+      "rms_norm_channels(Tensor value, Tensor gamma, float eps=1e-12) -> "
+      "Tensor");
+  m.def(
+      "split_qkv_norm_rope(Tensor qkv, Tensor q_gamma, Tensor k_gamma, "
+      "Tensor cos, Tensor sin, int num_q_heads, int num_kv_heads, float eps, "
+      "bool gqa_expand, bool layout_bnsd, bool kv_interleaved) -> "
+      "(Tensor, Tensor, Tensor)");
   m.def("silu_and_mul(Tensor input) -> Tensor");
   m.def("has_dispatch_ffn_combine() -> bool");
   m.def(
@@ -1191,6 +1205,14 @@ TORCH_LIBRARY(xllm_ops, m) {
       "sfa_dcp_remap_out(Tensor topk_indices, int physical_dim, int "
       "shard_size, int shard_rank, Tensor(a!) out, Tensor(b!) idx_scratch) -> "
       "Tensor(a!)");
+  m.def(
+      "qkv_projection_rmsnorm_rope_gate(Tensor input, Tensor weight, Tensor "
+      "q_gamma, Tensor k_gamma, Tensor rope, int q_heads, int kv_heads) -> "
+      "(Tensor, Tensor, Tensor, Tensor)");
+  m.def(
+      "laser_attention_tnd(Tensor query, Tensor key, Tensor value, int[] "
+      "query_ends, int[]? kv_ends=None) -> Tensor");
+  m.def("batch_expert_matmul_nz(Tensor input, Tensor weight) -> Tensor");
   // Engram host-offload int8 lookup: a pure host CPU kernel whose four
   // operands are all contiguous CPU tensors (see the CPU TORCH_LIBRARY_IMPL
   // block below for why it is keyed on CPU and not PrivateUse1).
@@ -1240,6 +1262,10 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
          TORCH_FN(xllm::kernel::npu::rms_norm_dynamic_quant));
   m.impl("npu_inplace_partial_rotary_mul",
          TORCH_FN(xllm::kernel::npu::npu_inplace_partial_rotary_mul));
+  m.impl("ada_rms_norm", TORCH_FN(xllm::kernel::npu::fused_adarmsnorm));
+  m.impl("rms_norm_channels", TORCH_FN(xllm::kernel::npu::rms_norm_channels));
+  m.impl("split_qkv_norm_rope",
+         TORCH_FN(xllm::kernel::npu::split_qkv_norm_rope));
   m.impl("silu_and_mul", TORCH_FN(xllm::silu_and_mul_npu));
   m.impl("dispatch_ffn_combine", TORCH_FN(xllm::dispatch_ffn_combine_npu));
   m.impl("mega_moe", TORCH_FN(xllm::mega_moe_npu));
@@ -1289,6 +1315,11 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("sparse_flash_attention_lse",
          TORCH_FN(xllm::kernel::npu::sparse_flash_attention_lse));
   m.impl("sfa_dcp_remap_out", TORCH_FN(xllm::sfa_dcp_remap_out_npu));
+  m.impl("qkv_projection_rmsnorm_rope_gate",
+         TORCH_FN(xllm::joyo_v2::qkv_projection_rmsnorm_rope_gate));
+  m.impl("laser_attention_tnd", TORCH_FN(xllm::joyo_v2::laser_attention_tnd));
+  m.impl("batch_expert_matmul_nz",
+         TORCH_FN(xllm::joyo_v2::batch_expert_matmul_nz));
 }
 
 // build_cp_context is pure host index math with no Tensor input, so the

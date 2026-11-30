@@ -19,18 +19,36 @@ from __future__ import annotations
 import torch
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
+_GATE_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
+
+
+def _cached_stream(
+    cache: dict[tuple[str, int | None], torch.npu.Stream],
+    device: torch.device,
+) -> torch.npu.Stream:
+    key = (device.type, device.index)
+    stream = cache.get(key)
+    if stream is None:
+        stream = torch.npu.Stream(device=device)
+        cache[key] = stream
+    return stream
 
 
 def shared_expert_stream(device: torch.device) -> torch.npu.Stream:
     """Lazily return the shared-expert stream for an indexed NPU device."""
-    key = (device.type, device.index)
-    stream = _SHARED_EXPERT_STREAMS.get(key)
-    if stream is None:
-        stream = torch.npu.Stream(device=device)
-        _SHARED_EXPERT_STREAMS[key] = stream
-    return stream
+    return _cached_stream(_SHARED_EXPERT_STREAMS, device)
 
 
 def release_shared_expert_stream(device: torch.device) -> None:
     """Drop the cached shared-expert stream for ``device``."""
     _SHARED_EXPERT_STREAMS.pop((device.type, device.index), None)
+
+
+def gate_stream(device: torch.device) -> torch.npu.Stream:
+    """Lazily return the attention-gate stream for an indexed NPU device."""
+    return _cached_stream(_GATE_STREAMS, device)
+
+
+def release_gate_stream(device: torch.device) -> None:
+    """Drop the cached attention-gate stream for ``device``."""
+    _GATE_STREAMS.pop((device.type, device.index), None)

@@ -73,8 +73,17 @@ class DiffusionPipeline(nn.Module):
         component_dtypes = component_dtypes or {}
         for name, component in self.components.items():
             if isinstance(component, nn.Module):
-                component.to(device=device, dtype=component_dtypes.get(name, dtype))
+                self._move_component(name, component, device, component_dtypes.get(name, dtype))
         return self
+
+    def _move_component(
+        self,
+        name: str,
+        component: nn.Module,
+        device: torch.device | str | None,
+        dtype: torch.dtype | None,
+    ) -> None:
+        component.to(device=device, dtype=dtype)
 
     @property
     def device(self) -> torch.device:

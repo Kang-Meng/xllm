@@ -329,6 +329,59 @@ TEST(KernelConfigTest, RejectsNpuOnlyQuantizedAllReduce) {
 }
 #endif
 
+TEST(ParallelConfigTest, DiTParallelOptionsRoundTrip) {
+  google::FlagSaver flag_saver;
+  ParallelConfig defaults;
+  EXPECT_EQ(defaults.sp_mode(), "ulysses");
+  const JsonReader json = config::parse_json_string(
+      R"json({"ep_size":4,"sp_size":4,"sp_mode":"kv_allgather"})json");
+  ParallelConfig configured;
+  {
+    // Each startup begins with fresh flags; JSON loading writes them back.
+    google::FlagSaver startup_flags;
+    configured.from_json(json);
+  }
+  EXPECT_EQ(configured.ep_size(), 4);
+  EXPECT_EQ(configured.sp_mode(), "kv_allgather");
+  nlohmann::ordered_json dumped;
+  configured.append_config_json(dumped);
+  EXPECT_EQ(dumped["sp_mode"], "kv_allgather");
+  ParallelConfig restored;
+  restored.from_json(config::parse_json_string(dumped.dump()));
+  EXPECT_EQ(restored.sp_mode(), configured.sp_mode());
+}
+
+TEST(ParallelConfigTest, DiTSpModeFlagAcceptsBothModes) {
+  google::FlagSaver flag_saver;
+  ParallelConfig configured;
+  for (const char* mode : {"ulysses", "kv_allgather"}) {
+    ASSERT_FALSE(google::SetCommandLineOption("sp_mode", mode).empty());
+    configured.from_flags();
+    EXPECT_EQ(configured.sp_mode(), mode);
+  }
+}
+
+TEST(ParallelConfigTest, DiTParallelCommandLineOverridesJson) {
+  google::FlagSaver flag_saver;
+  google::SetCommandLineOption("sp_mode", "ulysses");
+  ParallelConfig configured;
+  configured.from_flags();
+  EXPECT_EQ(configured.sp_mode(), "ulysses");
+  configured.from_json(
+      config::parse_json_string(R"json({"sp_mode":"kv_allgather"})json"));
+  EXPECT_EQ(configured.sp_mode(), "ulysses");
+}
+
+TEST(ParallelConfigTest, RejectsInvalidDiTParallelOptions) {
+  ParallelConfig configured;
+  EXPECT_DEATH(configured.from_json(config::parse_json_string(
+                   R"json({"sp_mode":"all_gather"})json")),
+               "sp_mode must be");
+  EXPECT_DEATH(configured.from_json(config::parse_json_string(
+                   R"json({"sp_mode":"ulysses+kv_allgather"})json")),
+               "sp_mode must be");
+}
+
 class ConfigJsonFileFlagGuard final {
  public:
   explicit ConfigJsonFileFlagGuard(const std::string& config_json_file)

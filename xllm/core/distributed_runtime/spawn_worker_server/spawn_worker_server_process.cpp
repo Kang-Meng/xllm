@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -190,6 +191,7 @@ int main(int argc, char* argv[]) {
   if (argc > xllm::spawn_worker_protocol::kWorkerConfigArgumentIndex) {
     const xllm::JsonReader worker_config = xllm::config::parse_json_string(
         argv[xllm::spawn_worker_protocol::kWorkerConfigArgumentIndex]);
+    xllm::ParallelConfig::get_instance().from_json(worker_config);
     xllm::DiTConfig::get_instance().from_json(worker_config);
     xllm::KVCacheConfig::get_instance().from_json(worker_config);
     xllm::LoadConfig::get_instance().from_json(worker_config);

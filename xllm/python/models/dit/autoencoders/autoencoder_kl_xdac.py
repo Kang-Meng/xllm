@@ -20,15 +20,13 @@ stereo waveform, hop length = prod(encoder_rates) = 2048 by default.
 
 The checkpoint stores torch parametrized weight-norm keys
 (``*.parametrizations.weight.original0`` / ``original1``); the legacy
-``weight_g`` / ``weight_v`` names are accepted as fallback. All weights and
-activations stay fp32 — the C++ original forces float32 regardless of the
-pipeline-wide DiT dtype, and ``keep_fp32_modules`` restores that after the
-executor's device/dtype sweep.
+``weight_g`` / ``weight_v`` names are accepted as fallback. The decoder defaults to fp32 for audio fidelity.
 """
 
 from __future__ import annotations
 
 import math
+from typing import Callable
 
 import torch
 import torch.nn as nn
@@ -60,7 +58,127 @@ def _load_wn_weight(module: nn.Module, state_dicts: list, loaded: dict) -> None:
                     break
 
 
-class WeightNormConv1d(nn.Module):
+def _conv1d_manual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: int,
+    padding: int,
+    dilation: int,
+) -> torch.Tensor:
+    """Conv1d fallback for Ascend950PR, where the ACL conv op is disabled."""
+    batch, _, in_len = x.shape
+    out_channels, _, kernel_size = weight.shape
+    out_len = (in_len + 2 * padding - (kernel_size - 1) * dilation - 1) // stride + 1
+    if padding:
+        x = F.pad(x, (padding, padding))
+    # Accumulate one tap at a time; F.unfold would materialize [B, C*K, L].
+    out = torch.zeros(batch, out_channels, out_len, dtype=x.dtype, device=x.device)
+    span = (out_len - 1) * stride + 1
+    for k in range(kernel_size):
+        out.add_(torch.matmul(weight[:, :, k], x[:, :, k * dilation : k * dilation + span : stride]))
+    if bias is not None:
+        out.add_(bias.view(1, -1, 1))
+    return out
+
+
+def _conv1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: int,
+    padding: int,
+    dilation: int,
+    groups: int = 1,
+) -> torch.Tensor:
+    if x.device.type == "npu" and groups == 1:
+        return _conv1d_manual(x, weight, bias, stride, padding, dilation)
+    return F.conv1d(x, weight, bias, stride, padding, dilation, groups)
+
+
+def _conv_transpose1d_manual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: int,
+    padding: int,
+    output_padding: int,
+) -> torch.Tensor:
+    """ConvTranspose1d fallback for Ascend950PR, where ACL conv is disabled."""
+    batch, _, in_len = x.shape
+    out_channels = weight.shape[1]
+    kernel_size = weight.shape[2]
+    full_len = (in_len - 1) * stride + kernel_size + output_padding
+    # Keep in sync with nn.ConvTranspose1d's output-size calculation.
+    out_len = (in_len - 1) * stride - 2 * padding + kernel_size + output_padding
+    # Keep the per-tap matmul so the fp32 accumulation matches the previous
+    # implementation bit-for-bit; accumulate directly into strided output
+    # slices instead of materializing a [B, K, Lin, Cout] temporary.
+    xt = x.transpose(1, 2).contiguous()
+    out = torch.zeros(batch, out_channels, full_len, dtype=x.dtype, device=x.device)
+    for k in range(kernel_size):
+        tap = torch.matmul(xt, weight[:, :, k]).transpose(1, 2)
+        out[:, :, k : k + stride * in_len : stride].add_(tap)
+    slice_end = padding + out_len
+    # full_len includes output_padding, so the requested slice is always in range.
+    out = out[:, :, padding:slice_end]
+    if bias is not None:
+        out = out + bias.view(1, -1, 1)
+    return out
+
+
+def _conv_transpose1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: int,
+    padding: int,
+    output_padding: int,
+    groups: int = 1,
+) -> torch.Tensor:
+    if x.device.type == "npu" and groups == 1:
+        return _conv_transpose1d_manual(x, weight, bias, stride, padding, output_padding)
+    return F.conv_transpose1d(x, weight, bias, stride, padding, output_padding, groups)
+
+
+class _Conv1dKernel1(nn.Module):
+    """1x1 conv through the shared backend; keeps .weight/.bias for loading."""
+
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(out_channels, in_channels, 1), requires_grad=False)
+        self.bias = nn.Parameter(torch.empty(out_channels), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _conv1d(x, self.weight, self.bias, 1, 0, 1)
+
+
+def _weight_norm(weight_v: torch.Tensor, weight_g: torch.Tensor) -> torch.Tensor:
+    """Derive the conv weight from its weight-norm ``v`` / ``g`` factors."""
+    # Preserve the checkpoint path's reduction and multiply/divide order.
+    # The value is baked at load time, so this carries no per-request cost.
+    norm = weight_v.pow(2).sum(dim=(1, 2), keepdim=True).sqrt() + _WEIGHT_NORM_EPS
+    return (weight_v * weight_g / norm).contiguous()
+
+
+class _WeightNormConv(nn.Module):
+    def finalize_weights(self) -> None:
+        self.weight_norm = _weight_norm(self.weight_v, self.weight_g)
+
+    def _apply(
+        self,
+        fn: Callable[[torch.Tensor], torch.Tensor],
+        recurse: bool = True,
+    ) -> _WeightNormConv:
+        previous_dtype = self.weight_v.dtype
+        super()._apply(fn, recurse)
+        if self.weight_norm is not None and self.weight_v.dtype != previous_dtype:
+            # Preserve normalization in the configured arithmetic precision.
+            self.weight_norm = _weight_norm(self.weight_v, self.weight_g)
+        return self
+
+
+class WeightNormConv1d(_WeightNormConv):
     def __init__(
         self,
         in_channels: int,
@@ -78,11 +196,13 @@ class WeightNormConv1d(nn.Module):
         self.weight_g = nn.Parameter(torch.empty(out_channels, 1, 1), requires_grad=False)
         self.weight_v = nn.Parameter(torch.empty(out_channels, in_channels, kernel_size), requires_grad=False)
         self.bias = nn.Parameter(torch.empty(out_channels), requires_grad=False) if bias else None
+        # Bake checkpoint factors once; the buffer follows device/dtype moves.
+        self.register_buffer("weight_norm", None, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = self.weight_v.pow(2).sum(dim=(1, 2), keepdim=True).sqrt() + _WEIGHT_NORM_EPS
-        weight = self.weight_v * self.weight_g / norm
-        return F.conv1d(x, weight, self.bias, self.stride, self.padding, self.dilation)
+        if self.weight_norm is None:
+            self.weight_norm = _weight_norm(self.weight_v, self.weight_g)
+        return _conv1d(x, self.weight_norm, self.bias, self.stride, self.padding, self.dilation)
 
     def load_weights(self, state_dicts: list) -> None:
         loaded = {
@@ -99,9 +219,10 @@ class WeightNormConv1d(nn.Module):
                     loaded["bias"] = True
                     break
         require_loaded(loaded, type(self).__name__)
+        self.weight_norm = _weight_norm(self.weight_v, self.weight_g)
 
 
-class WeightNormConvTranspose1d(nn.Module):
+class WeightNormConvTranspose1d(_WeightNormConv):
     def __init__(
         self,
         in_channels: int,
@@ -118,11 +239,49 @@ class WeightNormConvTranspose1d(nn.Module):
         self.weight_g = nn.Parameter(torch.empty(in_channels, 1, 1), requires_grad=False)
         self.weight_v = nn.Parameter(torch.empty(in_channels, out_channels, kernel_size), requires_grad=False)
         self.bias = nn.Parameter(torch.empty(out_channels), requires_grad=False)
+        self.register_buffer("weight_norm", None, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = self.weight_v.pow(2).sum(dim=(1, 2), keepdim=True).sqrt() + _WEIGHT_NORM_EPS
-        weight = self.weight_v * self.weight_g / norm
-        return F.conv_transpose1d(x, weight, self.bias, self.stride, self.padding, self.output_padding)
+        if self.weight_norm is None:
+            self.weight_norm = _weight_norm(self.weight_v, self.weight_g)
+        if (
+            x.device.type == "npu"
+            and x.dtype == torch.float32
+            and x.size(2) >= 8192
+            and self.stride in (2, 4)
+            and self.padding == self.stride // 2
+            and self.output_padding == 0
+            and self.weight_norm.size(2) == 2 * self.stride
+        ):
+            return self._phase_conv(x, self.weight_norm)
+        return _conv_transpose1d(
+            x,
+            self.weight_norm,
+            self.bias,
+            self.stride,
+            self.padding,
+            self.output_padding,
+        )
+
+    def _phase_conv(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Express phase-aligned transposed convolution as one stride-1 convolution."""
+        stride = self.stride
+        padding = self.padding
+        length = x.size(2)
+        cin, cout, _ = weight.shape
+        order = (torch.arange(stride, device=weight.device) + padding).remainder(stride)
+        packed = (
+            weight.view(cin, cout, 2, stride)
+            .index_select(3, order)
+            .permute(1, 3, 0, 2)
+            .flip((3,))
+            .reshape(cout * stride, cin, 2)
+        )
+        phases = _conv1d(x, packed, self.bias.repeat_interleave(stride), stride=1, padding=1, dilation=1)
+        phases = phases.view(x.size(0), cout, stride, length + 1)
+        early = phases[:, :, : stride - padding, :length]
+        late = phases[:, :, stride - padding :, 1:]
+        return torch.cat((early, late), dim=2).transpose(2, 3).reshape(x.size(0), cout, length * stride)
 
     def load_weights(self, state_dicts: list) -> None:
         loaded = {
@@ -136,6 +295,7 @@ class WeightNormConvTranspose1d(nn.Module):
                 self.bias.data.copy_(state_dict.get_tensor("bias"))
                 loaded["bias"] = True
         require_loaded(loaded, type(self).__name__)
+        self.weight_norm = _weight_norm(self.weight_v, self.weight_g)
 
 
 class Snake1d(nn.Module):
@@ -253,10 +413,11 @@ class AutoencoderKLXDAC(DiTComponentBase):
         vae_group: str | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
-        # Audio codec weights are fp32; ignore the pipeline-wide DiT dtype.
-        # The XDAC decoder has no spatial-parallel path, so the VAE group is
-        # accepted and unused (the executor reuses the image-VAE group slot).
-        del vae_group, dtype
+        # The audio decoder does not shard its latent sequence.
+        del vae_group
+        self.compute_dtype = dtype if isinstance(dtype, torch.dtype) else torch.float32
+        if self.compute_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"unsupported XDAC compute dtype: {self.compute_dtype}")
         DiTComponentBase.__init__(self)
 
         self.latent_channels = int(config.get("latent_channels", 128))
@@ -268,10 +429,11 @@ class AutoencoderKLXDAC(DiTComponentBase):
         self.latents_mean = [float(v) for v in (config.get("latents_mean") or [])]
         self.latents_std = [float(v) for v in (config.get("latents_std") or [])]
 
-        self.post_quant_conv = nn.Conv1d(self.latent_channels, self.latent_channels, kernel_size=1)
+        self.post_quant_conv = _Conv1dKernel1(self.latent_channels, self.latent_channels)
         self.decoder = XDACDecoder(self.latent_channels, self.decoder_dim, self.decoder_rates, self.out_channels)
         self.register_buffer("latents_mean_buf", None)
         self.register_buffer("latents_inv_std_buf", None)
+        self.to(dtype=self.compute_dtype)
 
     @property
     def hop_length(self) -> int:
@@ -281,7 +443,14 @@ class AutoencoderKLXDAC(DiTComponentBase):
         return hop if hop > 0 else 2048
 
     def keep_fp32_modules(self) -> None:
-        self.float()
+        self.to(dtype=self.compute_dtype)
+        self.finalize_weights()
+
+    def finalize_weights(self) -> None:
+        """Bake factors on the final decoder device, before the first decode."""
+        for module in self.decoder.modules():
+            if isinstance(module, _WeightNormConv):
+                module.finalize_weights()
 
     def load_weights(self, state_dicts: list) -> None:
         loaded = {
@@ -303,23 +472,23 @@ class AutoencoderKLXDAC(DiTComponentBase):
                 self.latents_inv_std_buf = state_dict.get_tensor("latents_inv_std_buf").to(torch.float32).cpu()
 
     def denormalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
+        dtype = self.compute_dtype
         if self.latents_mean_buf is not None and self.latents_inv_std_buf is not None:
-            return latents.to(torch.float32) / self.latents_inv_std_buf.to(latents.device) + self.latents_mean_buf.to(
-                latents.device
-            )
+            inv_std = self.latents_inv_std_buf.to(latents.device, dtype)
+            mean = self.latents_mean_buf.to(latents.device, dtype)
+            return latents.to(dtype) / inv_std + mean
         if not self.latents_mean or not self.latents_std:
             return latents
         if len(self.latents_mean) != latents.size(1) or len(self.latents_std) != latents.size(1):
             raise ValueError("latents_mean/std length must match latent channels")
-        mean = torch.tensor(self.latents_mean, dtype=torch.float32, device=latents.device).view(1, -1, 1)
-        std = torch.tensor(self.latents_std, dtype=torch.float32, device=latents.device).view(1, -1, 1)
-        return latents.to(torch.float32) * std + mean
+        mean = torch.tensor(self.latents_mean, dtype=dtype, device=latents.device).view(1, -1, 1)
+        std = torch.tensor(self.latents_std, dtype=dtype, device=latents.device).view(1, -1, 1)
+        return latents.to(dtype) * std + mean
 
     def decode(self, latent: torch.Tensor) -> torch.Tensor:
         if latent.dim() != 3:
             raise ValueError(f"XDAC decode expects [B,C,T], got {latent.shape}")
         if latent.size(1) != self.latent_channels:
             raise ValueError(f"XDAC decode channel mismatch: {latent.size(1)} vs {self.latent_channels}")
-        # fp32 to match the weight-norm conv dtype.
-        z = self.post_quant_conv(latent.to(torch.float32))
+        z = self.post_quant_conv(latent.to(self.compute_dtype))
         return self.decoder(z)

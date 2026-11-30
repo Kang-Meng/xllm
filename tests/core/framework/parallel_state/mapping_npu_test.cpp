@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/parallel_state/context_parallel_topology.h"
+#include "core/framework/parallel_state/dit_mapping.h"
 #include "xllm_atb_layers/core/include/atb_speed/base/external_comm_manager.h"
 
 namespace xllm {
@@ -69,6 +70,138 @@ MappingNPU::Options get_mapping_options() {
 }
 
 }  // namespace
+
+TEST(TestDiTMapping, OmittedEpDefaultsToOne) {
+  DiTMapping::Options options;
+  options.dit_tp_size(2);
+  DiTMapping mapping(2, 1, options);
+  EXPECT_EQ(mapping.get_parallel_info("ep").group_size(), 1);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").group_size(), 2);
+}
+
+TEST(TestDiTMapping, PureSpAndDataParallelLayoutsKeepExpertsWhole) {
+  for (const int32_t dp : {1, 2}) {
+    DiTMapping::Options options;
+    options.dit_tp_size(1)
+        .dit_sp_size(4 / dp)
+        .dit_cfg_size(1)
+        .dit_dp_size(dp)
+        .dit_vae_size(1)
+        .dit_text_encoder_tp_size(1)
+        .dit_ep_size(1);
+    DiTMapping mapping(4, 0, options);
+    EXPECT_EQ(mapping.get_parallel_info("moe_tp").group_size(), 1);
+  }
+}
+
+TEST(TestDiTMapping, ExpertMeshIsIndependentOfAttentionMesh) {
+  DiTMapping::Options options;
+  options.dit_tp_size(2)
+      .dit_sp_size(2)
+      .dit_cfg_size(2)
+      .dit_dp_size(1)
+      .dit_vae_size(1)
+      .dit_text_encoder_tp_size(1)
+      .dit_ep_size(2);
+  DiTMapping mapping(8, 3, options);
+  const std::vector<std::vector<int32_t>> expected_ep = {
+      {0, 2}, {1, 3}, {4, 6}, {5, 7}};
+  const std::vector<std::vector<int32_t>> expected_moe_tp = {
+      {0, 1}, {2, 3}, {4, 5}, {6, 7}};
+  const std::vector<std::vector<int32_t>> expected_cfg = {
+      {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  EXPECT_EQ(mapping.get_parallel_info("ep").rank_per_group(), expected_ep);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").rank_per_group(),
+            expected_moe_tp);
+  EXPECT_EQ(mapping.get_parallel_info("cfg").rank_per_group(), expected_cfg);
+  EXPECT_EQ(mapping.get_parallel_info("ep").rank(), 1);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").rank(), 1);
+
+  options.dit_ep_size(4);
+  DiTMapping other_mapping(8, 3, options);
+  for (const char* group_type : {"tp", "sp", "cfg", "dp"}) {
+    EXPECT_EQ(mapping.get_parallel_info(group_type).rank_per_group(),
+              other_mapping.get_parallel_info(group_type).rank_per_group());
+  }
+  EXPECT_EQ(other_mapping.get_parallel_info("moe_tp").group_size(), 1);
+  EXPECT_EQ(other_mapping.get_parallel_info("ep").group_size(), 4);
+}
+
+TEST(TestDiTMapping, SequenceAndExpertGroupsCanAlignWithTensorParallelism) {
+  DiTMapping::Options options;
+  options.dit_tp_size(2)
+      .dit_sp_size(4)
+      .dit_cfg_size(1)
+      .dit_dp_size(1)
+      .dit_vae_size(1)
+      .dit_text_encoder_tp_size(1)
+      .dit_ep_size(4);
+  DiTMapping mapping(8, 5, options);
+  EXPECT_EQ(mapping.get_parallel_info("sp").rank_per_group(),
+            mapping.get_parallel_info("ep").rank_per_group());
+  EXPECT_EQ(mapping.get_parallel_info("tp").rank_per_group(),
+            mapping.get_parallel_info("moe_tp").rank_per_group());
+  EXPECT_EQ(mapping.get_parallel_info("ep").rank(), 2);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").rank(), 1);
+}
+
+TEST(TestDiTMapping, PureSequenceParallelismKeepsWholeExpertMatrices) {
+  DiTMapping::Options options;
+  options.dit_tp_size(1)
+      .dit_sp_size(4)
+      .dit_cfg_size(2)
+      .dit_dp_size(1)
+      .dit_vae_size(1)
+      .dit_text_encoder_tp_size(1)
+      .dit_ep_size(1);
+  DiTMapping mapping(8, 5, options);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").group_size(), 1);
+  EXPECT_EQ(mapping.get_parallel_info("ep").group_size(), 1);
+  EXPECT_EQ(mapping.get_parallel_info("sp").group_size(), 4);
+}
+
+TEST(TestDiTMapping, ExpertTensorParallelismCanUseTheWholeCfgCohort) {
+  DiTMapping::Options options;
+  options.dit_tp_size(4)
+      .dit_sp_size(1)
+      .dit_cfg_size(2)
+      .dit_dp_size(1)
+      .dit_vae_size(1)
+      .dit_text_encoder_tp_size(1)
+      .dit_ep_size(1);
+  DiTMapping mapping(8, 5, options);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").group_size(), 4);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").rank(), 1);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").rank_per_group(),
+            mapping.get_parallel_info("tp").rank_per_group());
+}
+
+TEST(TestDiTMapping, DataParallelWithoutExpertsKeepsSingletonMoeGroups) {
+  DiTMapping::Options options;
+  options.dit_tp_size(2)
+      .dit_sp_size(2)
+      .dit_cfg_size(1)
+      .dit_dp_size(2)
+      .dit_vae_size(1)
+      .dit_text_encoder_tp_size(1)
+      .dit_ep_size(1);
+  DiTMapping mapping(8, 5, options);
+  EXPECT_EQ(mapping.get_parallel_info("ep").group_size(), 1);
+  EXPECT_EQ(mapping.get_parallel_info("moe_tp").group_size(), 1);
+}
+
+TEST(TestDiTMapping, RejectsMismatchedCfgCohorts) {
+  DiTMapping::Options options;
+  options.dit_tp_size(1)
+      .dit_sp_size(2)
+      .dit_cfg_size(2)
+      .dit_dp_size(2)
+      .dit_vae_size(1)
+      .dit_text_encoder_tp_size(1)
+      .dit_ep_size(2);
+  EXPECT_DEATH(DiTMapping(8, 0, options),
+               "MoE cfg axis does not match dit_cfg");
+}
 
 TEST(TestMappingNPU, ToJson) {
   ScopedEnvVar hccl_buffsize("HCCL_BUFFSIZE");

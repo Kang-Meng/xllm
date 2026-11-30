@@ -29,6 +29,10 @@ reshape_paged_cache = torch.ops.xllm_ops.reshape_paged_cache
 update_decode_graph_metadata = torch.ops.xllm_ops.update_decode_graph_metadata
 
 
+def laser_attention_tnd(q, k, v, query_ends: list[int], kv_ends: list[int] | None = None) -> torch.Tensor:
+    """Run packed attention, with separate query and KV ends for sequence shards."""
+    return torch.ops.xllm_ops.laser_attention_tnd(q, k, v, query_ends, kv_ends)
+
 
 def vision_fusion_attention(
     q: torch.Tensor,
@@ -115,10 +119,29 @@ def batch_matmul_transpose(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     )
 
 
+def fusion_attention_bsnd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> torch.Tensor:
+    """Run unmasked BSND attention on one dense sample or batch."""
+    import torch_npu
+
+    return torch_npu.npu_fusion_attention(
+        q,
+        k,
+        v,
+        head_num=q.size(2),
+        input_layout="BSND",
+        scale=q.size(-1) ** -0.5,
+    )[0]
+
+
 __all__ = [
     "reshape_paged_cache",
     "update_decode_graph_metadata",
     "vision_fusion_attention",
     "packed_infer_attention",
+    "fusion_attention_bsnd",
     "batch_matmul_transpose",
 ]

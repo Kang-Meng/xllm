@@ -34,7 +34,17 @@ sys.modules.setdefault("xllm.python.distributed.collectives", _collectives)
 from xllm.python.models.dit.encoders import joyo
 
 
-def test_text_encoder_reuses_backbone_and_preserves_pre_norm_output(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("rope_config", "theta"),
+    [
+        ({}, 5_000_000.0),
+        ({"rope_theta": 123_456.0}, 123_456.0),
+        ({"rope_theta": 1e6, "rope_parameters": {"rope_theta": 321_000.0}}, 321_000.0),
+    ],
+)
+def test_text_encoder_reuses_backbone_and_preserves_pre_norm_output(
+    monkeypatch: pytest.MonkeyPatch, rope_config: dict, theta: float
+) -> None:
     monkeypatch.setattr(joyo, "named_group", lambda *_: SimpleNamespace(rank=lambda: 0, size=lambda: 1))
     tokenizer_calls = []
 
@@ -72,6 +82,7 @@ def test_text_encoder_reuses_backbone_and_preserves_pre_norm_output(monkeypatch:
         {
             "model_type": "qwen3_vl",
             "text_config": {
+                **rope_config,
                 "hidden_size": 8,
                 "num_hidden_layers": 2,
                 "num_attention_heads": 2,
@@ -87,6 +98,7 @@ def test_text_encoder_reuses_backbone_and_preserves_pre_norm_output(monkeypatch:
         torch.device("cpu"),
         torch.float32,
     )
+    assert encoder.model.cfg.rope_theta == theta
     torch.manual_seed(17)
     for parameter in encoder.parameters():
         torch.nn.init.normal_(parameter, std=0.2)
@@ -116,3 +128,39 @@ def test_text_encoder_reuses_backbone_and_preserves_pre_norm_output(monkeypatch:
     with pytest.raises(RuntimeError, match="offloaded"):
         encoder.encode_joyo_prompts(["must fail before tokenizing"])
     assert len(tokenizer_calls) == 2
+
+
+@pytest.mark.parametrize("text_tp", [2, 4])
+@pytest.mark.parametrize("positive", [False, True])
+def test_cfg_text_tp_reduces_matching_prompts(text_tp: int, positive: bool) -> None:
+    from xllm.python.models.dit.pipelines.joyo_v2 import JoyOV2Pipeline
+
+    calls = []
+    embeddings = {"pos": torch.ones(3, 8), "neg": torch.zeros(1, 8)}
+
+    def encode(prompts):
+        calls.extend(prompts)
+        return [embeddings[p] for p in prompts]
+
+    pipeline = JoyOV2Pipeline.__new__(JoyOV2Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.text_encoder = SimpleNamespace(tp_size=text_tp, encode_joyo_prompts=encode)
+    pipeline.transformer = SimpleNamespace(tp_size=1, sp_size=2)
+    pipeline.text_dim = 8
+    pipeline._device, pipeline._dtype = torch.device("cpu"), torch.float32
+    request = SimpleNamespace(prompts=["pos"], negative_prompts=["neg"])
+    out, lengths = pipeline._encode_prompts_in_process(request, True, pipeline._device, positive)
+    local = "pos" if positive else "neg"
+    assert calls == (["pos", "neg"] if text_tp == 4 else [local])
+    torch.testing.assert_close(out, embeddings[local])
+    assert lengths.tolist() == [embeddings[local].size(0)]
+
+
+def test_caption_rotary_uses_native_bf16_table():
+    positions = torch.tensor([0, 1, 63, 572])
+    rotary = joyo._CaptionRotary(128, 573, 5_000_000.0, torch.bfloat16, torch.device("cpu"))
+    cos, sin = rotary(positions)
+    freq = 5_000_000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128)
+    phase = positions[:, None].float() * freq.reciprocal()
+    for actual, expected in ((cos, phase.cos()), (sin, phase.sin())):
+        torch.testing.assert_close(actual[0, :, 0], expected.bfloat16().repeat(1, 2), rtol=0, atol=0)

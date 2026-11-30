@@ -269,7 +269,8 @@ void WorkerServer::create_server(const runtime::Options& options,
         options.sp_size(),
         options.cfg_size(),
         options.vae_size(),
-        options.text_encoder_tp_size());
+        options.text_encoder_tp_size(),
+        ep_size);
     comm = std::move(dit_comm);
   } else {
     // Layerwise Prefill shares a Host pool among compatible local ranks
@@ -307,6 +308,9 @@ void WorkerServer::create_server(const runtime::Options& options,
         static_cast<int32_t>(own_rank - local_ranks.begin());
     worker_parallel_args.host_cache_local_world_size_ =
         static_cast<int32_t>(local_ranks.size());
+  }
+  if (worker_type == WorkerType::DIT) {
+    worker_parallel_args.sp_mode(options.sp_mode());
   }
   const int32_t cp_group_size =
       worker_parallel_args.cp_group_ == nullptr
@@ -472,6 +476,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   const std::string vae_size_str = std::to_string(options.vae_size());
   // Spawned workers restore these process-local configs from one JSON arg.
   nlohmann::ordered_json worker_config;
+  worker_config["sp_mode"] = options.sp_mode();
   DiTConfig::get_instance().append_config_json(worker_config);
   LoadConfig::get_instance().append_config_json(worker_config);
   MultimodalConfig::get_instance().append_config_json(worker_config);

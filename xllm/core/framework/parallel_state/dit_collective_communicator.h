@@ -20,6 +20,13 @@ limitations under the License.
 
 namespace xllm {
 
+#if defined(USE_NPU)
+c10::intrusive_ptr<c10d::Store> dit_subgroup_store(
+    const c10::intrusive_ptr<c10d::Store>& world_store,
+    const std::string& group_type,
+    int32_t group_id);
+#endif
+
 class DiTCollectiveCommunicator : public CollectiveCommunicatorBase {
  public:
   DiTCollectiveCommunicator(int32_t global_rank,
@@ -29,7 +36,8 @@ class DiTCollectiveCommunicator : public CollectiveCommunicatorBase {
                             int32_t dit_sp_size,
                             int32_t dit_cfg_size,
                             int32_t dit_vae_size,
-                            int32_t dit_text_encoder_tp_size);
+                            int32_t dit_text_encoder_tp_size,
+                            int32_t ep_size);
 
   ~DiTCollectiveCommunicator() = default;
 
@@ -45,6 +53,9 @@ class DiTCollectiveCommunicator : public CollectiveCommunicatorBase {
       const torch::Device& device);
 
  private:
+#if defined(USE_NPU)
+  c10::intrusive_ptr<c10d::Store> world_store_;
+#endif
   int32_t port_ = 0;
   std::string host_ = "";
   std::unique_ptr<DiTMapping> dit_mapping_{nullptr};
@@ -56,6 +67,8 @@ class DiTCollectiveCommunicator : public CollectiveCommunicatorBase {
   std::unique_ptr<ProcessGroup> dit_cfg_group_;
   std::unique_ptr<ProcessGroup> dit_vae_group_;
   std::unique_ptr<ProcessGroup> dit_text_encoder_tp_group_;
+  std::unique_ptr<ProcessGroup> dit_ep_group_;
+  std::unique_ptr<ProcessGroup> dit_moe_tp_group_;
 };
 
 }  // namespace xllm

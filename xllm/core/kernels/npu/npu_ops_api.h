@@ -235,6 +235,63 @@ torch::Tensor fused_adalayer_norm(const torch::Tensor& input,
                                   std::optional<torch::Tensor> bias,
                                   double eps);
 
+/// @brief Fused adaptive RMSNorm:
+///        RMSNorm(x, weight, eps) * (1 + scale) + shift.
+///        Calls aclnnAdaRmsNorm under the hood. The (1 + scale) is applied
+///        inside the kernel, so pass the raw scale.
+/// @param input  Input tensor [B, L, C] or [N, C]
+/// @param scale  Raw scale modulation factor (kernel applies +1)
+/// @param shift  Shift modulation factor
+/// @param weight Optional RMSNorm affine weight [C]
+/// @param eps    Epsilon for numerical stability
+/// @return Normalized and modulated output with the shape of input
+torch::Tensor fused_adarmsnorm(const torch::Tensor& input,
+                               const torch::Tensor& scale,
+                               const torch::Tensor& shift,
+                               std::optional<torch::Tensor> weight,
+                               double eps);
+
+/// @brief Channel-axis RMSNorm on a contiguous rank-5 [B, C, T, H, W] tensor
+///        (Ascend 950 / arch35 only). Calls aclnnRmsNormChannels, which reduces
+///        over dim 1 without transposing the layout.
+/// @param value [B, C, T, H, W] contiguous input
+/// @param gamma [C] channel RMSNorm weight with the dtype of value
+/// @param eps   Epsilon for numerical stability
+/// @return Channel-normalized tensor with the shape of value
+torch::Tensor rms_norm_channels(const torch::Tensor& value,
+                                const torch::Tensor& gamma,
+                                double eps);
+
+/// @brief Fused SplitQKV + Q/K RMSNorm + NeoX RoPE (Ascend 950 / arch35 only).
+///        qkv rows are [Q heads | K|V | tail]; by default K/V are two
+///        contiguous blocks, and kv_interleaved selects per-head
+///        [K0 V0 K1 V1 ...] packing. The tail columns (e.g. the per-head
+///        gate) are ignored.
+/// @param qkv     [B, S, stride] packed Q/K/V projection output
+/// @param q_gamma [head_dim] RMSNorm gamma for Q
+/// @param k_gamma [head_dim] RMSNorm gamma for K
+/// @param cos     [B, S, rope_stride] cosine table (first head_dim/2 used)
+/// @param sin     [B, S, rope_stride] sine table (first head_dim/2 used)
+/// @param num_q_heads  Number of Q heads in qkv
+/// @param num_kv_heads Number of K (and V) heads in qkv
+/// @param eps     RMSNorm epsilon
+/// @param gqa_expand Expand K/V to num_q_heads heads on output
+/// @param layout_bnsd Output [B, H, S, D] instead of [B, S, H*D]
+/// @param kv_interleaved Input KV is packed per head as [K_i, V_i]
+/// @return (q, k, v) fused outputs
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> split_qkv_norm_rope(
+    const torch::Tensor& qkv,
+    const torch::Tensor& q_gamma,
+    const torch::Tensor& k_gamma,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    double eps,
+    bool gqa_expand,
+    bool layout_bnsd,
+    bool kv_interleaved);
+
 void apply_rotary(torch::Tensor& q,
                   torch::Tensor& k,
                   const torch::Tensor& cos_sin_cache,

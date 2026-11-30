@@ -163,6 +163,8 @@ class Options {
 
   PROPERTY(int32_t, sp_size) = 1;
 
+  PROPERTY(std::string, sp_mode) = "ulysses";
+
   PROPERTY(int32_t, cfg_size) = 1;
 
   PROPERTY(int32_t, vae_size) = 1;

@@ -48,6 +48,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/utils.h"
 #include "platform/npu/device_capture_lock.h"
 #include "platform/npu/npu_layer_synchronizer.h"
@@ -274,6 +275,12 @@ void register_xllm_runtime_module(py::module_& m) {
 #endif
 #if defined(USE_NPU)
   m.def("is_ascend_a3", &kernel::npu::is_ascend_a3);
+  m.def("supports_expert_bmm_nz", [] {
+    using kernel::npu::aclnn::detail::get_op_api_func_addr;
+    return kernel::npu::is_ascend_a3() &&
+           get_op_api_func_addr("aclnnBatchMatMulWeightNzGetWorkspaceSize") &&
+           get_op_api_func_addr("aclnnBatchMatMulWeightNz");
+  });
   py::class_<NPULayerSynchronizerImpl,
              std::shared_ptr<NPULayerSynchronizerImpl>>(m, "LayerSynchronizer")
       .def("record_event",

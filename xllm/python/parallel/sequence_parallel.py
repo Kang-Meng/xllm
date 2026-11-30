@@ -52,8 +52,6 @@ class SequenceParallelMixin:
         if padding == 0:
             return x
         normalized_dim = self._normalize_dim(x, dim)
-        if x.size(normalized_dim) < padding:
-            raise ValueError(f"Padding length {padding} exceeds tensor size {x.size(normalized_dim)}")
         padding_config = [0] * (2 * x.dim())
         padding_index = 2 * (x.dim() - normalized_dim - 1) + 1
         padding_config[padding_index] = padding

@@ -29,6 +29,8 @@ _FUSED_ADD_RMS_NORM_DYNAMIC_QUANT = torch_npu.npu_add_rms_norm_dynamic_quant
 # RMSNorm result cast back to the input dtype and ``y_fp32`` is the widened
 # ROUNDED result (``y.float()``), i.e. ``RMSNorm`` + ``Tensor.float()``.
 rms_norm_cast_va = torch.ops.xllm_ops.rms_norm_cast_va
+
+
 def gemma_rms_norm(
     value: torch.Tensor,
     weight: torch.Tensor,
@@ -66,6 +68,73 @@ def rms_norm_fp32(
     x_float = value.to(torch.float32)
     normed = x_float * torch.rsqrt(x_float.pow(2).mean(-1, keepdim=True) + eps)
     return (normed * weight.to(torch.float32)).to(value.dtype)
+
+
+def rms_norm_channels(
+    value: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Apply RMSNorm over dim 1 of a ``[B, C, T, H, W]`` tensor.
+
+    Wraps ``xllm_ops::rms_norm_channels`` (``aclnnRmsNormChannels``), which
+    reduces over the channel axis inside the kernel, so the input layout is
+    used as-is and no transpose is needed. The kernel requires a contiguous
+    input, so a view handed in by the caller (e.g. a temporal or W slice) is
+    materialized here; ``contiguous()`` is a no-op for contiguous tensors.
+    A ``gamma`` whose element count differs from the channel count raises
+    ``ValueError`` here, so the caller can catch it; device and dtype
+    constraints are checked by the kernel.
+    """
+    channels = value.size(1)
+    if gamma.numel() != channels:
+        raise ValueError(f"gamma numel {gamma.numel()} does not match channels {channels}")
+    return torch.ops.xllm_ops.rms_norm_channels(value.contiguous(), gamma, eps)
+
+
+def supports_rms_norm_channels(device: torch.device) -> bool:
+    """Return whether ``rms_norm_channels`` has a kernel for ``device``.
+
+    ``aclnnRmsNormChannels`` is built into the Ascend950 (A5) operator package
+    only; this is the single place to update when that support domain changes.
+    The chip query is cached once by ``Platform.is_ascend_a5``.
+    """
+    if device.type != "npu":
+        return False
+    from xllm.python.platform import current_platform
+
+    return current_platform.is_ascend_a5()
+
+
+def ada_rms_norm(
+    value: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused adaptive RMSNorm: ``RMSNorm(value) * (1 + scale) + shift``.
+
+    Wraps ``xllm_ops::ada_rms_norm`` (``aclnnAdaRmsNorm`` from xllm-ops PR
+    110). The ``(1 + scale)`` modulation is applied inside the kernel, so the
+    raw scale is passed through. Device, dtype and shape validation is owned
+    by the kernel.
+    """
+    return torch.ops.xllm_ops.ada_rms_norm(value, scale, shift, weight, eps)
+
+
+def supports_ada_rms_norm(device: torch.device) -> bool:
+    """Return whether ``ada_rms_norm`` has a kernel for ``device``.
+
+    ``aclnnAdaRmsNorm`` is built into the Ascend950 (A5) operator package
+    only; this is the single place to update when that support domain changes.
+    The chip query is cached once by ``Platform.is_ascend_a5``.
+    """
+    if device.type != "npu":
+        return False
+    from xllm.python.platform import current_platform
+
+    return current_platform.is_ascend_a5()
 
 
 def fused_add_rms_norm_dynamic_quant(
@@ -179,6 +248,7 @@ __all__ = [
     "rms_norm",
     "gemma_rms_norm",
     "rms_norm_fp32",
+    "ada_rms_norm",
     "fused_add_rms_norm",
     "fused_add_gemma_rms_norm",
     "fused_add_rms_norm_dynamic_quant",

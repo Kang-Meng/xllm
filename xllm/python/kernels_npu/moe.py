@@ -23,7 +23,6 @@ import torch
 import torch_npu
 
 from xllm.python.kernels_npu.constants import FRACTAL_NZ_FORMAT
-from xllm.python.kernels_npu.weight_layout import format_cast_nz
 
 # Absolute import (not a relative one): several test suites load this
 # module by file path, where relative imports have no package context.
@@ -34,6 +33,7 @@ from xllm.python.kernels_npu.mxfp import (
     dynamic_mx_quant,
     has_mx_dtypes,
 )
+from xllm.python.kernels_npu.weight_layout import format_cast_nz
 
 # The installed torch_npu runtime uses 1 for int8. Keep this named instead of
 # using a magic value at the call site.
@@ -73,6 +73,45 @@ def dispatch_ffn_combine(
         swiglu_limit,
     )
     return output
+
+
+def pack_expert_weight_nz(weight: torch.Tensor) -> torch.Tensor:
+    """Pack CPU BF16 [E, N, K] weights for CANN's NZ batch matmul."""
+    if weight.device.type != "cpu" or weight.dtype != torch.bfloat16 or weight.ndim != 3:
+        raise ValueError("expert NZ packing expects a CPU BF16 [E, N, K] weight")
+    experts, n, k = weight.shape
+    if not n or not k or n % 16 or k % 16:
+        raise ValueError("expert NZ weight dimensions must be positive and aligned to 16")
+    return weight.contiguous().view(experts, n // 16, 16, k // 16, 16).permute(0, 1, 3, 4, 2).contiguous()
+
+
+def batch_expert_matmul_nz(value: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Apply a batch of expert matrices stored as [E, N1, K1, 16, 16]."""
+    return torch.ops.xllm_ops.batch_expert_matmul_nz(value, weight)
+
+
+def permute_expert_slots(tokens: torch.Tensor, slots: torch.Tensor, experts: int, capacity: int) -> torch.Tensor:
+    """Pack transported token rows into [expert, capacity, hidden] order."""
+    packed, _ = torch_npu.npu_moe_token_permute(tokens, slots.to(torch.int32).view(-1, 1), num_out_tokens=slots.numel())
+    return packed.view(experts, capacity, tokens.size(1))
+
+
+def weight_expert_slots(output: torch.Tensor, weights: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Apply routing weights and restore token transport order."""
+    if slots.numel() == 0:
+        return torch.empty_like(output)
+    return torch_npu.npu_moe_token_unpermute(output, slots.to(torch.int32), probs=weights.to(output.dtype).view(-1, 1))
+
+
+def grouped_expert_matmul(value: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Multiply per-expert views [E,C,K] and [E,K,N]."""
+    experts, capacity, _ = value.shape
+    return torch_npu.npu_grouped_matmul(
+        value.unbind(0),
+        weight.unbind(0),
+        split_item=3,
+        group_type=0,
+    )[0].view(experts, capacity, -1)
 
 
 def encode_mega_moe_scale(scale: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
@@ -2012,6 +2051,7 @@ __all__ = [
     "grouped_moe_bf16",
     "grouped_moe_bf16_staged",
     "ep_moe_bf16_alltoall",
+    "grouped_expert_matmul",
     "ep_moe_w8a8",
     "dequant_swiglu_quant",
     "moe_gating_top_k_hash",
