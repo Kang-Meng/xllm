@@ -134,6 +134,7 @@ def _install_python_package_stub() -> None:
     kernels_npu.__path__ = [str(_PYTHON_ROOT / "kernels_npu")]
     distributed = types.ModuleType("xllm.python.distributed")
     distributed.dcp_group = lambda _device=None: None
+    distributed.named_group = lambda _name, _device: None
 
     package = types.ModuleType("xllm.python")
     # Keep source submodules importable without executing the real package binding.

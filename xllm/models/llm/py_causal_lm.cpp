@@ -42,6 +42,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/parallel_state/mega_moe_comm_resource.h"
 #include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/utils.h"
@@ -429,6 +430,32 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
                          tp_size_);
     }
     const int32_t kv_split_size = parallel_args.kv_split_size_effective();
+#if defined(USE_NPU)
+    if (!is_deepseek_v4 && enable_mla_ && kv_split_size > 1 &&
+        kv_split_size < cp_size_ && cp_size_ % kv_split_size == 0) {
+      const parallel_state::ContextParallelTopology topology(
+          global_rank, global_world_size, dp_size_, cp_size_, kv_split_size);
+      CHECK_EQ(topology.tp_size(), tp_size_)
+          << "Prefill KV owner topology must match attention TP";
+      CHECK_EQ(topology.dcp_rank(), kv_split_rank_)
+          << "Prefill KV owner topology must match KV cache shard ownership";
+      init_process_group("prefill_kv_owner",
+                         parallel_args.python_rendezvous_host_,
+                         parallel_args.python_rendezvous_port_,
+                         topology.dcp_rank(),
+                         topology.dcp_size(),
+                         c10::str(device_),
+                         global_rank,
+                         global_world_size,
+                         topology.dcp_group_index(),
+                         py::none(),
+                         py::cast(topology.all_dcp_group_ranks()));
+      LOG(INFO) << "Registered prefill KV owner group: rank=" << global_rank
+                << " cp_size=" << cp_size_ << " kv_split_size=" << kv_split_size
+                << " owner=" << topology.dcp_rank()
+                << " group_index=" << topology.dcp_group_index();
+    }
+#endif
     if (!is_deepseek_v4 && cp_size_ == 1 && kv_split_size > 1) {
       CHECK_EQ(tp_size_ % kv_split_size, 0);
       const int32_t dcp_stride = tp_size_ / kv_split_size;

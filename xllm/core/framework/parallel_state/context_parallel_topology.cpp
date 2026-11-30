@@ -89,23 +89,42 @@ ContextParallelTopology::ContextParallelTopology(int32_t global_rank,
     dcp_group_index_ =
         (dp_rank_ * tp_size_ + tp_rank_) * pcp_per_dcp + dcp_replica_rank;
     dcp_group_count_ = dp_size * tp_size_ * pcp_per_dcp;
-    dcp_group_ranks_.reserve(static_cast<size_t>(dcp_size_));
-    for (int32_t owner_rank = 0; owner_rank < dcp_size_; ++owner_rank) {
-      const int32_t owner_pcp_rank =
-          dcp_replica_rank + owner_rank * pcp_per_dcp;
-      dcp_group_ranks_.emplace_back(dp_group_start + owner_pcp_rank * tp_size_ +
-                                    tp_rank_);
-    }
-    return;
+  } else {
+    dcp_rank_ = dp_local_rank;
+    dcp_group_index_ = dp_rank_;
+    dcp_group_count_ = dp_size;
   }
+  dcp_group_ranks_ = build_dcp_group_ranks(dcp_group_index_);
+}
 
-  dcp_group_index_ = dp_rank_;
-  dcp_group_count_ = dp_size;
-  dcp_group_ranks_.reserve(static_cast<size_t>(dp_stride));
-  for (int32_t rank = 0; rank < dp_stride; ++rank) {
-    dcp_group_ranks_.emplace_back(dp_group_start + rank);
+std::vector<int32_t> ContextParallelTopology::build_dcp_group_ranks(
+    int32_t group_index) const {
+  const int32_t dp_width = pcp_size_ * tp_size_;
+  const int32_t stride = dp_width / dcp_size_;
+  int32_t first_rank = (group_index / stride) * dp_width;
+  if (dcp_size_ <= pcp_size_) {
+    const int32_t replicas = pcp_size_ / dcp_size_;
+    const int32_t group_offset = group_index % stride;
+    const int32_t tp_lane = group_offset / replicas;
+    const int32_t replica = group_offset % replicas;
+    first_rank += replica * tp_size_ + tp_lane;
   }
-  dcp_rank_ = dp_local_rank;
+  std::vector<int32_t> ranks;
+  ranks.reserve(dcp_size_);
+  for (int32_t owner = 0; owner < dcp_size_; ++owner) {
+    ranks.emplace_back(first_rank + owner * stride);
+  }
+  return ranks;
+}
+
+std::vector<std::vector<int32_t>> ContextParallelTopology::all_dcp_group_ranks()
+    const {
+  std::vector<std::vector<int32_t>> groups;
+  groups.reserve(dcp_group_count_);
+  for (int32_t index = 0; index < dcp_group_count_; ++index) {
+    groups.emplace_back(build_dcp_group_ranks(index));
+  }
+  return groups;
 }
 
 }  // namespace xllm::parallel_state

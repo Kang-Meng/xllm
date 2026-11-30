@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
+import torch.distributed as dist
 import torch_npu
 
 from scripts.logger import logger
@@ -131,6 +132,7 @@ _SPARSE_MODE_BAND = 4
 # Emits the sharded-mode PD pairing warning once per process; the standing
 # configuration would otherwise re-log it on every prefill batch.
 _sharded_write_transfer_warning_emitted = False
+_warned_cp_owner_group_skip_reasons: set[str] = set()
 
 _HAS_FIA_V2 = hasattr(torch.ops.npu, "npu_fused_infer_attention_score_v2") and hasattr(
     torch_npu, "_npu_fused_infer_attention_score_v2_get_max_workspace"
@@ -287,6 +289,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         graph_capturable: bool = True,
         offload_topk_width: int = 0,
         max_offload_query_rows: int = 0,
+        prefill_kv_owner_group: dist.ProcessGroup | None = None,
     ) -> None:
         """Configure optional Host KV selection storage, allocated when caches bind.
 
@@ -379,6 +382,10 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         # the write mode is sharded or the cache is a full replica.
         self._replicated_index_block_table: torch.Tensor | None = None
         self._sfa_page_layout: _SfaPageLayout | None = None
+        self._prefill_kv_owner_group = prefill_kv_owner_group
+        self._cp_prefix_gather_group: dist.ProcessGroup | None = None
+        self._cp_prefix_local_pages: torch.Tensor | None = None
+        self._cp_sfa_block_table: torch.Tensor | None = None
 
         self._causal_mask = (
             torch.triu(torch.ones(2048, 2048, dtype=torch.float32), 1).to(torch.int8).contiguous().to(device)
@@ -810,6 +817,9 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self._materialized_block_table = None
         self._replicated_index_block_table = None
         self._sfa_page_layout = None
+        self._cp_prefix_gather_group = None
+        self._cp_prefix_local_pages = None
+        self._cp_sfa_block_table = None
         if not self._is_mla or not (metadata.is_prefill or metadata.is_chunked_prefill):
             return
         if not metadata.has_kv_shard or metadata.kv_split_size <= 1:
@@ -839,19 +849,45 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                 metadata.kv_split_size,
             )
 
+        kv_width = metadata.kv_split_size
         local_owner = torch.tensor([metadata.kv_split_rank], dtype=torch.int64, device=self.device)
         owner_by_cp_rank = distributed.all_gather(local_owner, 0, cp_size, "cp")
-        if torch.any((owner_by_cp_rank < 0) | (owner_by_cp_rank >= metadata.kv_split_size)).item():
-            raise RuntimeError("KV split rank must be within the active KV split")
-        expected_replicas = cp_size // metadata.kv_split_size
-        owner_counts = torch.bincount(owner_by_cp_rank, minlength=metadata.kv_split_size)
-        expected_counts = torch.full_like(owner_counts, expected_replicas)
-        if owner_counts.numel() != metadata.kv_split_size or not torch.equal(owner_counts, expected_counts):
-            raise RuntimeError("KV owner distribution does not match the active CP/KV topology")
-        representatives = [
-            torch.argmax((owner_by_cp_rank == owner).to(torch.int64)) for owner in range(metadata.kv_split_size)
-        ]
-        self._kv_owner_representatives = torch.stack(representatives)
+        expected_replicas = cp_size // kv_width
+        group = self._prefill_kv_owner_group
+        use_owner_group = (
+            group is not None
+            and group.size() == kv_width
+            and torch.equal(
+                owner_by_cp_rank, torch.arange(cp_size, dtype=torch.int64, device=self.device) // expected_replicas
+            )
+        )
+        owner_representatives = None
+        if not use_owner_group:
+            if torch.any((owner_by_cp_rank < 0) | (owner_by_cp_rank >= kv_width)).item():
+                raise RuntimeError("KV split rank must be within the active KV split")
+            owner_counts = torch.bincount(owner_by_cp_rank, minlength=kv_width)
+            expected_counts = torch.full_like(owner_counts, expected_replicas)
+            if owner_counts.numel() != kv_width or not torch.equal(owner_counts, expected_counts):
+                raise RuntimeError("KV owner distribution does not match the active CP/KV topology")
+            owner_representatives = torch.stack(
+                [torch.argmax((owner_by_cp_rank == owner).to(torch.int64)) for owner in range(kv_width)]
+            )
+            if kv_width < cp_size:
+                if group is None:
+                    reason = "no group registered"
+                elif group.size() != kv_width:
+                    reason = "group width differs from KV split size"
+                else:
+                    reason = "CP owner order differs from group layout"
+                if reason not in _warned_cp_owner_group_skip_reasons:
+                    _warned_cp_owner_group_skip_reasons.add(reason)
+                    logger.warning(
+                        "Prefill KV owner dedup skipped: %s (cp_size=%d, kv_split_size=%d, group_size=%s)",
+                        reason,
+                        cp_size,
+                        kv_width,
+                        group.size() if group is not None else None,
+                    )
 
         block_table = self._block_table_i32
         entry_ids = torch.arange(
@@ -859,11 +895,21 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             dtype=block_table.dtype,
             device=block_table.device,
         ).view_as(block_table)
-        owner_offsets = torch.arange(metadata.kv_split_size, dtype=block_table.dtype, device=block_table.device)
-        expanded = entry_ids.unsqueeze(-1) * metadata.kv_split_size + owner_offsets
-        expanded = torch.where(block_table.unsqueeze(-1) >= 0, expanded, torch.full_like(expanded, -1))
-        self._materialized_block_table = expanded.flatten(1).contiguous()
-        self._sfa_page_layout = _build_stable_sfa_page_layout(self._materialized_block_table)
+        owner_offsets = torch.arange(kv_width, dtype=block_table.dtype, device=block_table.device)
+        valid_blocks = block_table.unsqueeze(-1) >= 0
+        block_major_pages = entry_ids.unsqueeze(-1) * kv_width + owner_offsets
+        self._materialized_block_table = torch.where(valid_blocks, block_major_pages, -1).flatten(1).contiguous()
+        self._kv_owner_representatives = owner_representatives
+        if use_owner_group or kv_width == cp_size:
+            self._cp_prefix_gather_group = group if use_owner_group else distributed.cp_process_group(self.device)
+            rank_by_owner = (
+                owner_offsets if owner_representatives is None else owner_representatives.to(owner_offsets.dtype)
+            )
+            gathered_pages = entry_ids.unsqueeze(-1) + rank_by_owner * block_table.numel()
+            self._cp_prefix_local_pages = block_table.flatten().clamp_min(0).to(torch.int64)
+            self._cp_sfa_block_table = torch.where(valid_blocks, gathered_pages, -1).flatten(1).contiguous()
+        else:
+            self._sfa_page_layout = _build_stable_sfa_page_layout(self._materialized_block_table)
         if cp_index_write_replicated():
             # Replicated index writes (the default): every rank persists every
             # stripe's page at its natural row, so the local index cache is a
@@ -1077,11 +1123,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             # rank owns: the local mapping folds the owned slots onto the
             # local pages and marks peer-owned ones invalid. The global
             # mapping would touch rows this rank does not own and leave its
-            # own stripe empty. _materialize_cp_cache below gathers every
-            # owner's stripe back over the CP group, so both branches attend
-            # the complete logical cache the kv_split_size == 1 shape
-            # produces; with no shard local_slot_mapping is the global one
-            # and this is the previous write verbatim.
+            # own stripe empty.
             cache_slots = metadata.local_slot_mapping if metadata.has_kv_shard else metadata.slot_mapping
             if cache_slots is None:
                 raise RuntimeError("CP prefill requires a global MLA slot mapping")
@@ -1092,10 +1134,11 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                 nope_cache,
                 nope_cache,
             )
-            # The gathered logical cache and its matching page table, identical
-            # in layout to what the kv_split_size == 1 shape produces. Whenever
-            # no shard is active this is the identity.
-            attention_nope, block_table = self._materialize_cp_cache(nope_cache, metadata, cp_context)
+            block_table = self._cp_sfa_block_table
+            if block_table is None:
+                attention_nope, block_table = self._materialize_cp_cache(nope_cache, metadata, cp_context)
+            else:
+                attention_nope = self._gather_cp_prefix_pages(nope_cache)
             return self._mla_cp_partitioned_query(
                 q_latent,
                 topk,
@@ -1217,20 +1260,25 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             nope_cache,
             rope_cache,
         )
-        attention_nope, block_table = self._materialize_cp_cache(nope_cache, metadata, cp_context)
-        attention_rope, _ = self._materialize_cp_cache(rope_cache, metadata, cp_context)
-        # Early-return BEFORE the SFA layout materialization: an empty rank
-        # (no real query rows) would otherwise pay two full-page new_zeros
-        # and full-page index_copy_ whose result the helper's empty-rows
-        # branch immediately discards -- waste that scales with the
-        # segment's total KV page count.
-        if cp_context.query_index.numel() == 0:
-            return q_latent.new_zeros(q_latent.shape)
-        if metadata.has_kv_shard and metadata.kv_split_size > 1:
-            attention_nope, attention_rope, block_table = self._materialize_sfa_layout(
-                attention_nope,
-                attention_rope,
-            )
+        has_queries = cp_context.query_index.numel() > 0
+        if self._cp_sfa_block_table is not None:
+            if not has_queries:
+                self._gather_cp_prefix_pages(nope_cache)
+                self._gather_cp_prefix_pages(rope_cache)
+                return q_latent.new_zeros(q_latent.shape)
+            attention_nope = self._gather_cp_prefix_pages(nope_cache)
+            attention_rope = self._gather_cp_prefix_pages(rope_cache)
+            block_table = self._cp_sfa_block_table
+        else:
+            attention_nope, block_table = self._materialize_cp_cache(nope_cache, metadata, cp_context)
+            attention_rope, _ = self._materialize_cp_cache(rope_cache, metadata, cp_context)
+            if not has_queries:
+                return q_latent.new_zeros(q_latent.shape)
+            if metadata.has_kv_shard and metadata.kv_split_size > 1:
+                attention_nope, attention_rope, block_table = self._materialize_sfa_layout(
+                    attention_nope,
+                    attention_rope,
+                )
         return self._mla_cp_sparse_scatter(
             q_latent,
             q_pe,
@@ -1764,7 +1812,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         cp_context: CpContext | None,
         pages_per_block: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Gather every owner's stripe of a shard-local cache over the CP group.
+        """Gather each owner's stripe of a shard-local cache in block-major order.
 
         ``pages_per_block`` is the number of physical rows one logical block
         spans in ``cache``: one for the latent caches, ``kv_split_size`` for
@@ -1792,16 +1840,19 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             if self._replicated_index_block_table is None:
                 raise RuntimeError("replicated index materialization was not prepared")
             return cache, self._replicated_index_block_table
-        if self._kv_owner_representatives is None or self._materialized_block_table is None:
+        if self._materialized_block_table is None:
             raise RuntimeError("KV shard materialization was not prepared")
         assert self._block_table_i32 is not None
         flat_blocks = self._block_table_i32.reshape(-1)
-        safe_blocks = flat_blocks.clamp_min(0).to(torch.int64)
-        source_rows = safe_blocks * pages_per_block
-        local_blocks = cache.index_select(0, source_rows)
-        gathered = distributed.all_gather(local_blocks, 0, cp_context.cp_size, "cp")
-        gathered = gathered.view(cp_context.cp_size, flat_blocks.numel(), *cache.shape[1:])
-        owner_blocks = gathered.index_select(0, self._kv_owner_representatives)
+        if self._kv_owner_representatives is None:
+            gathered = self._gather_cp_prefix_pages(cache, pages_per_block)
+            owner_blocks = gathered.view(metadata.kv_split_size, flat_blocks.numel(), *cache.shape[1:])
+        else:
+            source_rows = flat_blocks.clamp_min(0).to(torch.int64) * pages_per_block
+            local_blocks = cache.index_select(0, source_rows)
+            gathered = distributed.all_gather(local_blocks, 0, cp_context.cp_size, "cp")
+            gathered = gathered.view(cp_context.cp_size, flat_blocks.numel(), *cache.shape[1:])
+            owner_blocks = gathered.index_select(0, self._kv_owner_representatives)
         order = [1, 0, *range(2, owner_blocks.dim())]
         materialized = owner_blocks.permute(order).reshape(
             flat_blocks.numel() * metadata.kv_split_size,
@@ -1831,6 +1882,19 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                 pages_per_block=metadata.kv_split_size,
             )
         return materialized_cache, materialized_scale, block_table
+
+    def _gather_cp_prefix_pages(self, cache: torch.Tensor, pages_per_block: int = 1) -> torch.Tensor:
+        """Collect one copy of each prefix page in gather-rank order."""
+        local_pages = self._cp_prefix_local_pages
+        group = self._cp_prefix_gather_group
+        if local_pages is None or group is None:
+            raise RuntimeError("Prefill KV owner gather was not prepared")
+        source_rows = local_pages if pages_per_block == 1 else local_pages * pages_per_block
+        local_blocks = cache.index_select(0, source_rows)
+        gathered_rows = local_pages.numel() * group.size()
+        gathered = cache.new_empty((gathered_rows, *cache.shape[1:]))
+        dist.all_gather_into_tensor(gathered, local_blocks, group=group)
+        return gathered
 
     def _materialize_sfa_layout(
         self,

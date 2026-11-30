@@ -218,10 +218,9 @@ def _create_attention_backend(
                 )
             if not bool(config.get("is_draft_engine", False)):
                 raise NotImplementedError(f"Dense DCP attention is not supported for model type '{model_type}'")
-        from xllm.python.attention.npu_paged_attention import (
-            NpuPagedAttentionBackend,
-        )
+        from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 
+        is_mla = bool(config.get("enable_mla", False))
         tokens_per_sequence = draft_tokens_per_sequence(model_type, int(config.get("num_speculative_tokens", 0)))
         dflash_xfia_enabled = bool(config.get("dflash_xfia_enabled", False))
         use_xfia_decode = False
@@ -249,12 +248,13 @@ def _create_attention_backend(
             head_dim=first_attention.head_dim,
             scale=first_attention.scale,
             sliding_window=first_attention.sliding_window,
-            is_mla=bool(config.get("enable_mla", False)),
+            is_mla=is_mla,
             device=device,
             dtype=dtype,
             num_decoding_tokens=num_decoding_tokens,
             xfia_query_width=tokens_per_sequence,
             use_xfia_decode=use_xfia_decode,
+            prefill_kv_owner_group=distributed.named_group("prefill_kv_owner", device) if is_mla else None,
             **draft_graph_options,
         )
     if current_platform.is_cuda():

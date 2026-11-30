@@ -915,10 +915,12 @@ class TestCreateAttentionBackend:
         "xllm.python.attention.npu_paged_attention.NpuPagedAttentionBackend",
         StubAttentionBackend,
     )
-    def test_prefill_cp_uses_npu_backend_with_dcp_group(self, _mock_is_npu: MagicMock) -> None:
+    @pytest.mark.parametrize("has_owner_group", [False, True])
+    def test_prefill_cp_uses_npu_backend_with_dcp_group(self, _mock_is_npu: MagicMock, has_owner_group: bool) -> None:
         attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
+        owner_group = MagicMock() if has_owner_group else None
         sfa_module = types.ModuleType("xllm.python.attention.sfa_dcp_backend")
         sfa_module.SfaDcpAttentionBackend = MagicMock()
         sfa_module.dcp_layer_options = MagicMock(return_value=512)
@@ -929,17 +931,27 @@ class TestCreateAttentionBackend:
                 return_value=dcp_group,
             ),
             patch.dict(sys.modules, {sfa_module.__name__: sfa_module}),
+            patch(
+                "xllm.python.model_executor.executor.distributed.named_group", return_value=owner_group
+            ) as named_group,
         ):
             backend = _create_attention_backend(
                 attn,
-                MagicMock(type="npu", index=0),
+                torch.device("cpu"),
                 torch.float16,
-                {"cp_size": 4, "enable_mla": True},
+                {
+                    "model_type": "glm5_next",
+                    "enable_mla": True,
+                    "qk_rope_head_dim": 0,
+                    "cp_size": 4,
+                },
             )
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["is_mla"] is True
         sfa_module.SfaDcpAttentionBackend.assert_not_called()
+        named_group.assert_called_once_with("prefill_kv_owner", torch.device("cpu"))
+        assert backend.init_kwargs["prefill_kv_owner_group"] is owner_group
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",

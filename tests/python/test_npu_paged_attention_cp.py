@@ -18,7 +18,7 @@ import sys
 import types
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
@@ -311,6 +311,7 @@ def test_all_invalid_index_write_only_updates_padding_block(
 def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
     backend._is_mla = True
+    backend._prefill_kv_owner_group = SimpleNamespace(size=lambda: 4)
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[3, 7, -1]], dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -332,6 +333,8 @@ def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
 
     cache = torch.arange(16, dtype=torch.float32).view(8, 2, 1)
     with (
+        patch.object(npu_paged_attention_module, "_warned_cp_owner_group_skip_reasons", set()),
+        patch.object(npu_paged_attention_module.logger, "warning") as warn,
         patch(
             "xllm.python.attention.npu_paged_attention.distributed.cp_world_size",
             return_value=4,
@@ -344,8 +347,15 @@ def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
         ),
     ):
         backend._prepare_kv_shard_materialization(metadata)
+        backend._prepare_kv_shard_materialization(metadata)
         materialized, block_table = backend._materialize_cp_cache(cache, metadata, cp_context)
 
+    skip_logs = [
+        call.args for call in warn.call_args_list if call.args[0].startswith("Prefill KV owner dedup skipped:")
+    ]
+    assert len(skip_logs) == 1
+    assert skip_logs[0][1] == "group width differs from KV split size"
+    assert backend._cp_sfa_block_table is None
     assert block_table.tolist() == [[0, 1, 2, 3, -1, -1]]
     torch.testing.assert_close(materialized[0], cache[3])
     torch.testing.assert_close(materialized[1], cache[3] + 200)
@@ -441,6 +451,7 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
 def test_materialization_rejects_incomplete_owner_distribution() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
     backend._is_mla = True
+    backend._prefill_kv_owner_group = SimpleNamespace(size=lambda: 2)
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[0]], dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -493,6 +504,7 @@ def _nope_cp_partition_context() -> SimpleNamespace:
 
 def _nope_cp_partition_backend(nope_cache: torch.Tensor) -> NpuPagedAttentionBackend:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._cp_sfa_block_table = None
     backend._metadata = SimpleNamespace(
         has_kv_shard=False,
         kv_split_size=1,
@@ -663,6 +675,7 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     has_kv_shard: bool,
 ) -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._cp_sfa_block_table = None
     backend._metadata = SimpleNamespace(
         has_kv_shard=has_kv_shard,
         kv_split_size=1,
@@ -772,30 +785,6 @@ def _pin_cp_index_write_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XLLM_CP_INDEX_WRITE_MODE", "sharded")
 
 
-def _prepared_shard_case():
-    """The shared owner-sharded scenario: 2 logical blocks, 6 entries, 2 owners."""
-    block_table = torch.tensor([[3, 7, -1], [5, -1, -1]], dtype=torch.int32)
-    metadata = _shard_metadata(_SHARD_GLOBAL_SLOTS, block_table)
-    # One distinguishable value per local page so the materialized interleave is
-    # checkable element by element.
-    nope_cache = (torch.arange(8, dtype=torch.float32) * 10 + 1).view(8, 1, 1)
-    with (
-        patch(
-            "xllm.python.attention.npu_paged_attention.distributed.cp_world_size",
-            return_value=_SHARD_CP_SIZE,
-            create=True,
-        ),
-        patch(
-            "xllm.python.attention.npu_paged_attention.distributed.all_gather",
-            side_effect=_shard_all_gather,
-            create=True,
-        ),
-    ):
-        backend = _shard_prepared_backend(nope_cache, metadata)
-        output, reshape, sparse, cp_context = _run_shard_execute(backend)
-    return backend, nope_cache, metadata, output, reshape, sparse, cp_context
-
-
 def _replicated_index_context(
     backend: NpuPagedAttentionBackend,
 ) -> object:
@@ -854,8 +843,9 @@ def _replicated_shard_backend(
     return backend, metadata
 
 
-def _run_shard_execute(backend: NpuPagedAttentionBackend):
-    cp_context = _shard_cp_context()
+def _run_shard_execute(
+    backend: NpuPagedAttentionBackend, cp_context: SimpleNamespace
+) -> tuple[torch.Tensor, MagicMock, MagicMock]:
     with (
         patch(
             "xllm.python.attention.npu_paged_attention.get_forward_context",
@@ -876,7 +866,7 @@ def _run_shard_execute(backend: NpuPagedAttentionBackend):
             SimpleNamespace(layer_id=0, qk_rope_head_dim=0),
             torch.arange(6, dtype=torch.int32).view(6, 1),
         )
-    return output, reshape, sparse, cp_context
+    return output, reshape, sparse
 
 
 def _shard_all_gather(tensor: torch.Tensor, dim: int, world_size: int, group_name: str) -> torch.Tensor:
@@ -886,8 +876,12 @@ def _shard_all_gather(tensor: torch.Tensor, dim: int, world_size: int, group_nam
     representative selects visibly different pages.
     """
     assert dim == 0
-    assert world_size == _SHARD_CP_SIZE
     assert group_name == "cp"
+    if world_size == _SHARD_KV_SPLIT:
+        if tensor.shape == (1,):
+            return torch.tensor([1, 0], dtype=torch.int64)
+        return torch.cat((tensor + 2000, tensor))
+    assert world_size == _SHARD_CP_SIZE
     if tensor.shape == (1,):
         return _SHARD_OWNER_BY_CP_RANK
     return torch.cat([tensor + rank * 1000 for rank in range(_SHARD_CP_SIZE)], dim=0)
@@ -917,7 +911,11 @@ def _shard_metadata(slot_mapping: torch.Tensor, block_table: torch.Tensor) -> Si
     )
 
 
-def _shard_prepared_backend(nope_cache: torch.Tensor, metadata: SimpleNamespace) -> NpuPagedAttentionBackend:
+def _shard_prepared_backend(
+    nope_cache: torch.Tensor,
+    metadata: SimpleNamespace,
+    owner_group: torch.distributed.ProcessGroup | None = None,
+) -> NpuPagedAttentionBackend:
     """A backend driven through the real ``prepare`` -> ``execute_mla`` flow.
 
     Only the state ``__init__``/``bind_kv_caches`` would have set is filled in by
@@ -942,6 +940,7 @@ def _shard_prepared_backend(nope_cache: torch.Tensor, metadata: SimpleNamespace)
     backend._kv_owner_representatives = None
     backend._materialized_block_table = None
     backend._sfa_page_layout = None
+    backend._prefill_kv_owner_group = owner_group
     backend._mla_quant_indexer_metadata = {}
     backend._mla_cp_quant_indexer_metadata = {}
     backend._mla_actual_seq_q = None
@@ -955,6 +954,86 @@ def _shard_prepared_backend(nope_cache: torch.Tensor, metadata: SimpleNamespace)
     backend._actual_seq_lens = None
     backend.prepare(metadata)
     return backend
+
+
+@pytest.mark.parametrize("has_queries", [True, False])
+@pytest.mark.parametrize("use_cp_group", [False, True], ids=["owner-subgroup", "full-cp"])
+def test_mla_rope_prefill_reads_gathered_owner_pages_directly(has_queries: bool, use_cp_group: bool) -> None:
+    block_table = torch.tensor([[3, 7, -1], [3, -1, -1]], dtype=torch.int32)
+    metadata = _shard_metadata(_SHARD_GLOBAL_SLOTS, block_table)
+    latent_cache = torch.arange(16, dtype=torch.float32).view(8, 1, 2)
+    rope_cache = torch.arange(8, dtype=torch.float32).view(8, 1, 1)
+    gather_group = SimpleNamespace(size=lambda: _SHARD_KV_SPLIT)
+    cp_context = _shard_cp_context()
+    gathered_pages = []
+    if not has_queries:
+        cp_context.query_index = cp_context.query_index[:0]
+
+    def gather_owners(output: torch.Tensor, local: torch.Tensor, *, group: object) -> None:
+        assert group is gather_group
+        assert output.shape[0] == local.shape[0] * _SHARD_KV_SPLIT
+        owner_pages = (local + 2000, local) if use_cp_group else (local, local + 2000)
+        output.copy_(torch.cat(owner_pages))
+        gathered_pages.append(output)
+
+    with (
+        patch.object(
+            npu_paged_attention_module.distributed, "cp_world_size", return_value=_SHARD_CP_SIZE, create=True
+        ) as cp_world_size,
+        patch.object(
+            npu_paged_attention_module.distributed, "cp_process_group", return_value=gather_group, create=True
+        ),
+        patch.object(
+            npu_paged_attention_module.distributed, "all_gather", side_effect=_shard_all_gather, create=True
+        ) as cp_gather,
+        patch.object(torch.distributed, "all_gather_into_tensor", side_effect=gather_owners) as gather,
+        patch.object(npu_paged_attention_module, "cp_gather_kv", side_effect=lambda value, context: value),
+        patch.object(
+            npu_paged_attention_module, "get_forward_context", return_value=SimpleNamespace(cp_context=cp_context)
+        ),
+        patch.object(torch.ops.xllm_ops, "reshape_paged_cache", create=True),
+    ):
+        reference = _shard_prepared_backend(latent_cache, metadata)
+        reference_latent, _ = reference._materialize_cp_cache(latent_cache, metadata, cp_context)
+        reference_rope, _ = reference._materialize_cp_cache(rope_cache, metadata, cp_context)
+        expected = reference._materialize_sfa_layout(reference_latent, reference_rope)
+        if use_cp_group:
+            cp_world_size.return_value = cp_context.cp_size = _SHARD_KV_SPLIT
+        backend = _shard_prepared_backend(latent_cache, metadata, owner_group=None if use_cp_group else gather_group)
+        backend._kv_caches[0].value = rope_cache
+        cp_gather.reset_mock()
+        with patch.object(backend, "_mla_cp_sparse_scatter") as sparse:
+            output = backend.execute_mla(
+                torch.zeros(6, 1, 2),
+                torch.zeros(6, 1, 1),
+                torch.ones(6, 1, 2),
+                torch.ones(6, 1, 1),
+                SimpleNamespace(layer_id=0, qk_rope_head_dim=1),
+                torch.zeros(6, 1, dtype=torch.int32),
+            )
+        assert gather.call_count == 2
+        cp_gather.assert_not_called()
+        if not has_queries:
+            sparse.assert_not_called()
+            torch.testing.assert_close(output, torch.zeros(6, 1, 2))
+            return
+        args = sparse.call_args.args
+        direct_table = args[5]
+        expected_nope, expected_rope, expected_table = expected
+        valid_pages = expected_table >= 0
+        expected_pages = (
+            [[6, 0, 7, 1, -1, -1], [9, 3, -1, -1, -1, -1]]
+            if use_cp_group
+            else [[0, 6, 1, 7, -1, -1], [3, 9, -1, -1, -1, -1]]
+        )
+        assert direct_table.tolist() == expected_pages
+        for actual, gathered, reference in zip(
+            (args[2], args[3]), gathered_pages, (expected_nope, expected_rope), strict=True
+        ):
+            assert actual.data_ptr() == gathered.data_ptr()
+            torch.testing.assert_close(
+                actual[direct_table[valid_pages]], reference[expected_table[valid_pages]], rtol=0, atol=0
+            )
 
 
 def test_cp_index_write_mode_ships_replicated(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1005,6 +1084,12 @@ def test_gather_index_history_materializes_owner_shards() -> None:
     metadata.kv_seq_lens = torch.tensor([8], dtype=torch.int32)
     # Sixteen pages: block 3's owner page is row 6 and block 7's is row 14.
     index_cache = torch.arange(32, dtype=torch.float32).view(16, 2, 1, 1)
+    owner_group = SimpleNamespace(size=lambda: _SHARD_KV_SPLIT)
+
+    def gather_owners(output: torch.Tensor, local: torch.Tensor, *, group: object) -> None:
+        assert group is owner_group
+        torch.testing.assert_close(local, index_cache[[6, 14]])
+        output.copy_(torch.cat((local, local + 2000)))
 
     with (
         patch(
@@ -1021,11 +1106,13 @@ def test_gather_index_history_materializes_owner_shards() -> None:
             side_effect=_shard_all_gather,
             create=True,
         ),
+        patch.object(torch.distributed, "all_gather_into_tensor", side_effect=gather_owners) as gather,
     ):
-        backend = _shard_prepared_backend(index_cache, metadata)
+        backend = _shard_prepared_backend(index_cache, metadata, owner_group=owner_group)
         backend._kv_caches = [SimpleNamespace(index=index_cache)]
         history = backend.gather_index_history(SimpleNamespace(layer_id=0), batch_size=1)
 
+    gather.assert_called_once()
     # Logical token order across the reconstructed pages: logical block 3 (owner
     # 0 -> CP rank 0 page 6, owner 1 -> CP rank 2 page 6) then logical block 7
     # (pages 14). Reading the local pages with the logical table instead (rows
@@ -1283,7 +1370,7 @@ def test_mla_nope_cp_kv1_flow_is_bit_identical_to_the_legacy_write() -> None:
         ) as cp_world_size,
     ):
         backend = _shard_prepared_backend(nope_cache, metadata)
-        output, reshape, sparse, _ = _run_shard_execute(backend)
+        output, reshape, sparse = _run_shard_execute(backend, _shard_cp_context())
 
     # No owner bookkeeping and no gather: the identity materialization path.
     all_gather.assert_not_called()
@@ -1322,6 +1409,7 @@ def test_mla_nope_cp_owner_shard_rejects_unprepared_materialization() -> None:
     backend._mla_actual_seq_kv = torch.tensor([12], dtype=torch.int32)
     backend._kv_owner_representatives = None
     backend._materialized_block_table = None
+    backend._cp_sfa_block_table = None
 
     with (
         patch(
@@ -1341,20 +1429,49 @@ def test_mla_nope_cp_owner_shard_rejects_unprepared_materialization() -> None:
         )
 
 
-def test_mla_nope_cp_owner_shard_writes_local_and_reads_materialized_logical_cache() -> None:
-    """Owner-sharded KV on the partitioned NoPE CP path.
+@pytest.mark.parametrize(
+    ("path", "has_queries"),
+    [("compatibility", True), ("owner-subgroup", True), ("full-cp", True), ("full-cp", False)],
+)
+def test_mla_nope_cp_writes_local_and_reads_logical_kv_pages(path: str, has_queries: bool) -> None:
+    block_table = torch.tensor([[3, 7, -1], [5, -1, -1]], dtype=torch.int32)
+    metadata = _shard_metadata(_SHARD_GLOBAL_SLOTS, block_table)
+    nope_cache = (torch.arange(8, dtype=torch.float32) * 10 + 1).view(8, 1, 1)
+    cp_context = _shard_cp_context()
+    use_cp_group = path == "full-cp"
+    if use_cp_group:
+        cp_context.cp_size = _SHARD_KV_SPLIT
+    if not has_queries:
+        cp_context.query_index = cp_context.query_index[:0]
+    gather_group = SimpleNamespace(size=lambda: _SHARD_KV_SPLIT)
+    gathered_pages = []
 
-    The real ``prepare`` -> ``execute_mla`` flow must (a) write the latent cache
-    through the owner-local slot mapping -- the global one would address rows
-    this rank does not own -- and (b) attend the logical cache reconstructed
-    from every owner's stripe, so the sparse kernel sees exactly the stream the
-    ``kv_split_size == 1`` shape produces.
-    """
-    backend, nope_cache, metadata, output, reshape, sparse, cp_context = _prepared_shard_case()
+    def gather_owners(output: torch.Tensor, local: torch.Tensor, *, group: object) -> None:
+        assert group is gather_group
+        assert output.shape[0] == local.shape[0] * _SHARD_KV_SPLIT
+        owner_pages = (local + 2000, local) if use_cp_group else (local, local + 2000)
+        output.copy_(torch.cat(owner_pages))
+        gathered_pages.append(output)
 
-    # The owner mapping itself: owners 0 and 1 are held by CP ranks (0, 1) and
-    # (2, 3), so the representatives are the first holder of each owner.
-    assert torch.equal(backend._kv_owner_representatives, torch.tensor([0, 2]))
+    with (
+        patch.object(
+            npu_paged_attention_module.distributed, "cp_world_size", return_value=cp_context.cp_size, create=True
+        ),
+        patch.object(
+            npu_paged_attention_module.distributed, "cp_process_group", return_value=gather_group, create=True
+        ),
+        patch.object(npu_paged_attention_module.distributed, "all_gather", side_effect=_shard_all_gather, create=True),
+        patch.object(torch.distributed, "all_gather_into_tensor", side_effect=gather_owners),
+    ):
+        backend = _shard_prepared_backend(
+            nope_cache, metadata, owner_group=gather_group if path == "owner-subgroup" else None
+        )
+        output, reshape, sparse = _run_shard_execute(backend, cp_context)
+
+    direct_read = path != "compatibility"
+    assert len(gathered_pages) == int(direct_read)
+    if not direct_read:
+        assert torch.equal(backend._kv_owner_representatives, torch.tensor([0, 2]))
 
     # (a) the write goes through the owner-local mapping, slot for slot.
     reshape.assert_called_once()
@@ -1365,47 +1482,28 @@ def test_mla_nope_cp_owner_shard_writes_local_and_reads_materialized_logical_cac
     # Rank 0 owns the first two tokens of every logical block and nothing else.
     assert int((written >= 0).sum().item()) == 6
 
-    # (b) the sparse kernel attends the interleaved logical pages: page
-    # entry*2 + owner, owner 0 taken from CP rank 0 and owner 1 from CP rank 2.
+    if not has_queries:
+        sparse.assert_not_called()
+        torch.testing.assert_close(output, torch.zeros(6, 1, 2))
+        return
+
     sparse_args = sparse.call_args.args
-    materialized = sparse_args[2]
-    assert materialized.shape == (12, 1, 1)
-    torch.testing.assert_close(
-        materialized.reshape(-1),
-        torch.tensor(
-            [
-                31.0,
-                2031.0,  # logical block 3: rank0 page 3, rank2 page 3
-                71.0,
-                2071.0,  # logical block 7
-                1.0,
-                2001.0,  # padding column (block id -1 -> page 0)
-                51.0,
-                2051.0,  # logical block 5 (second request)
-                1.0,
-                2001.0,
-                1.0,
-                2001.0,
-            ]
-        ),
+    pages, kernel_table = sparse_args[2], sparse_args[5]
+    assert sparse_args[3] is None
+    assert pages.shape == (12, 1, 1)
+    reference_pages = torch.tensor([31.0, 2031.0, 71.0, 2071.0, 1.0, 2001.0, 51.0, 2051.0, 1.0, 2001.0, 1.0, 2001.0])
+    reference_table = torch.tensor(
+        [[0, 1, 2, 3, -1, -1], [0, 1, 2, 3, -1, -1], [6, 7, -1, -1, -1, -1]], dtype=torch.int32
     )
-    # ... and its matching page table, one column per logical block per owner,
-    # sliced to the partition plan's (sequence, half) segments.
-    assert backend._materialized_block_table is not None
+    if direct_read:
+        assert pages.data_ptr() == gathered_pages[0].data_ptr()
+    else:
+        torch.testing.assert_close(pages.flatten(), reference_pages)
+        torch.testing.assert_close(kernel_table, reference_table)
+    valid_pages = reference_table >= 0
+    assert torch.equal(kernel_table[~valid_pages], reference_table[~valid_pages])
     torch.testing.assert_close(
-        sparse_args[5],
-        backend._materialized_block_table.index_select(0, torch.tensor([0, 0, 1])),
-    )
-    torch.testing.assert_close(
-        sparse_args[5],
-        torch.tensor(
-            [
-                [0, 1, 2, 3, -1, -1],
-                [0, 1, 2, 3, -1, -1],
-                [6, 7, -1, -1, -1, -1],
-            ],
-            dtype=torch.int32,
-        ),
+        pages[kernel_table[valid_pages]].flatten(), reference_pages[reference_table[valid_pages]], rtol=0, atol=0
     )
     # The partitioned segment lengths still drive SFA, unchanged by the shard.
     assert sparse_args[6] is cp_context.q_cu_seqlens_tensor

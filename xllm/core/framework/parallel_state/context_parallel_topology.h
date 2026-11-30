@@ -78,8 +78,11 @@ class ContextParallelTopology final {
   const std::vector<int32_t>& dcp_group_ranks() const {
     return dcp_group_ranks_;
   }
+  std::vector<std::vector<int32_t>> all_dcp_group_ranks() const;
 
  private:
+  std::vector<int32_t> build_dcp_group_ranks(int32_t group_index) const;
+
   int32_t dp_rank_ = 0;
   int32_t tp_size_ = 1;
   int32_t tp_rank_ = 0;

@@ -269,7 +269,7 @@ TEST(ContextParallelTopologyTest, GroupIdsBijectivelyIdentifyMemberSets) {
   // reuse layouts, and DCP spanning the complete DP-local domain.
   for (const int32_t dp_size : {1, 2}) {
     for (const int32_t tp_size : {1, 2}) {
-      for (const int32_t pcp_size : {1, 4, 8}) {
+      for (const int32_t pcp_size : {1, 4, 8, 16}) {
         for (const int32_t dcp_size : {1, 2, 4, 8, 16}) {
           const bool partitions_pcp = pcp_size % dcp_size == 0;
           if (!partitions_pcp && dcp_size != pcp_size * tp_size) {
@@ -277,6 +277,10 @@ TEST(ContextParallelTopologyTest, GroupIdsBijectivelyIdentifyMemberSets) {
           }
           const int32_t world_size = dp_size * pcp_size * tp_size;
           const int32_t group_count = world_size / dcp_size;
+          const ContextParallelTopology first_rank(
+              0, world_size, dp_size, pcp_size, dcp_size);
+          const auto ordered_groups = first_rank.all_dcp_group_ranks();
+          ASSERT_EQ(ordered_groups.size(), group_count);
           std::vector<std::vector<int32_t>> groups(group_count);
           std::vector<int32_t> member_counts(group_count, 0);
           for (int32_t rank = 0; rank < world_size; ++rank) {
@@ -290,6 +294,10 @@ TEST(ContextParallelTopologyTest, GroupIdsBijectivelyIdentifyMemberSets) {
             const int32_t index = topology.dcp_group_index();
             ASSERT_GE(index, 0);
             ASSERT_LT(index, group_count);
+            EXPECT_EQ(topology.all_dcp_group_ranks(), ordered_groups);
+            EXPECT_EQ(ordered_groups[index], topology.dcp_group_ranks());
+            ASSERT_EQ(ordered_groups[index].size(), dcp_size);
+            EXPECT_EQ(ordered_groups[index][topology.dcp_rank()], rank);
             // The first member records the group's identity. Every subsequent
             // member must agree, so no ID can alias a different member set.
             if (groups[index].empty()) {
