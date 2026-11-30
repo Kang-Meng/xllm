@@ -17,9 +17,13 @@ limitations under the License.
 
 #include <glog/logging.h>
 #include <torch/torch.h>
+#if defined(USE_NPU)
+#include <acl/acl.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -48,10 +52,16 @@ limitations under the License.
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/request/dit_input_sources.h"
+#if defined(USE_NPU)
+#include "core/layers/npu/loader/rolling_weight_buffer.h"
+#endif
 #include "core/runtime/dit_forward_params.h"
 #include "models/dit/autoencoders/autoencoder_kl_minimax_h3_image.h"
 #include "models/dit/schedulers/minimax_h3_scheduler.h"
 #include "models/dit/transformers/transformer_minimax_h3_image.h"
+#if defined(USE_NPU)
+#include "models/dit/utils/dit_block_weight_manager.h"
+#endif
 #include "models/vlm/mposition/mposition.h"
 #include "models/vlm/qwen3_vl.h"
 #include "processors/multimodal_processor.h"
@@ -68,7 +78,10 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
             context.get_parallel_args().dit_text_encoder_tp_group_),
         output_rank_(context.get_parallel_args().rank() == 0) {
     const ParallelArgs& parallel = context.get_parallel_args();
-    CHECK(!LoadConfig::get_instance().enable_rolling_load());
+#if defined(USE_NPU)
+    use_rolling_load_ = LoadConfig::get_instance().enable_rolling_load() &&
+                        parallel.tp_size() == 1 && device_.is_privateuseone();
+#endif
     CHECK_EQ(parallel.vae_size(), 1);
     CHECK(context.get_dit_config().selected_policy == PolicyType::None);
     const int32_t dit_ranks = parallel.tp_size() * parallel.sp_size();
@@ -97,8 +110,8 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     const auto& downsample = vae_args.spatial_downsample_factors();
     spatial_ratio_ = std::accumulate(
         downsample.begin(), downsample.end(), int64_t{1}, std::multiplies<>());
-    transformer_ =
-        register_module("transformer", MiniMaxH3ImageTransformer(context));
+    transformer_ = register_module(
+        "transformer", MiniMaxH3ImageTransformer(context, use_rolling_load_));
     if (output_rank_) {
       vae_ = register_module(
           "vae", MiniMaxH3ImageVae(vae_args, device_, spatial_ratio_));
@@ -109,6 +122,21 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
           torch::tensor({0.229f, 0.224f, 0.225f}, options).view({1, 3, 1, 1});
     }
   }
+
+#if defined(USE_NPU)
+  ~MiniMaxH3ImagePipelineImpl() override {
+    if (use_rolling_load_) {
+      // Tail refills can outlive the last forward call.
+      torch::DeviceGuard guard(device_);
+      const aclError result = aclrtSynchronizeDevice();
+      if (result != ACL_SUCCESS) {
+        LOG(ERROR)
+            << "Failed to synchronize MiniMax-H3-Image rolling load, result="
+            << result;
+      }
+    }
+  }
+#endif
 
   void load_model(std::unique_ptr<DiTModelLoader> loader) {
     const auto path =
@@ -145,6 +173,11 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     // The reference sampler stores its sigma grid after an FP32 1-t round trip.
     sigmas_ = 1.0 - torch::tensor(timesteps);
     transformer_->load_model(loader->take_component_loader("transformer"));
+#if defined(USE_NPU)
+    if (use_rolling_load_) {
+      init_rolling_transformer();
+    }
+#endif
     if (output_rank_) {
       vae_->load_model(loader->take_component_loader("vae"));
     }
@@ -249,7 +282,8 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
       reference_count += positions.back().size(0);
       if (output_rank_) {
         torch::Tensor pixels =
-            resize(media.tensor.to(torch::kFloat32), resized_h, resized_w)
+            resize(
+                media.tensor.to(device_, torch::kFloat32), resized_h, resized_w)
                 .slice(2, 0, resized_h / spatial_ratio_ * spatial_ratio_)
                 .slice(3, 0, resized_w / spatial_ratio_ * spatial_ratio_);
         pixels = ((pixels.round().clamp(0.0, 255.0).div(255.0) - pixel_mean_) /
@@ -298,6 +332,18 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     if (world_group_ != nullptr && world_group_->world_size() > 1) {
       world_group_->broadcast(image_rows, /*root_rank=*/0);
     }
+    std::function<void(int32_t)> before_layer;
+    std::function<void(int32_t)> after_layer;
+#if defined(USE_NPU)
+    if (use_rolling_load_) {
+      before_layer = [this](int32_t index) {
+        rolling_transformer_.wait_h2d(index);
+      };
+      after_layer = [this](int32_t index) {
+        rolling_transformer_.schedule_next_h2d(index);
+      };
+    }
+#endif
     for (int64_t step = 0; step < kImageSamplingSteps; ++step) {
       torch::Tensor timestep = scheduler.timesteps()[step];
       torch::Tensor times = timestep.reshape({1});
@@ -310,7 +356,9 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
                                                        timestep_indices,
                                                        token_tags,
                                                        target_count,
-                                                       step);
+                                                       step,
+                                                       before_layer,
+                                                       after_layer);
       generated.copy_(scheduler.step(prediction, timestep, generated));
     }
 
@@ -345,6 +393,29 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
   static constexpr double kMinGenerationArea = 2048.0 * 2048.0;
   static constexpr int64_t kMinReferenceEdge = 32;
   static constexpr float kReferenceTime = 0.999f;
+
+#if defined(USE_NPU)
+  void init_rolling_transformer() {
+    torch::DeviceGuard guard(device_);
+    auto loaders = transformer_->prepare_for_rolling_load();
+    size_t slot_bytes = 0;
+    for (const dit::BlockWeightLoader* loader : loaders) {
+      slot_bytes = std::max(slot_bytes, loader->storage_size());
+    }
+
+    constexpr int32_t kMinRollingSlots = 2;
+    const int32_t num_slots =
+        std::max(LoadConfig::get_instance().rolling_load_num_rolling_slots(),
+                 kMinRollingSlots);
+    LOG(INFO) << "MiniMax-H3-Image rolling load enabled: blocks="
+              << loaders.size() << ", slots=" << num_slots
+              << ", slot_bytes=" << slot_bytes;
+    auto buffer =
+        std::make_shared<layer::RollingWeightBuffer>(num_slots, slot_bytes);
+    rolling_transformer_.init(std::move(loaders), std::move(buffer), num_slots);
+    rolling_transformer_.preload();
+  }
+#endif
 
   void load_text_encoder(std::unique_ptr<ModelLoader> loader) {
     ProcessGroup& group = *text_encoder_group_;
@@ -632,6 +703,7 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
   ProcessGroup* world_group_;
   ProcessGroup* text_encoder_group_;
   bool output_rank_;
+  bool use_rolling_load_ = false;
   int64_t patch_height_ = 0;
   int64_t patch_width_ = 0;
   int64_t channels_ = 0;
@@ -649,6 +721,9 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
   torch::Tensor sigmas_;
   torch::Tensor pixel_mean_;
   torch::Tensor pixel_std_;
+#if defined(USE_NPU)
+  dit::DitRollingLoadManager rolling_transformer_;
+#endif
 };
 TORCH_MODULE(MiniMaxH3ImagePipeline);
 

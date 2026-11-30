@@ -17,11 +17,15 @@ limitations under the License.
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "models/dit/transformers/transformer_minimax_h3.h"
+#if defined(USE_NPU)
+#include "models/dit/utils/dit_block_weight_manager.h"
+#endif
 #include "models/dit/utils/dit_parallel_mixin.h"
 
 namespace xllm::minimax_h3 {
@@ -31,7 +35,8 @@ inline constexpr int64_t kImageSamplingSteps = 6;
 class MiniMaxH3ImageTransformerImpl final : public torch::nn::Module,
                                             public dit::SequenceParallelMixin {
  public:
-  explicit MiniMaxH3ImageTransformerImpl(const DiTModelContext& context)
+  MiniMaxH3ImageTransformerImpl(const DiTModelContext& context,
+                                bool use_rolling_load)
       : dit::SequenceParallelMixin(context.get_parallel_args().dit_sp_group_) {
     const ParallelArgs& parallel = context.get_parallel_args();
     CHECK(parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr);
@@ -75,6 +80,8 @@ class MiniMaxH3ImageTransformerImpl final : public torch::nn::Module,
                                                     args.final_norm_eps(),
                                                     block_context));
     blocks_ = register_module("transformer_blocks", torch::nn::ModuleList());
+    const torch::Device block_device =
+        use_rolling_load ? torch::Device(torch::kCPU) : device;
     for (int64_t index = 0; index < args.num_layers(); ++index) {
       H3TransformerBlock block(hidden_size,
                                args.n_heads(),
@@ -85,7 +92,8 @@ class MiniMaxH3ImageTransformerImpl final : public torch::nn::Module,
                                args.qk_norm_eps(),
                                block_context,
                                parallel.dit_sp_group_);
-      block->to(device, torch::kBFloat16);
+      // Park each rolling block before allocating the next one.
+      block->to(block_device, torch::kBFloat16);
       blocks_->push_back(std::move(block));
     }
     norm_out_ = register_module(
@@ -105,10 +113,25 @@ class MiniMaxH3ImageTransformerImpl final : public torch::nn::Module,
     heads_->to(device, torch::kFloat32);
   }
 
+#if defined(USE_NPU)
+  // The block modules own these loaders for the lifetime of the transformer.
+  std::vector<dit::BlockWeightLoader*> prepare_for_rolling_load() {
+    std::vector<dit::BlockWeightLoader*> loaders;
+    loaders.reserve(blocks_->size());
+    for (const auto& module : *blocks_) {
+      auto* block = module->as<H3TransformerBlock>();
+      block->build_weight_loader();
+      loaders.push_back(&block->weight_loader());
+    }
+    return loaders;
+  }
+#endif
+
   H3PreparedInputs prepare(const torch::Tensor& prompt,
                            const torch::Tensor& positions) {
+    const torch::Tensor& weight = context_embedder_->weight;
     return {token_refiner_->forward(context_embedder_->forward(
-                prompt.to(context_embedder_->weight.scalar_type()))),
+                prompt.to(weight.device(), weight.scalar_type()))),
             rope_->forward(positions)};
   }
 
@@ -118,7 +141,9 @@ class MiniMaxH3ImageTransformerImpl final : public torch::nn::Module,
                         const torch::Tensor& timestep_indices,
                         const torch::Tensor& token_tags,
                         int64_t num_generated_rows,
-                        int64_t step) {
+                        int64_t step,
+                        const std::function<void(int32_t)>& before_layer,
+                        const std::function<void(int32_t)>& after_layer) {
     const torch::Tensor& text = prepared.text_embeds;
     torch::Tensor image = proj_in_->forward(image_rows.to(torch::kFloat32));
     // Image packs [text | references | target], so each stream occupies a
@@ -139,14 +164,26 @@ class MiniMaxH3ImageTransformerImpl final : public torch::nn::Module,
         {{kPackedSequenceTensorName, {packed, /*dim=*/1}},
          {"adaln_indices", {adaln_indices, /*dim=*/0}},
          {"timestep_indices", {timestep_indices, /*dim=*/0}}},
-        [this, &temb, &rotary, num_generated_rows, step](
-            const dit::SequenceParallelTensorMap& inputs) {
+        [this,
+         &temb,
+         &rotary,
+         num_generated_rows,
+         step,
+         &before_layer,
+         &after_layer](const dit::SequenceParallelTensorMap& inputs) {
           torch::Tensor local = inputs.at(kPackedSequenceTensorName).first;
           const torch::Tensor& local_adaln = inputs.at("adaln_indices").first;
           torch::Tensor local_timesteps = inputs.at("timestep_indices").first;
-          for (const auto& block : *blocks_) {
-            local = block->as<H3TransformerBlock>()->forward(
+          for (size_t index = 0; index < blocks_->size(); ++index) {
+            const int32_t layer_index = static_cast<int32_t>(index);
+            if (before_layer) {
+              before_layer(layer_index);
+            }
+            local = blocks_->at<H3TransformerBlockImpl>(index).forward(
                 local, temb, local_adaln, rotary.first, rotary.second);
+            if (after_layer) {
+              after_layer(layer_index);
+            }
           }
           if (process_group_ == nullptr || process_group_->world_size() == 1) {
             const int64_t start = local.size(1) - num_generated_rows;

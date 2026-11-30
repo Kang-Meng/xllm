@@ -43,6 +43,7 @@ from xllm.pybind.utils import get_free_port
 _REQUEST_KINDS = {
     "QwenImageEditPlusPipeline": DiTRequestKind.IMAGE,
     "MiniMaxH3ModularPipeline": DiTRequestKind.VIDEO,
+    "MiniMaxH3ImagePipeline": DiTRequestKind.IMAGE,
 }
 
 
@@ -79,7 +80,7 @@ class DiT:
             model_index = json.load(source)
         self._request_kind = _REQUEST_KINDS.get(model_index.get("_class_name"))
         if self._request_kind is None:
-            raise ValueError("DiT supports QwenImageEditPlusPipeline and MiniMaxH3ModularPipeline only")
+            raise ValueError(f"DiT supports these pipelines: {', '.join(_REQUEST_KINDS)}")
         with DiT._instance_lock:
             active = DiT._active() if DiT._active is not None else None
             if active is not None:
