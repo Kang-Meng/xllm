@@ -932,6 +932,7 @@ struct MateGdnPrefillLaunch {
   bool use_full_padded = false;
   bool use_strided_abi = false;
   bool use_c1_partial_fixed = false;
+  bool use_unpadded_c1_varlen = false;
   std::string uri;
 };
 
@@ -1058,6 +1059,7 @@ MateGdnPrefillLaunch select_mate_gdn_prefill_launch(
       input_seq_len % kGdnChunkSize != 0 && varlen_available;
   MateGdnPrefillLaunch launch;
   launch.use_c1_partial_fixed = use_c1_partial_fixed;
+  launch.use_unpadded_c1_varlen = use_unpadded_c1_varlen;
   launch.use_full_varlen =
       !use_c1_partial_fixed && varlen_available &&
       ((params.output.has_value() && params.output->defined()) ||
@@ -1282,7 +1284,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
 
     const int64_t packed_seq_len = query.size(1);
     const bool skip_chunk_padding =
-        use_unpadded_c1_varlen && num_seqs == 1 && !need_unpack;
+        launch.use_unpadded_c1_varlen && num_seqs == 1 && !need_unpack;
     const int64_t pad_size =
         skip_chunk_padding ? 0 : chunk_pad_size(packed_seq_len, kGdnChunkSize);
     if (pad_size > 0) {
