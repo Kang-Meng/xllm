@@ -213,12 +213,19 @@ TEST(PrefillLayerwiseEligibilityTest, RejectsDecodeCapablePdInstance) {
   EXPECT_NE(eligibility.error()->find("PREFILL"), std::string::npos);
 }
 
-TEST(PrefillLayerwiseEligibilityTest, RejectsHostTierCombination) {
-  PrefillLayerwiseEligibility eligibility = baseline_eligibility();
-  eligibility.host_blocks_factor = 2.0;
-
-  ASSERT_FALSE(eligibility.supported());
-  EXPECT_NE(eligibility.error()->find("Host/Store"), std::string::npos);
+TEST(PrefillLayerwiseEligibilityTest, AdmitsIndependentHostAndStoreTiers) {
+  runtime::Options options;
+  options.backend("llm")
+      .task_type("generate")
+      .npu_kernel_backend("TORCH")
+      .enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .host_blocks_factor(2.0)
+      .enable_kvcache_store(true);
+  PrefillLayerwiseEligibility eligibility =
+      build_prefill_layerwise_eligibility(options, "glm_moe_dsa", "python");
+  eligibility.npu = true;
+  EXPECT_EQ(eligibility.error(), std::nullopt);
 }
 
 TEST(PrefillLayerwiseEligibilityTest, RejectsEmbeddingWorker) {

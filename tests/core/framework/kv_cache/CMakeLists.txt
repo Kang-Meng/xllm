@@ -15,6 +15,7 @@ cc_test(
   DEPS
     :common_layers
     :kv_cache
+    :kv_cache_transfer
     GTest::gtest_main
 )
 target_link_libraries(cache_layout_builder_test

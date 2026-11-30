@@ -220,8 +220,11 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
   bool move_memory_regions(const std::string& remote_addr,
                            const std::vector<ByteRegion>& /*regions*/,
                            MoveOpcode opcode,
-                           bool* /*unsafe*/ = nullptr) override {
+                           bool* unsafe = nullptr) override {
     move_calls.emplace_back(MoveCall{remote_addr, {}, opcode});
+    if (unsafe != nullptr) {
+      *unsafe = move_unsafe;
+    }
     return move_result;
   }
 
@@ -256,6 +259,7 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
   }
 
   bool move_result = true;
+  bool move_unsafe = false;
   bool close_result = true;
   std::unordered_set<std::string> planned_addrs;
   std::unordered_map<std::string, WorkerCacheLayoutManifest> remote_layouts;
@@ -3580,15 +3584,32 @@ TEST(MooncakeKVCacheTransferDefaultTest, PushStopsAfterLayerFailure) {
         for (int64_t layer_id = 0; layer_id < 3; ++layer_id) {
           ASSERT_TRUE(synchronizer->record_event(layer_id, /*device_index=*/0));
         }
-        const auto results = transfer.push_kv_blocks(infos,
-                                                     synchronizer,
-                                                     /*is_spec_draft=*/false,
-                                                     /*kv_split_rank=*/0,
-                                                     /*kv_split_size=*/1);
-        ASSERT_EQ(results.size(), 1U);
-        EXPECT_EQ(results.front().request_ids,
-                  (std::vector<std::string>{"failed-request"}));
-        EXPECT_EQ(observer->move_calls.size(), 1U);
+        std::vector<uint8_t> reusable_layers;
+        transfer.set_push_completion_callback(
+            [&reusable_layers](std::optional<int64_t> layer, bool safe) {
+              ASSERT_TRUE(layer.has_value());
+              EXPECT_EQ(*layer, static_cast<int64_t>(reusable_layers.size()));
+              reusable_layers.emplace_back(safe);
+            });
+        for (const bool unsafe : {false, true}) {
+          SCOPED_TRACE(unsafe);
+          observer->move_unsafe = unsafe;
+          observer->move_calls.clear();
+          reusable_layers.clear();
+          const auto results = transfer.push_kv_blocks(infos,
+                                                       synchronizer,
+                                                       /*is_spec_draft=*/false,
+                                                       /*kv_split_rank=*/0,
+                                                       /*kv_split_size=*/1);
+          ASSERT_EQ(results.size(), 1U);
+          EXPECT_EQ(results.front().request_ids,
+                    (std::vector<std::string>{"failed-request"}));
+          EXPECT_EQ(results.front().error_code,
+                    unsafe ? KVTransferErrorCode::UNSAFE
+                           : KVTransferErrorCode::FAILED);
+          EXPECT_EQ(observer->move_calls.size(), 1U);
+          EXPECT_EQ(reusable_layers, (std::vector<uint8_t>{!unsafe, 1, 1}));
+        }
         EXPECT_TRUE(core.set_cache_peer(remote, CachePeerMode::ABSENT).ok());
         // Match the isolated NPU round-trip test: ADXL owns process threads.
         _exit(::testing::Test::HasFailure() ? 1 : 0);

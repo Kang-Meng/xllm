@@ -79,4 +79,8 @@ std::unique_ptr<HostKVTransfer> create_host_kv_transfer(
     const Stream& compute_stream,
     const HostKVTransferConfig& config);
 
+bool copy_host_backed_device_blocks(const HostKVLayout& layout,
+                                    const std::vector<HostKVMapping>& mappings,
+                                    bool is_load);
+
 }  // namespace xllm

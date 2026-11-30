@@ -74,7 +74,8 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
                           std::vector<KVCache>& device_caches,
                           ProcessGroup* host_group = nullptr,
                           int32_t kv_split_size = 1,
-                          int32_t kv_split_rank = 0);
+                          int32_t kv_split_rank = 0,
+                          bool load_resident_layer = false);
   ~PrefillLayerwiseKVCache() override;
 
   // Validate all block ids before changing cache state. Blocks use the same
@@ -105,6 +106,7 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
   uint32_t size() const override;
 
   const std::vector<KVCache>& host_caches() const { return host_pool_.caches_; }
+  bool owns_host_pool_restore() const { return host_pool_.local_rank_ == 0; }
   int64_t device_bytes() const { return device_bytes_; }
   int64_t host_bytes() const { return host_pool_.bytes_; }
 
@@ -128,6 +130,7 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
   std::vector<KVCache>* device_caches_;
   PrefillLayerwiseHostPool host_pool_;
   const int32_t kv_split_size_;
+  const bool load_resident_layer_;
   int32_t num_buffers_;
   int64_t block_count_;
   int64_t device_bytes_ = 0;

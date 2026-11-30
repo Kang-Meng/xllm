@@ -52,7 +52,9 @@ class HierarchyKVCacheTransfer final {
   struct CacheRegistration {
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
-    std::vector<KVCache>* device_kv_caches = nullptr;
+    const std::vector<KVCache>* device_kv_caches = nullptr;
+    bool host_backed_device = false;
+    bool restore_owner = true;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
     const Stream* producer_stream = nullptr;
@@ -117,7 +119,9 @@ class HierarchyKVCacheTransfer final {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
     bool enable_mla = false;
-    std::vector<KVCache>* device_kv_caches = nullptr;
+    const std::vector<KVCache>* device_kv_caches = nullptr;
+    bool host_backed_device = false;
+    bool restore_owner = true;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
     HostCachePlan host_plan;
@@ -133,11 +137,10 @@ class HierarchyKVCacheTransfer final {
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info,
       TransferType transfer_type) const;
+  const CacheDomain* host_backed_device_domain() const;
 
   uint32_t offload(const std::vector<BlockTransferInfo>& block_transfer_info);
-  bool offload_to_host(const HostKVRequest& request);
-  bool load_from_host(const HostKVRequest& request,
-                      const HostKVLoadHandle& handle);
+  bool load_from_host(HostKVRequest request, const HostKVLoadHandle& handle);
 
   Options options_;
   Device device_;

@@ -157,6 +157,11 @@ Prefill 和 Decode 都需要使用上一节的 Store 参数，并额外配置：
 --disagg_pd_port=<每个rank唯一端口>
 ```
 
+Prefill 启用 `prefill_layerwise_num_buffers` 时仍需要 `host_blocks_factor > 1`
+和 `enable_prefix_cache=true` 才能使用 Store。`prefill_layerwise_host_memory_gb`
+只约束 target 的逐层 KV 池；普通层级缓存的 Host 层仍按 worker 另行分配，
+块数由 `host_blocks_factor` 控制。部署时需为两层都预留 Host 内存。
+
 每个 xLLM rank 的 `store_local_hostname` 必须唯一，Prefill 和 Decode 也不能复用 endpoint。例如 TP2：
 
 ```text

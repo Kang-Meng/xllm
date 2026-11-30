@@ -530,10 +530,12 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
     std::vector<KVCache>& device_caches,
     ProcessGroup* host_group,
     int32_t kv_split_size,
-    int32_t kv_split_rank)
+    int32_t kv_split_rank,
+    bool load_resident_layer)
     : device_caches_(&device_caches),
       host_pool_(host_group),
       kv_split_size_(kv_split_size),
+      load_resident_layer_(load_resident_layer),
       num_buffers_(num_buffers),
       block_count_(shape.key_cache_shape().at(0)) {
   // These are startup allocation invariants, not request validation.
@@ -668,12 +670,25 @@ bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
                                     const Stream* compute_stream,
                                     bool expect_push) {
   require_usable();
+  const bool restored_from_hierarchy =
+      params.parallel.layer_wise_load_synchronizer != nullptr &&
+      params.parallel.layer_wise_load_batch_id == params.meta.batch_id;
+  const bool hierarchy_ready =
+      !restored_from_hierarchy || params.synchronize_layer(0);
+  if (!hierarchy_ready) {
+    LOG(ERROR) << "Failed to restore logical Prefill KV from Host, batch_id="
+               << params.meta.batch_id;
+  }
   if (!params.block_copy.swap_blocks.empty()) {
     LOG(ERROR) << "Prefill layerwise KV offload does not support beam-search "
                   "block copy, batch_id="
                << params.meta.batch_id;
-    return prepare(
-        {}, {}, compute_stream, expect_push, params.meta.batch_id, false);
+    return prepare({},
+                   {},
+                   compute_stream,
+                   expect_push,
+                   params.meta.batch_id,
+                   /*metadata_valid=*/false);
   }
   std::vector<int64_t> read_blocks;
   std::vector<int64_t> write_blocks;
@@ -728,7 +743,7 @@ bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
                  compute_stream,
                  expect_push,
                  params.meta.batch_id,
-                 valid);
+                 valid && hierarchy_ready);
 }
 
 bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
@@ -822,19 +837,21 @@ bool PrefillLayerwiseKVCache::prepare(std::vector<int64_t> read_blocks,
   read_blocks_ = std::move(read_blocks);
   write_blocks_ = std::move(write_blocks);
   host_read_write_overlap_ =
-      host_pool_.shared() && size() > 1 &&
+      host_pool_.shared() && (size() > 1 || load_resident_layer_) &&
       std::any_of(
           read_blocks_.begin(), read_blocks_.end(), [this](int64_t block) {
             return std::binary_search(
                 write_blocks_.begin(), write_blocks_.end(), block);
           });
   current_layer_ = -1;
-  next_load_layer_ = 1 + num_buffers_;
+  next_load_layer_ = std::min<int64_t>(1 + num_buffers_, size());
   std::fill(load_ready_.begin(), load_ready_.end(), nullptr);
   std::fill(save_ready_.begin(), save_ready_.end(), nullptr);
-  // Layer 0 can compute immediately from its resident prefix while these
-  // initial shared-buffer loads run on the independent H2D stream.
-  for (int64_t layer = 1; layer < next_load_layer_; ++layer) {
+  // Without hierarchy, layer 0 already holds its resident prefix and can
+  // compute while the initial shared-buffer loads run on the H2D stream.
+  const bool load_layer_zero = load_resident_layer_ && !read_blocks_.empty();
+  for (int64_t layer = load_layer_zero ? 0 : 1; layer < next_load_layer_;
+       ++layer) {
     if (!load_layer(layer)) {
       // Only private Device scratch has been touched so far. Drain it before
       // returning a request error; no persistent Host data needs repair.
@@ -879,7 +896,8 @@ bool PrefillLayerwiseKVCache::synchronize_layer(int64_t layer_index) {
     }
     ++next_load_layer_;
   }
-  if (batch_memcpy_ != nullptr && layer_index > 0 &&
+  if (batch_memcpy_ != nullptr &&
+      (layer_index > 0 || (load_resident_layer_ && !read_blocks_.empty())) &&
       !compute_stream_->wait_event(
           load_ready_[static_cast<size_t>(layer_index)])) {
     abort();
@@ -962,7 +980,7 @@ bool PrefillLayerwiseKVCache::load_layer(int64_t layer_index) {
 }
 
 bool PrefillLayerwiseKVCache::save_layer(int64_t layer_index) {
-  if (layer_index > 0 && host_read_write_overlap_) {
+  if ((layer_index > 0 || load_resident_layer_) && host_read_write_overlap_) {
 #if defined(USE_NPU)
     if (batch_memcpy_ != nullptr) {
       const StreamEventPtr& loaded =

@@ -27,6 +27,7 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
+#include "platform/layer_synchronizer.h"
 
 namespace xllm {
 namespace {
@@ -138,6 +139,9 @@ HierarchyKVCacheTransfer::CacheHandle HierarchyKVCacheTransfer::register_cache(
       << "Device KV caches must not be empty.";
   CHECK(registration.producer_stream != nullptr)
       << "Producer stream must not be null.";
+  CHECK(!registration.host_backed_device ||
+        registration.role == CacheRole::TARGET)
+      << "Only the target can register a Host-backed Device cache.";
   const auto duplicate_role =
       std::find_if(cache_domains_.begin(),
                    cache_domains_.end(),
@@ -154,6 +158,8 @@ HierarchyKVCacheTransfer::CacheHandle HierarchyKVCacheTransfer::register_cache(
   domain.role = registration.role;
   domain.enable_mla = registration.enable_mla;
   domain.device_kv_caches = registration.device_kv_caches;
+  domain.host_backed_device = registration.host_backed_device;
+  domain.restore_owner = registration.restore_owner;
   domain.kv_cache_shape = std::move(registration.kv_cache_shape);
   domain.create_options = std::move(registration.create_options);
   domain.producer_stream = registration.producer_stream;
@@ -200,6 +206,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     for (CacheDomain& domain : cache_domains_) {
       domain.host_layout = std::make_unique<HostKVLayout>(
           create_host_kv_layout(&domain, &next_group_id));
+      if (domain.host_backed_device) {
+        continue;
+      }
       max_layer_count = std::max<int64_t>(
           max_layer_count,
           static_cast<int64_t>(domain.device_kv_caches->size()));
@@ -209,14 +218,16 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
           combined_groups.end(), domain_groups.begin(), domain_groups.end());
     }
 
-    HostKVTransferConfig config;
-    config.layer_copy_batches = options_.layers_wise_copy_batchs();
-    config.mode = HostKVTransferMode::AUTO;
-    host_kv_transfer_ = create_host_kv_transfer(
-        HostKVLayout(max_layer_count, std::move(combined_groups), device_),
-        device_,
-        *producer_stream,
-        config);
+    if (!combined_groups.empty()) {
+      HostKVTransferConfig config;
+      config.layer_copy_batches = options_.layers_wise_copy_batchs();
+      config.mode = HostKVTransferMode::AUTO;
+      host_kv_transfer_ = create_host_kv_transfer(
+          HostKVLayout(max_layer_count, std::move(combined_groups), device_),
+          device_,
+          *producer_stream,
+          config);
+    }
   }
 
   if (options_.enable_kvcache_store()) {
@@ -341,7 +352,7 @@ HostKVLayout HierarchyKVCacheTransfer::create_host_kv_layout(
       static_cast<int64_t>(domain->device_kv_caches->size());
   groups.reserve(static_cast<size_t>(num_layers));
   for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-    KVCache& cache = domain->device_kv_caches->at(layer_id);
+    const KVCache& cache = domain->device_kv_caches->at(layer_id);
     for (const BlockType resource :
          {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {
       BlockTypeTensorMap tensors =
@@ -401,7 +412,19 @@ HostKVLayout HierarchyKVCacheTransfer::create_host_kv_layout(
       group.host_roles.emplace(role, std::move(host_tensor));
     }
   }
-  return HostKVLayout(num_layers, std::move(groups), device_);
+  const torch::Device endpoint = domain->host_backed_device
+                                     ? torch::Device(torch::kCPU)
+                                     : static_cast<torch::Device>(device_);
+  return HostKVLayout(num_layers, std::move(groups), endpoint);
+}
+
+const HierarchyKVCacheTransfer::CacheDomain*
+HierarchyKVCacheTransfer::host_backed_device_domain() const {
+  const auto domain = std::find_if(
+      cache_domains_.begin(),
+      cache_domains_.end(),
+      [](const CacheDomain& entry) { return entry.host_backed_device; });
+  return domain == cache_domains_.end() ? nullptr : &*domain;
 }
 
 HostKVRequest HierarchyKVCacheTransfer::make_request(
@@ -450,14 +473,20 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
     case TransferType::D2H2G:
       return offload(block_transfer_info);
     case TransferType::H2D: {
-      if (host_kv_transfer_ == nullptr) {
+      const bool has_host_backed_device =
+          host_backed_device_domain() != nullptr;
+      if (host_kv_transfer_ == nullptr && !has_host_backed_device) {
         LOG(ERROR) << "Host KV load requested without Host cache.";
         return 0;
       }
       HostKVRequest request =
           make_request(block_transfer_info, TransferType::H2D);
+      const bool uses_accelerator_transfer =
+          !has_host_backed_device || !request.draft_mappings.empty();
       HostKVLoadHandle handle =
-          host_kv_transfer_->prepare_load(!request.draft_mappings.empty());
+          uses_accelerator_transfer
+              ? host_kv_transfer_->prepare_load(!request.draft_mappings.empty())
+              : HostKVLoadHandle{create_layer_synchronizer(1)};
       CHECK(handle.synchronizer != nullptr)
           << "Failed to create Host KV load synchronizer.";
       {
@@ -472,7 +501,9 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
       }
       load_threadpool_->schedule(
           [this, request = std::move(request), handle]() mutable {
-            load_from_host(request, handle);
+            if (!load_from_host(std::move(request), handle)) {
+              handle.synchronizer->abort();
+            }
           });
       return static_cast<uint32_t>(block_transfer_info.size());
     }
@@ -549,12 +580,22 @@ bool HierarchyKVCacheTransfer::supports_block_type(CacheRole role,
 
 uint32_t HierarchyKVCacheTransfer::offload(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
-  if (host_kv_transfer_ == nullptr) {
+  const CacheDomain* host_backed = host_backed_device_domain();
+  if (host_kv_transfer_ == nullptr && host_backed == nullptr) {
     return static_cast<uint32_t>(block_transfer_info.size());
   }
   HostKVRequest request =
       make_request(block_transfer_info, TransferType::D2H2G);
-  if (!offload_to_host(request)) {
+  if (host_backed != nullptr) {
+    if (!copy_host_backed_device_blocks(*host_backed->host_layout,
+                                        request.target_mappings,
+                                        /*is_load=*/false)) {
+      return 0;
+    }
+    request.target_mappings.clear();
+  }
+  if ((!request.target_mappings.empty() || !request.draft_mappings.empty()) &&
+      !host_kv_transfer_->offload(request)) {
     LOG(ERROR) << "Offload to Host cache failed.";
     return 0;
   }
@@ -580,12 +621,24 @@ uint32_t HierarchyKVCacheTransfer::offload(
   return static_cast<uint32_t>(block_transfer_info.size());
 }
 
-bool HierarchyKVCacheTransfer::offload_to_host(const HostKVRequest& request) {
-  return host_kv_transfer_->offload(request);
-}
-
-bool HierarchyKVCacheTransfer::load_from_host(const HostKVRequest& request,
+bool HierarchyKVCacheTransfer::load_from_host(HostKVRequest request,
                                               const HostKVLoadHandle& handle) {
+  if (const CacheDomain* host_backed = host_backed_device_domain()) {
+    if (host_backed->restore_owner) {
+      CHECK(copy_host_backed_device_blocks(*host_backed->host_layout,
+                                           request.target_mappings,
+                                           /*is_load=*/true))
+          << "Invalid logical Device restore for worker "
+          << options_.store_worker_id()
+          << "; the scheduler has advanced the cached KV cursor.";
+    }
+    request.target_mappings.clear();
+    if (request.draft_mappings.empty()) {
+      auto stream = device_.current_stream();
+      return handle.synchronizer->record_stream(/*layer_index=*/0,
+                                                stream.get());
+    }
+  }
   return host_kv_transfer_->load(request, handle);
 }
 

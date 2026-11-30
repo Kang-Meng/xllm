@@ -36,6 +36,7 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_shard_layout.h"
 #include "framework/kv_cache/prefill_layerwise_kv_cache.h"
+#include "framework/kv_cache_transfer/host_transfer/transfer.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/parallel_state/process_group.h"
@@ -877,6 +878,88 @@ TEST(CacheLayoutBuilderTest, PrefillHostPoolSharesHistoryAcrossBatches) {
 
 namespace {
 
+class PrefillRestoreSynchronizer final : public LayerSynchronizer {
+ public:
+  explicit PrefillRestoreSynchronizer(const HostKVLayout& layout)
+      : layout_(layout) {}
+
+  bool synchronize_layer(int64_t layer_index) override {
+    return layer_index == 0 && copy_host_backed_device_blocks(
+                                   layout_, {{0, 3, 1}}, /*is_load=*/true);
+  }
+  bool record_stream(int64_t /*layer_index*/, Stream* /*stream*/) override {
+    return false;
+  }
+  void abort() override {}
+  uint32_t size() const override { return 1; }
+
+ private:
+  const HostKVLayout& layout_;
+};
+
+TEST(CacheLayoutBuilderTest, PrefillRestoresLogicalDeviceFromIndependentHost) {
+  const torch::Device cpu(torch::kCPU);
+  proto::KVCacheShape proto_shape;
+  for (int64_t dim : {2, 2, 1, 8}) {
+    proto_shape.add_key_cache_shape(dim);
+    proto_shape.add_value_cache_shape(dim);
+  }
+  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  KVCacheCreateOptions options;
+  options.device(cpu).dtype(torch::kFloat32).num_layers(2).block_size(2);
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache owner(shape,
+                                options,
+                                /*num_buffers=*/1,
+                                /*host_memory_bytes=*/1024 * 1024,
+                                caches,
+                                /*host_group=*/nullptr,
+                                /*kv_split_size=*/1,
+                                /*kv_split_rank=*/0,
+                                /*load_resident_layer=*/true);
+  HostKVGroupLayout group{0};
+  for (const KVCacheTensorRole::Value role :
+       {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
+    group.host_roles.emplace(role, torch::zeros({4, 2, 2, 1, 8}));
+  }
+  group.layers.reserve(2);
+  for (int64_t layer = 0; layer < 2; ++layer) {
+    BlockTypeTensorMap planes =
+        owner.host_caches()[layer].get_block_type_tensors(BlockType::KV);
+    for (const auto& [role, plane] : planes) {
+      plane[0].fill_(7 + layer);
+    }
+    group.layers.emplace_back(
+        HostKVLayerLayout{layer, layer, std::move(planes)});
+  }
+  const HostKVLayout layout(2, {std::move(group)}, cpu);
+  ASSERT_TRUE(
+      copy_host_backed_device_blocks(layout, {{0, 3, 0}}, /*is_load=*/false));
+  const torch::Tensor untouched_key = owner.host_caches()[0].get_k_cache()[0];
+  untouched_key.fill_(25);
+
+  ModelInputParams params;
+  params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  params.meta.batch_id = 9;
+  params.parallel.layer_wise_load_batch_id = params.meta.batch_id;
+  params.parallel.layer_wise_load_synchronizer =
+      std::make_shared<PrefillRestoreSynchronizer>(layout);
+  params.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
+  params.attention.host.kv_seq_lens = {2};
+  params.attention.host.q_seq_lens = {1};
+  ASSERT_TRUE(
+      owner.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < 2; ++layer) {
+    ASSERT_TRUE(owner.synchronize_layer(layer));
+    for (const KVCacheTensor& plane : caches[layer].get_cache_tensors()) {
+      EXPECT_TRUE(plane.tensor[1].eq(7 + layer).all().item<bool>());
+      plane.tensor[1][1].fill_(13 + layer);
+    }
+  }
+  ASSERT_TRUE(owner.finish());
+  EXPECT_TRUE(untouched_key.eq(25).all().item<bool>());
+}
+
 template <int32_t kKvSplitSize>
 void check_prefill_split_sharing_and_index_copies() {
   SCOPED_TRACE(kKvSplitSize);
@@ -933,6 +1016,8 @@ void check_prefill_split_sharing_and_index_copies() {
   }
   for (int32_t rank = 0; rank < kWorldSize; ++rank) {
     owners[rank] = allocations[rank].get();
+    EXPECT_EQ(owners[rank]->owns_host_pool_restore(),
+              rank % kRanksPerShard == 0);
   }
   constexpr int64_t kBlock = 1;
   constexpr int64_t kIndexPage = kKvSplitSize * kBlock;

@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <unordered_set>
 #include <utility>
@@ -43,6 +44,31 @@ class BlockKeyHash final {
            (block_hash + 0x9e3779b9U + (group_hash << 6U) + (group_hash >> 2U));
   }
 };
+
+bool valid_mappings(const HostKVLayout& layout,
+                    const std::vector<HostKVMapping>& mappings,
+                    bool is_load,
+                    std::unordered_set<BlockKey, BlockKeyHash>& destinations) {
+  for (const HostKVMapping& mapping : mappings) {
+    if (layout.find_group(mapping.group_id) == nullptr ||
+        mapping.host_block_id < 0 ||
+        mapping.host_block_id >= layout.host_block_count(mapping.group_id) ||
+        mapping.device_block_id < 0 ||
+        mapping.device_block_id >=
+            layout.device_block_count(mapping.group_id)) {
+      LOG(ERROR) << "Host KV request contains an unknown group or block.";
+      return false;
+    }
+
+    const int64_t destination =
+        is_load ? mapping.device_block_id : mapping.host_block_id;
+    if (!destinations.emplace(mapping.group_id, destination).second) {
+      LOG(ERROR) << "Host KV request contains a duplicate destination.";
+      return false;
+    }
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -82,32 +108,9 @@ bool HostKVTransfer::valid_request(const HostKVRequest& request,
   std::unordered_set<BlockKey, BlockKeyHash> destinations;
   destinations.reserve(request.target_mappings.size() +
                        request.draft_mappings.size());
-  const auto validate_mappings =
-      [this, is_load, &destinations](
-          const std::vector<HostKVMapping>& mappings) {
-        for (const HostKVMapping& mapping : mappings) {
-          const HostKVGroupLayout* group = layout_.find_group(mapping.group_id);
-          if (group == nullptr || mapping.host_block_id < 0 ||
-              mapping.host_block_id >=
-                  layout_.host_block_count(mapping.group_id) ||
-              mapping.device_block_id < 0 ||
-              mapping.device_block_id >=
-                  layout_.device_block_count(mapping.group_id)) {
-            LOG(ERROR) << "Host KV request contains an unknown group or block.";
-            return false;
-          }
-
-          const int64_t destination =
-              is_load ? mapping.device_block_id : mapping.host_block_id;
-          if (!destinations.emplace(mapping.group_id, destination).second) {
-            LOG(ERROR) << "Host KV request contains a duplicate destination.";
-            return false;
-          }
-        }
-        return true;
-      };
-  return validate_mappings(request.target_mappings) &&
-         validate_mappings(request.draft_mappings);
+  return valid_mappings(
+             layout_, request.target_mappings, is_load, destinations) &&
+         valid_mappings(layout_, request.draft_mappings, is_load, destinations);
 }
 
 bool HostKVTransfer::valid_handle(const HostKVRequest& request,
@@ -146,6 +149,46 @@ std::unique_ptr<HostKVTransfer> create_host_kv_transfer(
                                                compute_stream,
                                                config.layer_copy_batches,
                                                /*batch_memcpy=*/nullptr);
+}
+
+bool copy_host_backed_device_blocks(const HostKVLayout& layout,
+                                    const std::vector<HostKVMapping>& mappings,
+                                    bool is_load) {
+  std::unordered_set<BlockKey, BlockKeyHash> destinations;
+  destinations.reserve(mappings.size());
+  if (!valid_mappings(layout, mappings, is_load, destinations)) {
+    return false;
+  }
+  for (const auto& group : layout.groups()) {
+    for (const auto& layer : group.layers) {
+      for (const auto& [role, tensor] : layer.device_roles) {
+        if (!tensor.is_cpu() || layer.block_type != BlockType::KV) {
+          LOG(ERROR) << "Host-backed Device copy requires CPU KV planes.";
+          return false;
+        }
+      }
+    }
+  }
+  for (const HostKVMapping& mapping : mappings) {
+    const HostKVGroupLayout& group = layout.group(mapping.group_id);
+    for (const HostKVLayerLayout& layer : group.layers) {
+      for (const auto& [role, device_tensor] : layer.device_roles) {
+        const torch::Tensor& host_tensor = group.host_roles.at(role);
+        const size_t element_size = host_tensor.element_size();
+        auto* host_data = static_cast<char*>(host_tensor.data_ptr()) +
+                          (mapping.host_block_id * host_tensor.stride(0) +
+                           layer.group_layer_slot * host_tensor.stride(1)) *
+                              element_size;
+        auto* device_data =
+            static_cast<char*>(device_tensor.data_ptr()) +
+            mapping.device_block_id * device_tensor.stride(0) * element_size;
+        std::memcpy(is_load ? device_data : host_data,
+                    is_load ? host_data : device_data,
+                    layout.block_bytes(mapping.group_id, role));
+      }
+    }
+  }
+  return true;
 }
 
 }  // namespace xllm

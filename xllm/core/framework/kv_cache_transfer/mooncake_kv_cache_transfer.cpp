@@ -745,8 +745,6 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
   }
 
   std::unordered_set<std::string> failed_keys;
-  // Failures whose batch retirement proved the destination buffers were no
-  // longer written; only these may be reported as UNSAFE to the caller.
   std::unordered_set<std::string> unsafe_keys;
   const CacheNamespace cache_namespace =
       is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
@@ -795,8 +793,8 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
         failed_keys.insert(key);
         if (unsafe) {
           unsafe_keys.insert(key);
+          layer_safe = false;
         }
-        layer_safe = false;
       }
     }
     if (!is_spec_draft) {

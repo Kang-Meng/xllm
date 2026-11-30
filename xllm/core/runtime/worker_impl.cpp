@@ -613,9 +613,12 @@ bool WorkerImpl::allocate_kv_cache_storage(
         kv_caches_,
         host_group,
         parallel_args_.kv_split_size_effective(),
-        parallel_args_.kv_split_rank());
+        parallel_args_.kv_split_rank(),
+        /*load_resident_layer=*/options_.host_blocks_factor() > 1.0);
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
+  }
+  if (!target_configures_layerwise || options_.host_blocks_factor() > 1.0) {
     init_hierarchy_kv_cache_transfer(kv_cache_shape, create_options);
   }
 
@@ -2783,7 +2786,14 @@ void WorkerImpl::register_hierarchy_kv_cache(
   HierarchyKVCacheTransfer::CacheRegistration registration;
   registration.role = role;
   registration.enable_mla = context_.get_model_args().enable_mla();
-  registration.device_kv_caches = &kv_caches_;
+  if (prefill_layerwise_kv_cache_ != nullptr) {
+    registration.device_kv_caches = &prefill_layerwise_kv_cache_->host_caches();
+    registration.host_backed_device = true;
+    registration.restore_owner =
+        prefill_layerwise_kv_cache_->owns_host_pool_restore();
+  } else {
+    registration.device_kv_caches = &kv_caches_;
+  }
   registration.kv_cache_shape =
       hierarchy_kv_cache_transfer_context_->kv_cache_shape;
   registration.create_options =

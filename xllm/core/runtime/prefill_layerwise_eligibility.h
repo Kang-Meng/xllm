@@ -46,8 +46,6 @@ class PrefillLayerwiseEligibility final {
   bool enable_prefill_piecewise_graph = false;
   bool is_draft_engine = false;
   bool enable_sleep_mode = false;
-  bool enable_kvcache_store = false;
-  double host_blocks_factor = 1.0;
   int32_t cp_size = 1;
   int32_t layerwise_split_size = 1;
   int32_t kv_split_size_effective = 1;
@@ -116,10 +114,6 @@ class PrefillLayerwiseEligibility final {
     }
     if (enable_sleep_mode) {
       return "Prefill layerwise offload does not support sleep mode.";
-    }
-    if (enable_kvcache_store || host_blocks_factor > 1.0) {
-      return "Prefill layerwise offload owns its Host data; Host/Store "
-             "hierarchy cannot be combined.";
     }
     if (kv_cache_dtype != "auto") {
       return "Prefill layerwise offload requires kv_cache_dtype=auto.";
