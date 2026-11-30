@@ -602,10 +602,8 @@ void ChatServiceImpl::process_async_rpc_impl(
   // Preserve parser-relevant special tokens in decoded output
   // so tool call detectors can match their control markers.
   // Aligns with vLLM parser adjust_request behavior.
-  if (api_service::should_run_tool_call_parser(request_params.tools,
-                                               tool_call_parser_format_)) {
-    request_params.skip_special_tokens = false;
-  }
+  api_service::preserve_special_tokens_for_tool_parser(
+      request_params, tool_call_parser_format_);
 
   master_->handle_request(std::move(messages),
                           std::move(prompt_tokens),
@@ -710,10 +708,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     request_params.decode_address = rpc_request.routing().decode_name();
   }
 
-  if (api_service::should_run_tool_call_parser(request_params.tools,
-                                               tool_call_parser_format_)) {
-    request_params.skip_special_tokens = false;
-  }
+  api_service::preserve_special_tokens_for_tool_parser(
+      request_params, tool_call_parser_format_);
 
   const bool is_force_reasoning = api_service::get_enable_thinking_from_request(
       request_params.chat_template_kwargs, reasoning_parser_format_);
@@ -838,6 +834,8 @@ void MMChatServiceImpl::process_async_rpc_impl(
   }
   request_params.timing = std::make_shared<RequestTiming>();
   request_params.timing->record_arrival(arrival_time);
+  api_service::preserve_special_tokens_for_tool_parser(
+      request_params, tool_call_parser_format_);
   std::vector<Message> messages =
       chat_messages_from_proto(*request, /*mode=*/ServingMode::VLM);
   rate_limit_guard.dismiss();
@@ -896,6 +894,9 @@ void MMChatServiceImpl::process_chat_request(
   if (rpc_request.has_stream_options()) {
     include_usage = rpc_request.stream_options().include_usage();
   }
+
+  api_service::preserve_special_tokens_for_tool_parser(
+      request_params, tool_call_parser_format_);
 
   const bool is_force_reasoning = api_service::get_enable_thinking_from_request(
       request_params.chat_template_kwargs, reasoning_parser_format_);

@@ -30,6 +30,7 @@ limitations under the License.
 #include "common.pb.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/thinking_mode_resolver.h"
+#include "core/framework/request/request_params.h"
 #include "core/framework/request/usage.h"
 #include "function_call/function_call.h"
 
@@ -80,6 +81,14 @@ inline bool should_run_tool_call_parser(
   }
   return should_run_tool_call_parser(
       tools, function_call::FunctionCallParser(tools, parser_format));
+}
+
+inline void preserve_special_tokens_for_tool_parser(
+    RequestParams& params,
+    const std::string& parser_format) {
+  if (should_run_tool_call_parser(params.tools, parser_format)) {
+    params.skip_special_tokens = false;
+  }
 }
 
 inline bool check_for_unstreamed_tool_args(

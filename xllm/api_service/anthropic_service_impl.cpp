@@ -689,10 +689,8 @@ void AnthropicServiceImpl::process_async_impl(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
   request_params.timing = call->request_timing();
 
-  if (api_service::should_run_tool_call_parser(request_params.tools,
-                                               tool_call_parser_format_)) {
-    request_params.skip_special_tokens = false;
-  }
+  api_service::preserve_special_tokens_for_tool_parser(
+      request_params, tool_call_parser_format_);
 
   // Force reasoning only for formats whose prompt already opens the block.
   // Other formats retain their existing Anthropic parsing defaults.

@@ -21,8 +21,11 @@ limitations under the License.
 #include <nlohmann/json.hpp>
 
 #include "anthropic.pb.h"
+#include "api_service/mm_service_utils.h"
 #include "api_service/utils.h"
 #include "chat.pb.h"
+#include "core/framework/request/request_params.h"
+#include "multimodal.pb.h"
 #include "parser/reasoning_detector.h"
 
 namespace xllm {
@@ -723,6 +726,72 @@ TEST_F(PreprocessChatJsonTest, InvalidToolHistoryNamesExactArgumentParameter) {
                              "messages[0].tool_calls[0].function.arguments");
     }
   }
+}
+
+TEST_F(PreprocessChatJsonTest, VlmJsonPreservesReasoningContentAndTools) {
+  const nlohmann::json body = {
+      {"model", "test-vlm"},
+      {"tools",
+       {{{"type", "function"},
+         {"function",
+          {{"name", "get_weather"},
+           {"description", "Get weather"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"city", {{"type", "string"}}}}}}}}}}}},
+      {"messages",
+       {{{"role", "user"},
+         {"content",
+          {{{"type", "image_url"},
+            {"image_url", {{"url", "data:image/png;base64,AA=="}}}},
+           {{"type", "text"}, {"text", "What is the weather?"}}}}},
+        {{"role", "assistant"},
+         {"content", ""},
+         {"reasoning_content", "Inspect image then query weather."},
+         {"tool_calls",
+          {{{"id", "call_1"},
+            {"type", "function"},
+            {"function",
+             {{"name", "get_weather"},
+              {"arguments", R"({"city":"Beijing"})"}}}}}}},
+        {{"role", "tool"},
+         {"tool_call_id", "call_1"},
+         {"content", R"({"temp":22})"}}}}};
+
+  auto [status, processed] =
+      ChatJsonParser::get(ServingMode::VLM).preprocess(body.dump());
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  proto::MMChatRequest request;
+  const auto parse_status =
+      google::protobuf::util::JsonStringToMessage(processed, &request);
+  ASSERT_TRUE(parse_status.ok()) << parse_status.ToString();
+
+  std::vector<Message> messages;
+  const Status build_status = mm_service_utils::build_messages(
+      request.messages(), messages, /*image_limit=*/4);
+  ASSERT_TRUE(build_status.ok()) << build_status.message();
+  ASSERT_EQ(messages.size(), 3u);
+  ASSERT_TRUE(messages[1].reasoning_content.has_value());
+  EXPECT_EQ(messages[1].reasoning_content.value(),
+            "Inspect image then query weather.");
+
+  RequestParams params(request, "", "");
+  ASSERT_EQ(params.tools.size(), 1u);
+  EXPECT_TRUE(params.skip_special_tokens);
+  api_service::preserve_special_tokens_for_tool_parser(params, "");
+  EXPECT_TRUE(params.skip_special_tokens);
+  api_service::preserve_special_tokens_for_tool_parser(params, "deepseekv41");
+  EXPECT_FALSE(params.skip_special_tokens);
+
+  RequestParams no_tools_params;
+  EXPECT_TRUE(no_tools_params.skip_special_tokens);
+  api_service::preserve_special_tokens_for_tool_parser(no_tools_params,
+                                                       "deepseekv41");
+  EXPECT_TRUE(no_tools_params.skip_special_tokens);
+  api_service::preserve_special_tokens_for_tool_parser(no_tools_params,
+                                                       "kimi_k3");
+  EXPECT_FALSE(no_tools_params.skip_special_tokens);
 }
 
 }  // namespace xllm

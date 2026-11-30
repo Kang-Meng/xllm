@@ -175,5 +175,55 @@ TEST(MMServiceUtilsTest, PreservesTextOnValidationFailure) {
   EXPECT_EQ(text->text(), payload);
 }
 
+TEST(MMServiceUtilsTest, PreservesReasoningContentAndToolCallHistory) {
+  proto::MMChatRequest request;
+
+  proto::MMChatMessage* user_msg = request.add_messages();
+  user_msg->set_role("user");
+  proto::MMInputData* image = user_msg->add_content();
+  image->set_type("image_url");
+  image->mutable_image_url()->set_url("data:image/png;base64,AA==");
+  proto::MMInputData* user_text = user_msg->add_content();
+  user_text->set_type("text");
+  user_text->set_text("check weather");
+
+  proto::MMChatMessage* assistant_msg = request.add_messages();
+  assistant_msg->set_role("assistant");
+  assistant_msg->set_reasoning_content("Need to call weather tool first.");
+  proto::ToolCall* tool_call = assistant_msg->add_tool_calls();
+  tool_call->set_id("call_1");
+  tool_call->set_type("function");
+  tool_call->mutable_function()->set_name("get_weather");
+  tool_call->mutable_function()->set_arguments(R"({"city":"Beijing"})");
+
+  proto::MMChatMessage* tool_msg = request.add_messages();
+  tool_msg->set_role("tool");
+  tool_msg->set_tool_call_id("call_1");
+  proto::MMInputData* tool_text = tool_msg->add_content();
+  tool_text->set_type("text");
+  tool_text->set_text(R"({"temp":22})");
+
+  std::vector<Message> messages;
+  const Status status =
+      build_messages(request.messages(), messages, /*image_limit=*/4);
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_EQ(messages.size(), 3u);
+
+  EXPECT_FALSE(messages[0].reasoning_content.has_value());
+  ASSERT_TRUE(messages[1].reasoning_content.has_value());
+  EXPECT_EQ(messages[1].reasoning_content.value(),
+            "Need to call weather tool first.");
+  ASSERT_TRUE(messages[1].tool_calls.has_value());
+  ASSERT_EQ(messages[1].tool_calls->size(), 1u);
+  EXPECT_EQ(messages[1].tool_calls->front().id, "call_1");
+  EXPECT_EQ(messages[1].tool_calls->front().function.name, "get_weather");
+  EXPECT_EQ(messages[1].tool_calls->front().function.arguments,
+            R"({"city":"Beijing"})");
+
+  EXPECT_FALSE(messages[2].reasoning_content.has_value());
+  ASSERT_TRUE(messages[2].tool_call_id.has_value());
+  EXPECT_EQ(messages[2].tool_call_id.value(), "call_1");
+}
+
 }  // namespace
 }  // namespace xllm::mm_service_utils
