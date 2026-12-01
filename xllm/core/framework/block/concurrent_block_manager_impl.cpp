@@ -99,10 +99,9 @@ void ConcurrentBlockManagerImpl::cache(const std::vector<Block>& blocks) {
 
 std::optional<std::vector<Block>>
 ConcurrentBlockManagerImpl::allocate_for_sequence(Sequence* seq,
-                                                  KVCacheState& kv_state,
                                                   size_t num_tokens) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  return inner_->allocate_for_sequence(seq, kv_state, num_tokens);
+  return inner_->allocate_for_sequence(seq, num_tokens);
 }
 
 bool ConcurrentBlockManagerImpl::allocate_for_prefetch(Sequence* seq,

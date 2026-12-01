@@ -39,12 +39,12 @@ SlidingWindowBlockManager::SlidingWindowBlockManager(const Options& options)
 
 std::optional<std::vector<Block>>
 SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
-                                                 KVCacheState& kv_state,
                                                  size_t num_tokens) {
   if (seq == nullptr) {
     return std::nullopt;
   }
 
+  KVCacheState& kv_state = seq->kv_state();
   release_out_of_window(seq, kv_state);
 
   const size_t block_size = this->block_size();

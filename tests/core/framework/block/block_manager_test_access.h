@@ -38,9 +38,8 @@ class TestBlockManagerPool final : public BlockManagerPool {
   using BlockManagerPool::BlockManagerPool;
 
   BlockManager* leaf_of(int32_t dp_rank, BlockType type) const {
-    const auto* composite = static_cast<const CompositeBlockManager*>(
-        block_managers_.at(static_cast<size_t>(dp_rank)).get());
-    return block_test::leaf_of(*composite, type);
+    return block_test::leaf_of(
+        *block_managers_.at(static_cast<size_t>(dp_rank)), type);
   }
 };
 

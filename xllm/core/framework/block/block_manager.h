@@ -40,14 +40,6 @@ limitations under the License.
 
 namespace xllm {
 
-// AUTOMATIC publishes a completed block during allocation. EXPLICIT waits for
-// an explicit cache() call. Host uses EXPLICIT so a D2H copy becomes visible
-// only after the transfer succeeds.
-enum class PrefixCachePublishMode : int8_t {
-  AUTOMATIC,
-  EXPLICIT,
-};
-
 class BlockManager {
  public:
   struct Options {
@@ -98,9 +90,6 @@ class BlockManager {
     // these yet.
     PROPERTY(uint32_t, prefetch_batch_size) = 2;
     PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
-    // Keep a completed Decode LINEAR checkpoint until the hierarchy pool can
-    // pair it with a Host LINEAR destination.
-    PROPERTY(bool, preserve_decode_checkpoint) = false;
     // Decode schedule overlap. The completed LINEAR result sits on the front
     // block. Overlap off writes that result into the back block.
     PROPERTY(bool, enable_schedule_overlap) = false;
@@ -113,10 +102,6 @@ class BlockManager {
     // future host offload participation -- see
     // leaf_participates_in_prefix_cache in composite_block_manager.cpp.
     PROPERTY(bool, instance_is_decode) = false;
-    // AUTOMATIC publishes a completed LINEAR read source during allocation.
-    // EXPLICIT waits for cache(). Host uses EXPLICIT.
-    PROPERTY(PrefixCachePublishMode,
-             prefix_cache_publish_mode) = PrefixCachePublishMode::AUTOMATIC;
   };
 
   explicit BlockManager(Options options) : options_(options) {}
@@ -224,7 +209,7 @@ class BlockManager {
 
   // —— Sequence-level growth interface (pure: every concrete manager defines
   // its own policy) ——
-  // Grows this manager's block_type() blocks for a sequence and returns the
+  // Grows this manager's HBM block_type() blocks for a sequence and returns the
   // blocks it newly allocated this round (empty when nothing is needed),
   // std::nullopt on shortage. The flat-KV default lives in BlockManagerImpl;
   // SlidingWindow / Single override; CompositeBlockManager fans out to leaves.
@@ -233,7 +218,6 @@ class BlockManager {
   // releases its own slid-out blocks in place as part of this call).
   virtual std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
       size_t num_tokens) = 0;
 
   virtual bool allocate_for_prefetch(Sequence* /*seq*/, size_t /*num_tokens*/) {

@@ -41,7 +41,6 @@ class EmbeddingBlockManager final : public BlockManagerImpl {
   // -- the composite commits the returned block under BlockType::EMBEDDING.
   std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
       size_t num_tokens) override;
 
   // EMBEDDING never serves prefix cache; these must not be reached.

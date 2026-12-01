@@ -68,12 +68,7 @@ class CompositeBlockManager : public BlockManager {
     UNSUPPORTED,
   };
 
-  using PrefixCachePublishMode = ::xllm::PrefixCachePublishMode;
-
-  CompositeBlockManager(
-      LeafMap leaves,
-      const BlockManager::Options& options,
-      PrefixCachePublishMode publish_mode = PrefixCachePublishMode::AUTOMATIC);
+  CompositeBlockManager(LeafMap leaves, const BlockManager::Options& options);
   ~CompositeBlockManager() override = default;
 
   bool is_composite() const override { return true; }
@@ -82,11 +77,7 @@ class CompositeBlockManager : public BlockManager {
   // each leaf's own primitives and writes results back into KVCacheState
   // under the leaf's block_type().
   bool allocate_sequence(Sequence* seq, size_t num_tokens);
-  bool allocate_sequence(Sequence* seq,
-                         KVCacheState& kv_state,
-                         size_t num_tokens);
   void deallocate_for_sequence(Sequence* seq);
-  void deallocate_for_sequence(Sequence* seq, KVCacheState& kv_state);
   using PrefixHashCache =
       std::map<std::pair<BlockHasherType, size_t>, std::vector<XXH3Key>>;
   size_t prefix_hit_tokens(const Sequence& sequence) const;
@@ -99,16 +90,6 @@ class CompositeBlockManager : public BlockManager {
   void cache_full_blocks_for_sequence(Sequence* seq);
   void cache_blocks(BlockType type, const std::vector<Block>& blocks);
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
-
-  // Probe every prefix-capable leaf without mounting the returned aliases.
-  // The two-argument overload uses sequence->kv_state(); hierarchy callers use
-  // the explicit state overload for Host leaves.
-  static std::vector<ProbeResult> probe_prefix_cache(Sequence* seq,
-                                                     const LeafMap& leaves);
-  static std::vector<ProbeResult> probe_prefix_cache(
-      Sequence* seq,
-      const LeafMap& leaves,
-      const KVCacheState& existing_state);
 
   const LeafMap& leaf_entries() const { return leaves_; }
   LeafCombination leaf_combination() const { return combination_; }
@@ -125,7 +106,6 @@ class CompositeBlockManager : public BlockManager {
   std::vector<Block> allocate(size_t num_blocks) override;
   std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
       size_t num_tokens) override;
   std::vector<Block> allocate_shared(
       const Slice<int32_t>& tokens_ids,
@@ -154,13 +134,17 @@ class CompositeBlockManager : public BlockManager {
   size_t num_sub_managers() const { return leaves_.size(); }
 
  private:
+  static std::vector<ProbeResult> probe_prefix_cache(
+      Sequence* seq,
+      const LeafMap& leaves,
+      const KVCacheState& existing_state);
+
   BlockManager* leaf_of(BlockType type) const;
 
   static LeafCombination classify_leaf_combination(const LeafMap& leaves);
 
   LeafMap leaves_;
   LeafCombination combination_;
-  PrefixCachePublishMode publish_mode_;
 };
 
 // Build the leaf map for one DP rank. Base cache-bearing layouts are flat KV,

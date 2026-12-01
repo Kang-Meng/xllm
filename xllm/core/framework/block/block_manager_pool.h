@@ -172,7 +172,7 @@ class BlockManagerPool : public KVCacheManager {
 
   // the options for the block manager
   Options options_;
-  std::vector<std::unique_ptr<BlockManager>> block_managers_;
+  std::vector<std::unique_ptr<CompositeBlockManager>> block_managers_;
 };
 
 }  // namespace xllm

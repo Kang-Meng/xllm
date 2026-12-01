@@ -559,13 +559,11 @@ TEST(BatchInputBuilderTest, DSV4LaterChunkSkipsExpiredSWABlocks) {
                                           /*request_id=*/"req_0");
   sequence.kv_state().add_blocks(BlockType::KV,
                                  incremental_manager.allocate(4));
-  auto prior =
-      swa_manager.allocate_for_sequence(&sequence, sequence.kv_state(), 48);
+  auto prior = swa_manager.allocate_for_sequence(&sequence, 48);
   ASSERT_TRUE(prior.has_value());
   sequence.kv_state().add_blocks(BlockType::SWA, std::move(*prior));
   sequence.kv_state().set_kv_cache_tokens_num(48);
-  auto tail =
-      swa_manager.allocate_for_sequence(&sequence, sequence.kv_state(), 64);
+  auto tail = swa_manager.allocate_for_sequence(&sequence, 64);
   ASSERT_TRUE(tail.has_value());
   sequence.kv_state().add_blocks(BlockType::SWA, std::move(*tail));
   const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::SWA);
@@ -2686,8 +2684,7 @@ TEST(BatchTest, DecodeEngramHistoryPreservesSparseSwaColumns) {
     seq.kv_state().add_blocks(
         BlockType::KV,
         kv_manager.allocate((prompt_size + block_size) / block_size));
-    auto swa_blocks = swa_manager.allocate_for_sequence(
-        &seq, seq.kv_state(), prompt_size + 1);
+    auto swa_blocks = swa_manager.allocate_for_sequence(&seq, prompt_size + 1);
     ASSERT_TRUE(swa_blocks.has_value());
     seq.kv_state().add_blocks(BlockType::SWA, std::move(*swa_blocks));
     const auto& swa_table = seq.kv_state().blocks(BlockType::SWA);
@@ -2852,8 +2849,7 @@ TEST(BatchTest, DecodeEngramHistorySkipsInvalidSwaPlaceholder) {
   seq.kv_state().add_blocks(BlockType::KV, kv_manager.allocate(3));
   seq.kv_state().incr_kv_cache_tokens_num(1);
   seq.append_token(2);
-  auto swa_blocks =
-      swa_manager.allocate_for_sequence(&seq, seq.kv_state(), /*num_tokens=*/9);
+  auto swa_blocks = swa_manager.allocate_for_sequence(&seq, /*num_tokens=*/9);
   ASSERT_TRUE(swa_blocks.has_value());
   seq.kv_state().add_blocks(BlockType::SWA, std::move(*swa_blocks));
   const auto& swa_table = seq.kv_state().blocks(BlockType::SWA);
@@ -3194,12 +3190,13 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   Batch third;
   third.add(&sequence, 1);
   ForwardInput third_input = third.prepare_forward_input(1, 0, args);
-  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(third_input.input_params.embedding.linear_state_read_ids.front(),
             source_id);
   const int32_t third_output_id =
       third_input.input_params.embedding.linear_state_ids.front();
-  EXPECT_EQ(third_output_id, source_id);
+  EXPECT_NE(third_output_id, source_id);
+  EXPECT_NE(third_output_id, first_output_id);
   third.process_sample_output(fake, false);
   accepted.outputs.front().tokens.resize(2);
   second.process_sample_output(accepted, true);
@@ -3207,8 +3204,10 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   // The resized row commits two tokens from the post-placeholder cursor 2051.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2053u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
-  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-  EXPECT_EQ(sequence.get_linear_state_slot_id(), third_output_id);
+  const auto linear = sequence.kv_state().blocks(BlockType::LINEAR);
+  ASSERT_EQ(linear.size(), 2u);
+  EXPECT_EQ(linear.front().id(), third_output_id);
+  EXPECT_EQ(linear.back().id(), first_output_id);
   manager.deallocate_for_sequence(&sequence);
 }
 

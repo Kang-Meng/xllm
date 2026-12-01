@@ -50,11 +50,10 @@ struct OffloadBlockPair {
   size_t checkpoint_row = 0;
 };
 
+using OffloadBlockPairQueue =
+    moodycamel::BlockingConcurrentQueue<std::shared_ptr<OffloadBlockPair>>;
 class HierarchyBlockManagerPool : public BlockManagerPool {
  public:
-  using OffloadBlockPairQueue =
-      moodycamel::BlockingConcurrentQueue<std::shared_ptr<OffloadBlockPair>>;
-
   explicit HierarchyBlockManagerPool(const BlockManagerPool::Options& options,
                                      Engine* engine,
                                      int32_t dp_size = 1);
@@ -88,12 +87,8 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
  private:
   friend class HierarchyPoolTestPeer;
 
-  // True when this allocation queues a LINEAR restore. The corresponding
-  // front slots are not valid offload operands until that H2D is consumed.
-  bool collect_load_block_transfer_infos(Sequence* sequence);
-  void collect_offload_pairs(Sequence* sequence,
-                             bool releasing_sequence = false,
-                             bool linear_restore_queued = false);
+  void collect_load_block_transfer_infos(Sequence* sequence);
+  void collect_offload_pairs(Sequence* sequence);
   bool should_probe_prefix_cache(Sequence* sequence) const;
   void transfer_offload_blocks();
 

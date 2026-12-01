@@ -174,8 +174,6 @@ CompositeBlockManager::LeafMap build_composite_leaves(
     linear_options.block_size(linear_block_size);
     linear_options.enable_prefix_cache(linear_prefix_cache);
     linear_options.block_type(BlockType::LINEAR);
-    linear_options.preserve_decode_checkpoint(
-        is_decode && options.preserve_decode_checkpoint());
     leaves.emplace(
         BlockType::LINEAR,
         CompositeBlockManager::LeafEntry{
@@ -269,12 +267,10 @@ CompositeBlockManager::LeafMap build_composite_leaves(
 
 CompositeBlockManager::CompositeBlockManager(
     LeafMap leaves,
-    const BlockManager::Options& options,
-    PrefixCachePublishMode publish_mode)
+    const BlockManager::Options& options)
     : BlockManager(options),
       leaves_(std::move(leaves)),
-      combination_(classify_leaf_combination(leaves_)),
-      publish_mode_(publish_mode) {
+      combination_(classify_leaf_combination(leaves_)) {
   CHECK(!leaves_.empty()) << "CompositeBlockManager requires at least one leaf";
 }
 
@@ -309,8 +305,7 @@ BlockManager* CompositeBlockManager::leaf_of(BlockType type) const {
 }
 
 void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
-  if (seq == nullptr || seq->is_graph_warmup() ||
-      publish_mode_ == PrefixCachePublishMode::EXPLICIT) {
+  if (seq == nullptr || seq->is_graph_warmup()) {
     return;
   }
   // LoRA prefix-cache isolation: seed the published block hashes with this
@@ -416,15 +411,7 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
   if (seq == nullptr) {
     return false;
   }
-  return allocate_sequence(seq, seq->kv_state(), num_tokens);
-}
-
-bool CompositeBlockManager::allocate_sequence(Sequence* seq,
-                                              KVCacheState& kv_state,
-                                              size_t num_tokens) {
-  if (seq == nullptr) {
-    return false;
-  }
+  KVCacheState& kv_state = seq->kv_state();
 
   // Publish blocks completed by the previous forward before growing again.
   // SlidingWindowBlockManager can then release a cached, slid-out block and
@@ -437,7 +424,7 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
   std::map<BlockType, std::vector<Block>> staged;
 
   for (auto& [type, entry] : leaves_) {
-    auto blocks = entry.leaf->allocate_for_sequence(seq, kv_state, num_tokens);
+    auto blocks = entry.leaf->allocate_for_sequence(seq, num_tokens);
     if (!blocks.has_value()) {
       return false;
     }
@@ -482,30 +469,13 @@ void CompositeBlockManager::deallocate_for_sequence(Sequence* seq) {
   if (seq == nullptr) {
     return;
   }
-  deallocate_for_sequence(seq, seq->kv_state());
-}
-
-void CompositeBlockManager::deallocate_for_sequence(Sequence* seq,
-                                                    KVCacheState& kv_state) {
-  if (seq == nullptr) {
-    return;
-  }
   // Publish prefix cache first, then release blocks. seq->reset() belongs to
   // the pool caller.
   cache_for_sequence(seq);
   for (const auto& [type, entry] : leaves_) {
     (void)entry;
-    kv_state.erase_blocks(type);
+    seq->kv_state().erase_blocks(type);
   }
-}
-
-std::vector<CompositeBlockManager::ProbeResult>
-CompositeBlockManager::probe_prefix_cache(Sequence* seq,
-                                          const LeafMap& leaves) {
-  if (seq == nullptr) {
-    return {};
-  }
-  return probe_prefix_cache(seq, leaves, seq->kv_state());
 }
 
 std::vector<CompositeBlockManager::ProbeResult>
@@ -900,8 +870,7 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
   // SWA / KV get their flush from the pre-grow hook at the top of
   // the next allocate_sequence.
   if (seq == nullptr || seq->is_graph_warmup() ||
-      combination_ == LeafCombination::UNSUPPORTED ||
-      publish_mode_ == PrefixCachePublishMode::EXPLICIT) {
+      combination_ == LeafCombination::UNSUPPORTED) {
     return;
   }
   // LoRA prefix-cache isolation: seed the mid-step (chunked-prefill) flush
@@ -995,7 +964,6 @@ std::vector<Block> CompositeBlockManager::allocate(size_t /*num_blocks*/) {
 
 std::optional<std::vector<Block>> CompositeBlockManager::allocate_for_sequence(
     Sequence* /*seq*/,
-    KVCacheState& /*kv_state*/,
     size_t /*num_tokens*/) {
   NOT_IMPLEMENTED();
   return std::nullopt;

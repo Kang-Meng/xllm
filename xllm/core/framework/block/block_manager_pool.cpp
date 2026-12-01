@@ -38,11 +38,6 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
   block_managers_.reserve(dp_size);
 
   BlockManager::Options block_options;
-  const auto& host_capacities = options_.host_num_blocks_by_type();
-  const auto host_linear_capacity = host_capacities.find(BlockType::LINEAR);
-  const bool has_host_linear_destination =
-      host_linear_capacity != host_capacities.end() &&
-      host_linear_capacity->second > 0;
   block_options.num_blocks(options_.num_blocks())
       .block_size(options_.block_size())
       .swa_block_size(options_.swa_block_size())
@@ -62,8 +57,6 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
       .model_id(options_.model_id())
       .enable_linear_state(options_.enable_linear_state())
       .linear_state_num_slots(options_.linear_state_num_slots())
-      .preserve_decode_checkpoint(options_.enable_host_offload() &&
-                                  has_host_linear_destination)
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .num_speculative_tokens(options_.num_speculative_tokens())
       .instance_is_decode(options_.instance_is_decode());
@@ -166,9 +159,7 @@ void BlockManagerPool::deallocate(Sequence* sequence) {
   int32_t dp_rank = get_dp_rank(sequence);
   // The composite fans deallocate (with final cache) out across all leaves,
   // including the EMBEDDING, LINEAR and KV leaves.
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
-  composite->deallocate_for_sequence(sequence);
+  block_managers_[dp_rank]->deallocate_for_sequence(sequence);
   sequence->reset();
 }
 
@@ -204,8 +195,7 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
   // The leaves (KV / SWA / EMBEDDING / LINEAR) apply their own
   // strategy; the pool only orchestrates prefix-share-then-beam-then-grow,
   // which beam (KV copy-on-write) must sit between.
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
+  auto* composite = block_managers_[dp_rank].get();
   if (started_empty) {
     composite->allocate_shared_for_sequence(sequence);
   }
@@ -234,13 +224,9 @@ std::vector<Block> BlockManagerPool::allocate(size_t num_tokens,
   dp_rank = get_manager_with_max_available_blocks();
   const size_t block_size = options_.block_size();
   const size_t num_blocks_needed = (num_tokens + block_size - 1) / block_size;
-  // block_managers_[dp_rank] is always a CompositeBlockManager, whose
-  // type-ambiguous allocate(size_t) is NOT_IMPLEMENTED. Route to the KV leaf
-  // explicitly (this raw-block path is the flat-KV-only helper used to seed /
-  // evict the prefix cache; a window-only layout must not call it).
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
-  return composite->allocate_blocks(BlockType::KV, num_blocks_needed);
+  // This flat-KV-only helper seeds or evicts the prefix cache via the KV leaf.
+  return block_managers_[dp_rank]->allocate_blocks(BlockType::KV,
+                                                   num_blocks_needed);
 }
 
 bool BlockManagerPool::try_allocate(Sequence* sequence) {
@@ -248,8 +234,7 @@ bool BlockManagerPool::try_allocate(Sequence* sequence) {
 
   // Composite path: prefix-share + grow via the leaves, then advance the token
   // counter (try_allocate admits the full prompt up front).
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
+  auto* composite = block_managers_[dp_rank].get();
   composite->allocate_shared_for_sequence(sequence);
   if (!composite->allocate_sequence(sequence, sequence->num_tokens())) {
     composite->deallocate_for_sequence(sequence);
@@ -285,10 +270,8 @@ bool BlockManagerPool::process_beam_search(Sequence* sequence, bool need_swap) {
     // Beam copy-on-write needs exactly one KV block; route through the
     // composite's typed allocation so it reaches the (possibly concurrency-
     // wrapped) KV leaf.
-    auto* composite =
-        static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
     std::vector<Block> new_blocks =
-        composite->allocate_blocks(BlockType::KV, 1);
+        block_managers_[dp_rank]->allocate_blocks(BlockType::KV, 1);
     if (new_blocks.size() == 0) {
       return false;
     }
@@ -307,9 +290,7 @@ size_t BlockManagerPool::prefix_hit_tokens(const Sequence& sequence,
       static_cast<size_t>(rank) >= block_managers_.size()) {
     return 0;
   }
-  const auto* composite =
-      static_cast<const CompositeBlockManager*>(block_managers_[rank].get());
-  return composite->prefix_hit_tokens(sequence);
+  return block_managers_[rank]->prefix_hit_tokens(sequence);
 }
 
 std::vector<size_t> BlockManagerPool::prefix_hit_tokens_per_dp(
@@ -323,9 +304,8 @@ std::vector<size_t> BlockManagerPool::prefix_hit_tokens_per_dp(
       hits.emplace_back(0);
       continue;
     }
-    const auto* composite =
-        static_cast<const CompositeBlockManager*>(block_managers_[rank].get());
-    hits.emplace_back(composite->prefix_hit_tokens(sequence, hashes));
+    hits.emplace_back(
+        block_managers_[rank]->prefix_hit_tokens(sequence, hashes));
   }
   return hits;
 }
@@ -335,8 +315,7 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
     return;
   }
   int32_t dp_rank = get_dp_rank(sequence);
-  auto* composite =
-      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
+  auto* composite = block_managers_[dp_rank].get();
   if ((composite->leaf_combination() ==
            CompositeBlockManager::LeafCombination::SWA_KV ||
        composite->leaf_combination() ==
@@ -352,8 +331,7 @@ void BlockManagerPool::cache(Sequence* sequence) {
     return;
   }
   int32_t dp_rank = get_dp_rank(sequence);
-  static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get())
-      ->cache_for_sequence(sequence);
+  block_managers_[dp_rank]->cache_for_sequence(sequence);
 }
 
 void BlockManagerPool::cache(Sequence* sequence, size_t num_tokens) {
@@ -364,8 +342,7 @@ void BlockManagerPool::cache(Sequence* sequence, size_t num_tokens) {
   int32_t dp_rank = get_dp_rank(sequence);
   // Fan out the in-batch publish to the prefix leaf (KV); the composite no-ops
   // for shapes without a prefix-capable KV leaf (DSV4).
-  static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get())
-      ->cache_for_sequence(sequence, num_tokens);
+  block_managers_[dp_rank]->cache_for_sequence(sequence, num_tokens);
 }
 
 float BlockManagerPool::get_gpu_cache_usage_perc() const {
@@ -458,9 +435,7 @@ BlockManagerPool::block_utilization_by_type_per_dp() const {
   std::vector<std::unordered_map<BlockType, double>> utilization;
   utilization.reserve(block_managers_.size());
   for (const auto& manager : block_managers_) {
-    utilization.emplace_back(
-        static_cast<const CompositeBlockManager*>(manager.get())
-            ->block_utilization_by_type());
+    utilization.emplace_back(manager->block_utilization_by_type());
   }
   return utilization;
 }

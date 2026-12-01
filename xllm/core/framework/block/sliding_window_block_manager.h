@@ -34,7 +34,6 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
 
   std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
       size_t num_tokens) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;

@@ -75,15 +75,14 @@ LinearStateBlockManager::LinearStateBlockManager(const Options& options)
 
 std::optional<std::vector<Block>>
 LinearStateBlockManager::allocate_for_sequence(Sequence* seq,
-                                               KVCacheState& kv_state,
                                                size_t /*num_tokens*/) {
   if (seq == nullptr) {
     return std::nullopt;
   }
   if (seq->is_prefill_stage()) {
-    return allocate_prefill(seq, kv_state);
+    return allocate_prefill(seq, seq->kv_state());
   }
-  return allocate_decode(seq, kv_state);
+  return allocate_decode(seq, seq->kv_state());
 }
 
 bool LinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
@@ -280,12 +279,8 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
     return std::vector<Block>{};
   }
 
-  // The block that remains is the completed read source. Publish it only when
-  // this leaf owns automatic prefix-cache insertion and the HBM cache lands
-  // on a checkpoint boundary.
-  if (options_.prefix_cache_publish_mode() ==
-          PrefixCachePublishMode::AUTOMATIC &&
-      !seq->is_graph_warmup() && prefix_cache_ != nullptr && !blocks->empty()) {
+  // Publish the completed HBM read source at a checkpoint boundary.
+  if (!seq->is_graph_warmup() && prefix_cache_ != nullptr && !blocks->empty()) {
     const size_t stride = block_size();
     const size_t cached_tokens = seq->kv_cache_tokens_num();
     if (stride > 0 && cached_tokens % stride == 0) {
@@ -311,35 +306,6 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
   std::vector<Block>* blocks = kv_state.mutable_blocks(BlockType::LINEAR);
   CHECK_LE(blocks->size(), 2u);
 
-  const size_t checkpoint_stride = block_size();
-  const size_t cached_tokens = seq->kv_state().kv_cache_tokens_num();
-  const bool completed_checkpoint =
-      blocks->size() == 2 &&
-      last_decode_step_crosses_checkpoint(*seq, checkpoint_stride);
-
-  if (blocks->size() == 2) {
-    const bool preserve_checkpoint =
-        completed_checkpoint && options_.preserve_decode_checkpoint();
-    if (preserve_checkpoint && options_.enable_schedule_overlap()) {
-      return std::vector<Block>{};
-    }
-    const Block& previous_read = blocks->front();
-    const uint32_t read_refs = previous_read.ref_count();
-    const bool can_rotate = previous_read.is_valid() && read_refs == 1;
-    if ((preserve_checkpoint || !completed_checkpoint) && can_rotate) {
-      std::iter_swap(blocks->begin(), blocks->begin() + 1);
-      return std::vector<Block>{};
-    }
-    std::vector<Block> checkpoint_write;
-    if (preserve_checkpoint && !can_rotate) {
-      checkpoint_write = block_allocator()->allocate(1);
-    }
-    blocks->erase(blocks->begin());
-    if (preserve_checkpoint) {
-      return checkpoint_write;
-    }
-  }
-
   if (blocks->empty()) {
     std::vector<Block> allocated = block_allocator()->allocate(1);
     return allocated.empty()
@@ -347,13 +313,41 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
                : std::optional<std::vector<Block>>(std::move(allocated));
   }
 
+  CHECK(blocks->back().is_valid());
+  const bool can_write_in_place = blocks->back().ref_count() == 1;
+  const size_t checkpoint_stride = block_size();
+  const size_t cached_tokens = kv_state.kv_cache_tokens_num();
+
+  if (blocks->size() == 2) {
+    const Block& previous_read = blocks->front();
+    if (previous_read.is_valid() && previous_read.ref_count() == 1 &&
+        (!can_write_in_place ||
+         !last_decode_step_crosses_checkpoint(*seq, checkpoint_stride))) {
+      std::iter_swap(blocks->begin(), blocks->begin() + 1);
+      return std::vector<Block>{};
+    }
+    if (can_write_in_place) {
+      blocks->erase(blocks->begin());
+    }
+  }
+
   const size_t predicted_tokens =
       cached_tokens + static_cast<size_t>(options_.num_speculative_tokens()) +
       1;
-  if (!crosses_checkpoint(cached_tokens, predicted_tokens, checkpoint_stride)) {
+  if (can_write_in_place &&
+      !crosses_checkpoint(cached_tokens, predicted_tokens, checkpoint_stride)) {
     return std::vector<Block>{};
   }
-  return block_allocator()->allocate(1);
+  std::vector<Block> allocated = block_allocator()->allocate(1);
+  if (!can_write_in_place) {
+    if (allocated.empty()) {
+      return std::nullopt;
+    }
+    if (blocks->size() == 2) {
+      blocks->erase(blocks->begin());
+    }
+  }
+  return allocated;
 }
 
 void LinearStateBlockManager::cache(const Slice<int32_t>& token_ids,

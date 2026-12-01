@@ -277,7 +277,6 @@ void BlockManagerImpl::free(Block* block) {
 // std::nullopt on post-eviction shortage. SlidingWindow / Single override.
 std::optional<std::vector<Block>> BlockManagerImpl::allocate_for_sequence(
     Sequence* seq,
-    KVCacheState& kv_state,
     size_t num_tokens) {
   if (seq == nullptr) {
     return std::nullopt;
@@ -285,7 +284,7 @@ std::optional<std::vector<Block>> BlockManagerImpl::allocate_for_sequence(
   if (block_size_ == 0) {
     return std::vector<Block>{};
   }
-  const size_t held = kv_state.num_blocks(block_type());
+  const size_t held = seq->kv_state().num_blocks(block_type());
   const size_t num_blocks_needed = (num_tokens + block_size_ - 1) / block_size_;
   if (num_blocks_needed <= held) {
     return std::vector<Block>{};
