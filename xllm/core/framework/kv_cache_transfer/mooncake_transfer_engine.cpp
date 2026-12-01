@@ -24,6 +24,7 @@ limitations under the License.
 #include <numeric>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include "absl/strings/str_join.h"
 #include "common/metrics.h"
@@ -58,7 +59,8 @@ Status build_kv_transfer_requests(
     mooncake::TransferRequest::OpCode opcode,
     mooncake::SegmentHandle remote_handle,
     std::vector<mooncake::TransferRequest>* requests,
-    uint64_t* total_bytes) {
+    uint64_t* total_bytes,
+    mooncake_detail::ByteRegionBatches& batches) {
   // Manifest IDs count KV registrations in registration order. Some
   // transports resolve the KV wildcard before publishing the metadata.
   const auto local_buffers = kv_memory_buffers(local_registered);
@@ -102,6 +104,7 @@ Status build_kv_transfer_requests(
                     "MoonCake transfer byte count overflow");
     }
     bytes += region.length;
+    batches.add_region(local_buffer.name, remote_buffer.name);
 
     TransferRequest entry;
     entry.opcode = opcode;
@@ -267,6 +270,33 @@ BatchRetirement wait_batch_and_free(TransferEngine* engine,
 
 }  // namespace
 
+void mooncake_detail::ByteRegionBatches::add_region(
+    std::string_view local_location,
+    std::string_view remote_location) {
+  if (separate_placements_) {
+    const std::pair<bool, bool> placement{local_location == kHostLocation,
+                                          remote_location == kHostLocation};
+    if (size_ > 0 && placement != previous_placement_) {
+      boundaries_.emplace_back(size_);
+    }
+    previous_placement_ = placement;
+  }
+  ++size_;
+}
+
+std::optional<std::pair<size_t, size_t>>
+mooncake_detail::ByteRegionBatches::next() {
+  if (begin_ == size_) {
+    return std::nullopt;
+  }
+  constexpr size_t kMaxRegionsPerBatch = 4096;
+  size_t end = begin_ + std::min(kMaxRegionsPerBatch, size_ - begin_);
+  if (boundary_ < boundaries_.size() && boundaries_[boundary_] <= end) {
+    end = boundaries_[boundary_++];
+  }
+  return std::pair{std::exchange(begin_, end), end};
+}
+
 // ============================================================================
 // MooncakeTransferEngineCore (Singleton)
 // ============================================================================
@@ -300,7 +330,14 @@ void MooncakeTransferEngineCore::shutdown() {
   cache_peer_links_.clear();
   local_cache_layout_.reset();
   engine_.reset();
+  registered_host_caches_.clear();
   initialized_ = false;
+}
+
+void MooncakeTransferEngineCore::retain_registered_host_cache(
+    torch::Tensor tensor) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  registered_host_caches_.emplace_back(std::move(tensor));
 }
 
 bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
@@ -814,9 +851,11 @@ std::string MooncakeTransferEngine::initialize() {
   return core_.addr();
 }
 
-bool MooncakeTransferEngine::register_memory(std::vector<void*> addrs,
-                                             std::vector<size_t> lens,
-                                             std::vector<uint64_t> buf_bytes) {
+bool MooncakeTransferEngine::register_memory(
+    std::vector<void*> addrs,
+    std::vector<size_t> lens,
+    std::vector<uint64_t> buf_bytes,
+    std::unordered_map<void*, torch::Tensor> host_caches) {
   if (addrs.size() != lens.size() || addrs.size() != buf_bytes.size()) {
     LOG(ERROR) << "register_memory input size mismatch, addrs=" << addrs.size()
                << ", lens=" << lens.size()
@@ -830,13 +869,23 @@ bool MooncakeTransferEngine::register_memory(std::vector<void*> addrs,
     return false;
   }
   for (size_t i = 0; i < addrs.size(); ++i) {
+    const auto host = host_caches.find(addrs[i]);
     int32_t ret = engine->registerLocalMemory(
-        addrs[i], lens[i], kWildcardLocation, true, true);
+        addrs[i],
+        lens[i],
+        host == host_caches.end()
+            ? kWildcardLocation
+            : mooncake_detail::ByteRegionBatches::kHostLocation,
+        true,
+        true);
     if (ret != 0) {
       LOG(ERROR) << "registerLocalMemory failed, buf_id=" << i
                  << ", addr=" << addrs[i] << ", len=" << lens[i]
                  << ", ret=" << ret;
       return false;
+    }
+    if (host != host_caches.end()) {
+      core_.retain_registered_host_cache(std::move(host->second));
     }
   }
 
@@ -1268,6 +1317,8 @@ bool MooncakeTransferEngine::move_memory_regions(
   }
 
   std::vector<TransferRequest> entries;
+  mooncake_detail::ByteRegionBatches batches(local_segment_desc->protocol ==
+                                             "ascend");
   uint64_t total_bytes = 0;
   const Status status = mooncake_transfer_internal::build_kv_transfer_requests(
       local_segment_desc->buffers,
@@ -1276,16 +1327,16 @@ bool MooncakeTransferEngine::move_memory_regions(
       opcode,
       remote_handle,
       &entries,
-      &total_bytes);
+      &total_bytes,
+      batches);
   if (!status.ok()) {
     LOG(ERROR) << status.message();
     return false;
   }
 
-  constexpr size_t kMaxRegionsPerBatch = 4096;
   Timer transfer_timer;
-  for (size_t begin = 0; begin < entries.size(); begin += kMaxRegionsPerBatch) {
-    const size_t end = std::min(begin + kMaxRegionsPerBatch, entries.size());
+  while (const auto batch = batches.next()) {
+    const auto [begin, end] = *batch;
     std::vector<TransferRequest> batch_entries(entries.begin() + begin,
                                                entries.begin() + end);
     const size_t task_count = batch_entries.size();
@@ -1298,6 +1349,7 @@ bool MooncakeTransferEngine::move_memory_regions(
       // entries whose submission was rejected. Match the pre-existing failure
       // contract: one cleanup attempt, then fail without waiting.
       LOG(ERROR) << "submit byte regions failed, batch=" << batch_id
+                 << ", regions=[" << begin << "," << end << ")"
                  << ", status=" << submit_status.ToString();
       const mooncake::Status free_status = engine->freeBatchID(batch_id);
       if (!free_status.ok()) {
@@ -1316,7 +1368,10 @@ bool MooncakeTransferEngine::move_memory_regions(
       if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {
         *unsafe = true;
       }
-      LOG(ERROR) << "MoonCake byte-region batch failed";
+      LOG(ERROR) << "MoonCake byte-region batch failed, batch=" << batch_id
+                 << ", regions=[" << begin << "," << end << ")"
+                 << ", retired="
+                 << (retirement == BatchRetirement::FAILED_RETIRED);
       COUNTER_INC(mooncake_transfer_failed_total);
       return false;
     }

@@ -52,6 +52,8 @@ class KVCacheCapacity final {
   // Window resources retain their own original-token span.
   PROPERTY(int64_t, swa_block_size) = 0;
   PROPERTY(int64_t, slot_size) = 0;
+  PROPERTY(int64_t, decode_dsa_host_block_limit) = 0;
+  PROPERTY(int64_t, decode_dsa_selection_bytes) = 0;
 
   // Physical pages one logical block owns in this pool. 1 means the pool
   // follows the target's kv_split sharding (each rank owns one page per logical

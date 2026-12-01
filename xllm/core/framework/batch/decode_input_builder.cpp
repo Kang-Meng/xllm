@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/framework/batch/decode_input_builder.h"
 
+#include <absl/container/flat_hash_set.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -195,6 +196,58 @@ int32_t calc_slot_id(int32_t position,
   CHECK_GE(block_id, 0) << "invalid block_id=" << block_id;
   const int32_t block_offset = position % block_size;
   return block_id * block_size + block_offset;
+}
+
+void validate_decode_host_kv_writes(const ModelInputParams& params,
+                                    int32_t block_size,
+                                    int64_t num_blocks) {
+  const auto& host = params.attention.host;
+  const auto& widths = params.execution_batch.num_scheduled_tokens;
+  const auto& slots = host.new_cache_slots;
+  const auto& lengths = host.kv_seq_lens;
+  const auto& tables = host.block_tables;
+  const bool tokenwise = lengths.size() == slots.size();
+  CHECK(!widths.empty() && !slots.empty() &&
+        (tokenwise || lengths.size() == widths.size()) && tables.defined() &&
+        tables.device().is_cpu() && tables.scalar_type() == torch::kInt32 &&
+        tables.dim() == 2 &&
+        tables.size(0) == static_cast<int64_t>(lengths.size()))
+      << "Invalid Decode Host KV write metadata: block tables, KV lengths, "
+         "and write slots must describe the same batch, batch="
+      << params.meta.batch_id;
+
+  const auto page_ids = tables.accessor<int32_t, 2>();
+  absl::flat_hash_set<int32_t> written_slots;
+  written_slots.reserve(slots.size());
+  size_t row = 0;
+  for (size_t request = 0; request < widths.size(); ++request) {
+    const int32_t width = widths[request];
+    CHECK(width > 0 && static_cast<size_t>(width) <= slots.size() - row)
+        << "Invalid Decode Host KV write span, batch=" << params.meta.batch_id
+        << ", request=" << request << ", width=" << width;
+    for (int32_t offset = 0; offset < width; ++offset, ++row) {
+      const int64_t table_row = static_cast<int64_t>(tokenwise ? row : request);
+      const int64_t position = static_cast<int64_t>(lengths[table_row]) -
+                               (tokenwise ? 1 : width - offset);
+      const int64_t column = position / block_size;
+      CHECK(position >= 0 && column < tables.size(1))
+          << "Decode Host KV write exceeds block table, batch="
+          << params.meta.batch_id << ", row=" << row
+          << ", position=" << position;
+      const int32_t block_id = page_ids[table_row][column];
+      CHECK(block_id > 0 && block_id < num_blocks)
+          << "Invalid Decode Host KV write page, batch=" << params.meta.batch_id
+          << ", row=" << row << ", block_id=" << block_id;
+      const int32_t slot = slots[row];
+      CHECK_EQ(slot, int64_t{block_id} * block_size + position % block_size)
+          << "Decode Host KV append slot disagrees with causal position, batch="
+          << params.meta.batch_id << ", row=" << row;
+      CHECK(written_slots.emplace(slot).second)
+          << "Duplicate Decode Host KV write, batch=" << params.meta.batch_id
+          << ", slot=" << slot;
+    }
+  }
+  CHECK_EQ(row, slots.size()) << "Unassigned Decode Host KV append slots";
 }
 
 namespace {
@@ -656,6 +709,7 @@ void update_draft_execution_batch_metadata(ModelInputParams& input_params,
   metadata.num_reqs = static_cast<int32_t>(num_rows);
   metadata.num_computed_tokens.assign(static_cast<size_t>(num_rows), 0);
   metadata.is_prefilling.assign(static_cast<size_t>(num_rows), 0);
+  metadata.sequence_instance_ids.clear();
   update_execution_batch_metadata(
       input_params, std::vector<int32_t>(static_cast<size_t>(num_rows), 1));
 }

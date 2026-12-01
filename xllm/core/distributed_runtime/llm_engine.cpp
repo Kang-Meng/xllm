@@ -56,6 +56,7 @@ limitations under the License.
 #include "framework/model_loader.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "models/model_registry.h"
+#include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/params_utils.h"
 #include "runtime/prefill_layerwise_eligibility.h"
@@ -460,6 +461,55 @@ KVCacheCapacity LLMEngine::estimate_kv_cache_capacity() {
 
   KVCacheCapacity kv_cache_cap =
       ::xllm::estimate_kv_cache_capacity(args_, estimate_options);
+  if (!options_.is_draft_engine() &&
+      cache_config.decode_dsa_host_memory_gb() > 0) {
+#if defined(USE_NPU)
+    const auto& parallel = ParallelConfig::get_instance();
+    CHECK(options_.instance_role() == InstanceRole::DECODE &&
+          options_.enable_disagg_pd() &&
+          options_.kv_cache_transfer_mode() == "PUSH")
+        << "Decode DSA Host KV requires a Decode rank using PD PUSH: role="
+        << options_.instance_role().to_string()
+        << ", enable_disagg_pd=" << options_.enable_disagg_pd()
+        << ", transfer_mode=" << options_.kv_cache_transfer_mode();
+    const std::string& model_impl = ModelConfig::get_instance().model_impl();
+    CHECK(ModelConfig::is_python_model_impl(model_impl) &&
+          args_.model_type() == "glm_moe_dsa" && args_.kv_lora_rank() == 512 &&
+          args_.qk_rope_head_dim() == 64 && args_.index_kpool() == 1 &&
+          !args_.index_kpool_compress() && dtype_ == torch::kBFloat16 &&
+          options_.kv_cache_dtype() == "auto" && options_.block_size() == 128)
+        << "Decode DSA Host KV requires Python glm_moe_dsa BF16 page128: "
+           "model_impl="
+        << model_impl << ", model_type=" << args_.model_type()
+        << ", dtype=" << dtype_
+        << ", kv_cache_dtype=" << options_.kv_cache_dtype()
+        << ", block_size=" << options_.block_size();
+    CHECK(options_.cp_size() == 1 && parallel.kv_split_size_effective() == 1 &&
+          parallel.layerwise_split_size() == 1)
+        << "Decode DSA Host KV requires unsharded Decode KV: cp_size="
+        << options_.cp_size()
+        << ", kv_split=" << parallel.kv_split_size_effective()
+        << ", layerwise_split=" << parallel.layerwise_split_size();
+    CHECK(!options_.enable_sleep_mode() && !options_.enable_kvcache_store() &&
+          options_.host_blocks_factor() == 0 && active_prefill_buffers == 0)
+        << "Decode DSA Host KV conflicts with sleep mode or another Host KV "
+           "tier: enable_sleep_mode="
+        << options_.enable_sleep_mode()
+        << ", enable_kvcache_store=" << options_.enable_kvcache_store()
+        << ", host_blocks_factor=" << options_.host_blocks_factor()
+        << ", prefill_layerwise_num_buffers=" << active_prefill_buffers;
+    CHECK(options_.num_speculative_tokens() == 0 ||
+          SpeculativeConfig::draft_manages_own_kv_shape(
+              options_.speculative_algorithm()))
+        << "Decode DSA Host KV requires an independent draft KV layout.";
+    apply_decode_dsa_host_budget(
+        kv_cache_cap,
+        cache_config.decode_dsa_host_memory_bytes(),
+        runtime::get_dsa_decode_selection_rows(options_));
+#else
+    LOG(FATAL) << "Decode DSA Host KV requires an NPU build.";
+#endif
+  }
   GAUGE_SET(total_kv_cache_size_in_kilobytes,
             kv_cache_cap.cache_size_in_bytes() / 1024);
 

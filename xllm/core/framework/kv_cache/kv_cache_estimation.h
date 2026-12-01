@@ -30,6 +30,8 @@ namespace xllm {
 
 class ModelArgs;
 
+inline constexpr int64_t kDecodeDsaSelectionTokens = 2176;
+
 struct KVCacheEstimateOptions {
   KPoolCacheLayout kpool_layout = default_kpool_layout();
   torch::ScalarType dtype = torch::kBFloat16;
@@ -101,6 +103,10 @@ int64_t estimate_layerwise_split_block_count(
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options);
+
+void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
+                                  int64_t host_budget_bytes,
+                                  int64_t selection_rows);
 
 // Device bytes per logical block: one resident layer-0 slot plus at most
 // `num_buffers` round-robin slots for later layers. Index tensors are allocated

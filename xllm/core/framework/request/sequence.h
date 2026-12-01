@@ -315,6 +315,7 @@ class Sequence final {
   // The request id already lives in sequence_params_; don't keep a second
   // copy per sequence (a heap allocation each for UUID-length ids).
   const std::string& request_id() const { return sequence_params_.request_id; }
+  uint64_t instance_id() const { return instance_id_; }
   const std::shared_ptr<RequestTiming>& request_timing() const {
     return sequence_params_.request_timing;
   }
@@ -617,6 +618,7 @@ class Sequence final {
 
   // the index of the sequence in the request
   size_t index_ = 0;
+  uint64_t instance_id_ = 0;
 
   KVCacheState kv_state_;
 

@@ -279,6 +279,8 @@ bool VLMEngine::init_model(MasterStatus master_status) {
 }
 
 KVCacheCapacity VLMEngine::estimate_kv_cache_capacity() {
+  CHECK_EQ(KVCacheConfig::get_instance().decode_dsa_host_memory_gb(), 0)
+      << "--decode_dsa_host_memory_gb is not supported by VLMEngine.";
   const int64_t max_cache_size = options_.max_cache_size();
   const double max_memory_utilization = options_.max_memory_utilization();
   const int64_t encoder_cache_reserved_bytes =

@@ -40,9 +40,7 @@ import torch
 import torch.nn as nn
 
 from scripts.logger import logger
-from xllm.python import kernels
-from xllm.python import lora_slots
-from xllm.python import lora_routing
+from xllm.python import kernels, lora_routing, lora_slots
 from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
@@ -206,6 +204,7 @@ class _StaticAttentionMetadata:
     is_spec_verify: bool = False
     use_dflash_proposal_attention: bool = False
     is_dummy: bool = False
+    dsa_offload_graph_layout: tuple[int, int] | None = None
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1
     kv_split_rank: int = 0
@@ -285,7 +284,8 @@ _GraphKey = tuple[
     tuple[int, ...],
     bool,
     tuple[torch.dtype, torch.device, tuple[int, ...]] | None,
-    object | None,]
+    object | None,
+]
 
 
 class _DraftDerivedMetadataView:
@@ -1677,6 +1677,10 @@ class DecodeAclGraphRunner(BaseRunner):
             local_expanded=expanded_view is not None,
             input_batch=input_batch,
         )
+        rope_host_kv = bool(getattr(self.attention_backend, "uses_rope_host_main_kv", False))
+        host_kv_live_rows = (
+            self.attention_backend.host_kv_graph_live_rows(batch_size, verify_width) if rope_host_kv else None
+        )
         padded_batch_size = self._padded_token_rows(graph_token_rows, verify_width)
         if padded_batch_size == 0:
             raise ValueError("decode token rows exceed effective graph_capture_sizes")
@@ -1700,11 +1704,7 @@ class DecodeAclGraphRunner(BaseRunner):
             store = lora_slots.get_store()
             if store is not None:
                 adapter_signature = store.signature()
-        slot_variant = (
-            1
-            if lora_routing.slot_mode() and lora_routing.has_adapter_routing()
-            else 0
-        )
+        slot_variant = 1 if lora_routing.slot_mode() and lora_routing.has_adapter_routing() else 0
         lora_routing.set_slot_active(slot_variant == 1)
         graph_key = self._graph_key(
             padded_batch_size,
@@ -1754,7 +1754,8 @@ class DecodeAclGraphRunner(BaseRunner):
 
         capture_metadata = None
         if first_capture and (
-            self.execution_metadata_builders
+            rope_host_kv
+            or self.execution_metadata_builders
             or any(
                 getattr(cache, "conv", None) is not None and getattr(cache, "ssm", None) is not None
                 for cache in self.layer_caches
@@ -1779,6 +1780,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 verify_width=verify_width,
                 kpool_query_lens=kpool_query_lens,
                 local_expanded=expanded_view is not None,
+                host_kv_live_rows=0 if capture_metadata is not None and rope_host_kv else host_kv_live_rows,
             )
 
         if first_capture or not self.supports_draft_to_target_overlap:
@@ -1899,6 +1901,7 @@ class DecodeAclGraphRunner(BaseRunner):
                         verify_width=verify_width,
                         kpool_query_lens=kpool_query_lens,
                         local_expanded=expanded_view is not None,
+                        host_kv_live_rows=host_kv_live_rows,
                     )
                     with forward_context(prepare_context):
                         self.attention_backend.prepare(entry.static_metadata, graph_mode=True)
@@ -2178,6 +2181,7 @@ class DecodeAclGraphRunner(BaseRunner):
             slot_variant,
             adapter_signature,
         )
+
     def _max_graph_context_len(self, metadata: AttentionMetadata) -> int:
         """Use the same length admission on every DP rank, including empty ranks."""
         if self.dp_size > 1:
@@ -2564,10 +2568,13 @@ class DecodeAclGraphRunner(BaseRunner):
         verify_width: int = 1,
         kpool_query_lens: tuple[int, ...] | None = None,
         local_expanded: bool | None = None,
+        host_kv_live_rows: int | None = None,
     ) -> None:
         padded_batch_size = entry.batch_size
         static_metadata = entry.static_metadata
         static_metadata.is_dummy = bool(getattr(metadata, "is_dummy", False))
+        if host_kv_live_rows is not None:
+            static_metadata.dsa_offload_graph_layout = (host_kv_live_rows, verify_width)
         if kpool_query_lens is None:
             kpool_query_lens = self._graph_kpool_query_lens(
                 metadata,
@@ -2707,6 +2714,8 @@ class DecodeAclGraphRunner(BaseRunner):
         if padded_batch_size > batch_size:
             static_metadata.slot_mapping[batch_size:].fill_(-1)
             entry.kv_seq_lens_delta[batch_size:].fill_(1)
+        if static_metadata.dsa_offload_graph_layout is not None and static_metadata.dsa_offload_graph_layout[0] == 0:
+            static_metadata.slot_mapping.fill_(-1)
 
         # KDA (linear-attention) static state slots.  Padded lanes point at
         # slot 0, which the linear-state block manager reserves as its padding

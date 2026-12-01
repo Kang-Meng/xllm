@@ -146,6 +146,23 @@ int64_t get_decode_graph_token_bucket(int64_t num_tokens,
                            : padded_decode_graph_bucket(num_tokens);
 }
 
+int64_t get_dsa_decode_selection_rows(const Options& options) {
+  const int64_t width = int64_t{1} + options.num_speculative_tokens();
+  const int64_t max_sequences = options.max_seqs_per_batch();
+  const int64_t live_rows = max_sequences * width;
+  const auto capture_sizes = get_decode_graph_capture_sizes(options, width);
+  if (!capture_sizes.empty()) {
+    return std::max<int64_t>(live_rows, capture_sizes.back());
+  }
+  const int32_t limit =
+      ExecutionConfig::get_instance().acl_graph_decode_batch_size_limit();
+  const int64_t graph_sequences =
+      limit > 0 ? std::min<int64_t>(max_sequences, limit) : max_sequences;
+  return std::max(live_rows,
+                  get_decode_graph_token_bucket(graph_sequences * width,
+                                                /*enable_no_padding=*/false));
+}
+
 std::vector<int32_t> get_decode_graph_dp_token_counts(
     const std::vector<int32_t>& token_counts,
     int32_t graph_token_count) {

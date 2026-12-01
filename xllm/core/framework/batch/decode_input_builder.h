@@ -114,6 +114,10 @@ int32_t calc_slot_id(int32_t position,
                      const Slice<int32_t>& block_table_slice,
                      int32_t block_size);
 
+void validate_decode_host_kv_writes(const ModelInputParams& params,
+                                    int32_t block_size,
+                                    int64_t num_blocks);
+
 // Circular (ring) variant of calc_slot_id for DSV4 SWA block tables.
 int32_t calc_ring_slot_id(int32_t position,
                           const Slice<int32_t>& block_table_slice,

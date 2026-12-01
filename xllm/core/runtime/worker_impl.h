@@ -375,10 +375,8 @@ class WorkerImpl {
   bool can_skip_npu_graph_decode_sync(
       const ModelInputParams& input_params) const;
 
-  bool allocate_kv_cache_storage(
-      const KVCacheShape& kv_cache_shape,
-      bool use_huge_page_allocator = false,
-      std::shared_ptr<KVCacheTensorAllocator> tensor_allocator = nullptr);
+  bool allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
+                                 bool use_huge_page_allocator = false);
 
   // Install the PUSH completion fence after the transfer backend is created.
   // Both the dedicated and the shared-transfer allocation paths must call it:

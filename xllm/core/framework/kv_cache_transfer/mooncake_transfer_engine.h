@@ -22,8 +22,10 @@ limitations under the License.
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "framework/kv_cache_transfer/cache_layout.h"
@@ -35,6 +37,30 @@ namespace xllm {
 
 using namespace mooncake;
 
+namespace mooncake_detail {
+
+class ByteRegionBatches final {
+ public:
+  explicit ByteRegionBatches(bool separate_placements)
+      : separate_placements_(separate_placements) {}
+
+  void add_region(std::string_view local_location,
+                  std::string_view remote_location);
+  std::optional<std::pair<size_t, size_t>> next();
+
+  static constexpr char kHostLocation[] = "cpu";
+
+ private:
+  const bool separate_placements_;
+  std::pair<bool, bool> previous_placement_{};
+  std::vector<size_t> boundaries_;
+  size_t size_ = 0;
+  size_t begin_ = 0;
+  size_t boundary_ = 0;
+};
+
+}  // namespace mooncake_detail
+
 namespace mooncake_transfer_internal {
 
 Status build_kv_transfer_requests(
@@ -45,7 +71,8 @@ Status build_kv_transfer_requests(
     mooncake::TransferRequest::OpCode opcode,
     mooncake::SegmentHandle remote_handle,
     std::vector<mooncake::TransferRequest>* requests,
-    uint64_t* total_bytes);
+    uint64_t* total_bytes,
+    mooncake_detail::ByteRegionBatches& batches);
 
 }  // namespace mooncake_transfer_internal
 
@@ -120,6 +147,8 @@ class MooncakeTransferEngineCore {
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub(
       uint64_t cluster_id);
 
+  void retain_registered_host_cache(torch::Tensor tensor);
+
  private:
   proto::MooncakeTransferEngineService_Stub* get_or_create_stub_locked(
       uint64_t cluster_id);
@@ -144,6 +173,7 @@ class MooncakeTransferEngineCore {
   uint16_t listen_port_ = 0;
 
   std::unique_ptr<TransferEngine> engine_;
+  std::vector<torch::Tensor> registered_host_caches_;
   brpc::Server server_;
   std::shared_ptr<MooncakeTransferEngineService> service_;
 
@@ -184,9 +214,11 @@ class MooncakeTransferEngine {
 
   std::string initialize();
 
-  virtual bool register_memory(std::vector<void*> addrs,
-                               std::vector<size_t> lens,
-                               std::vector<uint64_t> buf_bytes);
+  virtual bool register_memory(
+      std::vector<void*> addrs,
+      std::vector<size_t> lens,
+      std::vector<uint64_t> buf_bytes,
+      std::unordered_map<void*, torch::Tensor> host_caches = {});
 
   bool move_memory_blocks(const std::string& remote_addr,
                           const std::vector<uint64_t>& src_blocks,

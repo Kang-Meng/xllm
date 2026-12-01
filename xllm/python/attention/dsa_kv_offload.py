@@ -40,9 +40,14 @@ from xllm.python.kernels_npu.sparse_attention import (
     RESIDENT_HEAD_DIM,
     RESIDENT_PAGE_SIZE,
     RESIDENT_ROPE_DIM,
+    SELECTION_BLOCKS,
     SELECTION_CAPACITY,
 )
-from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph
+from xllm.python.model_executor.forward_context import (
+    copy_into_execution_buffer,
+    get_forward_context,
+    in_acl_graph,
+)
 
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
@@ -80,6 +85,41 @@ class DsaKvOffloadMixin:
     def uses_host_main_kv(self) -> bool:
         return self._offload_state is not None and self._offload_state.enabled
 
+    @property
+    def uses_rope_host_main_kv(self) -> bool:
+        return self.uses_host_main_kv and self._offload_state.rope_dim == RESIDENT_ROPE_DIM
+
+    def host_kv_graph_live_rows(self, batch_size: int, width: int) -> int:
+        state = cast(DsaKvOffloadState, self._offload_state)
+        live_rows = len(state.active_rows)
+        groups = state.query_lens
+        if (
+            not state.requests_prepared
+            or width <= 0
+            or live_rows != len(groups) * width
+            or (groups and (live_rows != batch_size or any(size != width for size in groups)))
+        ):
+            raise ValueError("Host KV Graph live query groups disagree with the batch rows or verify width.")
+        return live_rows
+
+    def configure_decode_host_kv(
+        self,
+        layers: Sequence[Attention],
+        rows: int,
+        topk: int,
+        budget_shape: tuple[int, int],
+    ) -> None:
+        selection_shape = (SELECTION_CAPACITY, RESIDENT_PAGE_SIZE)
+        if selection_shape != budget_shape or SELECTION_BLOCKS * RESIDENT_PAGE_SIZE != SELECTION_CAPACITY:
+            raise ValueError(
+                f"Decode DSA Host KV selection shape {selection_shape} disagrees with budget {budget_shape}."
+            )
+        if rows <= 0 or not 0 < topk <= SELECTION_CAPACITY or self._offload_state is not None:
+            raise ValueError("Decode DSA Host KV requires a new backend and positive selection capacity.")
+        self._offload_topk_width = topk
+        self._offload_state = DsaKvOffloadState(self.device, rows)
+        self.configure_kv_offload_layers(layers)
+
     def configure_kv_offload_layers(self, layers: Sequence[Attention]) -> None:
         """Bind full/shared roles before Host caches or selection are bound."""
         state = self._offload_state
@@ -106,10 +146,9 @@ class DsaKvOffloadMixin:
             owners.append(owner)
         state.plan_owners = tuple(owners)
 
-    def _bind_kv_offload_caches(self, kv_caches: list[LayerCache]) -> None:
+    def _bind_kv_offload_caches(self, kv_caches: list[LayerCache], *, host: bool) -> None:
         """Validate and allocate all layer storage before admitting a Host binding."""
         state = cast(DsaKvOffloadState, self._offload_state)
-        host = any(cache.key is not None and cache.key.device.type == "cpu" for cache in kv_caches)
         if host:
             if self.dtype != torch.bfloat16:
                 raise ValueError("Host KV offloading requires BF16 queries and selection storage.")
@@ -177,20 +216,23 @@ class DsaKvOffloadMixin:
 
     def prepare_kv_offload_requests(
         self,
-        request_ids: Sequence[str],
-        num_scheduled_tokens: Sequence[int],
         instance_ids: Sequence[int],
+        num_scheduled_tokens: Sequence[int],
     ) -> None:
         """Supply request identities before each KV offloading prepare/execute step.
 
-        Instance ids must change when a new sequence reuses a request id.
+        Instance ids must change when a new sequence starts.
         Calls on a default or Device-KV backend perform no KV offloading work.
         """
         if self.uses_host_main_kv:
-            self._offload_state.prepare_requests(request_ids, num_scheduled_tokens, instance_ids)
+            self._offload_state.prepare_requests(instance_ids, num_scheduled_tokens)
 
     def _prepare_kv_offload_step(self, metadata: AttentionMetadata, *, graph_mode: bool) -> None:
         state = cast(DsaKvOffloadState, self._offload_state)
+        graph_layout = getattr(metadata, "dsa_offload_graph_layout", None) if graph_mode else None
+        if graph_layout is not None and self.uses_rope_host_main_kv:
+            self._prepare_kv_offload_graph_step(metadata, *graph_layout)
+            return
         if graph_mode or in_acl_graph():
             raise ValueError(
                 "Host KV offloading attention currently requires Eager execution; ACL Graph is a separate integration."
@@ -225,12 +267,12 @@ class DsaKvOffloadMixin:
                 raise ValueError("KV offloading metadata and selection must share the configured execution device.")
         violations = [((kv_len < 0) | (kv_len > torch.iinfo(torch.int32).max)).any()]
         errors = ["KV offloading KV lengths must fit the nonnegative native INT32 layout."]
-        dummy = bool(metadata.is_dummy)
+        dummy = bool(metadata.is_dummy) or not state.active_rows
         if dummy:
             if state.active_rows:
                 raise ValueError("A dummy KV offloading step requires an empty request schedule.")
-            descriptor, row_map = build_decode_layout(kv_len, rows)
-            descriptor[:, 1:3].zero_()
+            descriptor, row_map = build_decode_layout(kv_len.new_zeros(rows), rows)
+            descriptor[:, :3].zero_()
         else:
             if len(state.active_rows) != rows:
                 raise ValueError("KV offloading live query rows disagree with the prepared request identities.")
@@ -274,13 +316,55 @@ class DsaKvOffloadMixin:
         for violated, error in zip(torch.stack(violations).cpu().tolist(), errors, strict=True):
             if violated:
                 raise ValueError(error)
-        state.write_resident_rows(descriptor, 0 if dummy else rows)
+        state.write_resident_rows(descriptor)
         state.step_metadata = metadata
         query_ends = torch.arange(1, rows + 1, dtype=torch.int32, device=descriptor.device)
         state.step_descriptor = (descriptor, row_map, query_ends)
         state.step_plan = None
         state.last_layer = -1
         state.requests_prepared = False
+
+    def _prepare_kv_offload_graph_step(self, metadata: AttentionMetadata, rows_live: int, width: int) -> None:
+        state = cast(DsaKvOffloadState, self._offload_state)
+        slots = metadata.slot_mapping
+        lengths = metadata.kv_seq_lens
+        table = metadata.block_table
+        rows = slots.numel()
+        if (
+            not 0 < rows <= state.capacity
+            or lengths is None
+            or lengths.shape != (rows,)
+            or table is None
+            or table.shape[0] != rows
+            or metadata.has_kv_shard
+        ):
+            raise ValueError("Host KV Graph requires row-aligned, unsharded decode metadata.")
+        if metadata.is_prefill or (metadata.is_chunked_prefill and not metadata.is_spec_verify):
+            raise ValueError("Host KV Graph cannot execute ordinary prefill.")
+        if width == 1:
+            descriptor, row_map = build_decode_layout(lengths, rows)
+        else:
+            groups, tail = divmod(rows, width)
+            widths = (width,) * groups + (1,) * tail
+            descriptor, row_map = build_verify_layout(lengths, widths, table_rows=rows)
+        descriptor[rows_live:, 1:3].zero_()
+        append = torch.full((rows,), -1, dtype=torch.int32, device=slots.device)
+        append[:rows_live].copy_(slots[:rows_live])
+        if rows_live:
+            state.write_resident_rows(descriptor)
+        state.step_metadata = metadata
+        state.step_descriptor = (
+            copy_into_execution_buffer(("DSA_HOST_DESCRIPTOR",), descriptor),
+            copy_into_execution_buffer(("DSA_HOST_CURRENT_MAP",), row_map),
+            copy_into_execution_buffer(
+                ("DSA_HOST_QUERY_ENDS",), torch.arange(1, rows + 1, dtype=torch.int32, device=slots.device)
+            ),
+        )
+        state.graph_append = copy_into_execution_buffer(("DSA_HOST_APPEND",), append)
+        state.step_plan = None
+        state.last_layer = -1
+        if rows_live:
+            state.requests_prepared = False
 
     def _execute_kv_offload(
         self,
@@ -298,8 +382,9 @@ class DsaKvOffloadMixin:
             raise ValueError(
                 "Host KV offloading execute requires this step's prepared metadata and request identities."
             )
-        if in_acl_graph() or get_forward_context().cp_context is not None:
-            raise ValueError("Host KV offloading currently supports Eager Decode without context parallelism.")
+        graph_step = getattr(metadata, "dsa_offload_graph_layout", None) is not None and state.graph_append is not None
+        if (in_acl_graph() and not graph_step) or get_forward_context().cp_context is not None:
+            raise ValueError("Host KV offloading requires prepared Decode metadata without context parallelism.")
         rows = state.step_descriptor[0].shape[0]
         if topk is None:
             raise ValueError("Host KV offloading requires sparse DSA top-k indices.")
@@ -316,10 +401,11 @@ class DsaKvOffloadMixin:
             or indices.device != query.device
         ):
             raise ValueError("KV offloading top-k must be integer [query, 1, width] within the configured top-k width.")
-        if indices.dtype == torch.int64 and bool(
-            ((indices < torch.iinfo(torch.int32).min) | (indices > torch.iinfo(torch.int32).max)).any()
-        ):
-            raise ValueError("KV offloading top-k token ids must fit the native INT32 layout.")
+        if indices.dtype == torch.int64:
+            if graph_step:
+                raise ValueError("KV offloading Graph requires native INT32 top-k token ids.")
+            if bool(((indices < torch.iinfo(torch.int32).min) | (indices > torch.iinfo(torch.int32).max)).any()):
+                raise ValueError("KV offloading top-k token ids must fit the native INT32 layout.")
         indices = indices.to(torch.int32)
         if (
             query.ndim != 3
@@ -351,7 +437,7 @@ class DsaKvOffloadMixin:
             or current_rope.device != query.device
         ):
             raise ValueError("RoPE KV offloading requires this layer's BF16 query/current RoPE64 rows.")
-        if rope and layer_id != state.last_layer + 1:
+        if rope and not graph_step and layer_id != state.last_layer + 1:
             raise ValueError("KV offloading RoPE full/shared layers must execute in configured order within each step.")
         cache = self._kv_caches[layer_id]
         descriptor, current_map, query_ends = state.step_descriptor
@@ -369,7 +455,7 @@ class DsaKvOffloadMixin:
                 or plan.rows != rows
                 or plan.topk_count != topk_count
                 or plan.cache_is_preprocessed != cache_is_preprocessed
-                or not torch.equal(plan.topk, indices)
+                or (plan.topk is not topk if graph_step else not torch.equal(plan.topk, indices))
             ):
                 raise ValueError("Shared KV offloading layer requires its full owner's same-step top-k and plan.")
             storage = state.ensure_layer(layer_id, rows)
@@ -391,11 +477,14 @@ class DsaKvOffloadMixin:
         else:
             storage = state.ensure_layer(layer_id, rows)
             padded = pad_topk_indices(storage.kernel_indices, indices)
-            append = (
-                torch.full((rows,), -1, dtype=torch.int32, device=query.device)
-                if cache_is_preprocessed or metadata.is_dummy
-                else metadata.slot_mapping.to(torch.int32).contiguous()
-            )
+            if graph_step:
+                if cache_is_preprocessed:
+                    raise ValueError("Host KV Graph must append the split projection's current KV.")
+                append = state.graph_append
+            elif cache_is_preprocessed or not state.active_rows:
+                append = torch.full((rows,), -1, dtype=torch.int32, device=query.device)
+            else:
+                append = metadata.slot_mapping.to(torch.int32).contiguous()
             if rope:
                 kernels.dsa_kv_offloading_update_rope_with_plan_out(
                     cache.key,
@@ -425,7 +514,7 @@ class DsaKvOffloadMixin:
                     topk_count=topk_count,
                     metadata=metadata,
                     cache_is_preprocessed=cache_is_preprocessed,
-                    topk=padded[:, :, :topk_count],
+                    topk=topk if graph_step else padded[:, :, :topk_count],
                     append=append,
                     tokens=storage.plan_tokens[:rows],
                     slots=storage.plan_slots[:rows],
@@ -464,6 +553,6 @@ class DsaKvOffloadMixin:
             actual,
             layer_id,
         )
-        if rope:
+        if rope and not graph_step:
             state.last_layer = layer_id
         return result

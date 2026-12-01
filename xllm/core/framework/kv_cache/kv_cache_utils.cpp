@@ -33,6 +33,8 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "util/utils.h"
 #if defined(USE_NPU)
+#include <c10/core/DeviceGuard.h>
+
 #include "platform/npu/npu_host_registration.h"
 #endif
 #if defined(USE_MLU)
@@ -70,6 +72,50 @@ void free_acl_tensor(void* ptr) {
   CHECK(acl_ret == ACL_SUCCESS)
       << "aclrtFree failed, ret=" << std::hex << acl_ret << ", ptr=" << ptr;
 }
+
+class DsaDecodeHostKVAllocator final : public KVCacheTensorAllocator {
+ public:
+  torch::Tensor allocate(KVCacheTensorRole role,
+                         const std::vector<int64_t>& shape,
+                         torch::ScalarType dtype,
+                         const torch::Device& device) override {
+    CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE);
+    CHECK(device.is_privateuseone());
+    CHECK_EQ(dtype, torch::kBFloat16);
+    CHECK_EQ(shape.size(), 4);
+    CHECK(shape[0] > 0 && shape[1] == 128 && shape[2] == 1 &&
+          shape[3] == (role == KVCacheTensorRole::KEY ? 512 : 64));
+    const c10::DeviceGuard guard(device);
+    const size_t bytes = get_tensor_nbytes(shape, dtype);
+    const size_t alignment = host_page_size();
+    CHECK_LE(bytes, std::numeric_limits<size_t>::max() - 2 * (alignment - 1));
+    const size_t mapped_bytes = (bytes + alignment - 1) / alignment * alignment;
+    void* allocation = nullptr;
+    CHECK_EQ(aclrtMallocHost(&allocation, mapped_bytes + alignment - 1),
+             ACL_SUCCESS)
+        << "Cannot allocate DSA Host KV, bytes=" << bytes;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(allocation);
+    void* address = reinterpret_cast<void*>(
+        base + (alignment - base % alignment) % alignment);
+    void* alias = nullptr;
+    CHECK_EQ(aclrtHostRegister(
+                 address, mapped_bytes, ACL_HOST_REGISTER_MAPPED, &alias),
+             ACL_SUCCESS)
+        << "Cannot map DSA Host KV, bytes=" << mapped_bytes;
+    CHECK_NE(alias, nullptr);
+    std::shared_ptr<void> storage(address, [device, allocation](void* mapped) {
+      const c10::DeviceGuard release_guard(device);
+      CHECK_EQ(aclrtHostUnregister(mapped), ACL_SUCCESS)
+          << "Cannot release DSA Host KV with a live device mapping.";
+      CHECK_EQ(aclrtFreeHost(allocation), ACL_SUCCESS);
+    });
+    return torch::from_blob(
+        address,
+        shape,
+        [storage = std::move(storage)](void*) {},
+        torch::dtype(dtype).device(torch::kCPU));
+  }
+};
 #endif
 
 // Per-token fp32 scale tensor, shaped as the cache shape with the trailing
@@ -197,27 +243,27 @@ KVCacheTensors create_kv_cache_tensors(
       get_npu_kv_cache_format(create_options.model_type());
   const torch::ScalarType key_dtype =
       mla_packed_c8 ? torch::kChar : create_options.dtype();
-  if (create_options.enable_kv_cache_huge_page_allocator()) {
-    tensors.key_cache = alloc_npu_huge_page_tensor(
-        kv_cache_shape.key_cache_shape(), key_dtype, npu_format_type);
-    if (!mla_packed_c8 && kv_cache_shape.has_value_cache_shape()) {
-      tensors.value_cache =
-          alloc_npu_huge_page_tensor(kv_cache_shape.value_cache_shape(),
-                                     create_options.dtype(),
-                                     npu_format_type);
+  const auto& allocator = create_options.tensor_allocator();
+  const auto allocate = [&](KVCacheTensorRole role,
+                            const std::vector<int64_t>& shape,
+                            torch::ScalarType dtype) {
+    if (allocator != nullptr) {
+      return allocator->allocate(role, shape, dtype, create_options.device());
     }
-  } else {
-    tensors.key_cache = at_npu::native::npu_format_cast(
-        torch::empty(kv_cache_shape.key_cache_shape(),
-                     torch::dtype(key_dtype).device(create_options.device())),
+    if (create_options.enable_kv_cache_huge_page_allocator()) {
+      return alloc_npu_huge_page_tensor(shape, dtype, npu_format_type);
+    }
+    return at_npu::native::npu_format_cast(
+        torch::empty(shape,
+                     torch::dtype(dtype).device(create_options.device())),
         npu_format_type);
-    if (!mla_packed_c8 && kv_cache_shape.has_value_cache_shape()) {
-      tensors.value_cache = at_npu::native::npu_format_cast(
-          torch::empty(kv_cache_shape.value_cache_shape(),
-                       torch::dtype(create_options.dtype())
-                           .device(create_options.device())),
-          npu_format_type);
-    }
+  };
+  tensors.key_cache = allocate(
+      KVCacheTensorRole::KEY, kv_cache_shape.key_cache_shape(), key_dtype);
+  if (!mla_packed_c8 && kv_cache_shape.has_value_cache_shape()) {
+    tensors.value_cache = allocate(KVCacheTensorRole::VALUE,
+                                   kv_cache_shape.value_cache_shape(),
+                                   create_options.dtype());
   }
   // MLA SFA C8 aliases value_cache to key_cache so K == V share the packed
   // int8 byte tensor. Set the alias once after allocation instead of
@@ -451,6 +497,10 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
 aclFormat get_npu_kv_cache_format(const std::string& model_type) {
   return use_npu_nz_kv_cache_layout(model_type) ? ACL_FORMAT_FRACTAL_NZ
                                                 : ACL_FORMAT_ND;
+}
+
+std::shared_ptr<KVCacheTensorAllocator> dsa_decode_host_kv_allocator() {
+  return std::make_shared<DsaDecodeHostKVAllocator>();
 }
 #endif
 

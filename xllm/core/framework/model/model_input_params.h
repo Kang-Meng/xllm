@@ -530,6 +530,7 @@ struct ExecutionBatchMetadata {
   std::vector<int32_t> num_computed_tokens;
   std::vector<int32_t> query_start_loc{0};
   std::vector<uint8_t> is_prefilling;
+  std::vector<uint64_t> sequence_instance_ids;
 };
 
 struct ModelEmbeddingInput {

@@ -473,7 +473,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         """Whether ACL Graph replay must update FIA's host KV-length list."""
         return not self._use_xfia_decode and (not self._is_mla or not self._uses_sparse_mla)
 
-    def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
+    def bind_kv_caches(self, kv_caches: list[LayerCache], *, host_main_kv: bool | None = None) -> None:
         full_attention_caches = [(cache.key, cache.value) for cache in kv_caches if cache.key is not None]
         if not full_attention_caches:
             raise RuntimeError("no full-attention KV cache is bound")
@@ -487,7 +487,9 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             raise RuntimeError("full-attention layers use inconsistent KV block counts")
 
         if self._offload_state is not None:
-            self._bind_kv_offload_caches(kv_caches)
+            if host_main_kv is None:
+                host_main_kv = any(key.device.type == "cpu" for key, _ in full_attention_caches)
+            self._bind_kv_offload_caches(kv_caches, host=host_main_kv)
         self._kv_caches = kv_caches
         self._kpool_cache_triton_compatible = tuple(_is_compact_kpool_cache_compatible(cache) for cache in kv_caches)
         self._page_size = page_sizes.pop()
@@ -1495,7 +1497,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         layer: Attention,
     ) -> MlaPreprocessContext | None:
         metadata = self._metadata
-        if metadata is None or metadata.is_prefill or metadata.is_chunked_prefill:
+        if self.uses_host_main_kv or metadata is None or metadata.is_prefill or metadata.is_chunked_prefill:
             return None
         layer_cache = self._kv_caches[layer.layer_id]
         kv_cache, rope_cache = layer_cache.key, layer_cache.value

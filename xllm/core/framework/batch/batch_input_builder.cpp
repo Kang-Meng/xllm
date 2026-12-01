@@ -735,6 +735,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.num_scheduled_tokens.insert(state_.num_scheduled_tokens.end(),
                                        state.num_scheduled_tokens.begin(),
                                        state.num_scheduled_tokens.end());
+    state_.sequence_instance_ids.insert(state_.sequence_instance_ids.end(),
+                                        state.sequence_instance_ids.begin(),
+                                        state.sequence_instance_ids.end());
     state_.num_computed_tokens.insert(state_.num_computed_tokens.end(),
                                       state.num_computed_tokens.begin(),
                                       state.num_computed_tokens.end());
@@ -886,6 +889,9 @@ void BatchInputBuilder::process_single_sequence(
   state.max_seq_len = std::max(state.max_seq_len, seq_len);
   state.q_max_seq_len = std::max(state.q_max_seq_len, padded_q_seq_len);
   state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
+  if (sequence->instance_id() != 0) {
+    state.sequence_instance_ids.emplace_back(sequence->instance_id());
+  }
   state.num_computed_tokens.emplace_back(
       static_cast<int32_t>(n_kv_cache_tokens));
   if (args_ != nullptr &&
@@ -1370,6 +1376,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   input_params.meta.is_graph_warmup = is_graph_warmup_;
   const int32_t num_reqs = static_cast<int32_t>(num_sequences_);
   input_params.execution_batch.num_reqs = num_reqs;
+  input_params.execution_batch.sequence_instance_ids =
+      std::move(state_.sequence_instance_ids);
   input_params.execution_batch.num_scheduled_tokens =
       std::move(state_.num_scheduled_tokens);
   CHECK_EQ(input_params.execution_batch.num_scheduled_tokens.size(),
@@ -1406,6 +1414,10 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   input_params.adapter_ids = std::move(state_.adapter_ids);
   input_params.attention.device.new_cache_slots =
       torch::tensor(state_.new_token_slot_ids, torch::kInt);
+  if (!input_params.execution_batch.sequence_instance_ids.empty()) {
+    input_params.attention.host.new_cache_slots =
+        std::move(state_.new_token_slot_ids);
+  }
 
 #if defined(USE_MUSA)
   auto paged_kv_indptr_cpu = torch::tensor(state_.paged_kv_indptr, torch::kInt);

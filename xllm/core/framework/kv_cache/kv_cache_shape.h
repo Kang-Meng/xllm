@@ -74,6 +74,7 @@ class KVCacheShape final {
   bool has_grouped_cache_layout() const {
     return shape_kind_ == ShapeKind::GROUPED_POOL;
   }
+  bool uses_decode_dsa_host_kv() const { return uses_decode_dsa_host_kv_; }
 
   void print_shapes() const;
 
@@ -112,6 +113,7 @@ class KVCacheShape final {
  private:
   KPoolCacheLayout kpool_layout_ = KPoolCacheLayout::PACKED;
   int64_t replicated_block_pages_ = 1;
+  bool uses_decode_dsa_host_kv_ = false;
   std::optional<std::vector<int64_t>> kpool_tail_shape_;
   ShapeKind shape_kind_ = ShapeKind::NORMAL;
   std::optional<std::vector<int64_t>> key_cache_shape_;

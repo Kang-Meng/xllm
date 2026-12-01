@@ -609,6 +609,8 @@ void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
   lens.reserve(kv_caches.size() * 4);
   buf_bytes.reserve(kv_caches.size() * 4);
   std::unordered_set<void*> physical_buffers;
+  std::unordered_map<void*, torch::Tensor> host_caches;
+  const bool npu = Platform::is_npu() && device_.is_privateuseone();
 
   for (const KVCache& cache : kv_caches) {
     const std::vector<KVCacheTensor> transfer_tensors =
@@ -616,6 +618,10 @@ void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
     for (const KVCacheTensor& cache_tensor : transfer_tensors) {
       if (!physical_buffers.emplace(cache_tensor.tensor.data_ptr()).second) {
         continue;
+      }
+      if (npu && cache_tensor.tensor.device().is_cpu()) {
+        host_caches.emplace(cache_tensor.tensor.data_ptr(),
+                            cache_tensor.tensor);
       }
       add_buf(cache_tensor.tensor,
               addrs,
@@ -627,7 +633,10 @@ void MooncakeKVCacheTransferDefault::register_kv_cache_impl(
     }
   }
 
-  if (!mooncake_te_->register_memory(addrs, lens, buf_bytes)) {
+  if (!mooncake_te_->register_memory(std::move(addrs),
+                                     std::move(lens),
+                                     buf_bytes,
+                                     std::move(host_caches))) {
     LOG(FATAL) << "register_kv_cache_impl failed";
   }
 

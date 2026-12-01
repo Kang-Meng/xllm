@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cmath>
+#include <limits>
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
@@ -89,6 +90,12 @@ DEFINE_double(prefill_layerwise_host_memory_gb,
               "Maximum pinned Host KV memory per prefill worker in GiB when "
               "prefill_layerwise_num_buffers is positive.");
 
+DEFINE_double(decode_dsa_host_memory_gb,
+              0.0,
+              "Host memory budget in GiB per Decode rank for Python GLM DSA "
+              "latent and RoPE KV with PD PUSH. Must fit an int64 byte count. "
+              "Zero uses the Device cache.");
+
 DEFINE_uint32(xxh3_128bits_seed, 1024, "Default XXH3 128-bits hash seed.");
 
 DEFINE_int64(
@@ -109,6 +116,7 @@ void KVCacheConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_in_batch_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_num_buffers);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_host_memory_gb);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_dsa_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_linear_state_cache_slots);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(xxh3_128bits_seed);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(phy_page_granularity_size);
@@ -124,6 +132,7 @@ void KVCacheConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_in_batch_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_num_buffers);
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_host_memory_gb);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(decode_dsa_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_linear_state_cache_slots);
   XLLM_CONFIG_ASSIGN_FROM_JSON(xxh3_128bits_seed);
   XLLM_CONFIG_ASSIGN_FROM_JSON(phy_page_granularity_size);
@@ -151,6 +160,8 @@ void KVCacheConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, prefill_layerwise_host_memory_gb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, decode_dsa_host_memory_gb);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_linear_state_cache_slots);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, xxh3_128bits_seed);
@@ -172,6 +183,13 @@ void KVCacheConfig::initialize() {
 }
 
 void KVCacheConfig::validate() const {
+  constexpr int64_t kDecodeHostBudgetExclusiveLimitGiB =
+      std::numeric_limits<int64_t>::max() / (int64_t{1} << 30) + 1;
+  CHECK(decode_dsa_host_memory_gb_ >= 0.0 &&
+        decode_dsa_host_memory_gb_ < kDecodeHostBudgetExclusiveLimitGiB)
+      << "Decode DSA Host budget (--decode_dsa_host_memory_gb) must be "
+         "nonnegative and fit an int64 byte count; got "
+      << decode_dsa_host_memory_gb_ << " GiB.";
   CHECK_GE(prefill_layerwise_num_buffers_, 0);
   CHECK(std::isfinite(prefill_layerwise_host_memory_gb_));
   CHECK_GT(prefill_layerwise_host_memory_gb_, 0.0);

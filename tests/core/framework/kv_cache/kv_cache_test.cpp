@@ -120,7 +120,7 @@ void ExpectTensorGroup(const KVCache& cache,
       << "role=" << role.to_string();
 }
 
-#if defined(USE_MLU)
+#if defined(USE_MLU) || defined(USE_NPU)
 class RecordingKVCacheTensorAllocator final : public KVCacheTensorAllocator {
  public:
   struct Request {
@@ -135,12 +135,14 @@ class RecordingKVCacheTensorAllocator final : public KVCacheTensorAllocator {
                          torch::ScalarType dtype,
                          const torch::Device& device) override {
     requests.emplace_back(Request{role, shape, dtype, device});
-    return torch::zeros(shape, torch::dtype(dtype).device(device));
+    return torch::zeros(shape, torch::dtype(dtype));
   }
 
   std::vector<Request> requests;
 };
+#endif
 
+#if defined(USE_MLU)
 // MLU merges the per-block compressed split states into a single owning tensor
 // and exposes them through the COMPRESS_STATE / COMPRESS_INDEX_STATE transfer
 // roles. The common layout test delegates these platform-specific checks here
@@ -589,7 +591,25 @@ TEST(KVCacheTest, GroupedCacheCapabilitySurvivesProtoRoundTrip) {
   const KVCacheShape restored = KVCacheShape::from_proto(serialized);
 
   EXPECT_TRUE(restored.has_grouped_cache_layout());
+  EXPECT_FALSE(restored.uses_decode_dsa_host_kv());
   EXPECT_EQ(restored.key_cache_shape(), original.key_cache_shape());
+}
+
+TEST(KVCacheTest, BudgetedDsaHostPlacementSurvivesProtoRoundTrip) {
+  KVCacheCapacity capacity;
+  capacity.block_size(128).n_blocks(4).decode_dsa_host_block_limit(8);
+  ModelArgs model_args;
+  model_args.model_type("glm_moe_dsa")
+      .enable_mla(true)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64);
+  const KVCacheShape original(capacity, model_args, /*world_size=*/1);
+
+  proto::KVCacheShape serialized;
+  original.to_proto(&serialized);
+  EXPECT_TRUE(KVCacheShape::from_proto(serialized).uses_decode_dsa_host_kv());
+  serialized.clear_uses_decode_dsa_host_kv();
+  EXPECT_FALSE(KVCacheShape::from_proto(serialized).uses_decode_dsa_host_kv());
 }
 
 TEST(KVCacheTest, DeepSeekV4KVCacheExposesIndexerScaleThroughSharedContract) {
@@ -727,6 +747,41 @@ TEST(KVCacheTest, IndexedKVCacheExposesQuantizedKvScaleTensors) {
   EXPECT_EQ(shape_vec(cached_value_scale.value()),
             (std::vector<int64_t>{2, 4, 1}));
 }
+
+#if defined(USE_NPU)
+TEST(KVCacheTest, NpuMainKvHonorsExplicitAllocator) {
+  KVCacheCapacity capacity;
+  capacity.n_blocks(2).block_size(128);
+  ModelArgs model_args;
+  model_args.model_type("glm_moe_dsa")
+      .enable_mla(true)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64);
+  const KVCacheShape shape(capacity, model_args, 1);
+  const torch::Device npu(torch::kPrivateUse1, 0);
+  const auto allocator = std::make_shared<RecordingKVCacheTensorAllocator>();
+  KVCacheCreateOptions options;
+  options.device(npu)
+      .dtype(torch::kBFloat16)
+      .model_type(model_args.model_type())
+      .tensor_allocator(allocator)
+      .enable_kv_cache_huge_page_allocator(true);
+
+  const KVCacheTensors tensors = create_kv_cache_tensors(shape, options);
+
+  ASSERT_EQ(allocator->requests.size(), 2U);
+  EXPECT_EQ(allocator->requests[0].role, KVCacheTensorRole::KEY);
+  EXPECT_EQ(allocator->requests[1].role, KVCacheTensorRole::VALUE);
+  for (const auto& request : allocator->requests) {
+    EXPECT_EQ(request.device, npu);
+    EXPECT_EQ(request.dtype, torch::kBFloat16);
+  }
+  EXPECT_TRUE(tensors.key_cache.device().is_cpu());
+  EXPECT_TRUE(tensors.value_cache.device().is_cpu());
+  EXPECT_EQ(shape_vec(tensors.key_cache), shape.key_cache_shape());
+  EXPECT_EQ(shape_vec(tensors.value_cache), shape.value_cache_shape());
+}
+#endif
 
 #if defined(USE_MLU)
 TEST(KVCacheTest, DeepSeekV4UsesInjectedAllocatorForTransferableOwners) {

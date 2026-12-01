@@ -334,6 +334,8 @@ void create_host_page_aligned_tensor(const std::vector<int64_t>& dims,
 #if defined(USE_NPU)
 aclFormat get_npu_kv_cache_format(const std::string& model_type);
 
+std::shared_ptr<KVCacheTensorAllocator> dsa_decode_host_kv_allocator();
+
 // Allocate an NPU tensor from the huge-page device allocator. The returned
 // tensor owns the ACL allocation and carries the requested NPU format.
 torch::Tensor alloc_npu_huge_page_tensor(const std::vector<int64_t>& dims,

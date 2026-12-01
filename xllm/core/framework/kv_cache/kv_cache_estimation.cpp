@@ -996,6 +996,70 @@ estimate_speculative_full_attention_block_cost(
   return cost;
 }
 
+void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
+                                  int64_t host_budget_bytes,
+                                  int64_t selection_rows) {
+  constexpr int64_t kRopeLatentBytes = (512 + 64) * sizeof(uint16_t);
+  constexpr int64_t kLatentSelectionBytesPerLayer =
+      kDecodeDsaSelectionTokens * kRopeLatentBytes;
+  constexpr char kSelectionBudgetError[] =
+      "Decode DSA selection buffers exceed the available HBM budget.";
+  const int64_t layers = capacity.num_full_attention_layers();
+  const int64_t index_layers = capacity.num_indexer_layers();
+  const int64_t hbm_budget_bytes = capacity.cache_size_in_bytes();
+  CHECK_GT(layers, 0);
+  CHECK_GT(index_layers, 0);
+  CHECK_EQ(capacity.block_size(), 128);
+  CHECK_EQ(capacity.slot_size(), kRopeLatentBytes);
+  CHECK_EQ(capacity.linear_cache_size_in_bytes(), 0);
+  CHECK_GT(selection_rows, 0);
+  CHECK_GT(hbm_budget_bytes, 0) << kSelectionBudgetError;
+
+  const int64_t selection_pages =
+      kDecodeDsaSelectionTokens / capacity.block_size();
+  const int64_t index_selection_bytes_per_layer =
+      (6 * kDecodeDsaSelectionTokens + selection_pages + 2) * sizeof(int32_t);
+  const int64_t max_selection_row_bytes =
+      (hbm_budget_bytes - 1) / selection_rows;
+  CHECK_LE(layers, max_selection_row_bytes / kLatentSelectionBytesPerLayer)
+      << kSelectionBudgetError;
+  const int64_t latent_selection_row_bytes =
+      layers * kLatentSelectionBytesPerLayer;
+  CHECK_LE(index_layers,
+           (max_selection_row_bytes - latent_selection_row_bytes) /
+               index_selection_bytes_per_layer)
+      << kSelectionBudgetError;
+  const int64_t selection_row_bytes =
+      latent_selection_row_bytes +
+      index_layers * index_selection_bytes_per_layer;
+  const int64_t selection_bytes = selection_rows * selection_row_bytes;
+
+  const int64_t host_block_bytes =
+      layers * capacity.block_size() * kRopeLatentBytes;
+  const int64_t host_padding = 4 * layers * (host_page_size() - 1);
+  CHECK_GT(host_budget_bytes, host_padding);
+  const int64_t host_blocks = std::min<int64_t>(
+      (host_budget_bytes - host_padding) / host_block_bytes,
+      std::numeric_limits<int32_t>::max() / capacity.block_size());
+  const int64_t device_block_bytes = index_layers * capacity.index_block_size();
+  CHECK_GT(device_block_bytes, 0);
+  const int64_t hbm_blocks =
+      (hbm_budget_bytes - selection_bytes) / device_block_bytes;
+  const int64_t blocks = std::min(host_blocks, hbm_blocks);
+  CHECK_GT(blocks, 1)
+      << "Decode DSA budget must hold the padding and at least one live block: "
+      << "host_blocks=" << host_blocks << ", hbm_blocks=" << hbm_blocks;
+  capacity.decode_dsa_host_block_limit(host_blocks)
+      .decode_dsa_selection_bytes(selection_bytes)
+      .n_blocks(blocks)
+      .slot_size(0);
+  LOG(INFO) << "Decode DSA Host budget: per-rank bytes=" << host_budget_bytes
+            << ", max_host_blocks=" << host_blocks
+            << ", selection_rows=" << selection_rows
+            << ", selection_bytes=" << selection_bytes
+            << ", index_block_bytes=" << device_block_bytes;
+}
+
 int64_t prefill_layerwise_device_block_size_in_bytes(
     const ModelArgs& model_args,
     const KVCacheCapacity& kv_cache_cap,

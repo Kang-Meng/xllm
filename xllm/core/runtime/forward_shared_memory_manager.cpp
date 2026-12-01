@@ -139,7 +139,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // from remote_shared_num and local_block_start instead.
 // v12: DiT forward inputs store a length-prefixed list of LoRA adapter IDs.
 // v13: sampling mode replaces the two boolean sampling flags.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000DULL;
+// v14: descriptor always includes the length-prefixed sequence instance IDs.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000EULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -2629,6 +2630,7 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.execution_batch.num_computed_tokens);
   read_vector(context, input_params.execution_batch.query_start_loc);
   read_vector(context, input_params.execution_batch.is_prefilling);
+  read_vector(context, input_params.execution_batch.sequence_instance_ids);
   read_vector(context, input_params.adapter_ids);
   read_tensor_and_vector(context,
                          input_params.attention.device.q_seq_lens,
@@ -3148,6 +3150,8 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.execution_batch.query_start_loc);
   write_vector(context.descriptor, input_params.execution_batch.is_prefilling);
+  write_vector(context.descriptor,
+               input_params.execution_batch.sequence_instance_ids);
   // Multi-tenant LoRA routing: per-seq adapter ids must reach every TP rank,
   // else non-rank0 workers see an empty vector and skip the delta.
   write_vector(context.descriptor, input_params.adapter_ids);

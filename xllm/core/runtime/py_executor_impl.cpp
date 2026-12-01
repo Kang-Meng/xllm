@@ -27,8 +27,10 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
+#include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/kv_cache/kv_shard_layout.h"
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/speculative/mtp_async_state.h"
@@ -165,13 +167,19 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   int64_t num_layers = static_cast<int64_t>(kv_caches.size());
   if (!kv_bound_) {
     py::list kv_caches_py;
+    const bool supports_decode_host_kv =
+        device_.is_privateuseone() && args_.model_type() == "glm_moe_dsa";
     for (auto& kv : kv_caches) {
+      const auto key = kv.get_k_cache();
+      if (supports_decode_host_kv && key.defined() && key.device().is_cpu()) {
+        decode_host_kv_blocks_ = key.size(0);
+      }
       // Slot order must match ``LayerCache`` on the Python side.
       // Keep this order synchronized with LayerCache/_LAYER_CACHE_SLOTS.
       // Generic caches use the first five entries; DeepSeek-V4 uses the
       // next six, and GLM5 uses the final KPOOL_TAIL entry.
       kv_caches_py.append(
-          py::make_tuple(optional_tensor(kv.get_k_cache()),
+          py::make_tuple(optional_tensor(key),
                          optional_tensor(kv.get_v_cache()),
                          optional_tensor(kv.get_index_cache()),
                          optional_tensor(kv.get_conv_cache()),
@@ -184,12 +192,27 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                          optional_tensor(kv.get_indexer_cache_scale()),
                          optional_tensor(kv.get_kpool_tail())));
     }
-    py_executor_.attr("bind_kv_caches")(kv_caches_py);
+    if (decode_host_kv_blocks_ > 0) {
+      py_executor_.attr("bind_kv_caches")(
+          kv_caches_py,
+          py::make_tuple(runtime::get_dsa_decode_selection_rows(options_),
+                         args_.index_topk(),
+                         kDecodeDsaSelectionTokens,
+                         options_.block_size()));
+    } else {
+      py_executor_.attr("bind_kv_caches")(kv_caches_py);
+    }
     kv_bound_ = true;
     kv_layer_count_ = num_layers;
   } else {
     CHECK_EQ(num_layers, kv_layer_count_)
         << "KV cache layer count changed after initial bind";
+  }
+
+  if (decode_host_kv_blocks_ > 0 && !params.meta.is_graph_warmup &&
+      !attn_metadata->is_dummy) {
+    validate_decode_host_kv_writes(
+        params, options_.block_size(), decode_host_kv_blocks_);
   }
 
   py::object py_metadata = py::cast(PyAttentionMetadataView(
@@ -256,24 +279,32 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     py_q_seq_lens = q_seq_lens;
   }
 
-  py::object py_output = py_executor_.attr("execute")(
-      execution_tokens,
-      positions_arg,
-      py_metadata,
-      input_embedding,
-      py_sync,
-      expert_load_data,
-      eplb_decode_token_mask,
-      params.meta.is_graph_warmup,
-      py_input_batch_metadata,
-      py_load_sync,
-      params.parallel.layers_per_event,
-      params.parallel.draft_load_event_index,
-      multimodal_inputs,
-      py::arg("sampling_input") = sampling_input,
-      py::arg("mtp_draft_step") = params.meta.mtp_draft_step,
-      py::arg("adapter_ids") = py_adapter_ids,
-      py::arg("q_seq_lens") = py_q_seq_lens);
+  const auto& sequence_ids = params.execution_batch.sequence_instance_ids;
+  const auto execute = [&](auto&&... extra_args) {
+    return py_executor_.attr("execute")(
+        execution_tokens,
+        positions_arg,
+        py_metadata,
+        input_embedding,
+        py_sync,
+        expert_load_data,
+        eplb_decode_token_mask,
+        params.meta.is_graph_warmup,
+        py_input_batch_metadata,
+        py_load_sync,
+        params.parallel.layers_per_event,
+        params.parallel.draft_load_event_index,
+        multimodal_inputs,
+        py::arg("sampling_input") = sampling_input,
+        py::arg("mtp_draft_step") = params.meta.mtp_draft_step,
+        py::arg("adapter_ids") = py_adapter_ids,
+        py::arg("q_seq_lens") = py_q_seq_lens,
+        std::forward<decltype(extra_args)>(extra_args)...);
+  };
+  py::object py_output =
+      decode_host_kv_blocks_ == 0 || sequence_ids.empty()
+          ? execute()
+          : execute(py::arg("dsa_offload_sequence_ids") = sequence_ids);
   if (py::isinstance(py_output, py_model_output_type_)) {
     ModelOutput output;
     auto tensor = [&](const char* name) {

@@ -1516,6 +1516,47 @@ TEST(KVCacheEstimationTest, DeepSeekV41RejectsBudgetWithoutTokenCacheUnit) {
       "cache unit");
 }
 
+TEST(KVCacheEstimationTest, DecodeDsaHostUsesTheTighterBackingLimit) {
+  constexpr int64_t kGiB = 1LL << 30;
+  constexpr int64_t kLatentAndRopeBytes = (512 + 64) * sizeof(uint16_t);
+  constexpr int64_t kIndexBlockBytes = 128 * 128 * sizeof(uint16_t);
+  KVCacheCapacity capacity;
+  capacity.cache_size_in_bytes(2 * kGiB)
+      .block_size(128)
+      .slot_size(kLatentAndRopeBytes)
+      .index_cache_sizes(256, kIndexBlockBytes)
+      .num_full_attention_layers(78)
+      .num_indexer_layers(20);
+  KVCacheCapacity host_limited = capacity;
+
+  apply_decode_dsa_host_budget(host_limited, 2 * kGiB, 8);
+  apply_decode_dsa_host_budget(capacity, 64 * kGiB, 8);
+
+  EXPECT_EQ(host_limited.n_blocks(),
+            host_limited.decode_dsa_host_block_limit());
+  EXPECT_LT(capacity.n_blocks(), capacity.decode_dsa_host_block_limit());
+  EXPECT_EQ(
+      capacity.n_blocks(),
+      (capacity.cache_size_in_bytes() - capacity.decode_dsa_selection_bytes()) /
+          (20 * kIndexBlockBytes));
+  EXPECT_EQ(capacity.slot_size(), 0);
+  EXPECT_EQ(capacity.index_block_size(), kIndexBlockBytes);
+}
+
+TEST(KVCacheEstimationTest, DecodeDsaHostRejectsOverflowingSelectionGeometry) {
+  constexpr int64_t kGiB = 1LL << 30;
+  KVCacheCapacity capacity;
+  capacity.cache_size_in_bytes(2 * kGiB)
+      .block_size(128)
+      .slot_size(1152)
+      .index_cache_sizes(256, 128 * 256)
+      .num_full_attention_layers((int64_t{1} << 62) + 1)
+      .num_indexer_layers(1);
+
+  EXPECT_DEATH(apply_decode_dsa_host_budget(capacity, 2 * kGiB, 8),
+               "Decode DSA selection buffers exceed the available HBM budget");
+}
+
 TEST(KVCacheEstimationTest, SpeculativeDecodeUsesDraftShapeForDFlash2) {
   // A DFlash2 draft whose per-slot KV is wider than the target's (a hybrid
   // target with narrow full-attention layers) must skip the draft-slot<=

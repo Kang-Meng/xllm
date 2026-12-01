@@ -23,6 +23,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <random>
@@ -34,6 +35,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
@@ -51,6 +53,14 @@ namespace xllm {
 namespace {
 constexpr char kEmptyLogprobsFinishReason[] = "empty_logprobs";
 
+uint64_t next_host_kv_sequence_id() {
+  if (KVCacheConfig::get_instance().decode_dsa_host_memory_gb() == 0) {
+    return 0;
+  }
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 Sequence::Sequence(size_t index,
@@ -60,6 +70,7 @@ Sequence::Sequence(size_t index,
                    const IncrementalDecoder& decoder,
                    const SequenceParams& seq_params)
     : index_(index),
+      instance_id_(next_host_kv_sequence_id()),
       mm_data_(mm_data),
       latest_generate_time_(absl::Now()),
       sequence_params_(seq_params),
@@ -155,6 +166,7 @@ Sequence::Sequence(const Sequence& other) : Sequence(other, other.index_) {}
 
 Sequence::Sequence(const Sequence& other, size_t index)
     : index_(index),
+      instance_id_(next_host_kv_sequence_id()),
       kv_state_(other.kv_state_),
       host_kv_state_(other.host_kv_state_),
       effective_restore_tokens_(other.effective_restore_tokens_),

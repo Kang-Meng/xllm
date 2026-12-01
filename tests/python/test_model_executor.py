@@ -564,6 +564,29 @@ class TestGraphRunnerSelection:
 
 
 class TestCreateAttentionBackend:
+    def test_host_kv_checks_selection_budget_when_binding(self) -> None:
+        model = _FakeModel(num_layers=1).to(torch.bfloat16)
+        model.layers[0].qk_rope_head_dim = 64
+        with patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=True):
+            executor = ModelExecutor(model, {"max_position_embeddings": 128}, max_seqs_per_batch=4)
+        caches = [
+            (
+                torch.empty(1, 128, 1, 512, dtype=torch.bfloat16),
+                torch.empty(1, 128, 1, 64, dtype=torch.bfloat16),
+                torch.empty(1, 128, 1, 128, dtype=torch.bfloat16),
+            )
+        ]
+        assert not executor.attention_backend.uses_host_main_kv
+        with pytest.raises(ValueError, match="selection shape .* disagrees with budget"):
+            executor.bind_kv_caches(caches, (1, 2048, 2048, 128))
+        with patch(
+            "xllm.python.attention.dsa_kv_offload.kernels.has_stable_rope_resident_slots",
+            return_value=True,
+            create=True,
+        ):
+            executor.bind_kv_caches(caches, (1, 2048, 2176, 128))
+        assert executor.attention_backend.uses_rope_host_main_kv
+
     @pytest.mark.parametrize("is_ascend_a3", [False, True])
     @pytest.mark.parametrize("proposal_width", [0, 8])
     def test_dflash2_xfia_requires_a3(self, is_ascend_a3: bool, proposal_width: int) -> None:
@@ -2851,6 +2874,7 @@ def test_eager_runner_rejects_missing_cp_lengths(
 
 def _mtp_executor_with_output(output: ModelOutput) -> ModelExecutor:
     executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attention_backend = StubAttentionBackend()
     executor._kv_bound = True
     executor.layerwise_split_size = 1
     executor._mtp_topk_reuse = MtpTopkReuse()
@@ -2914,6 +2938,7 @@ def test_mtp_executor_prefill_clears_old_state_without_gathering_an_unused_selec
 
 def test_mtp_reuse_requires_sampling_before_state_reset_or_forward() -> None:
     executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attention_backend = StubAttentionBackend()
     executor._kv_bound = True
     executor.layerwise_split_size = 1
     executor._mtp_topk_reuse = MagicMock()

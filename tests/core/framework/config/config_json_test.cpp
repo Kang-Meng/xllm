@@ -16,8 +16,10 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
@@ -677,6 +679,18 @@ TEST(KVCacheConfigValidationTest, RejectsUnsupportedIndexerCacheDtypes) {
         config.validate();
       },
       "indexer_cache_dtype.*auto.*int8");
+}
+
+TEST(KVCacheConfigValidationTest, ValidatesDecodeHostBudgetByteRange) {
+  constexpr double kFirstOverflowingGiB = 8589934592.0;
+  KVCacheConfig config;
+  config.decode_dsa_host_memory_gb(std::nextafter(kFirstOverflowingGiB, 0.0));
+  config.validate();
+  EXPECT_EQ(config.decode_dsa_host_memory_bytes(),
+            std::numeric_limits<int64_t>::max() - 1023);
+
+  config.decode_dsa_host_memory_gb(kFirstOverflowingGiB);
+  EXPECT_DEATH(config.validate(), "Decode DSA Host budget.*int64 byte count");
 }
 
 TEST(ConfigJsonTest, ParallelConfigHandlesKvSplitSize) {

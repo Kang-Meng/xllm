@@ -458,10 +458,8 @@ bool WorkerImpl::has_request_state_cache() const {
       });
 }
 
-bool WorkerImpl::allocate_kv_cache_storage(
-    const KVCacheShape& kv_cache_shape,
-    bool use_huge_page_allocator,
-    std::shared_ptr<KVCacheTensorAllocator> tensor_allocator) {
+bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
+                                           bool use_huge_page_allocator) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
@@ -475,6 +473,19 @@ bool WorkerImpl::allocate_kv_cache_storage(
       get_kv_cache_create_options(args, kv_cache_shape, is_spec_draft_);
   const bool enable_linear_attention = layout_options.enable_linear_attention();
   const bool enable_lighting_indexer = args.index_n_heads() > 0;
+  std::shared_ptr<KVCacheTensorAllocator> tensor_allocator;
+  if (kv_cache_shape.uses_decode_dsa_host_kv()) {
+#if defined(USE_NPU)
+    CHECK(!is_spec_draft_ && !options_.is_draft_engine() &&
+          options_.instance_role() == InstanceRole::DECODE &&
+          kv_cache_transfer_ != nullptr)
+        << "Decode DSA Host KV allocation requires a target Decode worker "
+           "with KV transfer.";
+    tensor_allocator = dsa_decode_host_kv_allocator();
+#else
+    LOG(FATAL) << "Decode DSA Host KV allocation requires an NPU build.";
+#endif
+  }
   // A model may be BOTH linear-attention (KDA layers) AND have a lighting
   // indexer (DSA layers) — e.g. glm5_next. create_kv_cache_impl dispatches
   // ONE impl per layer, each reading only its own shape, so coexistence is
@@ -667,13 +678,10 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   kv_cache_transfer_->initialize(device_.index());
 
   bool use_huge_page_allocator = true;
-  std::shared_ptr<KVCacheTensorAllocator> tensor_allocator;
 #if defined(USE_MLU)
   use_huge_page_allocator = false;
 #endif
-  if (!allocate_kv_cache_storage(kv_cache_shape,
-                                 use_huge_page_allocator,
-                                 std::move(tensor_allocator))) {
+  if (!allocate_kv_cache_storage(kv_cache_shape, use_huge_page_allocator)) {
     return false;
   }
   kv_cache_transfer_->configure_cache_layout(parallel_args_,
@@ -699,8 +707,7 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   kv_cache_transfer_ = kv_cache_transfer;
 
   if (!allocate_kv_cache_storage(kv_cache_shape,
-                                 /*use_huge_page_allocator=*/true,
-                                 /*tensor_allocator=*/nullptr)) {
+                                 /*use_huge_page_allocator=*/true)) {
     return false;
   }
 

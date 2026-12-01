@@ -238,13 +238,13 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
   const int64_t cache_size_in_bytes =
       std::min(target_kv_cache_cap.cache_size_in_bytes(),
                draft_kv_cache_cap.cache_size_in_bytes());
-  const int64_t linear_cache_size_in_bytes =
-      target_kv_cache_cap.linear_cache_size_in_bytes();
-  CHECK_GT(cache_size_in_bytes, linear_cache_size_in_bytes)
+  const int64_t fixed_device_bytes =
+      target_kv_cache_cap.linear_cache_size_in_bytes() +
+      target_kv_cache_cap.decode_dsa_selection_bytes();
+  CHECK_GT(cache_size_in_bytes, fixed_device_bytes)
       << "no memory left for speculative full-attention kv cache after "
-         "reserving target linear state cache, cache_size: "
-      << cache_size_in_bytes
-      << ", linear_cache_size: " << linear_cache_size_in_bytes;
+         "reserving fixed target buffers, cache_size: "
+      << cache_size_in_bytes << ", fixed_device_bytes: " << fixed_device_bytes;
 
   const SpeculativeFullAttentionBlockCost cost =
       estimate_speculative_full_attention_block_cost(
@@ -272,7 +272,7 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
         model_args_,
         layerwise_split_size,
         target_kv_cache_cap,
-        cache_size_in_bytes - linear_cache_size_in_bytes,
+        cache_size_in_bytes - fixed_device_bytes,
         draft_full_attention_block_size_in_bytes);
   }
   const int64_t full_attention_block_size_in_bytes =
@@ -281,8 +281,10 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
   CHECK_GT(full_attention_block_size_in_bytes, 0)
       << "speculative kv cache block size in bytes must be greater than 0";
 
-  return (cache_size_in_bytes - linear_cache_size_in_bytes) /
-         full_attention_block_size_in_bytes;
+  const int64_t device_blocks = (cache_size_in_bytes - fixed_device_bytes) /
+                                full_attention_block_size_in_bytes;
+  const int64_t host_limit = target_kv_cache_cap.decode_dsa_host_block_limit();
+  return host_limit > 0 ? std::min(device_blocks, host_limit) : device_blocks;
 }
 
 template <typename TargetEngine>

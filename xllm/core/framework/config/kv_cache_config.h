@@ -50,6 +50,7 @@ class KVCacheConfig final {
          "enable_in_batch_prefix_cache",
          "prefill_layerwise_num_buffers",
          "prefill_layerwise_host_memory_gb",
+         "decode_dsa_host_memory_gb",
          "max_linear_state_cache_slots",
          "xxh3_128bits_seed",
          "phy_page_granularity_size"}};
@@ -81,6 +82,13 @@ class KVCacheConfig final {
   }
 
   PROPERTY(int64_t, max_linear_state_cache_slots) = 0;
+
+  PROPERTY(double, decode_dsa_host_memory_gb) = 0.0;
+
+  [[nodiscard]] int64_t decode_dsa_host_memory_bytes() const {
+    return static_cast<int64_t>(decode_dsa_host_memory_gb() * 1024 * 1024 *
+                                1024);
+  }
 
   PROPERTY(uint32_t, xxh3_128bits_seed) = 1024;
 

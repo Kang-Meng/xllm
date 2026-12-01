@@ -57,6 +57,7 @@ message KVCacheShape {
   int32 kpool_layout = 8;
   repeated int64 kpool_tail_shape = 9;
   reserved 10;  // never assigned; kpool_cache_shape was field 8 on an unmerged branch
+  bool uses_decode_dsa_host_kv = 11;
 }
 
 message AllocateKVCacheRequest {

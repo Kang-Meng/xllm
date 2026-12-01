@@ -446,13 +446,25 @@ class ModelExecutor:
             layer.sliding_window,
         )
 
-    def bind_kv_caches(self, kv_caches: list[LayerCacheInput]) -> None:
+    def bind_kv_caches(
+        self,
+        kv_caches: list[LayerCacheInput],
+        dsa_offload_budget: tuple[int, int, int, int] | None = None,
+    ) -> None:
         layer_caches = normalize_layer_caches(kv_caches)
-        required_layers = max(layer.layer_id for layer in self.model.modules() if isinstance(layer, Attention)) + 1
+        attention_layers = [layer for layer in self.model.modules() if isinstance(layer, Attention)]
+        required_layers = max(layer.layer_id for layer in attention_layers) + 1
         if len(layer_caches) < required_layers:
             raise ValueError("cache layer count does not match the model layer layout")
         if self._kv_bound:
             return
+        if dsa_offload_budget is not None:
+            from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+
+            if not isinstance(self.attention_backend, NpuPagedAttentionBackend):
+                raise ValueError("Decode DSA Host KV requires NPU paged attention.")
+            rows, topk, selection_tokens, page_size = dsa_offload_budget
+            self.attention_backend.configure_decode_host_kv(attention_layers, rows, topk, (selection_tokens, page_size))
         if self._requires_framework_kpool_tail:
             indexed_caches = [cache for cache in layer_caches if cache.index is not None]
             if not indexed_caches or any(cache.kpool_tail is None for cache in indexed_caches):
@@ -460,7 +472,10 @@ class ModelExecutor:
         for builder in self._execution_metadata_builders:
             if isinstance(builder, LayerCacheAwareExecutionMetadataBuilder):
                 builder.bind_layer_caches(layer_caches)
-        self.attention_backend.bind_kv_caches(layer_caches)
+        if dsa_offload_budget is not None:
+            self.attention_backend.bind_kv_caches(layer_caches, host_main_kv=True)
+        else:
+            self.attention_backend.bind_kv_caches(layer_caches)
         self.eager_runner.bind_layer_caches(layer_caches)
         if self.decode_graph_runner is not None:
             self.decode_graph_runner.bind_layer_caches(layer_caches)
@@ -552,6 +567,7 @@ class ModelExecutor:
         mtp_draft_step: int = 0,
         adapter_ids: list[int] | None = None,
         q_seq_lens: list[int] | None = None,
+        dsa_offload_sequence_ids: list[int] | None = None,
     ) -> ModelExecutionOutput:
         set_lora_routing(adapter_ids, q_seq_lens)
         # Eager/prefill never replay a captured graph, so the per-variant flag
@@ -565,6 +581,19 @@ class ModelExecutor:
             raise ValueError("multimodal inputs and speculative hidden states cannot share a forward")
         if self.layerwise_split_size > 1 and (metadata.is_prefill or metadata.is_chunked_prefill):
             raise NotImplementedError("Python GLM5.2 layerwise split is decode-only")
+
+        if getattr(self.attention_backend, "uses_host_main_kv", False):
+            if is_graph_warmup or metadata.is_dummy:
+                sequence_ids = ()
+                query_widths = ()
+            else:
+                if input_batch_metadata is None:
+                    raise ValueError("Host KV requires request-scoped execution metadata.")
+                sequence_ids = tuple(dsa_offload_sequence_ids or ())
+                query_widths = tuple(input_batch_metadata.num_scheduled_tokens)
+                if not sequence_ids:
+                    raise ValueError("Host KV requires a live sequence identity for every query group.")
+            self.attention_backend.prepare_kv_offload_requests(sequence_ids, query_widths)
 
         mtp_reuse = self._mtp_topk_reuse
         if mtp_reuse is not None:

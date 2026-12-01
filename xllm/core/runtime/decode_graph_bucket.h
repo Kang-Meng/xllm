@@ -67,6 +67,8 @@ inline int64_t padded_decode_graph_bucket(int64_t num_tokens) {
          kGraphTokenStep;
 }
 
+int64_t get_dsa_decode_selection_rows(const Options& options);
+
 int64_t get_decode_graph_token_bucket(int64_t num_tokens,
                                       bool enable_no_padding);
 

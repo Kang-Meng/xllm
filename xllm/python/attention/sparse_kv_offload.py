@@ -36,40 +36,36 @@ class ResidentRows:
         if capacity <= 0:
             raise ValueError("Resident row capacity must be positive.")
         self._capacity = capacity
-        self._owners: tuple[tuple[str, int, int] | None, ...] = (None,) * capacity
+        self._owners: tuple[tuple[int, int] | None, ...] = (None,) * capacity
 
     @property
-    def owners(self) -> tuple[tuple[str, int, int] | None, ...]:
+    def owners(self) -> tuple[tuple[int, int] | None, ...]:
         return self._owners
 
     def prepare(
         self,
-        request_ids: Sequence[str],
-        widths: Sequence[int],
         instance_ids: Sequence[int],
+        widths: Sequence[int],
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Return query addresses and rows to invalidate before using them.
 
-        Instance ids distinguish new sequences reusing a client request id.
+        Instance ids identify sequence lifetimes, not client request ids.
         An empty/dummy step preserves owners; it is not a retirement signal.
         A nonempty schedule releases absent identities and query ordinals.
         Validation finishes before the ownership map changes.
         """
-        ids = tuple(request_ids)
         counts = tuple(int(width) for width in widths)
         instances = tuple(int(instance) for instance in instance_ids)
-        if len(counts) != len(ids) or len(instances) != len(ids):
-            raise ValueError("KV offloading requests require one query width and instance id per request.")
-        if len(set(ids)) != len(ids) or any(not request for request in ids):
-            raise ValueError("KV offloading live request ids must be nonempty and distinct.")
+        if len(counts) != len(instances):
+            raise ValueError("KV offloading requires one query width per sequence instance.")
+        if len(set(instances)) != len(instances) or any(instance <= 0 for instance in instances):
+            raise ValueError("KV offloading live sequence instance ids must be positive and distinct.")
         if any(count <= 0 for count in counts):
             raise ValueError("KV offloading live query widths must be positive.")
         if sum(counts) > self._capacity:
             raise ValueError("KV offloading scheduled query rows exceed the resident capacity.")
         identities = tuple(
-            (request, instance, ordinal)
-            for request, instance, count in zip(ids, instances, counts)
-            for ordinal in range(count)
+            (instance, ordinal) for instance, count in zip(instances, counts, strict=True) for ordinal in range(count)
         )
         if not identities:
             return (), ()

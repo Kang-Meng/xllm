@@ -138,6 +138,7 @@ class BatchInputBuilder {
     std::vector<int32_t> num_computed_tokens;
     std::vector<int32_t> engram_lookback_token_ids;
     std::vector<uint8_t> is_prefilling;
+    std::vector<uint64_t> sequence_instance_ids;
     // Tracking token counts in KV cache for linear-attention state setup.
     std::vector<int32_t> kv_cache_tokens_nums;
 #if defined(USE_NPU)

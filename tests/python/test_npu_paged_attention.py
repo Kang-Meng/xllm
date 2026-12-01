@@ -953,7 +953,7 @@ def _install_offload_cpu_oracle(monkeypatch: pytest.MonkeyPatch) -> list[tuple[s
     return calls
 
 
-def _offload_backend(rope: bool = False, capacity: int = 3) -> NpuPagedAttentionBackend:
+def _offload_backend(rope: bool = False, capacity: int = 3, num_blocks: int = 2) -> NpuPagedAttentionBackend:
     backend = NpuPagedAttentionBackend(
         2,
         1,
@@ -972,13 +972,14 @@ def _offload_backend(rope: bool = False, capacity: int = 3) -> NpuPagedAttention
         )
     caches = []
     for layer in range(2 if rope else 1):
-        key = (torch.arange(256, dtype=torch.float32) + 10 * layer).view(2, 128, 1, 1).expand(-1, -1, -1, 512)
+        key = (torch.arange(num_blocks * 128, dtype=torch.float32) + 10 * layer).view(num_blocks, 128, 1, 1)
+        key = key.expand(-1, -1, -1, 512)
         rotary = (key[..., :64] + 20).contiguous().to(torch.bfloat16) if rope else None
         caches.append(
             LayerCache(
                 key=key.contiguous().to(torch.bfloat16),
                 value=rotary,
-                index=torch.empty(2, 128, 1, 128) if not layer else None,
+                index=torch.empty(num_blocks, 128, 1, 128) if not layer else None,
             )
         )
     backend.bind_kv_caches(caches)
@@ -1001,29 +1002,33 @@ def test_kv_offload_request_reorder_departure_and_reused_instance_clear_only_aff
         rope_bytes = storage.selection_rope.nbytes if storage.selection_rope is not None else 0
         assert storage.selection.nbytes + rope_bytes == payload_bytes
     addresses = [layer.selection.data_ptr() for layer in owners]
-    state.prepare_requests(("a", "b"), (2, 1), (100, 200))
+    state.prepare_requests((100, 200), (2, 1))
     for layer in owners:
         layer.resident[:3].fill_(11)
         layer.slots[:3].fill_(12)
         layer.valid[:3].fill_(1)
-    state.prepare_requests(("b", "a"), (1, 2), (200, 100))
+    state.prepare_requests((200, 100), (1, 2))
     descriptor = torch.zeros(3, 4, dtype=torch.int32)
-    state.write_resident_rows(descriptor, 3)
+    state.write_resident_rows(descriptor)
     assert descriptor[:, 3].tolist() == [2, 0, 1]
     assert all(bool((layer.resident[:3] == 11).all()) for layer in owners)
-    state.prepare_requests(("b",), (1,), (200,))
+    state.prepare_requests((200,), (1,))
     for layer in owners:
         assert bool((layer.resident[:2] == -1).all()) and bool((layer.slots[:2] == -1).all())
         assert layer.valid[:3].tolist() == [0, 0, 1]
     old = state.resident_rows.owners
-    state.prepare_requests((), (), ())
+    state.prepare_requests((), ())
     assert state.resident_rows.owners == old and state.active_rows == ()
-    state.prepare_requests(("b",), (1,), (201,))
+    state.prepare_requests((201,), (1,))
     assert state.active_rows == (0,)
     assert all(bool((layer.resident[:3] == -1).all()) for layer in owners)
     old = state.resident_rows.owners
     with pytest.raises(ValueError, match="capacity"):
-        state.prepare_requests(("b", "c"), (1, 4), (201, 300))
+        state.prepare_requests((201, 300), (1, 4))
+    with pytest.raises(ValueError, match="positive and distinct"):
+        state.prepare_requests((201, 201), (1, 1))
+    with pytest.raises(ValueError, match="positive and distinct"):
+        state.prepare_requests((0,), (1,))
     assert state.resident_rows.owners == old
     assert [layer.selection.data_ptr() for layer in owners] == addresses
     if shared is not None:
@@ -1049,8 +1054,10 @@ def test_kv_offload_attention_composes_causal_current_kv_and_reuses_owner_shared
         return torch.stack(outputs).to(torch.bfloat16)[:, None, None]
 
     metadata = _offload_metadata((2, 1), (4, 6), (2, 3, 133))
-    backend.prepare_kv_offload_requests(("a", "b"), (2, 1), (100, 200))
+    backend.prepare_kv_offload_requests((100, 200), (2, 1))
     backend.prepare(metadata)
+    if rope:
+        assert backend.mla_preprocess_context(SimpleNamespace(layer_id=0)) is None
     descriptor, row_map, _ = backend._offload_state.step_descriptor
     assert descriptor.tolist() == [[0, 1, 3, 0], [0, 2, 4, 1], [1, 1, 6, 2]]
     assert row_map.tolist() == [[0, 1, 0], [0, 1, 0], [2, 2, 2]]
@@ -1077,7 +1084,7 @@ def test_kv_offload_attention_composes_causal_current_kv_and_reuses_owner_shared
     # The Eager expanded layout supplies a causal KV length and table per query.
     metadata = _offload_metadata((2, 1), (4, 5, 7), (3, 4, 134))
     metadata.block_table = torch.tensor([[0], [0], [1]], dtype=torch.int32)
-    backend.prepare_kv_offload_requests(("a", "b"), (2, 1), (100, 200))
+    backend.prepare_kv_offload_requests((100, 200), (2, 1))
     backend.prepare(metadata)
     assert backend._offload_state.step_descriptor[0][:, :3].tolist() == [[0, 1, 4], [1, 2, 5], [2, 1, 7]]
     with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, backend._kv_caches)):
@@ -1100,7 +1107,7 @@ def test_kv_offload_attention_composes_causal_current_kv_and_reuses_owner_shared
                 torch.testing.assert_close(cache.value, host_rope, rtol=0, atol=0)
     assert all(appends == 0 for _, _, appends in calls[-(2 if rope else 1) :])
     metadata = _offload_metadata((1, 1), (5, 7), (4, 134))
-    backend.prepare_kv_offload_requests(("a", "b"), (1, 1), (100, 200))
+    backend.prepare_kv_offload_requests((100, 200), (1, 1))
     backend.prepare(metadata)
     assert backend._offload_state.step_descriptor[0][:, 3].tolist() == [0, 2]
     query, query_rope = query[:2], query_rope[:2] if rope else None
@@ -1114,7 +1121,7 @@ def test_kv_offload_attention_composes_causal_current_kv_and_reuses_owner_shared
             expected = expected_payload(([0, 400], [128, 400]), layer_id)
             torch.testing.assert_close(result, expected.expand_as(result))
     assert calls[-(2 if rope else 1) :] == ([("rope", 2, 2), ("serve", 2, 2)] if rope else [("nope", 2, 2)])
-    backend.prepare_kv_offload_requests(("a", "b"), (1, 1), (101, 201))
+    backend.prepare_kv_offload_requests((101, 201), (1, 1))
     backend.prepare(metadata)
     host_topk = torch.tensor([[[3, -1, -1]], [[5, -1, -1]]], dtype=torch.int32)
     with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, backend._kv_caches)):
@@ -1138,7 +1145,7 @@ def test_kv_offload_attention_composes_causal_current_kv_and_reuses_owner_shared
     owners = backend._offload_state.resident_rows.owners
     dummy = _offload_metadata((1,), (0,), (-1,))
     dummy.is_dummy = True
-    backend.prepare_kv_offload_requests((), (), ())
+    backend.prepare_kv_offload_requests((), ())
     backend.prepare(dummy)
     with forward_context(ForwardContext(backend, torch.device("cpu"), dummy, backend._kv_caches)):
         for layer_id in range(len(backend._kv_caches)):
@@ -1159,7 +1166,7 @@ def test_kv_offload_attention_composes_causal_current_kv_and_reuses_owner_shared
         if rope:
             torch.testing.assert_close(cache.value, value, rtol=0, atol=0)
     if rope:
-        backend.prepare_kv_offload_requests(("a", "b"), (1, 1), (100, 200))
+        backend.prepare_kv_offload_requests((100, 200), (1, 1))
         backend.prepare(metadata)
         with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, backend._kv_caches)):
             shared = SimpleNamespace(layer_id=1, qk_rope_head_dim=64)
@@ -1206,12 +1213,16 @@ def test_kv_offload_opt_in_keeps_existing_host_and_device_attention_paths(
         with pytest.raises(ValueError, match="offload-capable"):
             backend.configure_kv_offload_layers([SimpleNamespace(layer_id=0, qk_rope_head_dim=0)])
     key = torch.empty(1, 128, 1, 512, dtype=torch.bfloat16, device=cache_device)
-    backend.bind_kv_caches([LayerCache(key=key, value=None, index=torch.empty(1, 128, 1, 128))])
+    caches = [LayerCache(key=key, value=None, index=torch.empty(1, 128, 1, 128))]
+    if configured and cache_device == "meta":
+        with pytest.raises(ValueError, match="every attention layer"):
+            backend.bind_kv_caches(caches, host_main_kv=True)
+    backend.bind_kv_caches(caches)
     assert not backend.uses_host_main_kv
     assert backend._offload_state is None or (
         not backend._offload_state.layers and backend._offload_state.resident_rows is None
     )
-    backend.prepare_kv_offload_requests((), (), ())
+    backend.prepare_kv_offload_requests((), ())
     metadata = _offload_metadata((1,), (5,), (4,))
     backend.prepare(metadata)
     query = torch.ones(1, 2, 512, dtype=torch.bfloat16)
@@ -1240,7 +1251,7 @@ def test_kv_offload_rejects_unsafe_metadata_and_graph_before_kv_or_selection_wri
     original_layers = dict(original_state.layers)
     with pytest.raises(ValueError, match="request identities"):
         backend.prepare(metadata)
-    backend.prepare_kv_offload_requests(("a",), (1,), (100,))
+    backend.prepare_kv_offload_requests((100,), (1,))
     with pytest.raises(ValueError, match="Eager"):
         backend.prepare(metadata, graph_mode=True)
     metadata.kv_seq_lens = torch.tensor([2**32 + 5], dtype=torch.int64)
@@ -1256,7 +1267,7 @@ def test_kv_offload_rejects_unsafe_metadata_and_graph_before_kv_or_selection_wri
     metadata.slot_mapping[0] = 4
     duplicate = _offload_metadata((1, 1), (5, 5), (4, 4))
     duplicate.block_table[1, 0] = 2
-    backend.prepare_kv_offload_requests(("a", "b"), (1, 1), (100, 200))
+    backend.prepare_kv_offload_requests((100, 200), (1, 1))
     with pytest.raises(ValueError, match="physical Host page"):
         backend.prepare(duplicate)
     duplicate.block_table[1, 0] = 1
@@ -1284,7 +1295,7 @@ def test_kv_offload_rejects_unsafe_metadata_and_graph_before_kv_or_selection_wri
         validation_patch.setattr(torch.Tensor, "unique", reject_scalar_or_dynamic_readback)
         backend._prepare_kv_offload_step(duplicate, graph_mode=False)
     assert readbacks == [(6,)]
-    backend.prepare_kv_offload_requests(("a",), (1,), (100,))
+    backend.prepare_kv_offload_requests((100,), (1,))
     backend.prepare(metadata)
     with pytest.raises(ValueError, match="request identities"):
         backend.prepare(metadata)
@@ -1317,24 +1328,86 @@ def test_kv_offload_rejects_unsafe_metadata_and_graph_before_kv_or_selection_wri
     assert backend._kv_caches is original_binding and backend._offload_state is original_state
     assert backend._offload_state.layers == original_layers
 
-@pytest.mark.parametrize("unsafe_layout", ["cp-context", "kv-split"])
-def test_draft_proposal_rejects_sharded_execution_layout(
-    monkeypatch: pytest.MonkeyPatch, unsafe_layout: str
+
+def test_rope_host_kv_graph_stages_replay_metadata_without_warmup_appends(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _install_offload_cpu_oracle(monkeypatch)
+    backend = _offload_backend(rope=True, num_blocks=3)
+    metadata = _offload_metadata((2, 1), (3, 4, 1), (258, 259, -1))
+    metadata.block_table = torch.tensor([[2], [2], [0]], dtype=torch.int32)
+    metadata.dsa_offload_graph_layout = (0, 2)
+    state = backend._offload_state
+    backend.prepare_kv_offload_requests((1,), (2,))
+    context = ForwardContext(
+        backend, torch.device("cpu"), metadata, backend._kv_caches, execution_state=AclGraphExecutionState({})
+    )
+    with forward_context(context):
+        backend.prepare(metadata, graph_mode=True)
+        assert state.requests_prepared
+        assert state.graph_append.tolist() == [-1, -1, -1]
+        torch.testing.assert_close(state.step_descriptor[0][:, 1:3], torch.zeros(3, 2, dtype=torch.int32))
+        buffers = (*state.step_descriptor, state.graph_append)
+
+        backend.prepare_kv_offload_requests((1, 2), (1, 1))
+        with pytest.raises(ValueError, match="live query groups disagree"):
+            backend.host_kv_graph_live_rows(2, 2)
+        assert state.graph_append is None
+        backend.prepare_kv_offload_requests((1,), (2,))
+        with pytest.raises(ValueError, match="live query groups disagree"):
+            backend.host_kv_graph_live_rows(3, 2)
+        metadata.dsa_offload_graph_layout = (backend.host_kv_graph_live_rows(2, 2), 2)
+        backend.prepare(metadata, graph_mode=True)
+        assert [tensor.data_ptr() for tensor in (*state.step_descriptor, state.graph_append)] == [
+            tensor.data_ptr() for tensor in buffers
+        ]
+        assert state.graph_append.tolist() == [258, 259, -1]
+        assert state.step_descriptor[0].tolist() == [[0, 1, 3, 0], [1, 2, 4, 1], [2, 0, 0, 0]]
+
+        metadata.kv_seq_lens = torch.tensor([128, 129, 1], dtype=torch.int32)
+        metadata.block_table = torch.tensor([[2, 1], [2, 1], [0, 0]], dtype=torch.int32)
+        metadata.slot_mapping = torch.tensor([383, 128, -1], dtype=torch.int32)
+        backend.prepare_kv_offload_requests((1,), (2,))
+        metadata.dsa_offload_graph_layout = (backend.host_kv_graph_live_rows(2, 2), 2)
+        backend.prepare(metadata, graph_mode=True)
+        assert state.graph_append is buffers[-1]
+        assert state.graph_append.tolist() == [383, 128, -1]
+        assert state.step_descriptor[0].tolist() == [[0, 1, 128, 0], [1, 2, 129, 1], [2, 0, 0, 0]]
+
+
+@pytest.mark.parametrize("unsafe_layout", ["cp-context", "kv-split"])
+def test_draft_proposal_rejects_sharded_execution_layout(monkeypatch: pytest.MonkeyPatch, unsafe_layout: str) -> None:
     backend = NpuPagedAttentionBackend(
-        1, 1, 128, 128**-0.5, 0, False, torch.device("cpu"), torch.bfloat16,
-        use_xfia_decode=True, xfia_query_width=2, draft_query_width=2,
+        1,
+        1,
+        128,
+        128**-0.5,
+        0,
+        False,
+        torch.device("cpu"),
+        torch.bfloat16,
+        use_xfia_decode=True,
+        xfia_query_width=2,
+        draft_query_width=2,
     )
     cache = torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)
     backend.bind_kv_caches([LayerCache(key=cache, value=cache)])
     metadata = SimpleNamespace(
-        is_prefill=False, is_chunked_prefill=True, is_spec_verify=False, is_mixed=False,
-        kv_split_size=1, use_dflash_proposal_attention=True,
+        is_prefill=False,
+        is_chunked_prefill=True,
+        is_spec_verify=False,
+        is_mixed=False,
+        kv_split_size=1,
+        use_dflash_proposal_attention=True,
         block_table=torch.tensor([[0]], dtype=torch.int32),
-        kv_seq_lens=torch.tensor([2], dtype=torch.int32), slot_mapping=torch.arange(2),
+        kv_seq_lens=torch.tensor([2], dtype=torch.int32),
+        slot_mapping=torch.arange(2),
     )
     context = ForwardContext(
-        backend, torch.device("cpu"), metadata, [LayerCache(cache, cache)],
+        backend,
+        torch.device("cpu"),
+        metadata,
+        [LayerCache(cache, cache)],
         cp_context=SimpleNamespace(cp_size=2) if unsafe_layout == "cp-context" else None,
     )
 
@@ -1342,8 +1415,9 @@ def test_draft_proposal_rejects_sharded_execution_layout(
         raise AssertionError("unsafe proposal layout reached a device kernel")
 
     monkeypatch.setattr(backend, "_xfia_decode", forbid_kernel)
-    monkeypatch.setattr(sys.modules[NpuPagedAttentionBackend.__module__].kernels,
-                        "reshape_paged_cache", forbid_kernel, raising=False)
+    monkeypatch.setattr(
+        sys.modules[NpuPagedAttentionBackend.__module__].kernels, "reshape_paged_cache", forbid_kernel, raising=False
+    )
     with forward_context(context):
         backend.prepare(metadata)
         if unsafe_layout == "kv-split":

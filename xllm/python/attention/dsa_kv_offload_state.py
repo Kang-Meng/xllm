@@ -83,6 +83,7 @@ class DsaKvOffloadState:
         self.requests_prepared = False
         self.step_metadata: AttentionMetadata | None = None
         self.step_descriptor: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.graph_append: torch.Tensor | None = None
         self.step_plan: DsaKvStepPlan | None = None
         self.last_layer = -1
 
@@ -95,20 +96,20 @@ class DsaKvOffloadState:
         self.requests_prepared = False
         self.step_metadata = None
         self.step_descriptor = None
+        self.graph_append = None
         self.step_plan = None
         self.last_layer = -1
 
     def prepare_requests(
         self,
-        request_ids: Sequence[str],
-        num_scheduled_tokens: Sequence[int],
         instance_ids: Sequence[int],
+        num_scheduled_tokens: Sequence[int],
     ) -> None:
         if not self.enabled:
             return
         self.require_complete_step()
         resident_rows = cast(ResidentRows, self.resident_rows)
-        active, reset = resident_rows.prepare(request_ids, num_scheduled_tokens, instance_ids)
+        active, reset = resident_rows.prepare(instance_ids, num_scheduled_tokens)
         for row in reset:
             for layer in self.layers.values():
                 if layer.resident is not None:
@@ -120,6 +121,7 @@ class DsaKvOffloadState:
         self.requests_prepared = True
         self.step_metadata = None
         self.step_descriptor = None
+        self.graph_append = None
         self.step_plan = None
         self.last_layer = -1
 
@@ -130,14 +132,9 @@ class DsaKvOffloadState:
                 "RoPE KV offloading forwards must execute every configured full/shared layer before the next step."
             )
 
-    def write_resident_rows(self, descriptor: torch.Tensor, active_rows: int) -> None:
-        """Fill resident addresses from the caller's request/instance identities."""
-        rows = descriptor.shape[0]
-        if descriptor.ndim != 2 or descriptor.shape[1] != 4 or not 0 <= active_rows <= rows <= self.capacity:
-            raise ValueError("KV offloading descriptor exceeds the resident row capacity.")
-        if len(self.active_rows) != active_rows:
-            raise ValueError("KV offloading live query rows require prepared request identities.")
-        addresses = (*self.active_rows, *((0,) * (rows - active_rows)))
+    def write_resident_rows(self, descriptor: torch.Tensor) -> None:
+        """Fill resident addresses from the caller's sequence instances."""
+        addresses = (*self.active_rows, *((0,) * (descriptor.shape[0] - len(self.active_rows))))
         descriptor[:, 3].copy_(torch.tensor(addresses, device=descriptor.device, dtype=torch.int32))
 
     def ensure_layer(self, layer_id: int, query_rows: int) -> DsaKvLayerState:

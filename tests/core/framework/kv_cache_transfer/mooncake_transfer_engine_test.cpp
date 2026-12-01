@@ -62,6 +62,24 @@ namespace {
 
 constexpr size_t kScaleBlockBytes = 96 * sizeof(float);
 
+TEST(MooncakeByteRegionBatchesTest, CoversMixedPlacementsWithoutGaps) {
+  mooncake_detail::ByteRegionBatches batches(/*separate_placements=*/true);
+  batches.add_region("*", "cpu");
+  batches.add_region("*", "cpu");
+  for (size_t region = 0; region < 4096; ++region) {
+    batches.add_region("*", "*");
+  }
+  batches.add_region("cpu", "*");
+  batches.add_region("cpu", "cpu");
+  batches.add_region("cpu", "cpu");
+
+  EXPECT_EQ(batches.next(), std::make_pair(size_t{0}, size_t{2}));
+  EXPECT_EQ(batches.next(), std::make_pair(size_t{2}, size_t{4098}));
+  EXPECT_EQ(batches.next(), std::make_pair(size_t{4098}, size_t{4099}));
+  EXPECT_EQ(batches.next(), std::make_pair(size_t{4099}, size_t{4101}));
+  EXPECT_FALSE(batches.next().has_value());
+}
+
 // The transfer engine core is a process-wide singleton and owns the BRPC
 // server plus Mooncake's transport threads. Shut it down while the test runtime
 // is still alive instead of relying on static destruction after NPU teardown.
@@ -203,7 +221,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
 
   bool register_memory(std::vector<void*> addrs,
                        std::vector<size_t> lens,
-                       std::vector<uint64_t> buf_bytes) override {
+                       std::vector<uint64_t> buf_bytes,
+                       std::unordered_map<void*, torch::Tensor>) override {
     registered_addrs.emplace_back(std::move(addrs));
     registered_lens.emplace_back(std::move(lens));
     registered_block_bytes.emplace_back(std::move(buf_bytes));
@@ -540,8 +559,7 @@ TEST(MooncakeTransferEngineTest, KeepsKvBufferIdsWithTransportLocationNames) {
     desc.length = 8;
     return desc;
   };
-  std::vector<Buffer> local = {buffer("cpu:0", base),
-                               buffer("local-host", base + 8)};
+  std::vector<Buffer> local = {buffer("cpu:0", base), buffer("cpu", base + 8)};
   std::vector<Buffer> remote = {buffer("remote-host", 100), buffer("*", 200)};
   ByteRegion first;
   first.remote_buffer_id = 1;
@@ -553,6 +571,7 @@ TEST(MooncakeTransferEngineTest, KeepsKvBufferIdsWithTransportLocationNames) {
   second.length = 4;
   const auto check_requests = [&] {
     std::vector<mooncake::TransferRequest> requests;
+    mooncake_detail::ByteRegionBatches batches(/*separate_placements=*/true);
     uint64_t bytes = 0;
     const Status status =
         mooncake_transfer_internal::build_kv_transfer_requests(
@@ -562,7 +581,8 @@ TEST(MooncakeTransferEngineTest, KeepsKvBufferIdsWithTransportLocationNames) {
             mooncake::TransferRequest::WRITE,
             /*remote_handle=*/7,
             &requests,
-            &bytes);
+            &bytes,
+            batches);
     ASSERT_TRUE(status.ok()) << status.message();
     ASSERT_EQ(requests.size(), 2U);
     EXPECT_EQ(requests[0].source, local_storage.data() + 1);
@@ -570,6 +590,9 @@ TEST(MooncakeTransferEngineTest, KeepsKvBufferIdsWithTransportLocationNames) {
     EXPECT_EQ(requests[1].source, local_storage.data() + 8);
     EXPECT_EQ(requests[1].target_offset, 100U);
     EXPECT_EQ(bytes, 7U);
+    EXPECT_EQ(batches.next(), (std::pair<size_t, size_t>{0, 1}));
+    EXPECT_EQ(batches.next(), (std::pair<size_t, size_t>{1, 2}));
+    EXPECT_FALSE(batches.next().has_value());
   };
 
   check_requests();

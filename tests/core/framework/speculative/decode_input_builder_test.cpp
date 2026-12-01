@@ -647,6 +647,25 @@ TEST(DecodeInputBuilderTest, CalcSlotIdCrossesOneColumnPerLogicalBlock) {
                "block table index out of range");
 }
 
+TEST(DecodeInputBuilderTest, ValidatesLiveHostWritesAcrossPageBoundary) {
+  ModelInputParams params;
+  auto& batch = params.execution_batch;
+  auto& host = params.attention.host;
+  batch.num_scheduled_tokens = {2};
+  host.block_tables = torch::tensor({2, 1, 2, 1}, torch::kInt).view({2, 2});
+  host.kv_seq_lens = {128, 129};
+  host.new_cache_slots = {383, 128};
+  validate_decode_host_kv_writes(params, /*block_size=*/128, /*num_blocks=*/3);
+
+  host.block_tables = host.block_tables.slice(/*dim=*/0, 0, 1);
+  host.kv_seq_lens = {129};
+  validate_decode_host_kv_writes(params, /*block_size=*/128, /*num_blocks=*/3);
+
+  host.new_cache_slots.back() = 129;
+  EXPECT_DEATH(validate_decode_host_kv_writes(params, 128, 3),
+               "append slot disagrees with causal position");
+}
+
 TEST(DecodeInputBuilderTest, CalcRingSlotIdWrapsSlidingWindowBlocks) {
   std::vector<int32_t> block_table = {7, 9};
 
