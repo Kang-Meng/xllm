@@ -36,6 +36,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
+#include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/mlu/tests_utils.h"
 #include "platform/device.h"
@@ -570,6 +571,70 @@ TEST_F(FusedMoETest, PackedRoutedFfnIrregularCountsMatchGroupedGemm) {
           << "start=" << start;
       start += count;
     }
+  }
+}
+
+TEST_F(FusedMoETest, UniformW4A8MatchesExplicitFourBitGroups) {
+  constexpr int64_t kExperts = 4;
+  constexpr int64_t kHidden = 256;
+  constexpr int64_t kOutput = 256;
+  constexpr int64_t kGroups = 2;
+  const auto float_options = options_.dtype(torch::kFloat32);
+  for (int64_t tokens : {1, 7, 32}) {
+    torch::Tensor a = torch::arange(tokens * kHidden, torch::kInt32)
+                          .remainder(127)
+                          .sub(63)
+                          .reshape({tokens, kHidden})
+                          .to(options_.dtype(torch::kInt8));
+    torch::Tensor b =
+        torch::arange(kExperts * kOutput * kHidden / 2, torch::kInt32)
+            .remainder(256)
+            .sub(128)
+            .reshape({kExperts, kOutput, kHidden / 2})
+            .to(options_.dtype(torch::kInt8));
+    // Include empty experts and nonuniform group scales.
+    torch::Tensor counts = torch::tensor(
+        std::vector<int64_t>{tokens / 2, 0, tokens - tokens / 2, 0},
+        options_.dtype(torch::kInt32));
+    torch::Tensor a_scale = torch::full({tokens}, 0.01f, float_options);
+    torch::Tensor b_scale =
+        torch::arange(kGroups * kExperts * kOutput, torch::kFloat32)
+            .remainder(7)
+            .add(1)
+            .mul(0.005f)
+            .reshape({kGroups, kExperts, kOutput})
+            .to(float_options);
+    torch::List<int64_t> flags;
+    for (int64_t group = 0; group < kExperts * kGroups; ++group) {
+      flags.emplace_back(4);
+    }
+    torch::Tensor expected = torch::empty({tokens, kOutput}, options_);
+    torch::Tensor actual = torch::empty_like(expected);
+    kernel::mlu::group_gemm(a,
+                            b,
+                            counts,
+                            expected,
+                            a_scale,
+                            b_scale,
+                            flags,
+                            tokens,
+                            /*trans_a=*/false,
+                            /*trans_b=*/true,
+                            /*a_quant_bit=*/8);
+    kernel::mlu::group_gemm(a,
+                            b,
+                            counts,
+                            actual,
+                            a_scale,
+                            b_scale,
+                            std::nullopt,
+                            tokens,
+                            /*trans_a=*/false,
+                            /*trans_b=*/true,
+                            /*a_quant_bit=*/8);
+    EXPECT_TRUE(torch::isfinite(actual).all().item<bool>());
+    EXPECT_TRUE(
+        torch::allclose(actual, expected, /*rtol=*/0.01, /*atol=*/0.01));
   }
 }
 

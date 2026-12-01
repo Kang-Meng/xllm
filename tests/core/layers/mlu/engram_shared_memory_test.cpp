@@ -202,9 +202,7 @@ void check_shared_forward_with_context(const ParallelArgs& parallel,
     local.slice(0, begin, end).copy_(checkpoint.slice(0, begin, end));
     shared_weights[name] = std::move(local);
   }
-  auto shared = create(R"({"placement":"cpu","replication":"per_node"})",
-                       StateDict(shared_weights),
-                       context);
+  auto shared = create("{}", StateDict(shared_weights), context);
   ModelConfig::get_instance().engram_config() = saved_config;
 
   ModelInputParams input;

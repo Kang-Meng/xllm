@@ -112,11 +112,114 @@ class DenseMLPTest : public ::testing::Test {
                                        options_));
   }
 
+#if defined(USE_MLU)
+  void verify_shared_expert(const QuantArgs& quant, bool down_smooth) {
+    constexpr int64_t kHidden = 128;
+    constexpr int64_t kIntermediate = 2304;
+    constexpr double kLimit = 2.25;
+    const bool smoothquant = quant.quant_method() == kQuantMethodSmoothquant;
+    const bool quantized = !quant.quant_method().empty();
+    MluDenseMLP mlp(kHidden,
+                    kIntermediate,
+                    /*is_gated=*/true,
+                    /*has_bias=*/false,
+                    "silu",
+                    /*enable_result_reduction=*/false,
+                    quant,
+                    parallel_args_.tp_group_,
+                    options_,
+                    "",
+                    kLimit,
+                    /*apply_fc1_sequence_parallel=*/false,
+                    /*shared_expert=*/true);
+    std::unordered_map<std::string, torch::Tensor> weights;
+    for (const std::string name : {"gate_proj.", "up_proj.", "down_proj."}) {
+      const bool down = name == "down_proj.";
+      const int64_t in = down ? kIntermediate : kHidden;
+      const int64_t out = down ? kHidden : kIntermediate;
+      weights[name + (smoothquant ? "qweight" : "weight")] =
+          torch::full({out, in},
+                      name == "up_proj." ? -1 : 1,
+                      quantized ? options_.dtype(torch::kInt8) : options_);
+      if (quantized) {
+        auto scale = torch::ones({out}, options_.dtype(torch::kFloat32));
+        weights[name + (smoothquant ? "per_channel_scale" : "weight_scale")] =
+            smoothquant ? scale : scale.reshape({out, 1});
+      }
+      if (down ? down_smooth : smoothquant || quant.preserve_smooth()) {
+        weights[name + "smooth"] = torch::full(
+            {in}, down ? 0.5 : 1.0, options_.dtype(torch::kFloat32));
+      }
+    }
+    mlp->load_state_dict(StateDict(std::move(weights)));
+    mlp->verify_loaded_weights("shared_expert.");
+    const auto values = torch::tensor({-0.0625f, 0.0625f, 0.0f});
+    const auto input =
+        values.reshape({3, 1}).expand({3, kHidden}).to(options_).contiguous();
+    const auto gate = values * kHidden;
+    const auto expected =
+        (torch::silu(gate.clamp_max(kLimit)) * (-gate).clamp(-kLimit, kLimit) *
+         kIntermediate * (down_smooth ? 0.5 : 1.0))
+            .reshape({3, 1})
+            .expand({3, kHidden});
+    const auto actual = mlp->forward(input).cpu().to(torch::kFloat32);
+    EXPECT_TRUE(
+        torch::allclose(actual, expected, /*rtol=*/0.01, /*atol=*/0.01));
+  }
+#endif
+
   QuantArgs quant_args_;
   ParallelArgs parallel_args_{0, 1, nullptr};
   torch::TensorOptions options_;
   std::unique_ptr<xllm::ProcessGroup> mock_process_group_;
 };
+
+#if defined(USE_MLU)
+TEST_F(DenseMLPTest, OrdinaryClampedActivationPreservesBfloat16Rounding) {
+  torch::InferenceMode inference;
+  torch::manual_seed(42);
+  auto input = (12 * torch::randn({128, 4608})).to(options_);
+  const auto parts = input.to(torch::kFloat32).chunk(2, -1);
+  const auto expected =
+      (torch::silu(parts[0].clamp_max(10)) * parts[1].clamp(-10, 10))
+          .to(torch::kBFloat16);
+  Activation activation("silu", /*is_gated=*/true, /*swiglu_limit=*/10.0);
+  torch::Tensor actual;
+  activation->forward(input, actual);
+  EXPECT_TRUE(torch::equal(actual, expected));
+}
+
+TEST_F(DenseMLPTest, SharedExpertBfloat16ClampsBothProjections) {
+  verify_shared_expert(QuantArgs(), /*down_smooth=*/false);
+}
+
+TEST_F(DenseMLPTest, SharedExpertCompressedDynamicW8A8ClampsBothProjections) {
+  QuantArgs quant;
+  quant.quant_method() = "compressed-tensors";
+  quant.bits() = 8;
+  quant.is_sym() = true;
+  quant.is_compressed_tensors_w8a8_dynamic() = true;
+  verify_shared_expert(quant, /*down_smooth=*/false);
+}
+
+TEST_F(DenseMLPTest, CompressedSharedExpertWithPreservedSmooth) {
+  QuantArgs quant;
+  quant.quant_method() = "compressed-tensors";
+  quant.bits() = 8;
+  quant.is_sym() = true;
+  quant.is_compressed_tensors_w8a8_dynamic() = true;
+  quant.preserve_smooth() = true;
+  verify_shared_expert(quant, /*down_smooth=*/true);
+}
+
+TEST_F(DenseMLPTest, SharedExpertSmoothQuantHonorsModelLimit) {
+  verify_shared_expert(quant_args_, /*down_smooth=*/true);
+}
+
+TEST_F(DenseMLPTest, SmoothQuantSharedExpertWithoutDownSmooth) {
+  verify_shared_expert(quant_args_, /*down_smooth=*/false);
+}
+#endif
 
 TEST_F(DenseMLPTest, Bfloat16LoadStateDictTest) {
   constexpr int64_t kHidden = 128;

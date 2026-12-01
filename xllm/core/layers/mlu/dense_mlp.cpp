@@ -19,6 +19,8 @@ limitations under the License.
 
 #include "common/flash_comm1_context.h"
 #include "core/kernels/mlu/mlu_ops_api.h"
+#include "core/kernels/ops_api.h"
+#include "kernels/mlu/bangc/include/shared_swiglu.h"
 
 namespace xllm {
 namespace layer {
@@ -34,7 +36,8 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
                                  const torch::TensorOptions& options,
                                  const std::string& module_prefix,
                                  double swiglu_limit,
-                                 bool apply_fc1_sequence_parallel)
+                                 bool apply_fc1_sequence_parallel,
+                                 bool shared_expert)
     : is_gated_(is_gated),
       intermediate_size_(intermediate_size),
       process_group_(process_group),
@@ -42,17 +45,16 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
   // Check if using w8a8 smoothquant quantization
   is_smoothquant_ = quant_args.quant_method() == kQuantMethodSmoothquant;
 
-  if (is_smoothquant_) {
-    if (is_gated && (hidden_act == "silu" || hidden_act == "swiglu") &&
-        swiglu_limit > 0.0 && swiglu_limit < 1000000.0) {
-      clamp_limit_ = static_cast<float>(swiglu_limit);
-    }
-    if (quant_args.bits() != 8 || !quant_args.activation_dynamic()) {
-      LOG(FATAL) << "MluDenseMLP w8a8 mode only supports w8a8 smoothquant "
-                    "quantization. "
-                 << "Got bits=" << quant_args.bits()
-                 << ", activation_dynamic=" << quant_args.activation_dynamic();
-    }
+  if (is_gated && (hidden_act == "silu" || hidden_act == "swiglu") &&
+      has_effective_swiglu_limit(swiglu_limit)) {
+    clamp_limit_ = static_cast<float>(swiglu_limit);
+  }
+  if (is_smoothquant_ &&
+      (quant_args.bits() != 8 || !quant_args.activation_dynamic())) {
+    LOG(FATAL) << "MluDenseMLP w8a8 mode only supports w8a8 smoothquant "
+                  "quantization. Got bits="
+               << quant_args.bits()
+               << ", activation_dynamic=" << quant_args.activation_dynamic();
   }
 
   // Determine extra args based on quantization mode
@@ -85,6 +87,21 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
       module_prefix.empty()
           ? quant_args
           : quant_args.for_module(module_prefix + ".down_proj");
+  if (shared_expert && clamp_limit_) {
+    CHECK_EQ(process_group_->world_size(), 1)
+        << "The clamped shared expert requires replicated weights";
+    shared_down_proj_ =
+        register_module("down_proj",
+                        RowParallelLinear(intermediate_size_,
+                                          hidden_size,
+                                          has_bias,
+                                          /*input_is_parallelized=*/true,
+                                          enable_result_reduction,
+                                          down_proj_quant_args,
+                                          process_group_,
+                                          options));
+    return;
+  }
   down_proj_ =
       register_module("down_proj",
                       LoRARowParallelLinear(intermediate_size_,
@@ -106,7 +123,23 @@ torch::Tensor MluDenseMLPImpl::forward(const torch::Tensor& hidden_states) {
   torch::Tensor input = use_fc1_sequence_parallel
                             ? gather_sequence(hidden_states, *fc1_ctx)
                             : hidden_states;
-  torch::Tensor gate_up = gate_up_proj_->forward(input);
+  return forward_down(
+      forward_gate_up(input),
+      use_fc1_sequence_parallel
+          ? std::make_optional(row_parallel_reduce_mode_for_fc1(*fc1_ctx))
+          : std::nullopt);
+}
+
+torch::Tensor MluDenseMLPImpl::forward_gate_up(const torch::Tensor& input) {
+  return gate_up_proj_->forward(input);
+}
+
+torch::Tensor MluDenseMLPImpl::forward_down(
+    torch::Tensor gate_up,
+    std::optional<RowParallelReduceMode> reduce_mode) {
+  if (shared_down_proj_) {
+    return forward_clamped_shared(gate_up);
+  }
   if (is_smoothquant_) {
     if (clamp_limit_.has_value()) {
       gate_up = gate_up.contiguous();
@@ -114,24 +147,55 @@ torch::Tensor MluDenseMLPImpl::forward(const torch::Tensor& hidden_states) {
                                    *clamp_limit_,
                                    /*token_count=*/std::nullopt);
     }
-    if (use_fc1_sequence_parallel) {
-      return down_proj_->forward(gate_up,
-                                 row_parallel_reduce_mode_for_fc1(*fc1_ctx));
-    }
+  } else {
+    torch::Tensor output = torch::empty(
+        {gate_up.size(0), intermediate_size_ / process_group_->world_size()},
+        gate_up.options());
+    act_->forward(gate_up, output);
+    gate_up = std::move(output);
+  }
+  if (reduce_mode) {
+    return down_proj_->forward(gate_up, *reduce_mode);
+  }
+  return down_proj_->forward(gate_up);
+}
 
-    return down_proj_->forward(gate_up);
+torch::Tensor MluDenseMLPImpl::forward_clamped_shared(torch::Tensor gate_up) {
+  const auto scale = shared_down_proj_->dynamic_int8_weight_scale();
+  if (scale) {
+    const auto rows = gate_up.reshape({-1, gate_up.size(-1)}).contiguous();
+    auto [quantized, token_scale] = kernel::mlu::bangc::shared_swiglu_quant(
+        rows, *clamp_limit_, shared_down_proj_->smooth());
+    kernel::ScaledMatmulParams matmul;
+    matmul.a = quantized;
+    matmul.b = shared_down_proj_->weight();
+    matmul.a_scale = token_scale;
+    matmul.b_scale = *scale;
+    matmul.bias = shared_down_proj_->bias();
+    matmul.output_dtype = gate_up.scalar_type();
+    matmul.a_quant_bit_size = 8;
+    matmul.beta = 0.0;
+    auto shape = gate_up.sizes().vec();
+    shape.back() = matmul.b.size(0);
+    return kernel::scaled_matmul(matmul).reshape(shape);
   }
 
-  torch::Tensor output = torch::empty(
-      {gate_up.size(0), intermediate_size_ / process_group_->world_size()},
-      gate_up.options());
-  act_->forward(gate_up, output);
-
-  if (use_fc1_sequence_parallel) {
-    return down_proj_->forward(output,
-                               row_parallel_reduce_mode_for_fc1(*fc1_ctx));
+  torch::Tensor activated;
+  if (gate_up.scalar_type() == torch::kBFloat16 && gate_up.dim() == 2 &&
+      gate_up.size(1) == 4608 && gate_up.is_contiguous()) {
+    activated = kernel::mlu::bangc::shared_swiglu(gate_up, *clamp_limit_);
+  } else {
+    act_->forward(gate_up, activated);
   }
-  return down_proj_->forward(output);
+  return shared_down_proj_->forward(activated);
+}
+
+void MluDenseMLPImpl::load_down_proj(const StateDict& state_dict) {
+  if (shared_down_proj_) {
+    shared_down_proj_->load_state_dict(state_dict);
+  } else {
+    down_proj_->load_state_dict(state_dict);
+  }
 }
 
 void MluDenseMLPImpl::load_state_dict(const StateDict& state_dict) {
@@ -140,7 +204,7 @@ void MluDenseMLPImpl::load_state_dict(const StateDict& state_dict) {
   up_proj_weight_seen_ =
       up_proj_weight_seen_ || state_dict.has("up_proj.weight");
   gate_up_proj_->load_state_dict(state_dict, {"gate_proj.", "up_proj."});
-  down_proj_->load_state_dict(state_dict.get_dict_with_prefix("down_proj."));
+  load_down_proj(state_dict.get_dict_with_prefix("down_proj."));
 }
 
 void MluDenseMLPImpl::load_state_dict(
@@ -161,7 +225,7 @@ void MluDenseMLPImpl::load_state_dict(
     gate_up_proj_->load_state_dict(
         state_dict.get_dict_with_prefix(gate_up_name[0]));
   }
-  down_proj_->load_state_dict(state_dict.get_dict_with_prefix(down_name));
+  load_down_proj(state_dict.get_dict_with_prefix(down_name));
 }
 
 void MluDenseMLPImpl::verify_loaded_weights(const std::string& prefix) const {
@@ -176,8 +240,13 @@ void MluDenseMLPImpl::verify_loaded_weights(const std::string& prefix) const {
   CHECK(gate_up_proj_->is_weight_loaded())
       << "weight is not loaded for " << prefix
       << (is_gated_ ? "{gate_proj,up_proj}.weight" : "up_proj.weight");
-  CHECK(down_proj_->is_weight_loaded())
-      << "weight is not loaded for " << prefix + "down_proj.weight";
+  const bool down_loaded =
+      shared_down_proj_
+          ? (shared_down_proj_->dynamic_int8_weight_scale().has_value() ||
+             shared_down_proj_->is_weight_loaded())
+          : down_proj_->is_weight_loaded();
+  CHECK(down_loaded) << "weight is not loaded for "
+                     << prefix + "down_proj.weight";
 }
 
 std::optional<torch::Tensor> MluDenseMLPImpl::get_fp8_input_scale() const {

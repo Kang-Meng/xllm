@@ -6,13 +6,13 @@ sidebar:
 
 ## MLU FP8 Engram
 
-The native MLU DeepSeek-V4.1 implementation keeps FP8 Engram tables and scales in host memory by default. Omitting the flag or passing `{}` enables offload. Select placement through the server arguments:
+The native MLU DeepSeek-V4.1 implementation keeps FP8 Engram tables and scales in host memory by default. Omitting the flag or passing `{}` shares one complete host table and its scales among the model ranks on each node. Select placement through the server arguments:
 
 ```bash
-# Default: host tables, preserving existing TP/EP row sharding
+# Private host shards distributed across TP/EP ranks
 xllm --engram_config='{"placement":"cpu","replication":"none"}'
 
-# Same-host model ranks share one complete FP8 table and its scales across DP/TP
+# Default: same-host model ranks share one complete FP8 table and its scales across DP/TP
 xllm --engram_config='{"placement":"cpu","replication":"per_node"}'
 
 # Generate hashes on MLU for eager prefill, retaining CPU table lookup
@@ -26,15 +26,15 @@ By default, the host-table path generates eager-prefill hashes on MLU using the 
 
 `prefill_hash` defaults to `device` and applies only to eager prefill supplied with a device token snapshot. Standalone callers that supply only host tokens retain CPU hashing. This option does not change device-resident table hashing. Small prefill batches can explicitly select `prefill_hash=cpu` to avoid device launch and index-download overhead.
 
-`replication=per_node` is opt-in and requires `placement=cpu`. The model world process group discovers ranks on the same host using the kernel boot ID. Each host's first rank creates anonymous `memfd` storage; its peers map the same storage through `/proc/<pid>/fd/<fd>`. All model ranks on that host share one full table across attention DP/TP groups, and different hosts hold separate complete copies. Same-host ranks must share a PID namespace and have permission to access the leader's file descriptors. Independent server instances with separate world groups do not share tables.
+`replication=per_node` requires `placement=cpu`. The model world process group discovers ranks on the same host using the kernel boot ID. Each host's first rank creates anonymous `memfd` storage; its peers map the same storage through `/proc/<pid>/fd/<fd>`. All model ranks on that host share one full table across attention DP/TP groups, and different hosts hold separate complete copies. Same-host ranks must share a PID namespace and have permission to access the leader's file descriptors. Independent server instances with separate world groups do not share tables.
 
 Loading is collective over the model world group. Each rank copies only its row range assigned among the ranks on its host, then initialization waits for all ranks to finish. For one host with attention DP2 × TP4, all eight ranks fill one table together. Storage is released with the last mapping and file descriptor; no named shared-memory file or persistent converted cache is created. Engram-layer eager and graph tests cover this DP2 × TP4 layout; the complete native MLU V4.1 model still requires DP1 until its model/runtime DP integration is added.
 
-The native MLU configuration accepts the string options `placement` (`cpu` or `device`), `replication` (`none` or `per_node`), `communication` (`allreduce` or `reduce_scatter_allgather`) and `prefill_hash` (`cpu` or `device`). Defaults are `placement=cpu`, `replication=none`, `communication=reduce_scatter_allgather` and `prefill_hash=device`; `placement=device` selects MLU device storage. `reduce_scatter_allgather` applies to non-shared tables with active CP; shared tables retain their existing communication path.
+The native MLU configuration accepts the string options `placement` (`cpu` or `device`), `replication` (`none` or `per_node`), `communication` (`allreduce` or `reduce_scatter_allgather`) and `prefill_hash` (`cpu` or `device`). Defaults are `placement=cpu`, `replication=per_node`, `communication=reduce_scatter_allgather` and `prefill_hash=device`; `placement=device` selects MLU device storage and defaults to `replication=none`. `reduce_scatter_allgather` applies to non-shared tables with active CP; shared tables retain their existing communication path. When an existing configuration explicitly sets `communication` and omits `replication`, it retains row-sharded tables (`replication=none`).
 
 The shared table keeps the original FP8 E4M3 weight bytes and E8M0 scale bytes. It is never expanded to FP16/BF16 in full. For sufficiently large transfers, TP ranks split the hash heads, upload their selected rows and scales, and gather the packed payload within the TP group before dequantization. Small transfers keep the independent lookup path. The Engram row-result AllReduce is skipped in this mode. Graph replay uses the same shared table and existing host callback.
 
-With TP=8 on one host, the default sharded host path requires approximately 23.60 GiB per rank, or 188.83 GiB across the node for the two tables. Node sharing keeps one complete physical table per host regardless of the attention DP/TP split. Every process maps the full shared table, so summing per-process RSS overcounts shared pages; use PSS or node-wide physical memory accounting. Loading and execution buffers are additional. Projection weights remain on MLU. The following sections describe the NPU path, whose defaults and supported table formats differ.
+With TP=8 on one host, the sharded host path requires approximately 23.60 GiB per rank, or 188.83 GiB across the node for the two tables. Node sharing keeps one complete physical table per host regardless of the attention DP/TP split. Every process maps the full shared table, so summing per-process RSS overcounts shared pages; use PSS or node-wide physical memory accounting. Loading and execution buffers are additional. Projection weights remain on MLU. The following sections describe the NPU path, whose defaults and supported table formats differ.
 
 ## NPU overview
 

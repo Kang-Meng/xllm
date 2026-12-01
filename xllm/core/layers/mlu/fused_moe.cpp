@@ -24,10 +24,12 @@ limitations under the License.
 
 #include "common/global_flags.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_context.h"
 #include "core/layers/common/quant_utils.h"
+#include "core/runtime/decode_graph_bucket.h"
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "layers/common/dp_utils.h"
@@ -92,7 +94,8 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
                            const ParallelArgs& parallel_args,
                            const torch::TensorOptions& options,
                            const std::shared_ptr<Stream>& routed_comm_stream,
-                           const std::shared_ptr<Stream>& shared_compute_stream)
+                           const std::shared_ptr<Stream>& shared_compute_stream,
+                           InputLayout layout)
     : num_total_experts_(model_args.n_routed_experts()),
       topk_(model_args.num_experts_per_tok()),
       hidden_size_(model_args.hidden_size()),
@@ -150,71 +153,30 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
     use_a8_quant_ = false;
   }
 
-  // Deep EP initialization check
-  enable_deep_ep_ =
-      ::xllm::EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
-      ep_size > 1;
-  if (enable_deep_ep_) {
-    // for now, we only implement the deep ep for decode stage.
-    // so we will assume the max_token_num is limited to max_batch_size * (1+K)
-    // K is the number of speculative tokens.
-    int64_t dispatch_token_size;
-    if (use_a8_quant_) {
-      // float32 is for the scale of the quantized input
-      dispatch_token_size = hidden_size_ * get_dtype_size(torch::kInt8) +
-                            get_dtype_size(torch::kFloat32);
-    } else {
-      dispatch_token_size =
-          hidden_size_ * get_dtype_size(options_.dtype().toScalarType());
+  const bool partitioned_ep = layout == InputLayout::PARTITIONABLE &&
+                              ep_size > 1 &&
+                              ep_size == parallel_args.world_size();
+  const int32_t degree = EPLBConfig::get_instance().expert_parallel_degree();
+  if ((degree == 2 && ep_size > 1) || (degree == 0 && partitioned_ep)) {
+    init_decode_all2all();
+  }
+
+  if ((degree == 0 || degree == 2) && partitioned_ep &&
+      parallel_args.cp_size() > 1) {
+    const auto& scheduler = SchedulerConfig::get_instance();
+    int64_t tokens = scheduler.max_tokens_per_batch();
+    if (scheduler.enable_chunked_prefill() &&
+        scheduler.max_tokens_per_chunk_for_prefill() > 0) {
+      tokens = std::min<int64_t>(tokens,
+                                 scheduler.max_tokens_per_chunk_for_prefill());
     }
-    torch::ScalarType combine_dtype = options_.dtype().toScalarType();
-    int64_t combine_token_size = hidden_size_ * get_dtype_size(combine_dtype);
-    // Ensure calculation base is at least ep_size
-    int64_t effective_seqs = std::max(
-        (int64_t)::xllm::SchedulerConfig::get_instance().max_seqs_per_batch(),
-        (int64_t)ep_size);
-    // NOTE: ::xllm::SchedulerConfig::get_instance().max_seqs_per_batch()
-    // represents the maximum total batch size, regardless of the dp size. To
-    // ensure robust scheduling and account for the worst-case scenario, we must
-    // guarantee that each rank is capable of handling the maximum possible
-    // number of tokens. Therefore, we define max_num_tokens_per_rank as the
-    // full maximum value, without dividing by either the rank count or the dp
-    // size.
-    int64_t max_num_tokens_per_rank =
-        (1 +
-         ::xllm::SpeculativeConfig::get_instance().num_speculative_tokens()) *
-        effective_seqs * topk_;
-
-    deep_ep_ = DeepEPManager::get_instance(dispatch_token_size,
-                                           combine_token_size,
-                                           max_num_tokens_per_rank,
-                                           num_experts,
-                                           parallel_args,
-                                           options_);
-
-    // obtain the buffer and parameters of deep ep
-    deep_ep_buffer_ = deep_ep_->get_buffer();
-    deep_ep_params_ = deep_ep_->get_params();
-
-    // intermediate buffer that can be initialized once
-    // we place these tensor here in order to speed up forward pass
-    int64_t n_tokens_recv = deep_ep_params_.max_num_tokens_recv;
-    int64_t token_bytes = use_a8_quant_
-                              ? get_dtype_size(torch::kInt8)
-                              : get_dtype_size(options_.dtype().toScalarType());
-    token_bytes = token_bytes * hidden_size_;
-    int64_t head_size = n_tokens_recv * token_bytes;
-    dispatch_recv_token_tensor_head_ =
-        deep_ep_buffer_.combine_send_token_tensor.narrow(0, 0, head_size)
-            .view({n_tokens_recv, token_bytes});
-    // input scale in smoothquant
-    if (use_a8_quant_) {
-      int64_t tail_size = n_tokens_recv * get_dtype_size(torch::kFloat32);
-      dispatch_recv_token_tensor_tail_ =
-          deep_ep_buffer_.combine_send_token_tensor
-              .narrow(0, head_size, tail_size)
-              .view({n_tokens_recv, -1});
-    }
+    CHECK_GT(tokens, 0);
+    // Size for one balanced CP chunk. Ragged ranks, multiple chunks or
+    // expanded token rows run more rounds using the actual row counts.
+    const int64_t rows = (tokens - 1) / parallel_args.cp_size() + 1;
+    constexpr int64_t kMaxPrefillRowsPerRound = 4096;
+    prefill_channel_ =
+        make_all2all_channel(std::min(rows, kMaxPrefillRowsPerRound));
   }
 
   // calculate the number of experts per rank
@@ -241,7 +203,9 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
                     shared_pg_,
                     options,
                     "",
-                    static_cast<double>(swiglu_limit_.value_or(0.0f))));
+                    static_cast<double>(swiglu_limit_.value_or(0.0f)),
+                    /*apply_fc1_sequence_parallel=*/true,
+                    /*shared_expert=*/true));
   }
 
   // create weight buffer
@@ -365,20 +329,6 @@ void FusedMoEImpl::prepare_scale_layout() {
   };
   permute_in_place(w13_scale_);
   permute_in_place(w2_scale_);
-
-  const int64_t num_experts = w13_scale_.size(1);
-  const int64_t num_w13_groups = w13_scale_.size(0);
-  const int64_t num_w2_groups = w2_scale_.size(0);
-  w13_scale_quant_flag_ = torch::List<int64_t>();
-  w2_scale_quant_flag_ = torch::List<int64_t>();
-  for (int64_t expert_id = 0; expert_id < num_experts; ++expert_id) {
-    for (int64_t group_id = 0; group_id < num_w13_groups; ++group_id) {
-      w13_scale_quant_flag_.emplace_back(4);
-    }
-    for (int64_t group_id = 0; group_id < num_w2_groups; ++group_id) {
-      w2_scale_quant_flag_.emplace_back(4);
-    }
-  }
 }
 
 torch::Tensor FusedMoEImpl::create_group_gemm_output(
@@ -465,9 +415,6 @@ torch::Tensor FusedMoEImpl::compute_routed_experts(
           view_as_dtype(a_scale, torch::kFloat32);
       group_gemm_params.a_scale = selected_expert_info.input_scale;
       group_gemm_params.b_scale = w13_scale_;
-      if (!w13_scale_quant_flag_.empty()) {
-        group_gemm_params.quant_flag = w13_scale_quant_flag_;
-      }
     }
     group_gemm_params.max_dim = group_gemm_max_dim;
     group_gemm_params.trans_a = false;
@@ -536,9 +483,6 @@ torch::Tensor FusedMoEImpl::compute_routed_experts(
     if (use_a8_quant_) {
       group_gemm_params.a_scale = act_out_scale;
       group_gemm_params.b_scale = w2_scale_;
-      if (!w2_scale_quant_flag_.empty()) {
-        group_gemm_params.quant_flag = w2_scale_quant_flag_;
-      }
     }
     group_gemm_params.max_dim = group_gemm_max_dim;
     group_gemm_params.trans_a = false;
@@ -623,13 +567,11 @@ torch::Tensor FusedMoEImpl::forward_experts(
     bool enable_all2all_communication,
     const std::optional<RouteInfo>& route_info,
     const std::optional<torch::Tensor>& input_ids) {
-  if (quant_args_.is_compressed_tensors_w8a8_dynamic() && !ct_verified_) {
-    verify_loaded_weights();
-    ct_verified_ = true;
-  }
+  ensure_weights_verified();
   // Dispatcher: route to the appropriate path based on communication mode
   if (enable_all2all_communication) {
-    return forward_experts_all2all(hidden_states, route_info, input_ids);
+    return forward_experts_all2all(
+        hidden_states, route_info, input_ids, decode_channel_);
   } else {
     return forward_experts_base(hidden_states, route_info, input_ids);
   }
@@ -639,7 +581,7 @@ torch::Tensor FusedMoEImpl::forward(const torch::Tensor& hidden_states,
                                     const ModelInputParams& input_params) {
   // we only support all2all communication for decode stage for now
   bool enable_all2all_communication =
-      enable_deep_ep_ && all_dp_ranks_are_decode(input_params);
+      has_decode_all2all() && all_dp_ranks_are_decode(input_params);
   return forward_experts(
       hidden_states, enable_all2all_communication, std::nullopt);
 }
@@ -795,6 +737,33 @@ void FusedMoEImpl::load_experts(const StateDict& state_dict) {
   }
 }
 
+void FusedMoEImpl::init_decode_all2all() {
+  const int64_t max_seqs =
+      std::max<int64_t>(SchedulerConfig::get_instance().max_seqs_per_batch(),
+                        parallel_args_.ep_size());
+  const int64_t step_width =
+      1 + static_cast<int64_t>(
+              SpeculativeConfig::get_instance().num_speculative_tokens());
+  int64_t capacity = max_seqs * step_width;
+  const auto& execution = ExecutionConfig::get_instance();
+  if (execution.enable_graph() &&
+      !execution.enable_graph_mode_decode_no_padding()) {
+    // Per-rank request buckets end at the local request limit. Also cover
+    // fallback rounding of flat token rows or grouped requests.
+    capacity =
+        std::max(runtime::padded_decode_graph_bucket(capacity),
+                 runtime::padded_decode_graph_bucket(max_seqs) * step_width);
+  }
+  decode_channel_ = make_all2all_channel(capacity);
+}
+
+void FusedMoEImpl::ensure_weights_verified() {
+  if (quant_args_.is_compressed_tensors_w8a8_dynamic() && !ct_verified_) {
+    verify_loaded_weights();
+    ct_verified_ = true;
+  }
+}
+
 void FusedMoEImpl::verify_loaded_weights() const {
   gate_->verify_loaded_weights();
   if (!use_a8_quant_) {
@@ -835,6 +804,18 @@ void FusedMoEImpl::load_state_dict(const StateDict& state_dict) {
   }
   gate_->load_state_dict(state_dict.get_dict_with_prefix("gate."));
   load_experts(state_dict.get_dict_with_prefix("experts."));
+  // Choose the CP transport dtype once the complete input smooth is loaded.
+  // Every EP rank holds all experts' input smooth, so the decision is uniform.
+  // Expert-specific smooth remains supported by quantizing after BF16 gather.
+  if (use_a8_quant_ && !cp_input_quantization_ready_ &&
+      (!input_smooth_.defined() || input_smooth_is_loaded_)) {
+    cp_int8_gather_ =
+        !input_smooth_.defined() ||
+        torch::equal(
+            input_smooth_,
+            input_smooth_.select(0, 0).unsqueeze(0).expand_as(input_smooth_));
+    cp_input_quantization_ready_ = true;
+  }
   if (use_a8_quant_ && w13_scale_is_loaded_ && w2_scale_is_loaded_) {
     // This conversion reallocates registered scale tensors, so do it before
     // MLU graph capture begins and owns its temporary allocation pool.

@@ -1,0 +1,811 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+#include <cmath>
+#include <type_traits>
+
+#include "kernels/mlu/bangc/src/shared_swiglu/activation_tables.h"
+#include "kernels/mlu/bangc/src/shared_swiglu/launcher.h"
+namespace {
+
+constexpr int32_t kSharedWidth = 2304;
+constexpr int32_t kVector = 64;
+constexpr int32_t kTile = 4096;
+__nram__ bfloat16_t raw_gate[kTile];
+__nram__ bfloat16_t raw_up[kTile];
+__nram__ float gate[kTile];
+__nram__ float up[kTile];
+__nram__ float activated[kTile];
+__nram__ float smooth_tile[kTile];
+__nram__ float row_max[32];
+__nram__ int8_t quantized[kTile];
+
+template <typename T>
+__mlu_func__ void to_float(float* dst, const T* src, int32_t n);
+template <>
+__mlu_func__ void to_float(float* dst, const bfloat16_t* src, int32_t n) {
+  __bang_bfloat162float(dst, src, n);
+}
+template <>
+__mlu_func__ void to_float(float* dst, const half* src, int32_t n) {
+  __bang_half2float(dst, src, n);
+}
+
+template <typename T>
+__mlu_func__ void activate(const T* gate_ptr,
+                           const T* up_ptr,
+                           int32_t count,
+                           int32_t n,
+                           float limit) {
+  if constexpr (std::is_same_v<T, float>) {
+    __memcpy(gate, gate_ptr, count * sizeof(float), GDRAM2NRAM);
+    __memcpy(up, up_ptr, count * sizeof(float), GDRAM2NRAM);
+  } else {
+    __memcpy(raw_gate, gate_ptr, count * sizeof(T), GDRAM2NRAM);
+    __memcpy(raw_up, up_ptr, count * sizeof(T), GDRAM2NRAM);
+    to_float(gate, reinterpret_cast<const T*>(raw_gate), n);
+    to_float(up, reinterpret_cast<const T*>(raw_up), n);
+  }
+  __bang_mineq_scalar(gate, gate, limit, n);
+  __bang_mul_scalar(activated, gate, -1.4426950408889634f, n);
+  __bang_pow2(activated, activated, n);
+  __bang_add_scalar(activated, activated, 1.0f, n);
+  __bang_recip(activated, activated, n);
+  __bang_mul(activated, activated, gate, n);
+  __bang_mineq_scalar(up, up, limit, n);
+  __bang_maxeq_scalar(up, up, -limit, n);
+  __bang_mul(activated, activated, up, n);
+}
+
+__mlu_global__ void shared_swiglu_kernel(const bfloat16_t* input,
+                                         bfloat16_t* output,
+                                         int32_t rows,
+                                         float limit) {
+  // Split individual decode rows across cores; for prefill assign whole rows.
+  const int32_t slices = rows < 32 ? 32 / rows : 1;
+  const int32_t tile = (kSharedWidth + slices * 64 - 1) / (slices * 64) * 64;
+  const int32_t tiles = (kSharedWidth + tile - 1) / tile;
+  for (int64_t index = taskId; index < static_cast<int64_t>(rows) * tiles;
+       index += taskDim) {
+    const int64_t row = index / tiles;
+    const int32_t col = index % tiles * tile;
+    const int32_t n = (tile < kSharedWidth - col ? tile : kSharedWidth - col);
+    const auto* g = input + row * 2 * kSharedWidth + col;
+    activate(g, g + kSharedWidth, n, n, limit);
+    __bang_float2bfloat16_rn(raw_gate, activated, n);
+    __memcpy(output + row * kSharedWidth + col,
+             raw_gate,
+             n * sizeof(bfloat16_t),
+             NRAM2GDRAM);
+  }
+}
+
+__mlu_func__ void quantize_vector(int8_t* dst,
+                                  float* values,
+                                  int32_t n,
+                                  float maximum) {
+  // Keep the inverse finite for small nonzero rows. The reported dequantization
+  // scale continues to use the original maximum.
+  if (maximum != 0.0f && maximum < 0x1p-100f) {
+    __bang_mul_scalar(values, values, 0x1p32f, n);
+    maximum *= 0x1p32f;
+  }
+  const float inverse = maximum == 0.0f ? 0.0f : 127.0f / maximum;
+  __asm__ volatile(
+      "mult.scalar.nram.crn.s8.f32 [%[d]], [%[s]], %[v], %[n], .dstpos(0);" ::
+          [d] "r"(dst),
+      [s] "r"(values),
+      [v] "r"(inverse),
+      [n] "r"(n));
+}
+
+__mlu_func__ void quantize_tile(int8_t* output,
+                                int32_t count,
+                                int32_t n,
+                                float maximum) {
+  quantize_vector(quantized, activated, n, maximum);
+  __sync_compute();
+  __memcpy(output, quantized, count, NRAM2GDRAM);
+}
+
+template <typename T, bool HasSmooth>
+__mlu_global__ void shared_swiglu_quant_kernel(const T* input,
+                                               const float* smooth,
+                                               int8_t* output,
+                                               float* scales,
+                                               int32_t rows,
+                                               int32_t width,
+                                               float limit) {
+  if (taskId >= rows) {
+    return;
+  }
+  if (HasSmooth && width <= kTile) {
+    __memcpy(smooth_tile, smooth, width * sizeof(float), GDRAM2NRAM);
+  }
+  for (int64_t row = taskId; row < rows; row += taskDim) {
+    const T* g = input + row * 2 * width;
+    float maximum = 0;
+    // Wide rows require a second pass after their common scale is known.
+    for (int32_t pass = 0; pass < (width > kTile ? 2 : 1); ++pass) {
+      for (int64_t col = 0; col < width; col += kTile) {
+        const int32_t count =
+            static_cast<int32_t>((kTile < width - col ? kTile : width - col));
+        const int32_t n = (count + kVector - 1) / kVector * kVector;
+        activate(g + col, g + width + col, count, n, limit);
+        if (HasSmooth) {
+          if (width > kTile) {
+            __memcpy(
+                smooth_tile, smooth + col, count * sizeof(float), GDRAM2NRAM);
+          }
+          __bang_mul(activated, activated, smooth_tile, n);
+        }
+        if (pass == 0) {
+          if (count < n) {
+            __bang_write_value(activated + count, n - count, 0.0f);
+          }
+          __asm__ volatile(
+              "absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(row_max),
+              [s] "r"(activated),
+              [n] "r"(n));
+          __sync_compute();
+          maximum = (maximum > row_max[0] ? maximum : row_max[0]);
+        }
+        if (width <= kTile || pass == 1) {
+          quantize_tile(output + row * width + col, count, n, maximum);
+        }
+      }
+    }
+    scales[row] = maximum / 127.0f;
+  }
+}
+
+constexpr int32_t kTileRows = 7;
+// One or two tokens use the lower-overhead block launch for dynamic
+// quantization.
+constexpr int32_t kMinTiledRows = 3;
+constexpr int32_t kPrefillRows = 1536;
+constexpr int32_t kClusterCores = 4;
+constexpr int32_t kScaleWindow = 4096;
+constexpr int32_t kTileElements = kSharedWidth * kTileRows;
+
+#define XLLM_MEMCPY_2D(INST, DST, SRC, IOID)                       \
+  asm volatile(INST ".stride.async." DST "." SRC "." IOID          \
+                    " [%[dst]], [%[src]], %[size], %[dststride], " \
+                    "%[srcstride], %[seg];\n\t" ::[dst] "r"(dst),  \
+               [src] "r"(src),                                     \
+               [size] "r"(size),                                   \
+               [dststride] "r"(dst_stride),                        \
+               [srcstride] "r"(src_stride),                        \
+               [seg] "r"(segnum));
+
+// Loads on io0, stores on io1 so that the two directions overlap.
+__mlu_func__ void load_async(void* dst,
+                             const void* src,
+                             uint32_t size,
+                             uint32_t dst_stride,
+                             int32_t src_stride,
+                             uint32_t segnum) {
+  XLLM_MEMCPY_2D("ld", "nram", "gdram", "io0");
+}
+__mlu_func__ void store_async(void* dst,
+                              const void* src,
+                              uint32_t size,
+                              uint32_t dst_stride,
+                              int32_t src_stride,
+                              uint32_t segnum) {
+  XLLM_MEMCPY_2D("st", "gdram", "nram", "io1");
+}
+
+__nram__ float tile_gate32[2][kTileElements];
+__nram__ float tile_up32[2][kTileElements];
+__nram__ float sigmoid[kTileElements];
+__nram__ float tmp[kTileElements];
+__nram__ float scales_nram[2][64];
+constexpr int32_t kStagedRows = 128;
+__nram__ float local_scales[kStagedRows];
+__mlu_shared__ float broadcast_smooth[kSharedWidth];
+__mlu_shared__ float cluster_scales[4 * kStagedRows];
+
+__mlu_func__ void activate_shared_tile(float* g,
+                                       float* u,
+                                       int32_t elements,
+                                       float limit) {
+  const bfloat16_t hi = static_cast<bfloat16_t>(limit);
+  if (static_cast<float>(hi) == limit) {
+    const bfloat16_t lo = static_cast<bfloat16_t>(-limit);
+    auto* gr = reinterpret_cast<bfloat16_t*>(g) + kTileElements;
+    auto* ur = reinterpret_cast<bfloat16_t*>(u) + kTileElements;
+    auto* sr = reinterpret_cast<bfloat16_t*>(g);
+    __bang_mineq_scalar(gr, gr, hi, elements);
+    __bang_bfloat162float(sigmoid, gr, elements);
+    __bang_active_f32(sigmoid,
+                      sigmoid,
+                      log_sigmoid_coefficients,
+                      reinterpret_cast<float*>(quarter_grid),
+                      elements,
+                      128,
+                      1);
+    __asm__ volatile("pow2.nram.bf16.f32 [%[s]], [%[f]], %[n];" ::[s] "r"(sr),
+                     [f] "r"(sigmoid),
+                     [n] "r"(elements));
+    __asm__ volatile(
+        "fuse.nram.bf16 [%[s]], %[n], [%[u]], .max(%[lo]), .min(%[hi]), "
+        ".mul([%[s]]), .mul([%[g]]);" ::[s] "r"(sr),
+        [n] "r"(elements),
+        [u] "r"(ur),
+        [lo] "r"(lo),
+        [hi] "r"(hi),
+        [g] "r"(gr));
+    return;
+  }
+
+  __bang_bfloat162float(
+      g, reinterpret_cast<bfloat16_t*>(g) + kTileElements, elements);
+  __bang_bfloat162float(
+      u, reinterpret_cast<bfloat16_t*>(u) + kTileElements, elements);
+  __bang_mineq_scalar(g, g, limit, elements);
+
+  __bang_active_f32(sigmoid,
+                    g,
+                    log_sigmoid_coefficients,
+                    reinterpret_cast<float*>(quarter_grid),
+                    elements,
+                    128,
+                    1);
+  __bang_pow2(sigmoid, sigmoid, elements);
+  const float lower = -limit;
+  __asm__ volatile(
+      "fuse.nram.crn.bf16.f32 [%[d]], %[n], [%[u]], .max(%[lo]), "
+      ".min(%[hi]), .mul([%[s]]), .mul([%[g]]);" ::[d] "r"(g),
+      [n] "r"(elements),
+      [u] "r"(u),
+      [lo] "r"(lower),
+      [hi] "r"(limit),
+      [g] "r"(g),
+      [s] "r"(sigmoid));
+}
+
+template <bool Smooth>
+__mlu_func__ void quantize_shared_tile(const bfloat16_t* tile_input,
+                                       float* g,
+                                       float* u,
+                                       int32_t n,
+                                       float limit,
+                                       float bound,
+                                       float silu_cap,
+                                       float* output_scales,
+                                       int8_t* codes) {
+  const int32_t elements = n * kSharedWidth;
+
+  // SiLU is increasing on the positive half-line and negative for a
+  // negative gate. For L > 0, SiLU(min(g,L)) = min(SiLU(g),SiLU(L)).
+  __bang_active_f32(sigmoid,
+                    g,
+                    silu_high_coefficients,
+                    reinterpret_cast<const float*>(quarter_grid),
+                    elements,
+                    128,
+                    1);
+  __bang_active_f32(tmp,
+                    g,
+                    silu_low_coefficients,
+                    reinterpret_cast<const float*>(half_grid),
+                    elements,
+                    128,
+                    1);
+  __asm__ volatile(
+      "fuse.nram.f32 [%[d]], %[n], [%[d]], .mul([%[g]]), .mul([%[g]]), "
+      ".add([%[b]]), .min(%[cap]);" ::[d] "r"(sigmoid),
+      [n] "r"(elements),
+      [g] "r"(g),
+      [b] "r"(tmp),
+      [cap] "r"(silu_cap));
+  const float lower = -limit;
+  if (Smooth) {
+    for (int32_t j = 0; j < n; ++j) {
+      __asm__ volatile(
+          "fuse.nram.f32 [%[u]], %[n], [%[u]], .max(%[lo]), "
+          ".min(%[hi]), .mul([%[a]]), .mul([%[sm]]);" ::[u] "r"(
+              u + j * kSharedWidth),
+          [n] "r"(kSharedWidth),
+          [lo] "r"(lower),
+          [hi] "r"(limit),
+          [a] "r"(sigmoid + j * kSharedWidth),
+          [sm] "r"(smooth_tile));
+    }
+  } else {
+    __asm__ volatile(
+        "fuse.nram.f32 [%[u]], %[n], [%[u]], .max(%[lo]), .min(%[hi]), "
+        ".mul([%[a]]);" ::[u] "r"(u),
+        [n] "r"(elements),
+        [lo] "r"(lower),
+        [hi] "r"(limit),
+        [a] "r"(sigmoid));
+  }
+  for (int32_t j = 0; j < n; ++j) {
+    __asm__ volatile(
+        "absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(row_max + j),
+        [s] "r"(u + j * kSharedWidth),
+        [n] "r"(kSharedWidth));
+  }
+  __sync_compute();
+  for (int32_t j = 0; j < n; ++j) {
+    float m = row_max[j];
+    // Re-evaluate ambiguous scales in FP32 within the same launch. A
+    // zero gate row is exact, including when its up projection is nonzero.
+    bool refine = m < bound;
+    if (refine && m == 0.f) {
+      __asm__ volatile("absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(tmp),
+                       [s] "r"(g + j * kSharedWidth),
+                       [n] "r"(kSharedWidth));
+      __sync_compute();
+      refine = tmp[0] != 0.f;
+    }
+    if (refine) {
+      const bfloat16_t* src = tile_input + j * 2 * kSharedWidth;
+      float* value = u + j * kSharedWidth;
+      auto* raw = reinterpret_cast<bfloat16_t*>(value) + kSharedWidth;
+      __memcpy(raw,
+               src + kSharedWidth,
+               kSharedWidth * sizeof(bfloat16_t),
+               GDRAM2NRAM);
+      __bang_bfloat162float(value, raw, kSharedWidth);
+      __bang_mineq_scalar(value, value, limit, kSharedWidth);
+      __bang_maxeq_scalar(value, value, -limit, kSharedWidth);
+      __bang_mineq_scalar(gate, g + j * kSharedWidth, limit, kSharedWidth);
+      __bang_mul_scalar(sigmoid, gate, -1.4426950408889634f, kSharedWidth);
+      __bang_pow2(sigmoid, sigmoid, kSharedWidth);
+      __bang_add_scalar(sigmoid, sigmoid, 1.f, kSharedWidth);
+      __bang_recip(sigmoid, sigmoid, kSharedWidth);
+      __bang_mul(sigmoid, sigmoid, gate, kSharedWidth);
+      __bang_mul(value, value, sigmoid, kSharedWidth);
+      if (Smooth) {
+        __bang_mul(value, value, smooth_tile, kSharedWidth);
+      }
+      __asm__ volatile("absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(tmp),
+                       [s] "r"(value),
+                       [n] "r"(kSharedWidth));
+      __sync_compute();
+      m = tmp[0];
+    }
+    output_scales[j] = m / 127.f;
+    quantize_vector(
+        codes + j * kSharedWidth, u + j * kSharedWidth, kSharedWidth, m);
+  }
+}
+
+template <bool Smooth>
+__mlu_func__ float scale_refinement_threshold(float limit) {
+  // At |SiLU(g)| >= 0.205 the BF16-grid cubic has relative error below
+  // 9e-6. A row below this threshold can have a scale set by a smaller gate.
+  float max_multiplier = limit;
+  if (Smooth) {
+    __asm__ volatile("absmax.nram.f32 [%[d]], [%[s]], %[n];" ::[d] "r"(row_max),
+                     [s] "r"(smooth_tile),
+                     [n] "r"(kSharedWidth));
+    __sync_compute();
+    max_multiplier *= row_max[0];
+  }
+  return .205f * max_multiplier;
+}
+
+template <bool Quantize, bool Smooth>
+__mlu_global__ void shared_swiglu_rows_kernel(const bfloat16_t* input,
+                                              void* output,
+                                              float* scales,
+                                              const float* smooth,
+                                              int32_t rows,
+                                              float limit,
+                                              float silu_cap) {
+  const int64_t per_core = (static_cast<int64_t>(rows) + taskDim - 1) / taskDim;
+  const int64_t first = taskId * per_core;
+  // A single MPU store avoids partial-cache-line contention among cores.
+  const bool stage = Quantize && per_core <= kStagedRows;
+  // A one-tile decode batch reuses identical smoothing weights on every IPU.
+  // Fetch them once per cluster, including when some IPUs have no active row.
+  const bool broadcast = Smooth && per_core >= 2 && per_core <= kTileRows;
+  if (broadcast) {
+    if (__is_mpu()) {
+      __memcpy(
+          broadcast_smooth, smooth, kSharedWidth * sizeof(float), GDRAM2SRAM);
+    }
+    __sync_cluster();
+  }
+  if (__is_mpu()) {
+    if (stage) {
+      __sync_cluster();
+      const int64_t start = static_cast<int64_t>(taskIdY) * 4 * per_core;
+      if (start < rows) {
+        const int32_t length =
+            rows - start < 4 * per_core ? rows - start : 4 * per_core;
+        __memcpy(
+            scales + start, cluster_scales, length * sizeof(float), SRAM2GDRAM);
+      }
+    }
+    return;
+  }
+  if (first >= rows) {
+    if (stage) {
+      __sync_cluster();
+    }
+    return;
+  }
+  const int32_t count = rows - first < per_core ? rows - first : per_core;
+  const int32_t batches = (count + kTileRows - 1) / kTileRows;
+  if (Smooth) {
+    if (broadcast) {
+      __memcpy(smooth_tile,
+               broadcast_smooth,
+               kSharedWidth * sizeof(float),
+               SRAM2NRAM);
+    } else {
+      load_async(smooth_tile, smooth, kSharedWidth * sizeof(float), 0, 0, 0);
+    }
+  }
+  float bound = 0.f;
+  // Load the next tile into the upper half of its FP32 storage. Compute on the
+  // other tile and write the previous result from its lower half.
+  for (int32_t i = 0; i < batches + 2; ++i) {
+    if (i >= 2) {
+      const int32_t b = i - 2, offset = b * kTileRows;
+      const int32_t n = count - offset < kTileRows ? count - offset : kTileRows;
+      store_async(static_cast<int8_t*>(output) +
+                      (first + offset) * kSharedWidth * (Quantize ? 1 : 2),
+                  tile_gate32[b % 2],
+                  n * kSharedWidth * (Quantize ? 1 : 2),
+                  0,
+                  0,
+                  0);
+      if (Quantize && !stage) {
+        store_async(scales + first + offset,
+                    scales_nram[b % 2],
+                    n * sizeof(float),
+                    0,
+                    0,
+                    0);
+      }
+    }
+    if (i < batches) {
+      const int32_t offset = i * kTileRows,
+                    n = count - offset < kTileRows ? count - offset : kTileRows;
+      const auto* src = input + (first + offset) * (2 * kSharedWidth);
+      load_async(
+          reinterpret_cast<bfloat16_t*>(tile_gate32[i % 2]) + kTileElements,
+          src,
+          kSharedWidth * 2,
+          kSharedWidth * 2,
+          kSharedWidth * 4,
+          n - 1);
+      load_async(
+          reinterpret_cast<bfloat16_t*>(tile_up32[i % 2]) + kTileElements,
+          src + kSharedWidth,
+          kSharedWidth * 2,
+          kSharedWidth * 2,
+          kSharedWidth * 4,
+          n - 1);
+    }
+    if (i >= 1 && i - 1 < batches) {
+      const int32_t b = i - 1, offset = b * kTileRows,
+                    n = count - offset < kTileRows ? count - offset : kTileRows;
+      const int32_t ne = n * kSharedWidth;
+      float* g = tile_gate32[b % 2];
+      float* u = tile_up32[b % 2];
+      if constexpr (Quantize) {
+        if (b == 0) {
+          bound = scale_refinement_threshold<Smooth>(limit);
+        }
+        __bang_bfloat162float(
+            g, reinterpret_cast<bfloat16_t*>(g) + kTileElements, ne);
+        __bang_bfloat162float(
+            u, reinterpret_cast<bfloat16_t*>(u) + kTileElements, ne);
+        quantize_shared_tile<Smooth>(
+            input + (first + offset) * 2 * kSharedWidth,
+            g,
+            u,
+            n,
+            limit,
+            bound,
+            silu_cap,
+            stage ? local_scales + offset : scales_nram[b % 2],
+            reinterpret_cast<int8_t*>(g));
+      } else {
+        activate_shared_tile(g, u, ne, limit);
+      }
+    }
+    __sync();
+  }
+  if (stage) {
+    __memcpy(cluster_scales + taskIdX * per_core,
+             local_scales,
+             count * sizeof(float),
+             NRAM2SRAM);
+    __sync_cluster();
+  }
+}
+
+__mlu_shared__ bfloat16_t packed_input[2][kClusterCores * 2 * kTileElements];
+__mlu_shared__ float prefill_scales[kScaleWindow];
+__nram__ int8_t prefill_codes[2][kTileElements];
+
+// Widen while separating one projection from packed [rows, 2, width] in SRAM.
+__mlu_func__ void move_projection(float* dst,
+                                  const bfloat16_t* src,
+                                  int32_t rows) {
+  constexpr int32_t kChunks = kSharedWidth * sizeof(bfloat16_t) / 64;
+  constexpr int32_t kStride = kSharedWidth * sizeof(float);
+  __asm__ volatile(
+      "move.tiling.async.nram.sram.b16 [%[d]], [%[s]], 64, 1, 0, 1, 0, "
+      "%[c], 64, %[r], %[stride], 1, 0, 64, 1, 0, 1, 0, %[c], 128, %[r], "
+      "%[stride], 1, 0, "
+      ".cvt.rn.f32.bf16();" ::[d] "r"(dst),
+      [s] "r"(src),
+      [c] "r"(kChunks),
+      [r] "r"(rows),
+      [stride] "r"(kStride));
+}
+
+// The MPU can refill a reused SRAM tile once the IPUs have moved it. Each
+// IPU's vector computation and writeback can overlap the next MPU load.
+__mlu_func__ void advance_prefill_pipeline() {
+  if (__is_mpu()) {
+    __asm__ volatile(
+        "barrier.sync.local.cio.cmv 1, 5; barrier.arrive.local.pio.pmv 0, 5;");
+  } else {
+    __asm__ volatile(
+        "barrier.arrive.local.pmv 1, 5; barrier.sync.local.cmv 0, 5;");
+    __asm__ volatile(
+        "sync.pmv.pio.csimd; sync.pio.psimd.cmv; sync.pmv.psimd.cio;");
+  }
+}
+
+template <bool Smooth>
+__mlu_global__ void shared_swiglu_prefill_quant_kernel(const bfloat16_t* input,
+                                                       int8_t* output,
+                                                       float* scales,
+                                                       const float* smooth,
+                                                       int32_t rows,
+                                                       float limit,
+                                                       float silu_cap) {
+  constexpr int32_t kClusterRows = kClusterCores * kTileRows;
+  const int32_t base = rows / taskDimY;
+  const int32_t extra = rows % taskDimY;
+  const int64_t first = static_cast<int64_t>(taskIdY) * base +
+                        (taskIdY < extra ? taskIdY : extra);
+  const int32_t count = base + (taskIdY < extra);
+  float bound = 0.f;
+  if (__is_ipu()) {
+    if constexpr (Smooth) {
+      __memcpy(smooth_tile, smooth, kSharedWidth * sizeof(float), GDRAM2NRAM);
+    }
+    bound = scale_refinement_threshold<Smooth>(limit);
+  }
+  for (int64_t window = 0; window < count; window += kScaleWindow) {
+    const int32_t length = static_cast<int32_t>(
+        count - window < kScaleWindow ? count - window : kScaleWindow);
+    const int64_t start = first + window;
+    const int32_t batches = (length + kClusterRows - 1) / kClusterRows;
+    for (int32_t i = 0; i < batches + 3; ++i) {
+      if (__is_mpu()) {
+        if (i < batches) {
+          const int32_t offset = i * kClusterRows;
+          const int32_t n =
+              length - offset < kClusterRows ? length - offset : kClusterRows;
+          __memcpy_async(packed_input[i % 2],
+                         input + (start + offset) * 2 * kSharedWidth,
+                         n * kSharedWidth * 2 * sizeof(bfloat16_t),
+                         GDRAM2SRAM);
+        }
+      } else {
+        const int32_t lane = taskIdX * kTileRows;
+        const int32_t write_offset = (i - 3) * kClusterRows + lane;
+        if (i >= 3 && write_offset < length) {
+          const int32_t b = (i - 3) % 2;
+          const int32_t n = length - write_offset < kTileRows
+                                ? length - write_offset
+                                : kTileRows;
+          store_async(output + (start + write_offset) * kSharedWidth,
+                      prefill_codes[b],
+                      n * kSharedWidth,
+                      0,
+                      0,
+                      0);
+          __memcpy_async(prefill_scales + write_offset,
+                         scales_nram[b],
+                         n * sizeof(float),
+                         NRAM2SRAM);
+        }
+        const int32_t move_offset = (i - 1) * kClusterRows + lane;
+        if (i >= 1 && move_offset < length) {
+          const int32_t b = (i - 1) % 2;
+          const int32_t n = length - move_offset < kTileRows
+                                ? length - move_offset
+                                : kTileRows;
+          const auto* src = packed_input[b] + lane * 2 * kSharedWidth;
+          move_projection(tile_gate32[b], src, n);
+          move_projection(tile_up32[b], src + kSharedWidth, n);
+        }
+        const int32_t compute_offset = (i - 2) * kClusterRows + lane;
+        if (i >= 2 && compute_offset < length) {
+          const int32_t b = (i - 2) % 2;
+          const int32_t n = length - compute_offset < kTileRows
+                                ? length - compute_offset
+                                : kTileRows;
+          quantize_shared_tile<Smooth>(
+              input + (start + compute_offset) * 2 * kSharedWidth,
+              tile_gate32[b],
+              tile_up32[b],
+              n,
+              limit,
+              bound,
+              silu_cap,
+              scales_nram[b],
+              prefill_codes[b]);
+        }
+      }
+      advance_prefill_pipeline();
+    }
+    __sync_cluster();
+    if (__is_mpu()) {
+      __memcpy(
+          scales + start, prefill_scales, length * sizeof(float), SRAM2GDRAM);
+    }
+    __sync_cluster();
+  }
+}
+}  // namespace
+
+extern "C" void shared_swiglu_bf16_launch(void* queue,
+                                          const void* input,
+                                          void* output,
+                                          int32_t rows,
+                                          float limit) {
+  if (rows >= kMinTiledRows) {
+    const cnrtDim3_t dim = {4, 8, 1};
+    shared_swiglu_rows_kernel<false, false>
+        <<<dim, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
+            static_cast<const bfloat16_t*>(input),
+            output,
+            nullptr,
+            nullptr,
+            rows,
+            limit,
+            /*unused_silu_cap=*/0.f);
+    return;
+  }
+  const cnrtDim3_t dim = {32, 1, 1};
+  shared_swiglu_kernel<<<dim,
+                         cnrtFuncTypeBlock,
+                         static_cast<cnrtQueue_t>(queue)>>>(
+      static_cast<const bfloat16_t*>(input),
+      static_cast<bfloat16_t*>(output),
+      rows,
+      limit);
+}
+
+namespace {
+template <typename T>
+void launch_quant(cnrtQueue_t queue,
+                  const T* input,
+                  const float* smooth,
+                  int8_t* output,
+                  float* scales,
+                  int32_t rows,
+                  int32_t width,
+                  float limit) {
+  const cnrtDim3_t dim = {32, 1, 1};
+  if (smooth) {
+    shared_swiglu_quant_kernel<T, true><<<dim, cnrtFuncTypeBlock, queue>>>(
+        input, smooth, output, scales, rows, width, limit);
+  } else {
+    shared_swiglu_quant_kernel<T, false><<<dim, cnrtFuncTypeBlock, queue>>>(
+        input, smooth, output, scales, rows, width, limit);
+  }
+}
+
+}  // namespace
+
+extern "C" void shared_swiglu_quant_launch(void* queue,
+                                           const void* input,
+                                           SharedSwiGLUInputType dtype,
+                                           const float* smooth,
+                                           int8_t* output,
+                                           float* scales,
+                                           int32_t rows,
+                                           int32_t width,
+                                           float limit) {
+  if (dtype == SharedSwiGLUInputType::BF16 && width == kSharedWidth &&
+      rows >= kMinTiledRows) {
+    const float silu_cap = limit / (1.f + std::exp(-limit));
+    const cnrtDim3_t dim = {4, 8, 1};
+    if (rows >= kPrefillRows) {
+      if (smooth) {
+        shared_swiglu_prefill_quant_kernel<true>
+            <<<dim, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
+                static_cast<const bfloat16_t*>(input),
+                output,
+                scales,
+                smooth,
+                rows,
+                limit,
+                silu_cap);
+      } else {
+        shared_swiglu_prefill_quant_kernel<false>
+            <<<dim, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
+                static_cast<const bfloat16_t*>(input),
+                output,
+                scales,
+                nullptr,
+                rows,
+                limit,
+                silu_cap);
+      }
+      return;
+    }
+    if (smooth) {
+      shared_swiglu_rows_kernel<true, true>
+          <<<dim, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
+              static_cast<const bfloat16_t*>(input),
+              output,
+              scales,
+              smooth,
+              rows,
+              limit,
+              silu_cap);
+    } else {
+      shared_swiglu_rows_kernel<true, false>
+          <<<dim, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
+              static_cast<const bfloat16_t*>(input),
+              output,
+              scales,
+              nullptr,
+              rows,
+              limit,
+              silu_cap);
+    }
+    return;
+  }
+  if (dtype == SharedSwiGLUInputType::BF16) {
+    launch_quant(static_cast<cnrtQueue_t>(queue),
+                 static_cast<const bfloat16_t*>(input),
+                 smooth,
+                 output,
+                 scales,
+                 rows,
+                 width,
+                 limit);
+  } else if (dtype == SharedSwiGLUInputType::FP32) {
+    launch_quant(static_cast<cnrtQueue_t>(queue),
+                 static_cast<const float*>(input),
+                 smooth,
+                 output,
+                 scales,
+                 rows,
+                 width,
+                 limit);
+  } else {
+    launch_quant(static_cast<cnrtQueue_t>(queue),
+                 static_cast<const half*>(input),
+                 smooth,
+                 output,
+                 scales,
+                 rows,
+                 width,
+                 limit);
+  }
+}

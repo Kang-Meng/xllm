@@ -20,15 +20,16 @@ limitations under the License.
 #include <cmath>
 
 #include "kernels/ops_api.h"
+
 namespace xllm {
 namespace layer {
-
-namespace {
 
 bool has_effective_swiglu_limit(double swiglu_limit) {
   return std::isfinite(swiglu_limit) && swiglu_limit > 0.0 &&
          swiglu_limit < 1000000.0;
 }
+
+namespace {
 
 torch::Tensor swiglu_with_clamp(const torch::Tensor& input,
                                 double swiglu_limit) {

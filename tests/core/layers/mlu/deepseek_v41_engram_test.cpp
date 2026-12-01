@@ -678,7 +678,7 @@ TEST_F(DeepseekV41EngramTest, HostLookupSupportsStridedCheckpointRows) {
       weights_.at("embed.scale").expand({18, 2}).contiguous().slice(1, 0, 1);
   ASSERT_FALSE(weights_.at("embed.weight").is_contiguous());
   ASSERT_FALSE(weights_.at("embed.scale").is_contiguous());
-  auto host = create("{}");
+  auto host = create(R"({"replication":"none"})");
   auto tokens =
       torch::tensor({2, 5, 1, 7}, torch::kInt64).to(options_.device());
   auto hidden =
@@ -1059,7 +1059,9 @@ TEST_F(DeepseekV41EngramTest, HostLookupMasksUnownedShardRows) {
     ModelContext context(parallel, args_, QuantArgs(), options_);
     // Construct with the sharded group; the mock reduction leaves this rank's
     // masked contribution intact, so compare it with the same device shard.
-    auto host_shard = create("{}", context);
+    // Legacy configs selected the transport before replication was
+    // configurable.
+    auto host_shard = create(R"({"communication":"allreduce"})", context);
     auto device_shard = create(R"({"placement":"device"})", context);
     auto tokens =
         torch::tensor({2, 5, 1, 7}, torch::kInt64).to(options_.device());

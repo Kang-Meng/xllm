@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -42,6 +43,8 @@ namespace layer {
 
 class FusedMoEImpl : public torch::nn::Module {
  public:
+  enum class InputLayout { REPLICATED, PARTITIONABLE };
+
   struct RouteInfo {
     // FP32 routing weights and INT32/INT64 expert IDs, shaped [rows, topk]
     // and on the same device as the hidden states.
@@ -57,7 +60,8 @@ class FusedMoEImpl : public torch::nn::Module {
                const ParallelArgs& parallel_args,
                const torch::TensorOptions& options,
                const std::shared_ptr<Stream>& routed_comm_stream,
-               const std::shared_ptr<Stream>& shared_compute_stream);
+               const std::shared_ptr<Stream>& shared_compute_stream,
+               InputLayout layout = InputLayout::REPLICATED);
 
   RouteInfo prep_route(
       torch::Tensor& hidden_states,
@@ -68,6 +72,14 @@ class FusedMoEImpl : public torch::nn::Module {
       const std::optional<RouteInfo>& route_info = std::nullopt,
       const std::optional<torch::Tensor>& input_ids = std::nullopt);
   torch::Tensor forward_shared(const torch::Tensor& hidden_states);
+  bool has_decode_all2all() const {
+    return !decode_channel_.deep_ep.is_empty();
+  }
+  // Each EP rank supplies its unique rows and the same per-rank row counts.
+  torch::Tensor forward_partitioned_experts(
+      const torch::Tensor& hidden_states,
+      const std::vector<int32_t>& rows_per_rank,
+      const std::optional<torch::Tensor>& input_ids = std::nullopt);
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const ModelInputParams& input_params);
   virtual void load_state_dict(const StateDict& state_dict);
@@ -76,6 +88,17 @@ class FusedMoEImpl : public torch::nn::Module {
   ProcessGroup* shared_pg() const { return shared_pg_; }
   Stream* shared_stream() const { return shared_stream_.get(); }
   Stream* routed_stream() const { return routed_stream_.get(); }
+
+ private:
+  void init_decode_all2all();
+  torch::Tensor forward_prefill_all2all(
+      const torch::Tensor& hidden_states,
+      int64_t max_rows,
+      const std::optional<torch::Tensor>& input_ids);
+  torch::Tensor forward_gathered_experts(
+      const torch::Tensor& hidden_states,
+      const std::vector<int32_t>& rows_per_rank,
+      const std::optional<torch::Tensor>& input_ids);
 
  protected:
   // struct to store the selected expert info
@@ -88,10 +111,18 @@ class FusedMoEImpl : public torch::nn::Module {
   };
 
   // ===== Base path methods (AllReduce communication mode) =====
-  torch::Tensor select_experts_base(const torch::Tensor& hidden_states_2d,
-                                    const torch::Tensor& reduce_weight,
-                                    const torch::Tensor& expert_id,
-                                    SelectedExpertInfo& selected_expert_info);
+  torch::Tensor select_experts_base(
+      const torch::Tensor& hidden_states_2d,
+      const torch::Tensor& reduce_weight,
+      const torch::Tensor& expert_id,
+      SelectedExpertInfo& selected_expert_info,
+      const std::optional<torch::Tensor>& input_scale = std::nullopt);
+
+  torch::Tensor forward_routed_experts_base(
+      const torch::Tensor& hidden_states_2d,
+      const RouteInfo& route,
+      torch::ScalarType output_dtype,
+      const std::optional<torch::Tensor>& input_scale = std::nullopt);
 
   torch::Tensor forward_experts_base(
       const torch::Tensor& hidden_states,
@@ -103,15 +134,28 @@ class FusedMoEImpl : public torch::nn::Module {
                                     torch::Tensor& shared_expert_output);
 
   // ===== All2All path methods (DeepEP communication mode) =====
+  // A DeepEP handle with its buffers and the receive views carved from them.
+  struct All2AllChannel {
+    DeepEP deep_ep{nullptr};
+    DeepEPBuffer buffer;
+    DeepEPParams params;
+    torch::Tensor recv_head;
+    torch::Tensor recv_tail;
+  };
+
+  All2AllChannel make_all2all_channel(int64_t token_capacity) const;
+
   void select_experts_all2all(const torch::Tensor& hidden_states_2d,
                               const torch::Tensor& reduce_weight,
                               const torch::Tensor& expert_id,
-                              SelectedExpertInfo& selected_expert_info);
+                              SelectedExpertInfo& selected_expert_info,
+                              All2AllChannel& channel);
 
   torch::Tensor forward_experts_all2all(
       const torch::Tensor& hidden_states,
       const std::optional<RouteInfo>& route_info,
-      const std::optional<torch::Tensor>& input_ids);
+      const std::optional<torch::Tensor>& input_ids,
+      All2AllChannel& channel);
 
   // Result structure for combine_step
   struct CombineResult {
@@ -122,8 +166,10 @@ class FusedMoEImpl : public torch::nn::Module {
   CombineResult combine_step(const torch::Tensor& gemm2_out,
                              const torch::Tensor& gather_by_rank_index,
                              const torch::Tensor& token_sum,
-                             const torch::Tensor& hidden_states,
-                             int64_t num_token_expand);
+                             const torch::Tensor& shared_gate_up,
+                             torch::ScalarType hidden_states_dtype,
+                             int64_t num_token_expand,
+                             All2AllChannel& channel);
 
   RouteInfo get_route(torch::Tensor& hidden_states_2d,
                       bool enable_all2all_communication,
@@ -155,11 +201,8 @@ class FusedMoEImpl : public torch::nn::Module {
   int64_t start_expert_id_;
 
   // Deep EP related parameters
-  bool enable_deep_ep_;
-  DeepEPBuffer deep_ep_buffer_;
-  DeepEPParams deep_ep_params_;
-  torch::Tensor dispatch_recv_token_tensor_head_;
-  torch::Tensor dispatch_recv_token_tensor_tail_;
+  All2AllChannel decode_channel_;
+  All2AllChannel prefill_channel_;
 
   // Model-scoped streams for the final communication/shared-expert overlap.
   std::shared_ptr<Stream> shared_stream_;
@@ -170,7 +213,6 @@ class FusedMoEImpl : public torch::nn::Module {
   MoEGate gate_{nullptr};
   std::optional<float> swiglu_limit_;
   MluDenseMLP shared_experts_{nullptr};
-  DeepEP deep_ep_{nullptr};
 
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;
@@ -189,17 +231,18 @@ class FusedMoEImpl : public torch::nn::Module {
   DEFINE_FUSED_WEIGHT(input_smooth);
   DEFINE_FUSED_WEIGHT(act_smooth);
 
-  torch::List<int64_t> w13_scale_quant_flag_;
-  torch::List<int64_t> w2_scale_quant_flag_;
   std::optional<kernel::mlu::bangc::PackedMoeFfn> fused_moe_ffn_;
   bool scale_layout_prepared_ = false;
   bool ct_verified_ = false;
+  bool cp_int8_gather_ = false;
+  bool cp_input_quantization_ready_ = false;
 
   void load_ct_experts(const StateDict& state_dict);
 
   void load_experts(const StateDict& state_dict);
 
   void prepare_scale_layout();
+  void ensure_weights_verified();
 
   // create the group gemm output tensor with the workspace
   torch::Tensor create_group_gemm_output(const torch::Tensor& a,
@@ -208,6 +251,9 @@ class FusedMoEImpl : public torch::nn::Module {
                                          torch::ScalarType dtype,
                                          torch::Tensor& workspace);
 };
+// Dummy routes have zero weight and distinct IDs to bound each expert's load.
+void fill_padding_route(FusedMoEImpl::RouteInfo& route, int64_t valid_rows);
+
 TORCH_MODULE(FusedMoE);
 
 }  // namespace layer

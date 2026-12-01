@@ -342,6 +342,21 @@ class RowParallelLinearImpl : public torch::nn::Module {
     }
     return std::nullopt;
   }
+  std::optional<torch::Tensor> dynamic_int8_weight_scale() const {
+    if (quant_args_.quant_method() == kQuantMethodSmoothquant) {
+      CHECK(qweight_is_loaded_ && per_channel_scale_is_loaded_);
+      return per_channel_scale_;
+    }
+    if (is_w8a8_dynamic_quant(resolved_weight_quant_method_)) {
+      CHECK(weight_is_loaded_ && weight_scale_is_loaded_);
+      CHECK(!smooth_.defined() || smooth_is_loaded_);
+      return weight_scale_;
+    }
+    return std::nullopt;
+  }
+  std::optional<torch::Tensor> bias() const {
+    return bias_.defined() ? std::optional<torch::Tensor>(bias_) : std::nullopt;
+  }
   ProcessGroup* process_group() const { return process_group_; }
 
   bool is_weight_loaded() const {

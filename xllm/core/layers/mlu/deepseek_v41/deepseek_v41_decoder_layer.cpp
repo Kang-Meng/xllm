@@ -156,9 +156,7 @@ torch::Tensor DeepseekV41DecoderLayerImpl::forward(
     if (attention_input != nullptr) {
       *attention_input = dummy;
     }
-    const auto route = moe_->prep_route(dummy);
-    dummy = moe_->forward_selected(
-        dummy, route.reduce_weight, route.expert_id, input);
+    dummy = moe_->forward(dummy, input);
     return dummy.unsqueeze(1).expand_as(hidden).contiguous();
   }
   CHECK(!engram_ || !pending.has_value())
@@ -257,8 +255,7 @@ torch::Tensor DeepseekV41DecoderLayerImpl::forward_moe(
                             cp_context->geometry.tokens_per_rank,
                             cp_context->cp_group);
   }
-  const auto route = moe_->prep_route(x, route_tokens);
-  return moe_->forward_selected(x, route.reduce_weight, route.expert_id, input);
+  return moe_->forward(x, input, route_tokens);
 }
 
 }  // namespace xllm::layer

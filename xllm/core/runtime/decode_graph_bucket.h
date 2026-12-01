@@ -47,6 +47,26 @@ std::vector<int32_t> normalize_decode_graph_capture_sizes(
 std::vector<int32_t> get_decode_graph_capture_sizes(const Options& options,
                                                     int64_t query_width);
 
+// Token-row fallback used when no request bucket covers the input.
+inline int64_t padded_decode_graph_bucket(int64_t num_tokens) {
+  constexpr int64_t kGraphTokenStep = 16;
+  if (num_tokens <= 1) {
+    return 1;
+  }
+  if (num_tokens <= 2) {
+    return 2;
+  }
+  if (num_tokens <= 4) {
+    return 4;
+  }
+  if (num_tokens <= 8) {
+    return 8;
+  }
+
+  return ((num_tokens + kGraphTokenStep - 1) / kGraphTokenStep) *
+         kGraphTokenStep;
+}
+
 int64_t get_decode_graph_token_bucket(int64_t num_tokens,
                                       bool enable_no_padding);
 

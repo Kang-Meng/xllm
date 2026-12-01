@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "kernels/mlu/mlu_ops_api.h"
+#include "util/tensor_helper.h"
 
 namespace xllm {
 namespace {
@@ -152,6 +153,42 @@ TEST(ActiveMluTest, GeluModesMatchTorchApproximations) {
                               /*rtol=*/5e-3,
                               /*atol=*/5e-3));
   EXPECT_FALSE(torch::equal(tanh_output.cpu(), exact_output.cpu()));
+}
+
+TEST(ScaledQuantizeMluTest, PackedDispatchScalesMatchSeparateOutput) {
+  torch::DeviceGuard guard(mlu_device());
+  const auto options = torch::TensorOptions().device(mlu_device());
+  constexpr int64_t kHidden = 256;
+  for (int64_t tokens : {1, 3, 17}) {
+    torch::Tensor input = torch::arange(tokens * kHidden, torch::kFloat32)
+                              .sin()
+                              .reshape({tokens, kHidden})
+                              .to(options.dtype(torch::kBFloat16));
+    torch::Tensor smooth =
+        torch::ones({2, kHidden}, options.dtype(torch::kFloat32));
+    torch::Tensor expert_ids =
+        torch::tensor({0, 1}, options.dtype(torch::kInt32)).repeat({tokens, 1});
+    const auto indices = kernel::mlu::moe_gen_idx(expert_ids, /*expert_num=*/2);
+    const auto [expected, expected_scale] = kernel::mlu::scaled_quantize(
+        input, smooth, std::nullopt, indices[2], indices[0]);
+    torch::Tensor packed =
+        torch::full({tokens * 2, kHidden + 4}, 85, options.dtype(torch::kInt8));
+    torch::Tensor scales =
+        view_as_dtype(packed, torch::kFloat32).select(1, kHidden / 4);
+    const auto [actual, actual_scale] =
+        kernel::mlu::scaled_quantize(input,
+                                     smooth,
+                                     std::nullopt,
+                                     indices[2],
+                                     indices[0],
+                                     std::nullopt,
+                                     packed.narrow(1, 0, kHidden),
+                                     scales);
+    EXPECT_EQ(actual.data_ptr(), packed.data_ptr());
+    EXPECT_EQ(actual_scale.data_ptr(), scales.data_ptr());
+    EXPECT_TRUE(torch::equal(actual.cpu(), expected.cpu()));
+    EXPECT_TRUE(torch::equal(scales.cpu(), expected_scale.cpu()));
+  }
 }
 
 TEST(ScaledQuantizeMluTest, GeluPytorchTanhMatchesUnfusedReference) {

@@ -25,8 +25,6 @@ limitations under the License.
 namespace xllm::runtime {
 namespace {
 
-constexpr int64_t kGraphTokenStep = 16;
-
 struct BucketRange {
   int32_t first;
   int32_t last;
@@ -144,24 +142,8 @@ int64_t get_decode_graph_token_bucket(
 
 int64_t get_decode_graph_token_bucket(int64_t num_tokens,
                                       bool enable_no_padding) {
-  if (enable_no_padding) {
-    return num_tokens;
-  }
-  if (num_tokens <= 1) {
-    return 1;
-  }
-  if (num_tokens <= 2) {
-    return 2;
-  }
-  if (num_tokens <= 4) {
-    return 4;
-  }
-  if (num_tokens <= 8) {
-    return 8;
-  }
-
-  return ((num_tokens + kGraphTokenStep - 1) / kGraphTokenStep) *
-         kGraphTokenStep;
+  return enable_no_padding ? num_tokens
+                           : padded_decode_graph_bucket(num_tokens);
 }
 
 std::vector<int32_t> get_decode_graph_dp_token_counts(

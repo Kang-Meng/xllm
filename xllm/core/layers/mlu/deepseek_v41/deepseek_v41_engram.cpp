@@ -103,8 +103,12 @@ EngramOptions parse_engram_options(const std::string& text) {
   options.cpu_offload =
       engram_option(config, "placement", "cpu", {"cpu", "device"}) == "cpu";
   options.node_shared_memory =
-      engram_option(config, "replication", "none", {"none", "per_node"}) ==
-      "per_node";
+      engram_option(config,
+                    "replication",
+                    options.cpu_offload && !config.contains("communication")
+                        ? "per_node"
+                        : "none",
+                    {"none", "per_node"}) == "per_node";
   options.cp_reduce_scatter =
       engram_option(config,
                     "communication",

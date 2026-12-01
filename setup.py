@@ -548,7 +548,7 @@ class ExtBuild(build_ext):
             set_npu_envs()
             _maybe_compile_tilelang_kernels(self.device, self.tilelang_jobs)
         elif self.device == "mlu":
-            cmake_args += ["-DUSE_MLU=ON"]
+            cmake_args += ["-DUSE_MLU=ON", "-DUSE_XGRAMMAR=ON"]
             bangc_arch = os.environ.get("XLLM_MLU_ARCHITECTURES") or "mtp_592"
             cmake_args += [f"-DXLLM_MLU_ARCHITECTURES={bangc_arch}"]
             set_mlu_envs()

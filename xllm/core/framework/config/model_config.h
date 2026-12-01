@@ -96,9 +96,10 @@ class ModelConfig final {
   // Engram configuration as a JSON object. Native MLU accepts placement
   // (cpu/device), replication (none/per_node), communication
   // (allreduce/reduce_scatter_allgather), and prefill_hash (cpu/device),
-  // defaulting to cpu/none/reduce_scatter_allgather/device.
-  // The Python NPU executor accepts cpu_offload and dp_shared_memory,
-  // both disabled by default (xllm/python/models/engram_config.py).
+  // defaulting to cpu/per_node/reduce_scatter_allgather/device (device
+  // placement defaults to replication=none). The Python NPU executor accepts
+  // cpu_offload and dp_shared_memory, both disabled by default
+  // (xllm/python/models/engram_config.py).
   PROPERTY(std::string, engram_config) = "{}";
 
   // Lossy V4.1 prefill experiment; enabled only by explicit runtime opt-in.

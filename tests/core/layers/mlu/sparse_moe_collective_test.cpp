@@ -19,12 +19,15 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "framework/config/eplb_config.h"
+#include "framework/config/scheduler_config.h"
 #include "framework/parallel_state/process_group.h"
 #include "framework/state_dict/state_dict.h"
 #include "layers/mlu/glm5_next/glm5_next_pcp_context.h"
@@ -105,6 +108,7 @@ ParallelArgs make_parallel_args(int32_t rank,
                                 ProcessGroup* collective,
                                 ProcessGroup* single_rank) {
   ParallelArgs args(rank, world_size, collective);
+  args.tp_size_ = world_size;
   args.tp_group_ = collective;
   args.single_rank_group_ = single_rank;
   args.moe_ep_group_ = use_ep ? collective : single_rank;
@@ -168,14 +172,22 @@ int32_t run_rank(int32_t rank,
                  bool graph_replay,
                  bool use_cp = false,
                  bool use_deep_ep = false,
-                 bool use_dp = false) {
+                 bool use_dp = false,
+                 bool use_dp_shard = false,
+                 int32_t cp_round_tokens = 0,
+                 const std::vector<std::vector<int32_t>>& dp_counts =
+                     {{1, 1}, {3, 5}, {1, 9}, {9, 1}}) {
   if (Platform::device_count() < world_size) {
     return kExitCodeSkip;
   }
   torch::InferenceMode inference_mode;
   Device device(rank);
   device.set_device();
-  EPLBConfig::get_instance().expert_parallel_degree(use_deep_ep ? 2 : 1);
+  EPLBConfig::get_instance().expert_parallel_degree(use_deep_ep ? 0 : 1);
+  // Exercise bounded CP rounds through the scheduler's real prefill budget.
+  SchedulerConfig::get_instance().enable_chunked_prefill(true);
+  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(
+      cp_round_tokens > 0 ? world_size * cp_round_tokens : -1);
   if (!rank_collective) {
     rank_collective = create_process_group(rank,
                                            world_size,
@@ -191,6 +203,8 @@ int32_t run_rank(int32_t rank,
   ParallelArgs parallel_args =
       make_parallel_args(rank, world_size, use_ep, collective, &single_rank);
   if (use_cp) {
+    parallel_args.tp_size_ = 1;
+    parallel_args.cp_size_ = world_size;
     parallel_args.tp_group_ = &single_rank;
     parallel_args.cp_group_ = collective;
   }
@@ -211,7 +225,9 @@ int32_t run_rank(int32_t rank,
       &single_rank);
   const auto options =
       torch::TensorOptions().dtype(torch::kBFloat16).device(device.unwrap());
-  const ModelArgs model_args = make_model_args(with_shared);
+  ModelArgs model_args = make_model_args(with_shared);
+  model_args.n_routed_experts() =
+      std::max(model_args.n_routed_experts(), world_size);
   ModelStreamRegistry streams(device.unwrap());
   SparseMoEBlock block(model_args,
                        QuantArgs(),
@@ -234,8 +250,7 @@ int32_t run_rank(int32_t rank,
   reference->load_state_dict(weights);
 
   if (use_dp) {
-    for (const std::vector<int32_t>& counts :
-         {std::vector<int32_t>{3, 5}, {1, 5}, {5, 1}}) {
+    for (const auto& counts : dp_counts) {
       // A count of one also represents V4.1's empty-rank collective row.
       // The ragged case also checks hyper-connection rows: DP metadata counts
       // tokens, while selected expert execution and slicing operate on rows.
@@ -244,7 +259,7 @@ int32_t run_rank(int32_t rank,
                                              model_args.hidden_size(),
                                              0.5f + static_cast<float>(rank),
                                              options)
-                                     .mul(10.0f);
+                                     .mul(1.0f + static_cast<float>(rank));
       torch::Tensor local =
           row_factor == 1
               ? local_rows
@@ -252,24 +267,49 @@ int32_t run_rank(int32_t rank,
                     {counts[rank], row_factor, model_args.hidden_size()});
       ModelInputParams input;
       input.parallel.dp_global_token_nums = counts;
-      const auto route = block->prep_route(local_rows);
-      const torch::Tensor actual = block->forward_selected(
-          local, route.reduce_weight, route.expert_id, input);
-      const auto reference_route =
-          reference->prep_route(local_rows, std::nullopt);
-      torch::Tensor expected = reference->forward_experts(
-          local_rows, /*enable_all2all_communication=*/false, reference_route);
-      const torch::Tensor shared = reference->forward_shared(local_rows);
-      if (shared.defined()) {
-        expected.add_(shared);
+      input.parallel.dp_is_decode.assign(counts.size(), 0);
+      if (use_deep_ep) {
+        input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
+        input.is_spec_verify = true;
+        input.parallel.raw_dp_global_token_nums = {
+            counts[0] == 1 ? 0 : counts[0], counts[1]};
+        input.parallel.dp_is_decode = {counts[0] == 1 ? 0 : 1, 1};
       }
-      check_output(actual, expected.reshape(local.sizes()));
+      std::optional<torch::Tensor> input_ids;
+      if (use_dp_shard && !use_deep_ep && row_factor > 1) {
+        input_ids = torch::arange(counts[rank], options.dtype(torch::kInt32));
+      }
+      const auto selected = [&]() {
+        if (use_dp_shard) {
+          return block->forward(local, input, input_ids);
+        }
+        const auto route = block->prep_route(local_rows);
+        return block->forward_selected(
+            local, route.reduce_weight, route.expert_id, input);
+      };
+      const auto expected = [&]() {
+        const auto reference_route =
+            reference->prep_route(local_rows, std::nullopt);
+        torch::Tensor output =
+            reference->forward_experts(local_rows,
+                                       /*enable_all2all_communication=*/false,
+                                       reference_route);
+        const torch::Tensor shared = reference->forward_shared(local_rows);
+        if (shared.defined()) {
+          output.add_(shared);
+        }
+        return output.reshape(local.sizes());
+      };
+      const auto update_inputs = [&](int32_t /*unused*/) {
+        local.mul_(/*other=*/0.8f);
+      };
+      check_selected(device, graph_replay, selected, expected, update_inputs);
     }
     torch_mlu::synchronize();
     return 0;
   }
 
-  if (use_deep_ep) {
+  if (use_deep_ep && !use_cp) {
     for (int64_t row_count : {8, 3, 1, 0}) {
       torch::Tensor hidden =
           make_values(row_count, model_args.hidden_size(), 0.5f, options)
@@ -283,7 +323,11 @@ int32_t run_rank(int32_t rank,
           torch::tensor({0.25f, 0.75f}, options.dtype(torch::kFloat32))
               .repeat({row_count, 1});
       ModelInputParams input_params;
-      input_params.parallel.dp_is_decode = {1};
+      input_params.meta.batch_forward_type =
+          row_count == 3 || row_count == 8 ? BatchForwardType::CHUNKED_PREFILL
+                                           : BatchForwardType::DECODE;
+      input_params.is_spec_verify = row_count == 3;
+      input_params.use_dflash_proposal_attention = row_count == 8;
       const auto selected = [&]() {
         return block->forward_selected(
             hidden, routing_weights, ids, input_params);
@@ -326,8 +370,13 @@ int32_t run_rank(int32_t rank,
       const torch::Tensor local = glm5_next_pcp::shard_rows(full, context);
       CHECK(torch::equal(glm5_next_pcp::gather_restore(local, context), full));
     }
-    for (const std::vector<int32_t>& lengths :
-         {std::vector<int32_t>{3, 5}, {0, 5}, {5, 0}}) {
+    for (const std::vector<int32_t>& lengths : {std::vector<int32_t>{3, 5},
+                                                {0, 1},
+                                                {1, 0},
+                                                {0, 5},
+                                                {5, 0},
+                                                {0, 0},
+                                                {7, 2}}) {
       const int64_t offset = rank == 0 ? 0 : lengths[0];
       const torch::Tensor full =
           make_values(
@@ -336,6 +385,16 @@ int32_t run_rank(int32_t rank,
       torch::Tensor local = full.narrow(0, offset, lengths[rank]);
       const torch::Tensor actual =
           block->forward_cp(local, std::nullopt, lengths, collective);
+      {
+        const torch::Tensor batched = local.unsqueeze(1).repeat({1, 2, 1});
+        check_output(
+            block->forward_cp(
+                batched,
+                torch::arange(lengths[rank], options.dtype(torch::kInt32)),
+                lengths,
+                collective),
+            actual.unsqueeze(1).repeat({1, 2, 1}));
+      }
       if (local.size(0) == 0) {
         CHECK_EQ(actual.sizes(), local.sizes());
         continue;
@@ -390,6 +449,34 @@ int32_t run_rank(int32_t rank,
 
 std::vector<::xllm::test::ForkedRankSession::Case> collective_cases() {
   return {
+      {"CpAll2AllCapacityOne",
+       [](int32_t rank, int32_t port) {
+         return run_rank(rank,
+                         /*world_size=*/2,
+                         port,
+                         /*use_ep=*/true,
+                         /*with_shared=*/true,
+                         /*graph_replay=*/false,
+                         /*use_cp=*/true,
+                         /*use_deep_ep=*/true,
+                         /*use_dp=*/false,
+                         /*use_dp_shard=*/false,
+                         /*cp_round_tokens=*/1);
+       }},
+      {"CpAll2AllMultipleRounds",
+       [](int32_t rank, int32_t port) {
+         return run_rank(rank,
+                         /*world_size=*/2,
+                         port,
+                         /*use_ep=*/true,
+                         /*with_shared=*/false,
+                         /*graph_replay=*/false,
+                         /*use_cp=*/true,
+                         /*use_deep_ep=*/true,
+                         /*use_dp=*/false,
+                         /*use_dp_shard=*/false,
+                         /*cp_round_tokens=*/2);
+       }},
       {"DpEpPreservesUnevenAndDummyRows",
        [](int32_t rank, int32_t port) {
          torch::manual_seed(0);
@@ -402,6 +489,34 @@ std::vector<::xllm::test::ForkedRankSession::Case> collective_cases() {
                          /*use_cp=*/false,
                          /*use_deep_ep=*/false,
                          /*use_dp=*/true);
+       }},
+      {"DpVerifyIncludesIdleRankInAll2All",
+       [](int32_t rank, int32_t port) {
+         torch::manual_seed(0);
+         return run_rank(rank,
+                         /*world_size=*/2,
+                         port,
+                         /*use_ep=*/true,
+                         /*with_shared=*/true,
+                         /*graph_replay=*/true,
+                         /*use_cp=*/false,
+                         /*use_deep_ep=*/true,
+                         /*use_dp=*/true,
+                         /*use_dp_shard=*/true);
+       }},
+      {"DpShardGraphPreservesTinyUnevenRows",
+       [](int32_t rank, int32_t port) {
+         torch::manual_seed(0);
+         return run_rank(rank,
+                         /*world_size=*/2,
+                         port,
+                         /*use_ep=*/true,
+                         /*with_shared=*/true,
+                         /*graph_replay=*/true,
+                         /*use_cp=*/false,
+                         /*use_deep_ep=*/false,
+                         /*use_dp=*/true,
+                         /*use_dp_shard=*/true);
        }},
       {"EpSharedMatchesUnshardedReference",
        [](int32_t rank, int32_t port) {
@@ -563,8 +678,47 @@ class SparseMoECollectiveTest : public ::testing::Test {
   inline static bool failed_ = false;
 };
 
+TEST_F(SparseMoECollectiveTest, CpAll2AllCapacityOne) {
+  run_case("CpAll2AllCapacityOne");
+}
+
+TEST_F(SparseMoECollectiveTest, CpAll2AllMultipleRounds) {
+  run_case("CpAll2AllMultipleRounds");
+}
+
 TEST_F(SparseMoECollectiveTest, DpEpPreservesUnevenAndDummyRows) {
   run_case("DpEpPreservesUnevenAndDummyRows");
+}
+
+TEST_F(SparseMoECollectiveTest, DpVerifyIncludesIdleRankInAll2All) {
+  run_case("DpVerifyIncludesIdleRankInAll2All");
+}
+
+TEST_F(SparseMoECollectiveTest, DpShardGraphPreservesTinyUnevenRows) {
+  run_case("DpShardGraphPreservesTinyUnevenRows");
+}
+
+TEST(SparseMoEDpShardTest, RestoresRowsAroundALongMiddleShard) {
+  const auto run = [](int32_t rank, int32_t port) {
+    return run_rank(rank,
+                    /*world_size=*/8,
+                    port,
+                    /*use_ep=*/true,
+                    /*with_shared=*/true,
+                    /*graph_replay=*/false,
+                    /*use_cp=*/false,
+                    /*use_deep_ep=*/false,
+                    /*use_dp=*/true,
+                    /*use_dp_shard=*/true,
+                    /*cp_round_tokens=*/0,
+                    /*dp_counts=*/{{1, 1, 1, 4096, 1, 1, 1, 1}});
+  };
+  ::xllm::test::ForkedRankSession session(
+      8, net::get_local_free_port(), {{"dp_shard", run}}, [] {
+        rank_collective.reset();
+      });
+  ::xllm::test::expect_rank_result(session.run("dp_shard"));
+  ::xllm::test::expect_rank_result(session.close());
 }
 
 TEST_F(SparseMoECollectiveTest, EpSharedMatchesUnshardedReference) {

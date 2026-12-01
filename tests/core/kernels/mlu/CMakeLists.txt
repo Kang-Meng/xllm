@@ -213,3 +213,9 @@ cc_test(
   SRCS engram_hash_test.cpp
   DEPS xllm_mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
 )
+
+cc_test(
+  NAME shared_swiglu_mlu_test
+  SRCS shared_swiglu_test.cpp
+  DEPS :mlu_kernels xllm_mlu_ops torch glog::glog GTest::gtest_main
+)

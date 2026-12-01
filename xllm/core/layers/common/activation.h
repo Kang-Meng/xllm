@@ -22,6 +22,8 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
+bool has_effective_swiglu_limit(double swiglu_limit);
+
 class ActivationImpl : public torch::nn::Module {
  public:
   ActivationImpl(const std::string& act_mode,

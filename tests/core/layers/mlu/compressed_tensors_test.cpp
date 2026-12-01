@@ -948,6 +948,133 @@ TEST_F(CompressedTensorsMluTest, MixedPrecisionMoeLoadsInEitherShardOrder) {
   }
 }
 
+// Observe the public communication boundary while reusing the existing mock
+// gather/scatter behavior. Numerical equivalence is checked against this rank's
+// experts; the multi-device suite covers real cross-rank reductions.
+class CpGatherProcessGroup final : public test::MockProcessGroup {
+ public:
+  explicit CpGatherProcessGroup(const torch::Device& device)
+      : test::MockProcessGroup(device, /*rank=*/0, /*world_size=*/2) {}
+
+  c10::intrusive_ptr<c10d::Work> allgather_base_async(
+      const torch::Tensor& input,
+      torch::Tensor& output) override {
+    if (input.size(-1) == 256) {
+      hidden_dtype_ = input.scalar_type();
+    }
+    return test::MockProcessGroup::allgather_base_async(input, output);
+  }
+
+  std::optional<torch::ScalarType> hidden_dtype() const {
+    return hidden_dtype_;
+  }
+
+ private:
+  std::optional<torch::ScalarType> hidden_dtype_;
+};
+
+void check_cp_gather(const QuantArgs& quant,
+                     const Weights& checkpoint,
+                     torch::ScalarType expected_dtype,
+                     bool sharded_load) {
+  CpGatherProcessGroup group(mlu_options().device());
+  test::MockProcessGroup single(mlu_options().device());
+  ParallelArgs parallel(/*rank=*/0, /*world_size=*/2, &group);
+  parallel.tp_group_ = &single;
+  parallel.moe_tp_group_ = &single;
+  parallel.single_rank_group_ = &single;
+  parallel.moe_ep_group_ = &group;
+  parallel.cp_group_ = &group;
+  parallel.ep_size_ = 2;
+  parallel.cp_size_ = 2;
+  ModelArgs model = moe_model_args();
+  model.routed_scaling_factor() = 1.0f;
+  // Route to every expert so both local experts contribute regardless of ties.
+  model.num_experts_per_tok() = model.n_routed_experts();
+  ModelContext ctx(parallel, model, quant, mlu_options());
+  FusedMoE moe(ctx,
+               FusedMoEArgs{.is_gated = true,
+                            .enable_result_reduction = false,
+                            .module_prefix = "model.layers.3.mlp"});
+  if (sharded_load) {
+    std::vector<std::string> keys;
+    keys.reserve(checkpoint.size());
+    for (const auto& [key, tensor] : checkpoint) {
+      keys.emplace_back(key);
+    }
+    std::sort(keys.begin(), keys.end());
+    for (const std::string& key : keys) {
+      moe->load_state_dict(
+          StateDict({{key, checkpoint.at(key)}}, "model.layers.3.mlp."));
+    }
+  } else {
+    moe->load_state_dict(StateDict(checkpoint, "model.layers.3.mlp."));
+  }
+  moe->verify_loaded_weights();
+  const torch::Tensor input =
+      torch::linspace(-0.1, 0.2, 7 * 256).reshape({7, 256}).to(mlu_options());
+  const torch::Tensor expected = moe->forward_experts(input, false);
+  const torch::Tensor actual = moe->forward_partitioned_experts(input, {7, 7});
+  EXPECT_EQ(group.hidden_dtype(), expected_dtype);
+  EXPECT_GT(expected.abs().max().item<float>(), 0.0f);
+  expect_close(actual, expected.cpu().to(torch::kFloat32));
+}
+
+TEST_F(CompressedTensorsMluTest, CpGatherAutomaticallyUsesInt8ForCommonSmooth) {
+  for (bool preserve_smooth : {false, true}) {
+    SCOPED_TRACE(preserve_smooth);
+    auto quant = mixed_moe_args();
+    quant.compressed_groups()[0].preserve_smooth = preserve_smooth;
+    auto checkpoint = mixed_moe_weights();
+    for (int64_t expert = 0; expert < 4; ++expert) {
+      for (const std::string& projection :
+           {"gate_proj.", "up_proj.", "down_proj."}) {
+        const std::string key =
+            "experts." + std::to_string(expert) + "." + projection + "smooth";
+        if (preserve_smooth) {
+          checkpoint[key] = torch::linspace(0.5, 1.5, 256);
+        } else {
+          checkpoint.erase(key);
+        }
+      }
+    }
+    for (bool sharded_load : {false, true}) {
+      SCOPED_TRACE(sharded_load);
+      check_cp_gather(quant, checkpoint, torch::kInt8, sharded_load);
+    }
+  }
+}
+
+TEST_F(CompressedTensorsMluTest, CpGatherPreservesExpertSpecificSmooth) {
+  auto checkpoint = mixed_moe_weights();
+  // The local experts agree. A remote expert differs, so every rank must still
+  // choose BF16, including after incremental checkpoint loading.
+  for (const std::string& projection : {"gate_proj.", "up_proj."}) {
+    checkpoint["experts.1." + projection + "smooth"] =
+        checkpoint.at("experts.0." + projection + "smooth");
+  }
+  for (bool sharded_load : {false, true}) {
+    SCOPED_TRACE(sharded_load);
+    check_cp_gather(
+        mixed_moe_args(), checkpoint, torch::kBFloat16, sharded_load);
+  }
+}
+
+TEST_F(CompressedTensorsMluTest, CpGatherSupportsUnquantizedExperts) {
+  Weights checkpoint;
+  checkpoint["gate.weight"] = torch::ones({4, 256}, torch::kBFloat16);
+  for (int64_t expert = 0; expert < 4; ++expert) {
+    for (const std::string& projection :
+         {"gate_proj.", "up_proj.", "down_proj."}) {
+      checkpoint["experts." + std::to_string(expert) + "." + projection +
+                 "weight"] = torch::linspace(-0.01, 0.02, 256 * 256)
+                                 .reshape({256, 256})
+                                 .to(torch::kBFloat16);
+    }
+  }
+  check_cp_gather(QuantArgs(), checkpoint, torch::kBFloat16, false);
+}
+
 TEST_F(CompressedTensorsMluDeathTest, MixedPrecisionMoeValidatesLateSmooth) {
   std::unique_ptr<ProcessGroup> pg;
   const auto parallel = test::create_default_parallel_args(pg);

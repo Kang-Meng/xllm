@@ -18,11 +18,12 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <limits>
 #include <vector>
 
-#include "core/framework/config/eplb_config.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "layers/common/dp_utils.h"
+#include "util/tensor_helper.h"
 
 namespace xllm {
 namespace layer {
@@ -43,6 +44,22 @@ std::pair<int32_t, int32_t> split_range(int32_t size,
   return {offset, count};
 }
 
+// Restore the TP-replicated rows after either expert transport.
+torch::Tensor gather_tp_shards(const torch::Tensor& output,
+                               int32_t local_tokens,
+                               ProcessGroup* tp_group) {
+  if (local_tokens == 0) {
+    return output;
+  }
+  const int32_t tp_size = tp_group->world_size();
+  std::vector<int32_t> counts;
+  counts.reserve(static_cast<size_t>(tp_size));
+  for (int32_t rank = 0; rank < tp_size; ++rank) {
+    counts.emplace_back(split_range(local_tokens, tp_size, rank).second);
+  }
+  return parallel_state::gather(output, tp_group, counts);
+}
+
 }  // namespace
 
 SparseMoEBlockImpl::SparseMoEBlockImpl(
@@ -54,10 +71,9 @@ SparseMoEBlockImpl::SparseMoEBlockImpl(
     const std::shared_ptr<Stream>& routed_comm_stream,
     const std::shared_ptr<Stream>& shared_compute_stream,
     const std::string& module_prefix)
-    : parallel_args_(parallel_args) {
-  enable_deep_ep_ =
-      ::xllm::EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
-      parallel_args_.ep_size() > 1;
+    : parallel_args_(parallel_args),
+      use_hash_(use_hash),
+      topk_(model_args.num_experts_per_tok()) {
   const FusedMoEArgs moe_args{.is_gated = true,
                               .enable_result_reduction = false,
                               .use_hash = use_hash,
@@ -69,7 +85,8 @@ SparseMoEBlockImpl::SparseMoEBlockImpl(
                                   parallel_args,
                                   options,
                                   routed_comm_stream,
-                                  shared_compute_stream));
+                                  shared_compute_stream,
+                                  FusedMoEImpl::InputLayout::PARTITIONABLE));
 }
 
 void SparseMoEBlockImpl::load_state_dict(const StateDict& state_dict) {
@@ -84,6 +101,205 @@ FusedMoEImpl::RouteInfo SparseMoEBlockImpl::prep_route(
     torch::Tensor& hidden_states,
     const std::optional<torch::Tensor>& input_ids) {
   return moe_->prep_route(hidden_states, input_ids);
+}
+
+bool SparseMoEBlockImpl::use_decode_all2all(
+    const ModelInputParams& input) const {
+  if (!moe_->has_decode_all2all()) {
+    return false;
+  }
+  const auto& flags = input.parallel.dp_is_decode;
+  if (parallel_args_.dp_size() == 1) {
+    return input.meta.batch_forward_type.is_decode() ||
+           has_device_rewritten_tokens(input) ||
+           (!flags.empty() && flags.front() == 1);
+  }
+  // Use the same scheduler vote on every EP rank, including idle ranks.
+  // Draft and verify inputs inherit it even when attention uses chunked
+  // prefill.
+  const auto& rows = input.parallel.raw_dp_global_token_nums.empty()
+                         ? input.parallel.dp_global_token_nums
+                         : input.parallel.raw_dp_global_token_nums;
+  if (flags.size() != static_cast<size_t>(parallel_args_.dp_size()) ||
+      rows.size() != flags.size()) {
+    return false;
+  }
+  bool any_decode = false;
+  for (size_t rank = 0; rank < flags.size(); ++rank) {
+    if (rows[rank] > 0) {
+      if (flags[rank] != 1) {
+        return false;
+      }
+      any_decode = true;
+    }
+  }
+  return any_decode;
+}
+
+bool SparseMoEBlockImpl::use_dp_shard(
+    const ModelInputParams& input_params) const {
+  if (use_hash_ || parallel_args_.dp_size() <= 1 ||
+      parallel_args_.cp_size() != 1 || !moe_->has_shared()) {
+    return false;
+  }
+  if (use_decode_all2all(input_params)) {
+    return false;
+  }
+  ProcessGroup* ep_group = routed_pg();
+  ProcessGroup* tp_group = parallel_args_.tp_group_;
+  ProcessGroup* dp_group = parallel_args_.dp_local_process_group_;
+  const int64_t world_size = parallel_args_.world_size();
+  // Shard s = dp_rank * tp_size + tp_rank must equal the EP rank so that the
+  // EP gather order and reduce-scatter order match the global row order.
+  return ep_group != nullptr && tp_group != nullptr && dp_group != nullptr &&
+         parallel_args_.ep_size() == world_size &&
+         ep_group->world_size() == world_size &&
+         ep_group->rank() == parallel_args_.rank() &&
+         tp_group->world_size() * parallel_args_.dp_size() == world_size &&
+         parallel_args_.rank() % tp_group->world_size() == tp_group->rank() &&
+         dp_group->world_size() == parallel_args_.dp_size() &&
+         dp_group->rank() == ep_group->rank() / tp_group->world_size();
+}
+
+torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
+    const torch::Tensor& hidden_rows,
+    const ModelInputParams& input_params,
+    const std::optional<torch::Tensor>& input_ids) {
+  ProcessGroup* ep_group = routed_pg();
+  ProcessGroup* tp_group = parallel_args_.tp_group_;
+  const int64_t tp_size = tp_group->world_size();
+  const int64_t hidden_size = hidden_rows.size(-1);
+  const int64_t local_rows = hidden_rows.size(0);
+  const std::vector<int32_t> row_tokens =
+      get_row_dp_tokens(local_rows, input_params);
+  int64_t shard_rows = 1;
+  int64_t total_rows = 0;
+  for (int32_t rows : row_tokens) {
+    shard_rows = std::max(shard_rows, (rows + tp_size - 1) / tp_size);
+    total_rows += rows;
+  }
+  if (total_rows == 0) {
+    return hidden_rows;
+  }
+  const int64_t start = tp_group->rank() * shard_rows;
+  const int64_t valid_rows =
+      std::clamp(local_rows - start, int64_t{0}, shard_rows);
+
+  // Pack this rank's unique shard as [hidden | weights | ids].
+  CHECK_EQ(hidden_size % 2, 0);
+  const int64_t hidden_words = hidden_size / 2;
+  torch::Tensor packed =
+      torch::empty({shard_rows, hidden_words + 2 * topk_},
+                   hidden_rows.options().dtype(torch::kFloat32));
+  torch::Tensor shard_hidden;
+  if (valid_rows > 0) {
+    shard_hidden = hidden_rows.narrow(/*dim=*/0, start, valid_rows);
+    std::optional<torch::Tensor> shard_ids;
+    if (input_ids.has_value()) {
+      torch::Tensor row_ids = input_ids->reshape({-1});
+      if (row_ids.numel() != local_rows) {
+        const int32_t dp_rank = parallel_args_.dp_local_process_group_->rank();
+        const int32_t local_tokens =
+            input_params.parallel.dp_global_token_nums[dp_rank];
+        CHECK_EQ(row_ids.numel(), local_tokens)
+            << "input_ids must contain one ID per token or per hidden row";
+        row_ids = row_ids.repeat_interleave(local_rows / local_tokens);
+      }
+      shard_ids = row_ids.narrow(/*dim=*/0, start, valid_rows);
+    }
+    torch::Tensor route_hidden = shard_hidden;
+    FusedMoEImpl::RouteInfo local = prep_route(route_hidden, shard_ids);
+    CHECK(local.reduce_weight.scalar_type() == torch::kFloat32)
+        << "DP shard routing expects FP32 route weights";
+    torch::Tensor valid_packed = packed.narrow(/*dim=*/0, 0, valid_rows);
+    valid_packed.narrow(/*dim=*/1, 0, hidden_words)
+        .copy_(view_as_dtype(shard_hidden.contiguous(), torch::kFloat32));
+    valid_packed.narrow(/*dim=*/1, hidden_words, topk_)
+        .copy_(local.reduce_weight);
+    valid_packed.narrow(/*dim=*/1, hidden_words + topk_, topk_)
+        .copy_(view_as_dtype(local.expert_id.to(torch::kInt32).contiguous(),
+                             torch::kFloat32));
+  }
+  if (valid_rows < shard_rows) {
+    packed.narrow(/*dim=*/0, valid_rows, shard_rows - valid_rows).zero_();
+  }
+  // One EP gather carries every token and its route.
+  torch::Tensor gathered =
+      ep_group->allgather_base_sync(packed).flatten(/*start_dim=*/0,
+                                                    /*end_dim=*/1);
+  const int64_t gathered_rows = gathered.size(0);
+  const int64_t padded_dp_rows = tp_size * shard_rows;
+  if (total_rows < gathered_rows) {
+    // TP shards are contiguous within each DP rank, so its valid rows form
+    // one prefix even when some of its TP shards are entirely padding.
+    std::vector<torch::Tensor> prefixes;
+    prefixes.reserve(row_tokens.size());
+    int64_t offset = 0;
+    for (int32_t rows : row_tokens) {
+      prefixes.emplace_back(gathered.narrow(/*dim=*/0, offset, rows));
+      offset += padded_dp_rows;
+    }
+    gathered = torch::cat(prefixes, /*dim=*/0);
+  }
+  torch::Tensor all_hidden =
+      view_as_dtype(gathered.narrow(/*dim=*/1, 0, hidden_words).contiguous(),
+                    hidden_rows.scalar_type());
+  FusedMoEImpl::RouteInfo route;
+  route.reduce_weight =
+      gathered.narrow(/*dim=*/1, hidden_words, topk_).contiguous();
+  route.expert_id = view_as_dtype(
+      gathered.narrow(/*dim=*/1, hidden_words + topk_, topk_).contiguous(),
+      torch::kInt32);
+
+  torch::Tensor routed_out = moe_->forward_experts(
+      all_hidden, /*enable_all2all_communication=*/false, route);
+  if (total_rows < gathered_rows) {
+    torch::Tensor padded_out =
+        torch::zeros({gathered_rows, hidden_size}, routed_out.options());
+    int64_t compact_offset = 0;
+    int64_t padded_offset = 0;
+    for (int32_t rows : row_tokens) {
+      padded_out.narrow(/*dim=*/0, padded_offset, rows)
+          .copy_(routed_out.narrow(/*dim=*/0, compact_offset, rows));
+      compact_offset += rows;
+      padded_offset += padded_dp_rows;
+    }
+    routed_out = std::move(padded_out);
+  }
+  if (valid_rows > 0) {
+    // The shared expert runs once per token, on its owning shard, and enters
+    // the reduction exactly once.
+    torch::Tensor shared_out = moe_->forward_shared(shard_hidden);
+    routed_out.narrow(/*dim=*/0, ep_group->rank() * shard_rows, valid_rows)
+        .add_(shared_out);
+  }
+  torch::Tensor shard_out =
+      parallel_state::reduce_scatter(routed_out, ep_group);
+  if (tp_size > 1) {
+    shard_out = tp_group->allgather_base_sync(shard_out).flatten(
+        /*start_dim=*/0, /*end_dim=*/1);
+  }
+  return shard_out.narrow(/*dim=*/0, 0, local_rows);
+}
+
+torch::Tensor SparseMoEBlockImpl::forward(
+    const torch::Tensor& hidden_states,
+    const ModelInputParams& input_params,
+    const std::optional<torch::Tensor>& input_ids) {
+  const bool packed_hidden_supported =
+      (hidden_states.scalar_type() == torch::kBFloat16 ||
+       hidden_states.scalar_type() == torch::kFloat16) &&
+      hidden_states.size(-1) % 2 == 0;
+  if (packed_hidden_supported && use_dp_shard(input_params)) {
+    torch::Tensor hidden_rows =
+        hidden_states.reshape({-1, hidden_states.size(-1)}).contiguous();
+    return forward_dp_shard(hidden_rows, input_params, input_ids)
+        .reshape(hidden_states.sizes());
+  }
+  torch::Tensor route_input = hidden_states;
+  FusedMoEImpl::RouteInfo route = prep_route(route_input, input_ids);
+  return forward_selected(
+      hidden_states, route.reduce_weight, route.expert_id, input_params);
 }
 
 bool SparseMoEBlockImpl::need_gather() const {
@@ -155,11 +371,12 @@ torch::Tensor SparseMoEBlockImpl::forward_selected(
   torch::Tensor topk_weights_2d = reshape_topk(topk_weights, row_count);
   torch::Tensor topk_ids_2d = reshape_topk(topk_ids, row_count);
 
-  if (enable_deep_ep_ && all_dp_ranks_are_decode(input_params)) {
+  if (use_decode_all2all(input_params)) {
     ProcessGroup* tp_group = parallel_args_.tp_group_;
     const int64_t tp_size = tp_group ? tp_group->world_size() : 1;
-    PaddingInfo pad_info;
-    if (tp_size > 1) {
+    PaddingInfo pad_info{row_count, row_count, false};
+    int64_t valid_rows = row_count;
+    if (tp_size > 1 || row_count == 0) {
       // Attention outputs are replicated within TP. Give DeepEP each row only
       // once, as in the DeepSeek V2 sparse MoE input preparation path.
       const int64_t padded_rows = std::max(
@@ -170,19 +387,21 @@ torch::Tensor SparseMoEBlockImpl::forward_selected(
       topk_weights_2d = pad_tokens(topk_weights_2d, padded_rows).first;
       topk_ids_2d = pad_tokens(topk_ids_2d, padded_rows).first;
       const int64_t shard_rows = padded_rows / tp_size;
-      const int64_t offset = tp_group->rank() * shard_rows;
+      const int64_t offset = tp_size > 1 ? tp_group->rank() * shard_rows : 0;
+      valid_rows = std::clamp(row_count - offset, int64_t{0}, shard_rows);
       hidden_rows = hidden_rows.narrow(/*dim=*/0, offset, shard_rows);
       topk_weights_2d = topk_weights_2d.narrow(/*dim=*/0, offset, shard_rows);
       topk_ids_2d = topk_ids_2d.narrow(/*dim=*/0, offset, shard_rows);
     }
     FusedMoEImpl::RouteInfo route =
         make_route(topk_weights_2d, topk_ids_2d, hidden_rows.size(0));
+    fill_padding_route(route, valid_rows);
     torch::Tensor output = moe_->forward_experts(
         hidden_rows, /*enable_all2all_communication=*/true, route);
     if (tp_size > 1) {
       output = parallel_state::gather(output, tp_group, /*dim=*/0);
-      output = unpad_tokens(std::move(output), pad_info);
     }
+    output = unpad_tokens(std::move(output), pad_info);
     return output.reshape(hidden_shape);
   }
 
@@ -261,75 +480,34 @@ torch::Tensor SparseMoEBlockImpl::forward_cp(
         split_range(cp_tokens, tp_size, attention_tp_rank).second);
   }
 
-  auto pending_hidden = parallel_state::launch_gather(
-      unique_hidden, ep_group, unique_tokens_per_ep_rank);
-  torch::Tensor shared_out;
-  if (local_unique_tokens > 0) {
-    shared_out = moe_->forward_shared(
-        unique_hidden.reshape({-1, local_hidden_states.size(-1)}));
+  const int32_t max_tokens = *std::max_element(
+      unique_tokens_per_ep_rank.begin(), unique_tokens_per_ep_rank.end());
+  if (max_tokens == 0) {
+    return torch::empty_like(local_hidden_states);
   }
-  torch::Tensor gathered_hidden =
-      parallel_state::finish_gather(std::move(pending_hidden));
-  std::optional<torch::Tensor> gathered_ids = std::nullopt;
+  int64_t rows_per_token = 1;
+  for (int64_t dim = 1; dim + 1 < unique_hidden.dim(); ++dim) {
+    rows_per_token *= unique_hidden.size(dim);
+  }
+  std::optional<torch::Tensor> unique_ids;
   if (local_input_ids.has_value()) {
-    torch::Tensor unique_ids = local_input_ids.value().narrow(
-        /*dim=*/0, local_offset, local_unique_tokens);
-    gathered_ids =
-        parallel_state::gather(unique_ids, ep_group, unique_tokens_per_ep_rank);
-  }
-
-  FusedMoEImpl::RouteInfo route =
-      moe_->prep_route(gathered_hidden, gathered_ids);
-  std::vector<int64_t> gathered_shape = gathered_hidden.sizes().vec();
-  torch::Tensor gathered_rows =
-      gathered_hidden.reshape({-1, gathered_hidden.size(-1)}).contiguous();
-  const int64_t row_factor = gathered_rows.size(0) / gathered_hidden.size(0);
-  torch::Tensor routed_out = moe_->forward_experts(
-      gathered_rows, /*enable_all2all_communication=*/false, route);
-
-  std::vector<int32_t> rows_per_ep_rank;
-  rows_per_ep_rank.reserve(unique_tokens_per_ep_rank.size());
-  int32_t max_rows = 0;
-  for (int32_t token_count : unique_tokens_per_ep_rank) {
-    const int32_t row_count = static_cast<int32_t>(token_count * row_factor);
-    rows_per_ep_rank.emplace_back(row_count);
-    max_rows = std::max(max_rows, row_count);
-  }
-
-  std::vector<torch::Tensor> padded_routed_parts;
-  padded_routed_parts.reserve(rows_per_ep_rank.size());
-  int64_t row_offset = 0;
-  for (int32_t row_count : rows_per_ep_rank) {
-    torch::Tensor part = routed_out.narrow(/*dim=*/0, row_offset, row_count);
-    if (row_count < max_rows) {
-      torch::Tensor padding = torch::zeros(
-          {max_rows - row_count, routed_out.size(-1)}, routed_out.options());
-      part = torch::cat({part, padding}, /*dim=*/0);
+    unique_ids = local_input_ids->narrow(0, local_offset, local_unique_tokens)
+                     .reshape({-1});
+    if (rows_per_token > 1 && unique_ids->numel() == local_unique_tokens) {
+      unique_ids = unique_ids->repeat_interleave(rows_per_token);
     }
-    padded_routed_parts.emplace_back(part);
-    row_offset += row_count;
+    CHECK_EQ(unique_ids->numel(), local_unique_tokens * rows_per_token);
   }
-  torch::Tensor padded_routed =
-      torch::cat(padded_routed_parts, /*dim=*/0).contiguous();
-  torch::Tensor unique_output =
-      parallel_state::reduce_scatter(padded_routed, ep_group);
-  const int32_t local_unique_rows =
-      rows_per_ep_rank[static_cast<size_t>(ep_group->rank())];
-  unique_output = unique_output.narrow(/*dim=*/0, 0, local_unique_rows);
-
-  if (shared_out.defined()) {
-    unique_output.add_(shared_out);
+  const auto rows = unique_hidden.reshape({-1, unique_hidden.size(-1)});
+  for (int32_t& count : unique_tokens_per_ep_rank) {
+    const int64_t row_count = count * rows_per_token;
+    CHECK_LE(row_count, std::numeric_limits<int32_t>::max());
+    count = static_cast<int32_t>(row_count);
   }
-
-  gathered_shape[0] = local_unique_tokens;
-  unique_output = unique_output.reshape(gathered_shape);
-  std::vector<int32_t> tp_token_counts;
-  tp_token_counts.reserve(static_cast<size_t>(tp_size));
-  for (int32_t rank = 0; rank < tp_size; ++rank) {
-    tp_token_counts.emplace_back(
-        split_range(local_tokens, tp_size, rank).second);
-  }
-  return parallel_state::gather(unique_output, tp_group, tp_token_counts);
+  torch::Tensor output = moe_->forward_partitioned_experts(
+      rows, unique_tokens_per_ep_rank, unique_ids);
+  return gather_tp_shards(
+      output.reshape(unique_hidden.sizes()), local_tokens, tp_group);
 }
 
 }  // namespace layer

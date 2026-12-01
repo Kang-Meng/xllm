@@ -18,6 +18,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <limits>
+
 #include "framework/parallel_state/parallel_state.h"
 #include "fused_moe.h"
 #include "kernels/ops_api.h"
@@ -30,7 +33,8 @@ torch::Tensor FusedMoEImpl::select_experts_base(
     const torch::Tensor& hidden_states_2d,
     const torch::Tensor& reduce_weight,
     const torch::Tensor& expert_id,
-    SelectedExpertInfo& selected_expert_info) {
+    SelectedExpertInfo& selected_expert_info,
+    const std::optional<torch::Tensor>& input_scale) {
   int64_t expert_size = w13_.size(0);
 
   // Step 1: generate expert ids (gate / routing already done by MoEGate)
@@ -60,7 +64,7 @@ torch::Tensor FusedMoEImpl::select_experts_base(
   token_count_slice =
       token_count.slice(0, start_expert_id_, start_expert_id_ + expert_size);
 
-  if (use_a8_quant_) {
+  if (use_a8_quant_ && !input_scale.has_value()) {
     xllm::kernel::ScaledQuantizeParams scaled_quantize_params;
     scaled_quantize_params.x = hidden_states_2d;
     if (input_smooth_.defined()) {
@@ -86,6 +90,16 @@ torch::Tensor FusedMoEImpl::select_experts_base(
     moe_expand_input_params.expert_size = expert_size;
     expand_hidden_states =
         xllm::kernel::moe_expand_input(moe_expand_input_params);
+    if (input_scale.has_value()) {
+      CHECK(use_a8_quant_);
+      CHECK_EQ(hidden_states_2d.scalar_type(), torch::kChar);
+      // The width-one expand kernel stages a contiguous source in SRAM.
+      // Metadata scales have a row stride, so compact them before expansion.
+      moe_expand_input_params.input =
+          input_scale.value().contiguous().unsqueeze(1);
+      hidden_states_scale =
+          xllm::kernel::moe_expand_input(moe_expand_input_params).flatten();
+    }
   }
 
   // collect the selected tensor
@@ -98,6 +112,124 @@ torch::Tensor FusedMoEImpl::select_experts_base(
   }
 
   return expand_hidden_states;
+}
+
+torch::Tensor FusedMoEImpl::forward_gathered_experts(
+    const torch::Tensor& hidden_states,
+    const std::vector<int32_t>& tokens_per_rank,
+    const std::optional<torch::Tensor>& input_ids) {
+  ensure_weights_verified();
+  CHECK(!enable_result_reduction_)
+      << "CP AllGather owns the expert output reduction";
+  CHECK_EQ(hidden_states.dim(), 2);
+  CHECK_EQ(hidden_states.size(1), hidden_size_);
+  CHECK(hidden_states.is_floating_point());
+  ProcessGroup* ep_group =
+      parallel_args_.ep_size() > 1 ? parallel_args_.moe_ep_group_ : tp_pg_;
+  CHECK(ep_group != nullptr);
+  CHECK_EQ(tokens_per_rank.size(), ep_group->world_size());
+  const int64_t local_rows = hidden_states.size(0);
+  CHECK_EQ(local_rows, tokens_per_rank[ep_group->rank()]);
+  int64_t total_rows = 0;
+  int32_t max_rows = 0;
+  for (int32_t count : tokens_per_rank) {
+    CHECK_GE(count, 0);
+    total_rows += count;
+    max_rows = std::max(max_rows, count);
+  }
+  CHECK_LE(total_rows, std::numeric_limits<int32_t>::max());
+  if (use_a8_quant_) {
+    CHECK(cp_input_quantization_ready_)
+        << "INT8 CP AllGather input smooth must be validated during weight "
+           "loading";
+  }
+  if (total_rows == 0) {
+    return hidden_states.clone();
+  }
+
+  // Preserve other supported input dtypes on the unquantized transport path.
+  const bool use_int8_gather =
+      cp_int8_gather_ && hidden_states.scalar_type() == torch::kBFloat16;
+
+  // Pack routing metadata into one collective. Reinterpret IDs to preserve
+  // every INT32 bit; the collective performs no floating-point arithmetic.
+  const int64_t metadata_width = 2 * topk_ + (use_int8_gather ? 1 : 0);
+  torch::Tensor metadata =
+      torch::empty({local_rows, metadata_width},
+                   hidden_states.options().dtype(torch::kFloat32));
+  torch::Tensor local_hidden = hidden_states;
+  torch::Tensor gathered_input = hidden_states;
+  if (local_rows > 0) {
+    RouteInfo route = prep_route(local_hidden, input_ids);
+    metadata.slice(1, 0, topk_).copy_(route.reduce_weight);
+    view_as_dtype(metadata, torch::kInt32)
+        .slice(1, topk_, 2 * topk_)
+        .copy_(route.expert_id);
+    if (use_int8_gather) {
+      kernel::ScaledQuantizeParams quantize_params;
+      quantize_params.x = local_hidden;
+      if (input_smooth_.defined()) {
+        quantize_params.smooth = input_smooth_.select(0, 0);
+      }
+      quantize_params.act_mode = "none";
+      quantize_params.active_coef = 1.0;
+      quantize_params.is_gated = false;
+      quantize_params.quant_type = torch::kChar;
+      quantize_params.output_scale = metadata.select(1, 2 * topk_);
+      gathered_input = std::get<0>(kernel::scaled_quantize(quantize_params));
+    }
+  } else if (use_int8_gather) {
+    gathered_input = torch::empty({0, hidden_size_},
+                                  hidden_states.options().dtype(torch::kChar));
+  }
+
+  auto pending_hidden =
+      parallel_state::launch_gather(gathered_input, ep_group, tokens_per_rank);
+  auto pending_metadata =
+      parallel_state::launch_gather(metadata, ep_group, tokens_per_rank);
+  torch::Tensor shared_out;
+  if (local_rows > 0) {
+    shared_out = forward_shared(hidden_states);
+  }
+  torch::Tensor global_hidden =
+      parallel_state::finish_gather(std::move(pending_hidden));
+  torch::Tensor global_metadata =
+      parallel_state::finish_gather(std::move(pending_metadata));
+  RouteInfo global_route;
+  global_route.reduce_weight = global_metadata.slice(1, 0, topk_).contiguous();
+  global_route.expert_id = view_as_dtype(global_metadata, torch::kInt32)
+                               .slice(1, topk_, 2 * topk_)
+                               .contiguous();
+  std::optional<torch::Tensor> input_scale = std::nullopt;
+  if (use_int8_gather) {
+    input_scale = global_metadata.select(1, 2 * topk_);
+  }
+  torch::Tensor routed_out = forward_routed_experts_base(
+      global_hidden, global_route, hidden_states.scalar_type(), input_scale);
+
+  // Equal shards are already rank-major and ready for ReduceScatter. Ragged
+  // shards need only one padded allocation, with no concatenation temporaries.
+  torch::Tensor rs_input = routed_out;
+  if (total_rows != static_cast<int64_t>(max_rows) * ep_group->world_size()) {
+    rs_input = torch::zeros(
+        {static_cast<int64_t>(max_rows) * ep_group->world_size(), hidden_size_},
+        routed_out.options());
+    int64_t offset = 0;
+    for (int32_t rank = 0; rank < ep_group->world_size(); ++rank) {
+      const int32_t count = tokens_per_rank[rank];
+      if (count > 0) {
+        rs_input.narrow(0, static_cast<int64_t>(rank) * max_rows, count)
+            .copy_(routed_out.narrow(0, offset, count));
+      }
+      offset += count;
+    }
+  }
+  torch::Tensor output = parallel_state::reduce_scatter(rs_input, ep_group)
+                             .narrow(0, 0, local_rows);
+  if (shared_out.defined()) {
+    output.add_(shared_out);
+  }
+  return output;
 }
 
 void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
@@ -137,29 +269,20 @@ void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
   }
 }
 
-torch::Tensor FusedMoEImpl::forward_experts_base(
-    const torch::Tensor& hidden_states,
-    const std::optional<RouteInfo>& route_info,
-    const std::optional<torch::Tensor>& input_ids) {
-  torch::IntArrayRef hidden_states_shape = hidden_states.sizes();
-  torch::ScalarType hidden_states_dtype = hidden_states.dtype().toScalarType();
-  torch::Tensor hidden_states_2d =
-      hidden_states.reshape({-1, hidden_states.size(-1)});
-
-  RouteInfo route = get_route(hidden_states_2d,
-                              /*enable_all2all_communication=*/false,
-                              route_info,
-                              input_ids);
-
+torch::Tensor FusedMoEImpl::forward_routed_experts_base(
+    const torch::Tensor& hidden_states_2d,
+    const RouteInfo& route,
+    torch::ScalarType hidden_states_dtype,
+    const std::optional<torch::Tensor>& input_scale) {
   int64_t group_gemm_max_dim = hidden_states_2d.size(0);
   int64_t expert_size = w13_.size(0);
 
   SelectedExpertInfo selected_expert_info;
-  torch::Tensor expand_hidden_states =
-      select_experts_base(hidden_states_2d,
-                          route.reduce_weight,
-                          route.expert_id,
-                          selected_expert_info);
+  torch::Tensor expand_hidden_states = select_experts_base(hidden_states_2d,
+                                                           route.reduce_weight,
+                                                           route.expert_id,
+                                                           selected_expert_info,
+                                                           input_scale);
 
   torch::Tensor gemm2_out =
       compute_routed_experts(std::move(expand_hidden_states),
@@ -186,6 +309,26 @@ torch::Tensor FusedMoEImpl::forward_experts_base(
     final_hidden_states =
         xllm::kernel::moe_combine_result(moe_combine_result_params);
   }
+
+  return final_hidden_states;
+}
+
+torch::Tensor FusedMoEImpl::forward_experts_base(
+    const torch::Tensor& hidden_states,
+    const std::optional<RouteInfo>& route_info,
+    const std::optional<torch::Tensor>& input_ids) {
+  torch::IntArrayRef hidden_states_shape = hidden_states.sizes();
+  torch::ScalarType hidden_states_dtype = hidden_states.dtype().toScalarType();
+  torch::Tensor hidden_states_2d =
+      hidden_states.reshape({-1, hidden_states.size(-1)});
+
+  RouteInfo route = get_route(hidden_states_2d,
+                              /*enable_all2all_communication=*/false,
+                              route_info,
+                              input_ids);
+
+  torch::Tensor final_hidden_states =
+      forward_routed_experts_base(hidden_states_2d, route, hidden_states_dtype);
 
   // reshape the final hidden states to the original shape
   final_hidden_states = final_hidden_states.reshape(hidden_states_shape);

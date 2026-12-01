@@ -25,6 +25,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "framework/config/eplb_config.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/parallel_state/parallel_args.h"
@@ -75,6 +76,9 @@ class RecordingProcessGroup final : public test::MockProcessGroup {
 class SparseMoEBlockTest : public ::testing::TestWithParam<std::string> {
  protected:
   void SetUp() override {
+    // This fixture records AllGather/AllReduce calls with a single mock rank.
+    saved_degree_ = EPLBConfig::get_instance().expert_parallel_degree();
+    EPLBConfig::get_instance().expert_parallel_degree(1);
     options_ = torch::TensorOptions()
                    .dtype(torch::kBFloat16)
                    .device(Platform::type_torch(), 0)
@@ -102,6 +106,11 @@ class SparseMoEBlockTest : public ::testing::TestWithParam<std::string> {
     }
     set_tp_ctx(/*world_size=*/1, /*ep_size=*/1);
   }
+
+  void TearDown() override {
+    EPLBConfig::get_instance().expert_parallel_degree(saved_degree_);
+  }
+  int32_t saved_degree_ = 0;
 
   void set_tp_ctx(int64_t world_size, int64_t ep_size) {
     global_pg_ = std::make_unique<RecordingProcessGroup>(
@@ -276,6 +285,23 @@ class SparseMoEBlockTest : public ::testing::TestWithParam<std::string> {
   std::unique_ptr<RecordingProcessGroup> ep_pg_;
   std::unique_ptr<RecordingProcessGroup> single_rank_pg_;
 };
+
+TEST_P(SparseMoEBlockTest, CpPrefillUsesAllGatherAtDegreeOne) {
+  set_tp_ctx(/*world_size=*/2, /*ep_size=*/2);
+  parallel_args_.cp_size_ = 2;
+  parallel_args_.tp_size_ = 1;
+  parallel_args_.tp_group_ = single_rank_pg_.get();
+  parallel_args_.moe_tp_group_ = single_rank_pg_.get();
+  SparseMoEBlock block = create_block();
+  block->load_state_dict(StateDict(create_fp_weights()));
+
+  const torch::Tensor hidden = make_hidden({2, model_args_.hidden_size()});
+  const torch::Tensor output =
+      block->forward_cp(hidden, std::nullopt, {2, 2}, parallel_args_.cp_group_);
+  sync_dev();
+  EXPECT_EQ(output.sizes(), hidden.sizes());
+  EXPECT_FALSE(ep_pg_->allgather_input_rows().empty());
+}
 
 TEST_P(SparseMoEBlockTest, SelectedRouteReducesOverTheRoutedGroup) {
   auto run_selected = [&] {
