@@ -52,6 +52,13 @@ class PyRuntimeModuleTest : public ::testing::Test {
       py::initialize_interpreter(/*init_signal_handlers=*/false);
       thread_state_ = PyEval_SaveThread();
     }
+    // Production initializes the embedded interpreter through
+    // initialize_python_runtime(), which bootstraps torch_npu before any
+    // xllm.python import. This suite pre-initializes Python itself, so mirror
+    // that bootstrap; otherwise the later plain torch_npu import is rejected
+    // as a duplicate accelerator on torch_npu 2.9.
+    py::gil_scoped_acquire gil;
+    py::module_::import("xllm.python._npu_bootstrap");
   }
 
   // The registered module owns pybind11 types. Finalize the interpreter with
