@@ -499,19 +499,14 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     for (int64_t b = 0; b < batch_size; ++b) {
       std::vector<torch::Tensor> vl_images;
       vl_images.reserve(per_sample_images[static_cast<size_t>(b)].size());
-      for (auto img : per_sample_images[static_cast<size_t>(b)]) {
-#if defined(USE_NPU)
-        img = img.to(torch::kCPU, torch::kFloat32);
-#else
-        img = img.to(torch::kFloat32);
-#endif
-        float max_val = img.max().item<float>();
-        if (max_val <= 1.1f) {
-          img = img.clamp(0.0f, 1.0f) * 255.0f;
-        } else {
-          img = img.clamp(0.0f, 255.0f);
-        }
-        vl_images.push_back(img);
+      for (const auto& img : per_sample_images[static_cast<size_t>(b)]) {
+        CHECK(img.device().is_cpu())
+            << "QwenImageEditPlus condition images must be on CPU";
+        CHECK_EQ(img.scalar_type(), torch::kUInt8)
+            << "QwenImageEditPlus condition images must use uint8 pixels";
+        CHECK_EQ(img.size(0), 3)
+            << "QwenImageEditPlus condition images must be RGB";
+        vl_images.emplace_back(img);
       }
 
       std::vector<MMDataItem> mm_items;
@@ -568,7 +563,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       for (int64_t j = 0; j < num_image_tokens; ++j) {
         base_img_prompt += "<|image_pad|>";
       }
-      base_img_prompt += "<|vision_end|>\n";
+      base_img_prompt += "<|vision_end|>";
     }
 
     size_t slot = prompt_template_encode_.find("{}");
@@ -705,7 +700,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     torch::Tensor hidden_states_last = padded_hidden_states_flat.view(
         {batch_size, total_seq_len, hidden_size});
 
-    int64_t end = total_seq_len - suffix_len;
+    int64_t end = total_seq_len;
     CHECK_LT(prefix_len, end)
         << "QwenImageEditPlus prompt embedding slice is invalid: prefix_len="
         << prefix_len << ", end=" << end << ", total_seq_len=" << total_seq_len
@@ -1004,9 +999,9 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
         CHECK_GT(vae_height, 0) << "QwenImageEditPlus vae_height must be > 0";
         vae_image_sizes.emplace_back(vae_width, vae_height);
         auto img = image_list[i];
-        auto condition_img =
-            vae_image_processor_->resize(img, condition_height, condition_width)
-                .to(options_);
+        // Preserve CPU uint8 pixels so Qwen's resize matches the external VLM.
+        auto condition_img = vae_image_processor_->resize(
+            img.cpu(), condition_height, condition_width);
         auto vae_img =
             vae_image_processor_->preprocess(img, vae_height, vae_width)
                 .unsqueeze(2);
