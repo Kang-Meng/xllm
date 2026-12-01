@@ -684,5 +684,90 @@ TEST_F(Qwen3CoderDetectorTest, StreamingCharacterByCharacter) {
   EXPECT_EQ(params["days"], 2);
 }
 
+void ExpectSameAcrossChunkings(
+    const std::vector<JsonTool>& tools,
+    const std::string& text,
+    const std::vector<std::vector<std::string>>& chunkings,
+    const std::string& expected_text,
+    size_t expected_calls,
+    const std::string& expected_name) {
+  auto run = [&](const std::vector<std::string>& chunks) {
+    FunctionCallParser parser(tools, "qwen3_coder");
+    std::string normal_text;
+    std::vector<StreamCallAccumulator> acc;
+    for (const auto& chunk : chunks) {
+      merge_stream_result(
+          parser.parse_streaming_increment(chunk), normal_text, acc);
+    }
+    return std::make_pair(normal_text, std::move(acc));
+  };
+
+  std::vector<std::string> characters;
+  characters.reserve(text.size());
+  for (char ch : text) {
+    characters.emplace_back(1, ch);
+  }
+  std::vector<std::vector<std::string>> all = chunkings;
+  all.push_back(std::vector<std::string>{text});
+  all.push_back(characters);
+
+  for (const auto& chunks : all) {
+    auto got = run(chunks);
+    EXPECT_EQ(got.first, expected_text);
+    ASSERT_EQ(got.second.size(), expected_calls);
+    if (expected_calls == 1) {
+      EXPECT_EQ(got.second[0].name, expected_name);
+    }
+  }
+}
+
+TEST_F(Qwen3CoderDetectorTest, NoToolsStreamsAngleBracketsAsText) {
+  Qwen3CoderDetector detector;
+  const std::string text =
+      "see \074parameter=location\076Boston\074/parameter\076 "
+      "and \074/function\076 and \074think\076";
+  auto result = detector.parse_streaming_increment(text, {});
+  EXPECT_EQ(result.normal_text, text);
+  EXPECT_TRUE(result.calls.empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest, IsolatedParameterStaysTextAcrossChunkings) {
+  const std::string text =
+      "The format is \074parameter=location\076Boston\074/parameter\076 okay?";
+  ExpectSameAcrossChunkings(
+      tools_,
+      text,
+      {{"The format is \074par",
+        "ameter=location\076Boston\074/par",
+        "ameter\076 okay?"}},
+      text,
+      0,
+      "");
+}
+
+TEST_F(Qwen3CoderDetectorTest, IsolatedFunctionEndStaysTextAcrossChunkings) {
+  const std::string text = "tail \074/function\076 more";
+  ExpectSameAcrossChunkings(
+      tools_, text, {{"tail \074/fun", "ction\076 more"}}, text, 0, "");
+}
+
+TEST_F(Qwen3CoderDetectorTest, BareFunctionCloseAgreesWhenSplit) {
+  const std::string text = "\074function=get_current_weather\076\074/function\076";
+  ExpectSameAcrossChunkings(
+      tools_,
+      text,
+      {{"\074function=get_current_weather\076", "\074/fun", "ction\076"}},
+      "",
+      1,
+      "get_current_weather");
+}
+
+TEST_F(Qwen3CoderDetectorTest, DetectIsolatedParameterIsNotAToolCall) {
+  const std::string text = "\074parameter=location\076Boston\074/parameter\076";
+  auto result = detector_->detect_and_parse(text, tools_);
+  EXPECT_EQ(result.normal_text, text);
+  EXPECT_TRUE(result.calls.empty());
+}
+
 }  // namespace function_call
 }  // namespace xllm

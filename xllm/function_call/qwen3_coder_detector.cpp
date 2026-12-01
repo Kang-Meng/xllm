@@ -476,7 +476,8 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
       continue;
     }
 
-    if (starts_with(current_slice, parameter_prefix_)) {
+    if (current_func_name_.has_value() &&
+        starts_with(current_slice, parameter_prefix_)) {
       size_t name_end = current_slice.find('>');
       if (name_end == std::string_view::npos) {
         break;
@@ -542,7 +543,8 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
       continue;
     }
 
-    if (starts_with(current_slice, function_end_token_)) {
+    if (current_func_name_.has_value() &&
+        starts_with(current_slice, function_end_token_)) {
       if (!json_started_) {
         calls.emplace_back(current_tool_id_, std::nullopt, "{");
         json_started_ = true;
@@ -553,7 +555,8 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
       continue;
     }
 
-    if (starts_with(current_slice, tool_call_end_token_)) {
+    if (is_inside_tool_call_ &&
+        starts_with(current_slice, tool_call_end_token_)) {
       parsed_pos_ += tool_call_end_token_.length();
       is_inside_tool_call_ = false;
       continue;
@@ -561,7 +564,7 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
 
     size_t next_open_angle = current_slice.find('<');
     if (next_open_angle == std::string::npos) {
-      if (!is_inside_tool_call_) {
+      if (!is_inside_tool_call_ && !current_func_name_.has_value()) {
         normal_text.append(current_slice);
       }
       parsed_pos_ += current_slice.length();
@@ -569,33 +572,33 @@ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
     }
 
     if (next_open_angle == 0) {
-      std::vector<std::string_view> possible_tags = {tool_call_start_token_,
-                                                     tool_call_end_token_,
-                                                     tool_call_prefix_,
-                                                     function_end_token_,
-                                                     parameter_prefix_,
-                                                     parameter_end_token_};
-
-      bool is_potential_tag = false;
-      for (const auto& tag : possible_tags) {
-        if (starts_with(tag, current_slice)) {
-          is_potential_tag = true;
-          break;
-        }
+      // Parameter and closing tags are structural only after a function is
+      // open; outside that context they remain ordinary streamed text.
+      bool is_potential_tag =
+          starts_with(tool_call_start_token_, current_slice) ||
+          starts_with(tool_call_prefix_, current_slice);
+      if (current_func_name_.has_value() && !is_potential_tag) {
+        is_potential_tag =
+            starts_with(function_end_token_, current_slice) ||
+            starts_with(parameter_prefix_, current_slice) ||
+            starts_with(parameter_end_token_, current_slice);
+      }
+      if (is_inside_tool_call_ && !is_potential_tag) {
+        is_potential_tag = starts_with(tool_call_end_token_, current_slice);
       }
 
       if (is_potential_tag) {
         break;
       }
 
-      if (!is_inside_tool_call_) {
+      if (!is_inside_tool_call_ && !current_func_name_.has_value()) {
         normal_text.push_back('<');
       }
       parsed_pos_ += 1;
       continue;
     }
 
-    if (!is_inside_tool_call_) {
+    if (!is_inside_tool_call_ && !current_func_name_.has_value()) {
       normal_text.append(current_slice.substr(0, next_open_angle));
     }
     parsed_pos_ += next_open_angle;
