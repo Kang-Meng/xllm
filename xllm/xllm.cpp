@@ -168,6 +168,7 @@ void initialize_configs() {
   KVCacheConfig::get_instance().initialize();
   KVCacheStoreConfig::get_instance().initialize();
   LoadConfig::get_instance().initialize();
+  LoRAConfig::get_instance().load_from_flags();
   ModelConfig::get_instance().initialize();
   MultimodalConfig::get_instance().initialize();
   ParallelConfig::get_instance().initialize();
@@ -198,6 +199,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
   const KernelConfig& kernel_config = KernelConfig::get_instance();
   const DiTConfig& dit_config = DiTConfig::get_instance();
   const LoadConfig& load_config = LoadConfig::get_instance();
+  const LoRAConfig& lora_config = LoRAConfig::get_instance();
 
 #if !defined(USE_NPU)
   CHECK(!speculative_config.enable_mtp_draft_body_tp1())
@@ -223,6 +225,15 @@ Options create_options(const std::string& instance_name, bool is_local) {
           mm_config.enable_return_embedding_modality_tags())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
+      .enable_lora(lora_config.enable_lora)
+      .max_loras(lora_config.max_loras)
+      .max_cpu_loras(lora_config.max_cpu_loras)
+      .max_lora_rank(lora_config.max_lora_rank)
+      .lora_target_modules(lora_config.lora_target_modules)
+      .lora_modules(lora_config.lora_modules)
+      .allow_runtime_lora_updating(lora_config.allow_runtime_lora_updating)
+      .max_loras_per_batch(lora_config.max_loras_per_batch)
+      .lora_drain_wait_thresh(lora_config.lora_drain_wait_thresh)
       .model_impl(model_config.model_impl())
       .limit_image_per_prompt(mm_config.limit_image_per_prompt())
       .max_encoder_cache_size(mm_config.max_encoder_cache_size())
@@ -756,14 +767,7 @@ int main(int argc, char** argv) {
   google::InitGoogleLogging("xllm");
   initialize_configs();
 
-  // Bootstrap the LoRA runtime from CLI flags. When --enable_lora=false
-  // (default) this only stores the config; no adapters get loaded and
-  // the model forward path skips the delta step for zero cost.
-  {
-    xllm::LoRAConfig lora_cfg;
-    lora_cfg.load_from_flags();
-    xllm::LoRARuntime::instance().init(lora_cfg);
-  }
+  xllm::LoRARuntime::instance().init(xllm::LoRAConfig::get_instance());
 
   const ServiceConfig& service_config = ServiceConfig::get_instance();
   const DistributedConfig& distributed_config =

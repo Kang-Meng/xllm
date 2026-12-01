@@ -20,6 +20,7 @@ limitations under the License.
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/macros.h"
@@ -229,6 +230,25 @@ class Options {
   PROPERTY(int32_t, max_global_ttft_ms) = std::numeric_limits<int32_t>::max();
   // all requests use single global tpot
   PROPERTY(int32_t, max_global_tpot_ms) = std::numeric_limits<int32_t>::max();
+
+  PROPERTY(bool, enable_lora) = false;
+
+  PROPERTY(int32_t, max_loras) = 16;
+
+  PROPERTY(int32_t, max_cpu_loras) = 64;
+
+  PROPERTY(int32_t, max_lora_rank) = 32;
+
+  PROPERTY(std::optional<std::vector<std::string>>, lora_target_modules);
+
+  PROPERTY(decltype(std::vector<std::pair<std::string, std::string>>{}),
+           lora_modules);
+
+  PROPERTY(bool, allow_runtime_lora_updating) = true;
+
+  PROPERTY(int32_t, max_loras_per_batch) = 16;
+
+  PROPERTY(int32_t, lora_drain_wait_thresh) = 200;
 
   // dit
   // max requests per batch

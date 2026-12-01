@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/macros.h"
@@ -225,6 +226,25 @@ class Options {
 
   // Layer wise H2D copy batchs
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
+
+  PROPERTY(bool, enable_lora) = false;
+
+  PROPERTY(int32_t, max_loras) = 16;
+
+  PROPERTY(int32_t, max_cpu_loras) = 64;
+
+  PROPERTY(int32_t, max_lora_rank) = 32;
+
+  PROPERTY(std::optional<std::vector<std::string>>, lora_target_modules);
+
+  PROPERTY(decltype(std::vector<std::pair<std::string, std::string>>{}),
+           lora_modules);
+
+  PROPERTY(bool, allow_runtime_lora_updating) = true;
+
+  PROPERTY(int32_t, max_loras_per_batch) = 16;
+
+  PROPERTY(int32_t, lora_drain_wait_thresh) = 200;
 
   // dit
   // max requests per batch

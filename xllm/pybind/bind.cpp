@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -123,6 +124,18 @@ PYBIND11_MODULE(xllm_export, m) {
   py::class_<Options>(m, "Options")
       .def(py::init())
       .def_readwrite("model_path", &Options::model_path_)
+      .def_readwrite("model_id", &Options::model_id_)
+      .def_readwrite("enable_lora", &Options::enable_lora_)
+      .def_readwrite("max_loras", &Options::max_loras_)
+      .def_readwrite("max_cpu_loras", &Options::max_cpu_loras_)
+      .def_readwrite("max_lora_rank", &Options::max_lora_rank_)
+      .def_readwrite("lora_target_modules", &Options::lora_target_modules_)
+      .def_readwrite("lora_modules", &Options::lora_modules_)
+      .def_readwrite("allow_runtime_lora_updating",
+                     &Options::allow_runtime_lora_updating_)
+      .def_readwrite("max_loras_per_batch", &Options::max_loras_per_batch_)
+      .def_readwrite("lora_drain_wait_thresh",
+                     &Options::lora_drain_wait_thresh_)
       .def_readwrite("draft_model_path", &Options::draft_model_path_)
       .def_readwrite("backend", &Options::backend_)
       .def_readwrite("model_impl", &Options::model_impl_)

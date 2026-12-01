@@ -17,10 +17,14 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "core/runtime/options.h"
+#include "core/util/json_reader.h"
 
 // Master switch. When off, no other LoRA flag has any effect and the LoRA
 // HTTP endpoints return 400.
@@ -129,6 +133,8 @@ DEFINE_bool(
 namespace xllm {
 
 namespace {
+constexpr const char* kOfflineLoRAKey = "offline_lora";
+
 // Split "a,b,,c" into {"a", "b", "c"}. Empty tokens are dropped so a
 // dangling trailing comma is tolerated.
 std::vector<std::string> split_comma(const std::string& raw) {
@@ -168,6 +174,28 @@ std::vector<std::pair<std::string, std::string>> LoRAConfig::parse_modules(
   return out;
 }
 
+LoRAConfig& LoRAConfig::get_instance() {
+  static LoRAConfig config;
+  return config;
+}
+
+LoRAConfig LoRAConfig::from_options(const runtime::Options& options) {
+  LoRAConfig config;
+  config.enable_lora = options.enable_lora();
+  config.max_loras = options.max_loras();
+  config.max_cpu_loras = options.max_cpu_loras();
+  config.max_lora_rank = options.max_lora_rank();
+  if (const auto& target_modules = options.lora_target_modules();
+      target_modules) {
+    config.lora_target_modules = *target_modules;
+  }
+  config.lora_modules = options.lora_modules();
+  config.allow_runtime_lora_updating = options.allow_runtime_lora_updating();
+  config.max_loras_per_batch = options.max_loras_per_batch();
+  config.lora_drain_wait_thresh = options.lora_drain_wait_thresh();
+  return config;
+}
+
 void LoRAConfig::load_from_flags() {
   enable_lora = FLAGS_enable_lora;
   max_loras = FLAGS_max_loras;
@@ -190,6 +218,48 @@ void LoRAConfig::load_from_flags() {
               << " runtime_updates="
               << (allow_runtime_lora_updating ? "on" : "off");
   }
+}
+
+void LoRAConfig::from_json(const JsonReader& json) {
+  const nlohmann::json* lora_json = json.resolve(kOfflineLoRAKey);
+  if (lora_json == nullptr) {
+    return;
+  }
+
+  LoRAConfig config;
+  config.enable_lora = lora_json->value("enable_lora", /*default_value=*/true);
+  config.max_loras = lora_json->value("max_loras", max_loras);
+  config.max_cpu_loras = lora_json->value("max_cpu_loras", max_cpu_loras);
+  config.max_lora_rank = lora_json->value("max_lora_rank", max_lora_rank);
+  config.lora_target_modules =
+      lora_json->value("lora_target_modules", lora_target_modules);
+  config.lora_modules = lora_json->value("lora_modules", lora_modules);
+  config.allow_runtime_lora_updating = lora_json->value(
+      "allow_runtime_lora_updating", allow_runtime_lora_updating);
+  config.max_loras_per_batch =
+      lora_json->value("max_loras_per_batch", max_loras_per_batch);
+  config.lora_drain_wait_thresh =
+      lora_json->value("lora_drain_wait_thresh", lora_drain_wait_thresh);
+  CHECK_GT(config.max_lora_rank, 0);
+  *this = std::move(config);
+}
+
+void LoRAConfig::append_config_json(nlohmann::ordered_json& config_json) const {
+  if (!enable_lora) {
+    return;
+  }
+
+  config_json[kOfflineLoRAKey] = {
+      {"enable_lora", enable_lora},
+      {"max_loras", max_loras},
+      {"max_cpu_loras", max_cpu_loras},
+      {"max_lora_rank", max_lora_rank},
+      {"lora_target_modules", lora_target_modules},
+      {"lora_modules", lora_modules},
+      {"allow_runtime_lora_updating", allow_runtime_lora_updating},
+      {"max_loras_per_batch", max_loras_per_batch},
+      {"lora_drain_wait_thresh", lora_drain_wait_thresh},
+  };
 }
 
 }  // namespace xllm

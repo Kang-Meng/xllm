@@ -49,6 +49,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/lora/lora_config.h"
 #include "core/platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
@@ -387,6 +388,10 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   MultimodalConfig::get_instance().append_config_json(worker_config);
   ModelConfig::get_instance().append_config_json(worker_config);
   SpeculativeConfig::get_instance().append_config_json(worker_config);
+  if (options.enable_lora()) {
+    LoRAConfig::from_options(options).append_config_json(worker_config);
+    worker_config["model_id"] = options.model_id();
+  }
   const std::string worker_config_str = worker_config.dump();
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),

@@ -19,6 +19,8 @@ limitations under the License.
 #include <glog/logging.h>
 #include <sys/sysinfo.h>
 
+#include <stdexcept>
+
 #include "common/device_monitor.h"
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
@@ -42,6 +44,17 @@ DiTEngine::DiTEngine(const runtime::Options& options,
   auto master_node_addr = options.master_node_addr().value_or("");
   CHECK(!master_node_addr.empty())
       << " DIT need to set master node addr, Please set --master_node_addr.";
+
+  if (options_.enable_offline_inference() && options_.enable_lora()) {
+    if (options_.model_id().empty()) {
+      throw std::invalid_argument("Offline DiT LoRA requires a model ID");
+    }
+    LoRARuntime& lora_runtime = LoRARuntime::instance();
+    if (lora_runtime.enabled()) {
+      throw std::invalid_argument("Offline DiT LoRA requires a fresh process");
+    }
+    lora_runtime.init(LoRAConfig::from_options(options_));
+  }
 
   const auto& devices = options_.devices();
   // initialize device monitor
@@ -87,13 +100,12 @@ bool DiTEngine::init() {
 }
 
 bool DiTEngine::init_model() {
-  const LoRAConfig& lora_config = LoRARuntime::instance().config();
   std::vector<LoRARequest> adapters;
-  if (lora_config.enable_lora) {
-    CHECK(!options_.enable_offline_inference())
-        << "DiT LoRA supports online serving only";
+  if (options_.enable_lora()) {
     adapters = dit::DiTLoRARuntime::register_adapters(
-        lora_config, options_.model_id(), LoRARuntime::instance().registry());
+        LoRAConfig::from_options(options_),
+        options_.model_id(),
+        LoRARuntime::instance().registry());
   }
   const std::string& model_path = options_.model_path();
   // The engine only stores the top-level pipeline identity. Component args

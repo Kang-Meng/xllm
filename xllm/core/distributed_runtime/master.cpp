@@ -121,6 +121,19 @@ void apply_runtime_kv_cache_options(const Options& source,
       .kv_cache_dtype(source.kv_cache_dtype());
 }
 
+void apply_runtime_lora_options(const Options& source,
+                                runtime::Options& destination) {
+  destination.enable_lora(source.enable_lora())
+      .max_loras(source.max_loras())
+      .max_cpu_loras(source.max_cpu_loras())
+      .max_lora_rank(source.max_lora_rank())
+      .lora_target_modules(source.lora_target_modules())
+      .lora_modules(source.lora_modules())
+      .allow_runtime_lora_updating(source.allow_runtime_lora_updating())
+      .max_loras_per_batch(source.max_loras_per_batch())
+      .lora_drain_wait_thresh(source.lora_drain_wait_thresh());
+}
+
 void validate_layerwise_split_size_startup_config(const Options& options,
                                                   const std::string& model_type,
                                                   int32_t global_world_size) {
@@ -550,6 +563,7 @@ Master::Master(const Options& options, EngineType type)
             options_.max_tokens_per_chunk_for_prefill());
 
     apply_runtime_kv_cache_options(options_, eng_options);
+    apply_runtime_lora_options(options_, eng_options);
 
     auto engine = std::make_unique<VLMEngine>(eng_options);
     engine_ = std::move(engine);
@@ -650,6 +664,7 @@ Master::Master(const Options& options, EngineType type)
             options_.enable_prefill_piecewise_graph())
         .max_tokens_for_graph_mode(options_.max_tokens_for_graph_mode());
     apply_runtime_kv_cache_options(options_, spec_options);
+    apply_runtime_lora_options(options_, spec_options);
 
     if (type == EngineType::VLMSSM) {
       engine_ =
@@ -714,6 +729,7 @@ Master::Master(const Options& options, EngineType type)
         .enable_sleep_mode(options_.enable_sleep_mode())
         .model_id(options_.model_id());
     apply_runtime_kv_cache_options(options_, eng_options);
+    apply_runtime_lora_options(options_, eng_options);
 
     engine_ = std::make_unique<LLMEngine>(eng_options);
   } else if (type == EngineType::DIT) {
@@ -748,6 +764,7 @@ Master::Master(const Options& options, EngineType type)
         .vae_size(options_.vae_size())
         .text_encoder_tp_size(options_.text_encoder_tp_size());
 
+    apply_runtime_lora_options(options_, eng_options);
     auto dit_engine = std::make_unique<DiTEngine>(eng_options);
     engine_ = std::move(dit_engine);
   } else {

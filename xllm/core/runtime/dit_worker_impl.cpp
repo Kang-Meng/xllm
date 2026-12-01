@@ -137,19 +137,18 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
                                  cache_config,
                                  model_type);
 
-  const LoRAConfig& lora_config = LoRARuntime::instance().config();
+  const bool enable_lora = options_.enable_lora();
+  const LoRAConfig lora_config = LoRAConfig::from_options(options_);
   std::vector<LoRARequest> adapters;
-  if (lora_config.enable_lora) {
-    CHECK(!options_.enable_offline_inference())
-        << "DiT LoRA supports online serving only";
-    // Online ranks are separate processes, each with its own registry.
+  if (enable_lora) {
+    // Register in each rank process. The offline driver shares the registry.
     adapters = dit::DiTLoRARuntime::register_adapters(
         lora_config, options_.model_id(), LoRARuntime::instance().registry());
   }
   const bool use_python = ModelConfig::is_python_model_impl(
       ModelConfig::get_instance().model_impl());
   if (use_python) {
-    CHECK(!lora_config.enable_lora) << "Python Joyo V2 does not support LoRA";
+    CHECK(!enable_lora) << "Python Joyo V2 does not support LoRA";
     auto executor = std::make_unique<PyDiTExecutor>(dit_context_);
     executor->load_model(std::move(loader));
     dit_model_executor_ = std::move(executor);
@@ -157,7 +156,7 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
     dit_model_ = create_dit_model(dit_context_);
     CHECK(dit_model_ != nullptr) << "Failed to create model.";
     dit_model_->load_model(std::move(loader));
-    if (lora_config.enable_lora) {
+    if (enable_lora) {
       if (!dit_model_->load_lora_model(lora_config, adapters)) {
         LOG(ERROR) << "Failed to load DiT LoRA adapters for " << model_type;
         return false;

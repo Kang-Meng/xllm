@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/lora/lora_config.h"
 #if defined(USE_NPU)
 #include "core/platform/npu/npu_python_runtime.h"
 #include "core/util/python_runtime.h"
@@ -76,7 +77,7 @@ limitations under the License.
 // @comm_buffer_offset
 // @model_impl
 // @vae_size
-// @worker_config (JSON of DiT/Load, speculative, and embedding-capture config)
+// @worker_config (JSON of process-local worker configs)
 int main(int argc, char* argv[]) {
   const std::optional<std::string> model_impl =
       xllm::spawn_worker_protocol::parse_model_impl(argc, argv);
@@ -188,9 +189,9 @@ int main(int argc, char* argv[]) {
     xllm::DiTConfig::get_instance().from_json(worker_config);
     xllm::LoadConfig::get_instance().from_json(worker_config);
     xllm::MultimodalConfig::get_instance().from_json(worker_config);
-    // Carries only capture_hidden_state_layer; model_impl stays as parsed.
     xllm::ModelConfig::get_instance().from_json(worker_config);
     xllm::SpeculativeConfig::get_instance().from_json(worker_config);
+    xllm::LoRAConfig::get_instance().from_json(worker_config);
   }
   const xllm::InstanceRole instance_role(instance_role_str);
 

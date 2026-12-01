@@ -28,9 +28,12 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/lora/lora_config.h"
+#include "core/framework/lora/lora_runtime.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -98,6 +101,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
                                      int32_t comm_buffer_offset) {
   // TODO: pass whole xllm::runtime::Options here from main process.
   xllm::runtime::Options runner_options;
+  const LoRAConfig& lora_config = LoRAConfig::get_instance();
   const std::string backend = get_backend_from_worker_type(worker_type);
   CHECK(!backend.empty()) << "Unsupported worker_type for backend mapping: "
                           << worker_type;
@@ -111,6 +115,15 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
   runner_options.block_size(block_size)
       .comm_buffer_offset(comm_buffer_offset)
       .backend(backend)
+      .enable_lora(lora_config.enable_lora)
+      .max_loras(lora_config.max_loras)
+      .max_cpu_loras(lora_config.max_cpu_loras)
+      .max_lora_rank(lora_config.max_lora_rank)
+      .lora_target_modules(lora_config.lora_target_modules)
+      .lora_modules(lora_config.lora_modules)
+      .allow_runtime_lora_updating(lora_config.allow_runtime_lora_updating)
+      .max_loras_per_batch(lora_config.max_loras_per_batch)
+      .lora_drain_wait_thresh(lora_config.lora_drain_wait_thresh)
       .world_size(world_size)
       .max_tokens_per_batch(max_tokens_per_batch)
       .max_seqs_per_batch(max_seqs_per_batch)
@@ -191,6 +204,13 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
               << device_idx;
   }
 #endif
+
+  if (runner_options.enable_lora()) {
+    runner_options.model_id(ModelConfig::get_instance().model_id());
+    CHECK(!runner_options.model_id().empty())
+        << "Worker LoRA requires a model ID";
+    LoRARuntime::instance().init(LoRAConfig::from_options(runner_options));
+  }
 
   ParallelArgs parallel_args(global_rank,
                              world_size,

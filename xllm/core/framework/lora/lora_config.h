@@ -18,11 +18,18 @@ limitations under the License.
 #include <gflags/gflags.h>
 
 #include <cstdint>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace xllm {
+
+class JsonReader;
+
+namespace runtime {
+class Options;
+}  // namespace runtime
 
 // ---------------------------------------------------------------------------
 // LoRA runtime configuration.
@@ -31,11 +38,14 @@ namespace xllm {
 // the same launch flags work on business gateways that already integrate
 // with vLLM.
 //
-// The struct is populated once at startup from gflags and then held on the
-// LLMEngine as an immutable read-only view. Adapter registration / eviction
-// happens inside LoRARegistry / LoraCacheManager, not here.
+// Online serving loads the startup config from gflags. Offline callers
+// supply it through Options. Engines and workers receive a read-only snapshot.
 // ---------------------------------------------------------------------------
-struct LoRAConfig {
+class LoRAConfig {
+ public:
+  static LoRAConfig& get_instance();
+  static LoRAConfig from_options(const runtime::Options& options);
+
   // Master switch. When false, all LoRA APIs report 400 and the model runs
   // exactly as baseline (no delta path).
   bool enable_lora = false;
@@ -96,6 +106,8 @@ struct LoRAConfig {
 
   // Fill this instance from the current gflags values. Idempotent.
   void load_from_flags();
+  void from_json(const JsonReader& json);
+  void append_config_json(nlohmann::ordered_json& config_json) const;
 };
 
 }  // namespace xllm

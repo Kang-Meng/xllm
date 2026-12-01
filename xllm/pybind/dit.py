@@ -72,9 +72,11 @@ class DiT:
         enable_rolling_load: bool = False,
         rolling_load_num_cached_layers: int = 2,
         rolling_load_num_rolling_slots: int = -1,
+        lora_adapter: tuple[str, str] | None = None,
     ) -> None:
         self.master: DiTMaster | None = None
         self._lock = threading.Lock()
+        self._lora_adapter_ids: dict[str, int] = {}
         model_path = Path(model).resolve()
         with (model_path / "model_index.json").open() as source:
             model_index = json.load(source)
@@ -116,6 +118,22 @@ class DiT:
             options.rolling_load_num_cached_layers = rolling_load_num_cached_layers
             options.rolling_load_num_rolling_slots = rolling_load_num_rolling_slots
             options.use_cpp_chat_template = False
+            if lora_adapter is not None:
+                alias, path = lora_adapter
+                if not alias or alias == model_path.name:
+                    raise ValueError("DiT LoRA requires a nonempty alias distinct from the base model ID")
+                if not path:
+                    raise ValueError("DiT LoRA adapter path cannot be empty")
+                adapter_path = Path(path).expanduser().resolve(strict=True)
+                options.model_id = model_path.name
+                options.enable_lora = True
+                options.max_loras = 1
+                options.max_loras_per_batch = 1
+                options.max_lora_rank = 128
+                options.lora_modules = [(alias, str(adapter_path))]
+                options.allow_runtime_lora_updating = False
+                self._lora_adapter_ids[alias] = 1  # Static DiT adapter IDs start at 1.
+
             init_config_from_option(options)
             self.master = DiTMaster(options)
             DiT._active = weakref.ref(self.master)
@@ -137,6 +155,7 @@ class DiT:
         fps: float = 24.0,
         audio_sampling_rate: int | None = None,
         tensor_sources: DiTTensorSources | None = None,
+        lora_adapter: str | None = None,
     ) -> DiTGenerationOutput:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Concurrent DiT operations are not supported")
@@ -152,6 +171,11 @@ class DiT:
             if tensor_sources is not None:
                 params.input_params.tensor_sources = tensor_sources
             generation_params = params.generation_params
+            if lora_adapter is not None:
+                adapter_id = self._lora_adapter_ids.get(lora_adapter)
+                if adapter_id is None:
+                    raise ValueError(f"Unknown DiT LoRA adapter: {lora_adapter}")
+                generation_params.lora_adapter_ids = [adapter_id]
             generation_params.width = width
             generation_params.height = height
             generation_params.num_inference_steps = num_inference_steps
