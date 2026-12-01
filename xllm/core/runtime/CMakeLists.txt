@@ -161,6 +161,7 @@ cc_library(
     absl::synchronization
     absl::flat_hash_map
     proto::xllm_proto
+    $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_MLU}>::triton_jit>
     $<$<BOOL:${USE_MUSA}>:torch_musa>

@@ -24,6 +24,10 @@ limitations under the License.
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 
+#ifdef USE_MLU
+#include "kernels/mlu/bangc/include/rejection_sample.h"
+#endif
+
 namespace xllm {
 namespace {
 
@@ -129,6 +133,43 @@ torch::Tensor commit_greedy_prefix(const torch::Tensor& draft_token_ids,
   return target_token_ids.masked_fill(keep.logical_not(), /*value=*/-1);
 }
 
+torch::Tensor sample_committed_tokens(const SamplingParameters& params,
+                                      const torch::Tensor& grouped_logits,
+                                      const torch::Tensor& draft_token_ids,
+                                      const torch::Tensor& draft_logits) {
+  const int64_t num_draft_tokens = draft_token_ids.size(1);
+  const auto greedy_ids =
+      params.sampling_mode == SamplingMode::RANDOM
+          ? torch::Tensor()
+          : greedy_sample(grouped_logits).to(/*dtype=*/torch::kInt64);
+  const auto draft_tokens = draft_token_ids.to(
+      grouped_logits.options().dtype(/*dtype=*/torch::kInt64));
+
+  torch::Tensor next_tokens;
+  if (params.sampling_mode == SamplingMode::GREEDY) {
+    next_tokens = commit_greedy_prefix(draft_tokens, greedy_ids);
+  } else {
+    const auto bonus_ids =
+        gumbel_sample(grouped_logits.select(/*dim=*/1, num_draft_tokens))
+            .unsqueeze(/*dim=*/1);
+    next_tokens = num_draft_tokens == 0
+                      ? bonus_ids
+                      : commit_random_prefix(
+                            grouped_logits.narrow(
+                                /*dim=*/1, /*start=*/0, num_draft_tokens),
+                            draft_tokens,
+                            draft_logits,
+                            bonus_ids);
+    if (params.sampling_mode != SamplingMode::RANDOM) {
+      next_tokens =
+          torch::where(params.do_sample.view(/*size=*/{-1, 1}),
+                       next_tokens,
+                       commit_greedy_prefix(draft_tokens, greedy_ids));
+    }
+  }
+  return next_tokens;
+}
+
 }  // namespace
 
 SampleOutput rejection_sample(const SamplingParameters& params,
@@ -155,35 +196,21 @@ SampleOutput rejection_sample(const SamplingParameters& params,
   }
   const auto grouped_logits =
       flat_logits.view({num_sequences, verify_width, vocab_size});
-  const auto greedy_ids =
-      params.sampling_mode == SamplingMode::RANDOM
-          ? torch::Tensor()
-          : greedy_sample(grouped_logits).to(/*dtype=*/torch::kInt64);
-  const auto draft_tokens =
-      draft_token_ids.to(flat_logits.options().dtype(/*dtype=*/torch::kInt64));
-
   SampleOutput output;
-  if (params.sampling_mode == SamplingMode::GREEDY) {
-    output.next_tokens = commit_greedy_prefix(draft_tokens, greedy_ids);
-  } else {
-    const auto bonus_ids =
-        gumbel_sample(grouped_logits.select(/*dim=*/1, num_draft_tokens))
-            .unsqueeze(/*dim=*/1);
-    output.next_tokens =
-        num_draft_tokens == 0
-            ? bonus_ids
-            : commit_random_prefix(
-                  grouped_logits.narrow(
-                      /*dim=*/1, /*start=*/0, num_draft_tokens),
-                  draft_tokens,
-                  draft_logits,
-                  bonus_ids);
-    if (params.sampling_mode != SamplingMode::RANDOM) {
-      output.next_tokens =
-          torch::where(params.do_sample.view(/*size=*/{-1, 1}),
-                       output.next_tokens,
-                       commit_greedy_prefix(draft_tokens, greedy_ids));
-    }
+#ifdef USE_MLU
+  if (flat_logits.device().is_privateuseone()) {
+    output.next_tokens = kernel::mlu::bangc::rejection_sample(
+        flat_logits,
+        draft_token_ids,
+        draft_logits,
+        params.sampling_mode,
+        params.sampling_mode == SamplingMode::MIXED ? params.do_sample
+                                                    : torch::Tensor());
+  } else
+#endif
+  {
+    output.next_tokens = sample_committed_tokens(
+        params, grouped_logits, draft_token_ids, draft_logits);
   }
   if (params.logprobs) {
     auto logprobs = torch::log_softmax(grouped_logits,

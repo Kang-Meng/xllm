@@ -320,6 +320,42 @@ TEST(SamplerFilterMaskTest, RandomSamplingCannotSelectDisallowedToken) {
   EXPECT_EQ(output.next_tokens.index({0}).item<int64_t>(), 1);
 }
 
+#ifdef USE_MLU
+TEST(SamplerFilterMaskTest, RandomSamplingAcceptsBFloat16Logits) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU sampling requires an available device";
+  }
+  const torch::Device device = get_random_sample_device();
+  SamplingParameters params = make_greedy_params(/*batch_size=*/1);
+  params.sampling_mode = SamplingMode::RANDOM;
+  params.do_sample = torch::ones({1}, torch::kBool);
+  params = params.to(device, torch::kBFloat16);
+  torch::Tensor logits =
+      torch::tensor({{-std::numeric_limits<float>::infinity(), 0.0F}})
+          .to(device, torch::kBFloat16);
+
+  const SampleOutput output = sample(logits, params);
+  EXPECT_EQ(output.next_tokens.item<int64_t>(), 1);
+}
+
+TEST(SamplerFilterMaskTest, RandomSamplingAcceptsFloat16LogitsWithFloat32Mask) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "MLU sampling requires an available device";
+  }
+  const torch::Device device = get_random_sample_device();
+  SamplingParameters params = make_greedy_params(/*batch_size=*/1);
+  params.sampling_mode = SamplingMode::RANDOM;
+  params = params.to(device, torch::kFloat32);
+  auto logits =
+      torch::zeros({1, 2}, torch::device(device).dtype(torch::kFloat16));
+  const auto mask =
+      torch::tensor({{-std::numeric_limits<float>::infinity(), 0.0F}})
+          .to(device);
+  const SampleOutput output = sample(logits, params, mask);
+  EXPECT_EQ(output.next_tokens.item<int64_t>(), 1);
+}
+#endif
+
 TEST(SamplerFilterMaskTest, PackedMaskFiltersCallerLogitsInPlace) {
   SamplingParameters params = make_greedy_params(/*batch_size=*/1);
   params.filter_bitmask =

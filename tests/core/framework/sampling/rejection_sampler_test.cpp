@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <cmath>
 #include <limits>
 
 #include "core/framework/speculative/spec_verify.h"
@@ -127,5 +128,33 @@ TEST(RejectionSamplerTest, GrammarInvalidDraftUsesFullTargetDistribution) {
   EXPECT_TRUE(torch::equal(
       output.next_tokens, torch::tensor({{1, -1}}, /*options=*/torch::kInt64)));
 }
+
+#ifdef USE_MLU
+TEST(RejectionSamplerTest, MluMixedVerifyReturnsTokensAndLogprobs) {
+  const torch::Device device(torch::kPrivateUse1, 0);
+  SamplingParameters params;
+  params.sampling_mode = SamplingMode::MIXED;
+  params.do_sample = torch::tensor({true, false}).to(device);
+  params.logprobs = true;
+  params.max_top_logprobs = 2;
+  spec_verify::expand_verify_sampling_params(params, 2, 4, device);
+  const float blocked = -std::numeric_limits<float>::infinity();
+  const auto target =
+      torch::tensor(
+          {{blocked, 0.f}, {0.f, blocked}, {0.f, 0.f}, {blocked, 0.f}})
+          .to(device);
+  const auto ids = torch::tensor({{-1}, {0}}, torch::kInt32).to(device);
+  const auto hidden =
+      torch::arange(12, torch::kFloat32).view({4, 3}).to(device);
+  const auto output = run_rejection_sampling(params, ids, {}, target, hidden);
+  EXPECT_TRUE(torch::equal(output.next_tokens.cpu(),
+                           torch::tensor({{1, -1}, {0, 1}}, torch::kInt64)));
+  EXPECT_TRUE(
+      torch::allclose(output.logprobs.cpu(),
+                      torch::tensor({{0.f, 0.f}, {-std::log(2.f), 0.f}})));
+  EXPECT_EQ(output.top_tokens.sizes(), torch::IntArrayRef({2, 2, 2}));
+  EXPECT_TRUE(torch::equal(output.embeddings, hidden.view({2, 2, 3})));
+}
+#endif
 
 }  // namespace xllm

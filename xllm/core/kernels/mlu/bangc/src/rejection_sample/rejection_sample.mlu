@@ -1,0 +1,3038 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <bang_device_functions.h>
+#include <cnrt.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
+#include "kernels/mlu/bangc/src/rejection_sample/launcher.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+
+constexpr int32_t kChunkV = 16384;
+constexpr int32_t kChunkGreedy = 57344;
+constexpr int32_t kChunkGreedyCluster = 16384;
+constexpr int32_t kChunkRandomIds = 36864;
+constexpr float kLog2E = 1.4426950408889634074f;
+constexpr float kLn2 = 0.6931471805599453094f;
+constexpr float kExpClampMin = -100.0f;
+
+constexpr uint32_t kPurposeAccept = 0u;
+constexpr uint32_t kPurposeSample = 1u;
+constexpr uint32_t kPurposeBonus = 2u;
+
+// Total NRAM usage: 6 * 64 KiB + small buffers ~= 392 KiB (well within 480 KiB
+// on mtp_592).
+__nram__ float nram_target[kChunkV];
+__nram__ float nram_target2[kChunkV];
+__nram__ float nram_draft[kChunkV];
+__nram__ float nram_draft2[kChunkV];
+__nram__ uint32_t nram_rng0[kChunkV];
+__nram__ uint32_t nram_idx[kChunkV];
+__nram__ int32_t nram_draft_ids[1024];
+__nram__ int32_t nram_out_ids[1024];
+
+__mlu_func__ uint32_t mix32(uint32_t x) {
+  x ^= x >> 16;
+  x *= 0x85ebca6bu;
+  x ^= x >> 13;
+  x *= 0xc2b2ae35u;
+  x ^= x >> 16;
+  return x;
+}
+
+__mlu_func__ void derive_keys(uint64_t seed,
+                              uint64_t row_offset,
+                              uint32_t purpose,
+                              uint32_t pos,
+                              uint32_t& k0,
+                              uint32_t& k1,
+                              uint32_t& k2) {
+  uint32_t lo = static_cast<uint32_t>(seed);
+  uint32_t hi = static_cast<uint32_t>(seed >> 32);
+  uint32_t h = mix32(lo ^ 0x9e3779b9u);
+  h = mix32(h ^ (hi * 0x85ebca6bu + 0x7f4a7c15u));
+  h = mix32(h ^ static_cast<uint32_t>(row_offset));
+  h = mix32(h ^ static_cast<uint32_t>(row_offset >> 32));
+  h = mix32(h ^ ((purpose << 16) ^ pos ^ 0x165667b1u));
+  k0 = h;
+  k1 = mix32(h ^ 0x9e3779b9u ^ hi);
+  k2 = mix32(k1 ^ 0x85ebca6bu ^ lo);
+}
+
+__mlu_func__ float scalar_uniform(uint64_t seed,
+                                  uint64_t row_offset,
+                                  uint32_t purpose,
+                                  uint32_t pos) {
+  uint32_t k0, k1, k2;
+  derive_keys(seed, row_offset, purpose, pos, k0, k1, k2);
+  uint32_t r = mix32(k0 ^ mix32(k1 + 0x9e3779b9u) ^ k2);
+  uint32_t bits = (r & 0x007ffffeu) | 0x3f800001u;
+  union {
+    uint32_t u;
+    float f;
+  } conv;
+  conv.u = bits;
+  return conv.f - 1.0f;
+}
+
+__mlu_func__ void init_idx_buf(uint32_t* idx_buf,
+                               int32_t max_len,
+                               int32_t cap) {
+  if (max_len <= 0) {
+    return;
+  }
+  int32_t limit = (max_len < cap) ? ((max_len + 31) & ~31) : cap;
+  if (limit > cap) {
+    limit = cap;
+  }
+  for (int32_t i = 0; i < 32; ++i) {
+    idx_buf[i] = static_cast<uint32_t>(i);
+  }
+  int32_t begin = 32;
+  while (begin < limit) {
+    int32_t step = (begin <= limit - begin) ? begin : (limit - begin);
+    __bang_add_scalar(idx_buf + begin,
+                      idx_buf,
+                      static_cast<uint32_t>(begin),
+                      static_cast<uint32_t>(step));
+    begin += step;
+  }
+}
+
+__mlu_func__ void init_idx_table(int32_t max_len) {
+  init_idx_buf(nram_idx, max_len, kChunkV);
+}
+
+// Generate uniform FP32 in [2^-23, 1 - 2^-23] for vocab indices [chunk_start,
+// chunk_start + len). Uses 3 bijective multiply-rotate MLISA fuse.nram.u32
+// instructions (no srl, no temp buffer).
+__mlu_func__ void generate_uniform_buf(float* dst_f,
+                                       const uint32_t* idx_buf,
+                                       uint32_t chunk_start,
+                                       uint32_t len,
+                                       uint32_t k0,
+                                       uint32_t k1,
+                                       uint32_t k2) {
+  uint32_t* x = reinterpret_cast<uint32_t*>(dst_f);
+  uint32_t c1 = 0x85ebca6bu;
+  uint32_t c2 = 0xc2b2ae35u;
+  uint32_t c3 = 0x27d4eb2du;
+  uint32_t mask_m = 0x007ffffeu;
+  uint32_t mask_e = 0x3f800001u;
+  __asm__ volatile(
+      "fuse.nram.u32 [%[dst]], %[n], [%[src0]], .add(%[a0]), .xor(%[x0]), "
+      ".mul(%[m0]), .add(%[a1]);\n\t"
+      :
+      : [dst] "r"(x),
+        [n] "r"(len),
+        [src0] "r"(idx_buf),
+        [a0] "r"(chunk_start),
+        [x0] "r"(k0),
+        [m0] "r"(c1),
+        [a1] "r"(k1));
+  __asm__ volatile(
+      "fuse.nram.u32 [%[dst]], %[n], [%[src0]], .ror(16), .mul(%[m1]), "
+      ".xor(%[x2]), .ror(13);\n\t"
+      :
+      : [dst] "r"(x), [n] "r"(len), [src0] "r"(x), [m1] "r"(c2), [x2] "r"(k2));
+  __asm__ volatile(
+      "fuse.nram.u32 [%[dst]], %[n], [%[src0]], .mul(%[m2]), .ror(9), "
+      ".and(%[mm]), .or(%[me]);\n\t"
+      :
+      : [dst] "r"(x),
+        [n] "r"(len),
+        [src0] "r"(x),
+        [m2] "r"(c3),
+        [mm] "r"(mask_m),
+        [me] "r"(mask_e));
+  __bang_sub_scalar(dst_f, dst_f, 1.0f, len);
+}
+
+__mlu_func__ void generate_uniform_chunk(float* dst_f,
+                                         uint32_t chunk_start,
+                                         uint32_t len,
+                                         uint32_t k0,
+                                         uint32_t k1,
+                                         uint32_t k2) {
+  generate_uniform_buf(dst_f, nram_idx, chunk_start, len, k0, k1, k2);
+}
+
+__mlu_func__ void mlisa_argmax_f32(const float* src,
+                                   uint32_t len,
+                                   float& val,
+                                   uint32_t& idx) {
+  __asm__ volatile("argmax.nram.f32 %[v], %[i], [%[s]], %[n];\n\t"
+                   : [v] "=r"(val), [i] "=r"(idx)
+                   : [s] "r"(src), [n] "r"(len));
+}
+
+__mlu_func__ float mlisa_max_f32(const float* src, uint32_t len) {
+  float val;
+  __asm__ volatile("argmax.value.nram.f32 %[v], [%[s]], %[n];\n\t"
+                   : [v] "=r"(val)
+                   : [s] "r"(src), [n] "r"(len));
+  return val;
+}
+
+__mlu_func__ void sync_compute_to_io() {
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              true,
+                              true,
+                              false,
+                              false>();
+}
+
+__mlu_func__ int32_t row_greedy_argmax(const float* row_ptr, int32_t vocab) {
+  float best_val = -INFINITY;
+  int32_t best_idx = 0;
+  bool has_best = false;
+  int32_t num_chunks = (vocab + kChunkV - 1) / kChunkV;
+  int32_t len0 = (vocab < kChunkV) ? vocab : kChunkV;
+  __memcpy_async(nram_target,
+                 row_ptr,
+                 static_cast<size_t>(len0) * sizeof(float),
+                 GDRAM2NRAM);
+  for (int32_t c = 0; c < num_chunks; ++c) {
+    int32_t start = c * kChunkV;
+    int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
+    float* cur_buf = (c & 1) ? nram_draft : nram_target;
+    float* next_buf = (c & 1) ? nram_target : nram_draft;
+    __asm__ volatile("sync.pio.csimd;");
+    if (c + 1 < num_chunks) {
+      int32_t next_start = start + kChunkV;
+      int32_t next_len =
+          (vocab - next_start < kChunkV) ? (vocab - next_start) : kChunkV;
+      __memcpy_async(next_buf,
+                     row_ptr + next_start,
+                     static_cast<size_t>(next_len) * sizeof(float),
+                     GDRAM2NRAM);
+    }
+    float val;
+    uint32_t idx;
+    mlisa_argmax_f32(cur_buf, static_cast<uint32_t>(len), val, idx);
+    sync_compute_to_io();
+    if (!has_best || val > best_val) {
+      best_val = val;
+      best_idx = start + static_cast<int32_t>(idx);
+      has_best = true;
+    }
+  }
+  return best_idx;
+}
+
+__mlu_func__ int32_t row_gumbel_sample(const float* row_ptr,
+                                       int32_t vocab,
+                                       uint64_t seed,
+                                       uint64_t row_offset,
+                                       uint32_t purpose,
+                                       uint32_t pos) {
+  uint32_t k0, k1, k2;
+  derive_keys(seed, row_offset, purpose, pos, k0, k1, k2);
+  float best_val = -INFINITY;
+  int32_t best_idx = 0;
+  bool has_best = false;
+  float* u_buf = reinterpret_cast<float*>(nram_rng0);
+  int32_t c = 0;
+  for (int32_t start = 0; start < vocab; start += kChunkV, ++c) {
+    int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
+    uint32_t ulen = static_cast<uint32_t>(len);
+    float* cur_t = (c & 1) ? nram_target2 : nram_target;
+    // Issue async GDRAM load FIRST, then compute RNG + Gumbel in SIMD
+    // concurrently.
+    __memcpy_async(cur_t,
+                   row_ptr + start,
+                   static_cast<size_t>(len) * sizeof(float),
+                   GDRAM2NRAM);
+    generate_uniform_chunk(
+        u_buf, static_cast<uint32_t>(start), ulen, k0, k1, k2);
+    __bang_log2(u_buf, u_buf, ulen);
+    __bang_mul_scalar(u_buf, u_buf, -1.0f, ulen);
+    __bang_log2(u_buf, u_buf, ulen);
+    __bang_mul_scalar(u_buf, u_buf, -kLn2, ulen);
+    __asm__ volatile("sync.pio.csimd;");
+    __bang_add(cur_t, cur_t, u_buf, ulen);
+    float val;
+    uint32_t idx;
+    mlisa_argmax_f32(cur_t, ulen, val, idx);
+    sync_compute_to_io();
+    if (!has_best || val > best_val) {
+      best_val = val;
+      best_idx = start + static_cast<int32_t>(idx);
+      has_best = true;
+    }
+  }
+  return best_idx;
+}
+
+__mlu_func__ float mlisa_sum_f32(const float* src, uint32_t len) {
+  float val;
+  __asm__ volatile("sum.nram.f32 %[v], [%[s]], %[n];\n\t"
+                   : [v] "=r"(val)
+                   : [s] "r"(src), [n] "r"(len));
+  return val;
+}
+
+__mlu_func__ void mlisa_sub_clamp_mul_f32(float* dst,
+                                          const float* src,
+                                          uint32_t len,
+                                          float sub_v,
+                                          float /*clamp_v*/,
+                                          float mul_v) {
+  __asm__ volatile(
+      "fuse.nram.f32 [%[d]], %[n], [%[s]], .sub(%[sv]), .mul(%[mv]);\n\t"
+      :
+      : [d] "r"(dst),
+        [n] "r"(len),
+        [s] "r"(src),
+        [sv] "r"(sub_v),
+        [mv] "r"(mul_v));
+}
+
+__mlu_func__ void compute_lse_pair(const float* target_row,
+                                   const float* draft_row,
+                                   int32_t vocab,
+                                   int32_t draft_id,
+                                   float& lse_p,
+                                   float& lse_q,
+                                   float& t_d,
+                                   float& q_d) {
+  float m_p = -INFINITY, s_p = 0.0f;
+  float m_q = -INFINITY, s_q = 0.0f;
+  t_d = -INFINITY;
+  q_d = -INFINITY;
+  int32_t num_chunks = (vocab + kChunkV - 1) / kChunkV;
+  int32_t len0 = (vocab < kChunkV) ? vocab : kChunkV;
+  __memcpy_async(nram_target,
+                 target_row,
+                 static_cast<size_t>(len0) * sizeof(float),
+                 GDRAM2NRAM);
+  __memcpy_async(nram_draft,
+                 draft_row,
+                 static_cast<size_t>(len0) * sizeof(float),
+                 GDRAM2NRAM);
+  for (int32_t c = 0; c < num_chunks; ++c) {
+    int32_t start = c * kChunkV;
+    int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
+    uint32_t ulen = static_cast<uint32_t>(len);
+    float* cur_t = (c & 1) ? nram_target2 : nram_target;
+    float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
+    float* next_t = (c & 1) ? nram_target : nram_target2;
+    float* next_d = (c & 1) ? nram_draft : nram_draft2;
+    if (draft_id >= start && draft_id < start + len) {
+      __sync_io();
+      t_d = cur_t[draft_id - start];
+      q_d = cur_d[draft_id - start];
+    } else {
+      __asm__ volatile("sync.pio.csimd;");
+    }
+    if (c + 1 < num_chunks) {
+      int32_t next_start = start + kChunkV;
+      int32_t next_len =
+          (vocab - next_start < kChunkV) ? (vocab - next_start) : kChunkV;
+      __memcpy_async(next_t,
+                     target_row + next_start,
+                     static_cast<size_t>(next_len) * sizeof(float),
+                     GDRAM2NRAM);
+      __memcpy_async(next_d,
+                     draft_row + next_start,
+                     static_cast<size_t>(next_len) * sizeof(float),
+                     GDRAM2NRAM);
+    }
+    // Target chunk LSE update
+    float mc_p = mlisa_max_f32(cur_t, ulen);
+    if (mc_p > -INFINITY) {
+      float m_new = (mc_p > m_p) ? mc_p : m_p;
+      mlisa_sub_clamp_mul_f32(cur_t, cur_t, ulen, m_new, kExpClampMin, kLog2E);
+      __bang_pow2(cur_t, cur_t, ulen);
+      float sc_p = mlisa_sum_f32(cur_t, ulen);
+      if (m_p == -INFINITY) {
+        m_p = m_new;
+        s_p = sc_p;
+      } else if (m_new > m_p) {
+        s_p = s_p * expf(m_p - m_new) + sc_p;
+        m_p = m_new;
+      } else {
+        s_p += sc_p;
+      }
+    }
+    // Draft chunk LSE update
+    float mc_q = mlisa_max_f32(cur_d, ulen);
+    if (mc_q > -INFINITY) {
+      float m_new = (mc_q > m_q) ? mc_q : m_q;
+      mlisa_sub_clamp_mul_f32(cur_d, cur_d, ulen, m_new, kExpClampMin, kLog2E);
+      __bang_pow2(cur_d, cur_d, ulen);
+      float sc_q = mlisa_sum_f32(cur_d, ulen);
+      if (m_q == -INFINITY) {
+        m_q = m_new;
+        s_q = sc_q;
+      } else if (m_new > m_q) {
+        s_q = s_q * expf(m_q - m_new) + sc_q;
+        m_q = m_new;
+      } else {
+        s_q += sc_q;
+      }
+    }
+    __sync_compute();
+  }
+  lse_p = (s_p > 0.0f) ? (m_p + logf(s_p)) : -INFINITY;
+  lse_q = (s_q > 0.0f) ? (m_q + logf(s_q)) : -INFINITY;
+}
+
+__mlu_func__ int32_t row_recovery_sample(const float* target_row,
+                                         const float* draft_row,
+                                         int32_t vocab,
+                                         float lse_p,
+                                         float lse_q,
+                                         uint64_t seed,
+                                         uint64_t row_offset,
+                                         uint32_t pos) {
+  if (lse_p == -INFINITY) {
+    lse_p = 0.0f;
+  }
+  if (lse_q == -INFINITY) {
+    lse_q = 0.0f;
+  }
+  uint32_t k0, k1, k2;
+  derive_keys(seed, row_offset, kPurposeSample, pos, k0, k1, k2);
+  float best_score = 0.0f;
+  int32_t best_idx = -1;
+  float* u_buf = reinterpret_cast<float*>(nram_rng0);
+  int32_t num_chunks = (vocab + kChunkV - 1) / kChunkV;
+  int32_t len0 = (vocab < kChunkV) ? vocab : kChunkV;
+  __memcpy_async(nram_target,
+                 target_row,
+                 static_cast<size_t>(len0) * sizeof(float),
+                 GDRAM2NRAM);
+  __memcpy_async(nram_draft,
+                 draft_row,
+                 static_cast<size_t>(len0) * sizeof(float),
+                 GDRAM2NRAM);
+  for (int32_t c = 0; c < num_chunks; ++c) {
+    int32_t start = c * kChunkV;
+    int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
+    uint32_t ulen = static_cast<uint32_t>(len);
+    float* cur_t = (c & 1) ? nram_target2 : nram_target;
+    float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
+    float* next_t = (c & 1) ? nram_target : nram_target2;
+    float* next_d = (c & 1) ? nram_draft : nram_draft2;
+    __asm__ volatile("sync.pio.csimd;");
+    if (c + 1 < num_chunks) {
+      int32_t next_start = start + kChunkV;
+      int32_t next_len =
+          (vocab - next_start < kChunkV) ? (vocab - next_start) : kChunkV;
+      __memcpy_async(next_t,
+                     target_row + next_start,
+                     static_cast<size_t>(next_len) * sizeof(float),
+                     GDRAM2NRAM);
+      __memcpy_async(next_d,
+                     draft_row + next_start,
+                     static_cast<size_t>(next_len) * sizeof(float),
+                     GDRAM2NRAM);
+    }
+    // p = exp(target - lse_p)
+    mlisa_sub_clamp_mul_f32(cur_t, cur_t, ulen, lse_p, kExpClampMin, kLog2E);
+    __bang_pow2(cur_t, cur_t, ulen);
+    // q = exp(draft - lse_q)
+    mlisa_sub_clamp_mul_f32(cur_d, cur_d, ulen, lse_q, kExpClampMin, kLog2E);
+    __bang_pow2(cur_d, cur_d, ulen);
+    // neg_inv_e = 1 / log2(u) < 0
+    generate_uniform_chunk(
+        u_buf, static_cast<uint32_t>(start), ulen, k0, k1, k2);
+    __bang_log2(u_buf, u_buf, ulen);
+    __bang_recip(u_buf, u_buf, ulen);
+    // score = -(max(p - q, 0) * (1 / log2(u))) = max(p - q, 0) / (-log2(u))
+    __asm__ volatile(
+        "fuse.nram.f32 [%[dst]], %[n], [%[p]], .sub([%[q]]), .relu(), "
+        ".mul([%[ie]]), .neg();\n\t"
+        :
+        : [dst] "r"(cur_t),
+          [n] "r"(ulen),
+          [p] "r"(cur_t),
+          [q] "r"(cur_d),
+          [ie] "r"(u_buf));
+    float val;
+    uint32_t idx;
+    mlisa_argmax_f32(cur_t, ulen, val, idx);
+    sync_compute_to_io();
+    if (val > best_score) {
+      best_score = val;
+      best_idx = start + static_cast<int32_t>(idx);
+    }
+  }
+  if (best_idx < 0) {
+    // Degenerate numerical tie where max(p - q, 0) == 0 everywhere.
+    return row_gumbel_sample(
+        target_row, vocab, seed, row_offset, kPurposeSample, pos);
+  }
+  return best_idx;
+}
+
+__mlu_global__ void rejection_sample_rows_kernel(const float* target,
+                                                 const int32_t* tokens,
+                                                 const float* draft,
+                                                 const bool* do_sample,
+                                                 uint64_t seed,
+                                                 uint64_t offset,
+                                                 int32_t* output,
+                                                 int64_t batch,
+                                                 int32_t width,
+                                                 int32_t vocab,
+                                                 int64_t mode) {
+  if (__is_mpu()) {
+    return;
+  }
+  if (mode != 0) {
+    init_idx_table(vocab);
+  }
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const bool has_draft = (draft != nullptr);
+
+  for (int64_t b = taskId; b < batch; b += taskDim) {
+    bool is_random = (mode == 1);
+    if (mode == 2) {
+      is_random =
+          (__load_gdram(reinterpret_cast<const uint8_t*>(do_sample) + b) != 0);
+    }
+    const uint64_t row_offset = offset + static_cast<uint64_t>(b);
+
+    const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+    int32_t* out_row = output + b * verify_width;
+    const float* target_base = target + b * verify_width * vocab64;
+    const float* draft_base =
+        has_draft ? (draft + b * static_cast<int64_t>(width) * vocab64)
+                  : nullptr;
+
+    // Load draft ids if width fits in NRAM scratch.
+    bool use_nram_ids = (width > 0 && width <= 1024);
+    if (use_nram_ids) {
+      __memcpy(nram_draft_ids,
+               tok_row,
+               static_cast<size_t>(width) * sizeof(int32_t),
+               GDRAM2NRAM);
+    }
+    bool use_nram_out = (verify_width <= 1024);
+    if (use_nram_out) {
+      for (int32_t j = 0; j < width + 1; ++j) {
+        nram_out_ids[j] = -1;
+      }
+    } else {
+      for (int32_t j = 0; j < width + 1; ++j) {
+        __store_gdram(out_row + j, -1);
+      }
+    }
+
+    bool all_accepted = true;
+    for (int32_t j = 0; j < width; ++j) {
+      int32_t d = use_nram_ids ? nram_draft_ids[j] : __load_gdram(tok_row + j);
+      const float* t_row = target_base + static_cast<int64_t>(j) * vocab64;
+      if (!is_random) {
+        int32_t t_id = row_greedy_argmax(t_row, vocab);
+        if (use_nram_out) {
+          nram_out_ids[j] = t_id;
+        } else {
+          __store_gdram(out_row + j, t_id);
+        }
+        if (t_id != d) {
+          all_accepted = false;
+          break;
+        }
+      } else if (!has_draft) {
+        int32_t t_id = row_gumbel_sample(t_row,
+                                         vocab,
+                                         seed,
+                                         row_offset,
+                                         kPurposeSample,
+                                         static_cast<uint32_t>(j));
+        if (use_nram_out) {
+          nram_out_ids[j] = t_id;
+        } else {
+          __store_gdram(out_row + j, t_id);
+        }
+        if (d < 0 || t_id != d) {
+          all_accepted = false;
+          break;
+        }
+      } else {
+        if (d < 0) {
+          int32_t t_id = row_gumbel_sample(t_row,
+                                           vocab,
+                                           seed,
+                                           row_offset,
+                                           kPurposeSample,
+                                           static_cast<uint32_t>(j));
+          if (use_nram_out) {
+            nram_out_ids[j] = t_id;
+          } else {
+            __store_gdram(out_row + j, t_id);
+          }
+          all_accepted = false;
+          break;
+        }
+        const float* d_row = draft_base + static_cast<int64_t>(j) * vocab64;
+        float lse_p, lse_q, t_d, q_d;
+        compute_lse_pair(t_row, d_row, vocab, d, lse_p, lse_q, t_d, q_d);
+        float u_acc = scalar_uniform(
+            seed, row_offset, kPurposeAccept, static_cast<uint32_t>(j));
+        bool accepted = false;
+        if (t_d > -INFINITY) {
+          if (q_d == -INFINITY) {
+            accepted = true;
+          } else {
+            float log_acc = (t_d - lse_p) - (q_d - lse_q);
+            accepted = (logf(u_acc) < log_acc);
+          }
+        }
+        if (accepted) {
+          if (use_nram_out) {
+            nram_out_ids[j] = d;
+          } else {
+            __store_gdram(out_row + j, d);
+          }
+        } else {
+          int32_t rec_id = row_recovery_sample(t_row,
+                                               d_row,
+                                               vocab,
+                                               lse_p,
+                                               lse_q,
+                                               seed,
+                                               row_offset,
+                                               static_cast<uint32_t>(j));
+          if (use_nram_out) {
+            nram_out_ids[j] = rec_id;
+          } else {
+            __store_gdram(out_row + j, rec_id);
+          }
+          all_accepted = false;
+          break;
+        }
+      }
+    }
+
+    if (all_accepted) {
+      const float* bonus_row =
+          target_base + static_cast<int64_t>(width) * vocab64;
+      int32_t bonus_id = is_random
+                             ? row_gumbel_sample(bonus_row,
+                                                 vocab,
+                                                 seed,
+                                                 row_offset,
+                                                 kPurposeBonus,
+                                                 static_cast<uint32_t>(width))
+                             : row_greedy_argmax(bonus_row, vocab);
+      if (use_nram_out) {
+        nram_out_ids[width] = bonus_id;
+      } else {
+        __store_gdram(out_row + width, bonus_id);
+      }
+    }
+
+    if (use_nram_out) {
+      __memcpy(out_row,
+               nram_out_ids,
+               static_cast<size_t>(width + 1) * sizeof(int32_t),
+               NRAM2GDRAM);
+    }
+  }
+}
+
+__mlu_global__ void rejection_sample_greedy_kernel(const float* target,
+                                                   const int32_t* tokens,
+                                                   int32_t* output,
+                                                   int64_t batch,
+                                                   int32_t width,
+                                                   int32_t vocab) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ float g_buf0[kChunkGreedy];
+  __nram__ float g_buf1[kChunkGreedy];
+  __nram__ int32_t g_ids[1024];
+  __nram__ int32_t g_out[1024];
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const int32_t num_chunks = (vocab + kChunkGreedy - 1) / kChunkGreedy;
+  const int32_t chunk_sz_raw =
+      (((vocab + num_chunks - 1) / num_chunks) + 127) & ~127;
+  const int32_t chunk_sz =
+      (chunk_sz_raw < kChunkGreedy) ? chunk_sz_raw : kChunkGreedy;
+  const int32_t len0 = (vocab < chunk_sz) ? vocab : chunk_sz;
+
+  for (int64_t b = taskId; b < batch; b += taskDim) {
+    const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+    int32_t* out_row = output + b * verify_width;
+    const float* target_base = target + b * verify_width * vocab64;
+
+    bool use_nram_ids = (width > 0 && width <= 1024);
+    if (use_nram_ids) {
+      __memcpy(g_ids,
+               tok_row,
+               static_cast<size_t>(width) * sizeof(int32_t),
+               GDRAM2NRAM);
+    }
+    bool use_nram_out = (verify_width <= 1024);
+    if (use_nram_out) {
+      for (int32_t j = 0; j < width + 1; ++j) {
+        g_out[j] = -1;
+      }
+    } else {
+      for (int32_t j = 0; j < width + 1; ++j) {
+        __store_gdram(out_row + j, -1);
+      }
+    }
+
+    int32_t buf_idx = 0;
+    bool has_prefetched = false;
+    for (int32_t j = 0; j <= width; ++j) {
+      const float* row_ptr = target_base + static_cast<int64_t>(j) * vocab64;
+      if (!has_prefetched) {
+        buf_idx = 0;
+        __memcpy_async(g_buf0,
+                       row_ptr,
+                       static_cast<size_t>(len0) * sizeof(float),
+                       GDRAM2NRAM);
+      }
+      has_prefetched = false;
+      const int32_t d =
+          (j < width) ? (use_nram_ids ? g_ids[j] : __load_gdram(tok_row + j))
+                      : -1;
+      float best_val = -INFINITY;
+      int32_t best_idx = 0;
+      bool has_best = false;
+      for (int32_t c = 0; c < num_chunks; ++c) {
+        int32_t start = c * chunk_sz;
+        int32_t len = (vocab - start < chunk_sz) ? (vocab - start) : chunk_sz;
+        float* cur_buf = (buf_idx & 1) ? g_buf1 : g_buf0;
+        float* next_buf = (buf_idx & 1) ? g_buf0 : g_buf1;
+        __asm__ volatile("sync.pio.csimd;");
+        if (c + 1 < num_chunks) {
+          int32_t next_start = start + chunk_sz;
+          int32_t next_len =
+              (vocab - next_start < chunk_sz) ? (vocab - next_start) : chunk_sz;
+          __memcpy_async(next_buf,
+                         row_ptr + next_start,
+                         static_cast<size_t>(next_len) * sizeof(float),
+                         GDRAM2NRAM);
+          ++buf_idx;
+        } else if (j >= 1 && d >= 0) {
+          __memcpy_async(next_buf,
+                         target_base + static_cast<int64_t>(j + 1) * vocab64,
+                         static_cast<size_t>(len0) * sizeof(float),
+                         GDRAM2NRAM);
+          ++buf_idx;
+          has_prefetched = true;
+        }
+        float val;
+        uint32_t idx;
+        mlisa_argmax_f32(cur_buf, static_cast<uint32_t>(len), val, idx);
+        sync_compute_to_io();
+        if (!has_best || val > best_val) {
+          best_val = val;
+          best_idx = start + static_cast<int32_t>(idx);
+          has_best = true;
+        }
+      }
+      if (use_nram_out) {
+        g_out[j] = best_idx;
+      } else {
+        __store_gdram(out_row + j, best_idx);
+      }
+      if (j < width && best_idx != d) {
+        if (has_prefetched) {
+          __sync_io();
+        }
+        break;
+      }
+    }
+    if (use_nram_out) {
+      __memcpy(out_row,
+               g_out,
+               static_cast<size_t>(width + 1) * sizeof(int32_t),
+               NRAM2GDRAM);
+    }
+  }
+}
+
+// 64 cache-line-isolated monotonic atomic counters (512B stride, never reset
+// via non-atomic store).
+
+__mlu_global__ void rejection_sample_greedy_cluster_kernel(
+    const float* target,
+    const int32_t* tokens,
+    int32_t* output,
+    int64_t batch,
+    int32_t width,
+    int32_t vocab,
+    int32_t* work_counter) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ float g_buf0[kChunkGreedyCluster];
+  __nram__ float g_buf1[kChunkGreedyCluster];
+  __nram__ int32_t g_ids[1024];
+  __nram__ int32_t g_out[1024];
+  __nram__ int32_t g_atom[16];
+  __mlu_shared__ float sram_val[8];
+  __mlu_shared__ int32_t sram_idx[8];
+  __mlu_shared__ int32_t sram_b[2];
+
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const int32_t cid = static_cast<int32_t>(coreId);
+  const int32_t slice = (((vocab + 3) / 4) + 127) & ~127;
+  const int32_t v_begin = cid * slice;
+  const int32_t v_end = (v_begin + slice < vocab) ? (v_begin + slice) : vocab;
+  const int32_t my_len = (v_begin < vocab) ? (v_end - v_begin) : 0;
+  const int32_t num_chunks =
+      (my_len > 0) ? ((my_len + kChunkGreedyCluster - 1) / kChunkGreedyCluster)
+                   : 0;
+  const int32_t len0 =
+      (my_len < kChunkGreedyCluster) ? my_len : kChunkGreedyCluster;
+  const bool dynamic_steal = (batch > static_cast<int64_t>(taskDimY));
+
+  int32_t sram_iter = 0;
+  int32_t b_iter = 0;
+  int64_t b = static_cast<int64_t>(taskIdY);
+  while (b < batch) {
+    const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+    int32_t* out_row = output + b * verify_width;
+    const float* target_base = target + b * verify_width * vocab64;
+
+    bool use_nram_ids = (width > 0 && width <= 1024);
+    if (use_nram_ids) {
+      __memcpy(g_ids,
+               tok_row,
+               static_cast<size_t>(width) * sizeof(int32_t),
+               GDRAM2NRAM);
+    }
+    bool use_nram_out = (verify_width <= 1024);
+    if (cid == 0) {
+      if (use_nram_out) {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          g_out[j] = -1;
+        }
+      } else {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          __store_gdram(out_row + j, -1);
+        }
+      }
+    }
+
+    for (int32_t j = 0; j <= width; ++j) {
+      const float* row_ptr =
+          target_base + static_cast<int64_t>(j) * vocab64 + v_begin;
+      float local_val = -INFINITY;
+      int32_t local_idx = -1;
+      if (num_chunks == 1) {
+        __memcpy_async(g_buf0,
+                       row_ptr,
+                       static_cast<size_t>(my_len) * sizeof(float),
+                       GDRAM2NRAM);
+        __asm__ volatile("sync.pio.csimd;");
+        uint32_t idx;
+        mlisa_argmax_f32(g_buf0, static_cast<uint32_t>(my_len), local_val, idx);
+        sync_compute_to_io();
+        local_idx = v_begin + static_cast<int32_t>(idx);
+      } else if (num_chunks > 1) {
+        bool has_best = false;
+        __memcpy_async(g_buf0,
+                       row_ptr,
+                       static_cast<size_t>(len0) * sizeof(float),
+                       GDRAM2NRAM);
+        for (int32_t c = 0; c < num_chunks; ++c) {
+          int32_t start = c * kChunkGreedyCluster;
+          int32_t len = (my_len - start < kChunkGreedyCluster)
+                            ? (my_len - start)
+                            : kChunkGreedyCluster;
+          float* cur_buf = (c & 1) ? g_buf1 : g_buf0;
+          float* next_buf = (c & 1) ? g_buf0 : g_buf1;
+          __asm__ volatile("sync.pio.csimd;");
+          if (c + 1 < num_chunks) {
+            int32_t next_start = start + kChunkGreedyCluster;
+            int32_t next_len = (my_len - next_start < kChunkGreedyCluster)
+                                   ? (my_len - next_start)
+                                   : kChunkGreedyCluster;
+            __memcpy_async(next_buf,
+                           row_ptr + next_start,
+                           static_cast<size_t>(next_len) * sizeof(float),
+                           GDRAM2NRAM);
+          }
+          float val;
+          uint32_t idx;
+          mlisa_argmax_f32(cur_buf, static_cast<uint32_t>(len), val, idx);
+          sync_compute_to_io();
+          if (!has_best || val > local_val) {
+            local_val = val;
+            local_idx = v_begin + start + static_cast<int32_t>(idx);
+            has_best = true;
+          }
+        }
+      }
+      int32_t slot = (sram_iter & 1) * 4;
+      ++sram_iter;
+      __store_sram(sram_val + slot + cid, local_val);
+      __store_sram(sram_idx + slot + cid, local_idx);
+      __sync_all_ipu_within_cluster();
+
+      float best_val = -INFINITY;
+      int32_t best_idx = 0;
+      bool has_global = false;
+      for (int32_t k = 0; k < 4; ++k) {
+        int32_t ki = __load_sram(sram_idx + slot + k);
+        if (ki >= 0) {
+          float kv = __load_sram(sram_val + slot + k);
+          if (!has_global || kv > best_val) {
+            best_val = kv;
+            best_idx = ki;
+            has_global = true;
+          }
+        }
+      }
+      if (cid == 0) {
+        if (use_nram_out) {
+          g_out[j] = best_idx;
+        } else {
+          __store_gdram(out_row + j, best_idx);
+        }
+      }
+      if (j < width) {
+        int32_t d = use_nram_ids ? g_ids[j] : __load_gdram(tok_row + j);
+        if (best_idx != d) {
+          break;
+        }
+      }
+    }
+    if (cid == 0 && use_nram_out) {
+      __memcpy(out_row,
+               g_out,
+               static_cast<size_t>(width + 1) * sizeof(int32_t),
+               NRAM2GDRAM);
+    }
+    if (!dynamic_steal) {
+      break;
+    }
+    int32_t bslot = b_iter & 1;
+    ++b_iter;
+    if (cid == 0) {
+      __bang_atomic_add_async(
+          g_atom, work_counter, static_cast<int32_t>(1), 1u);
+      __sync_io();
+      uint32_t stolen_idx = static_cast<uint32_t>(__load_nram(g_atom));
+      int32_t next_b =
+          static_cast<int32_t>(taskDimY) + static_cast<int32_t>(stolen_idx);
+      __store_sram(sram_b + bslot, next_b);
+    }
+    __sync_all_ipu_within_cluster();
+    b = static_cast<int64_t>(__load_sram(sram_b + bslot));
+  }
+}
+
+__mlu_func__ int32_t cluster_slice_greedy_argmax(const float* row_ptr,
+                                                 int32_t v_begin,
+                                                 int32_t my_len,
+                                                 int32_t cid,
+                                                 float* sram_val,
+                                                 int32_t* sram_idx,
+                                                 int32_t& sram_iter) {
+  float local_val = -INFINITY;
+  int32_t local_idx = -1;
+  if (my_len > 0) {
+    int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
+    if (num_chunks == 1) {
+      __memcpy_async(nram_target,
+                     row_ptr + v_begin,
+                     static_cast<size_t>(my_len) * sizeof(float),
+                     GDRAM2NRAM);
+      __asm__ volatile("sync.pio.csimd;");
+      uint32_t idx;
+      mlisa_argmax_f32(
+          nram_target, static_cast<uint32_t>(my_len), local_val, idx);
+      sync_compute_to_io();
+      local_idx = v_begin + static_cast<int32_t>(idx);
+    } else {
+      bool has_best = false;
+      __memcpy_async(nram_target,
+                     row_ptr + v_begin,
+                     static_cast<size_t>(kChunkV) * sizeof(float),
+                     GDRAM2NRAM);
+      for (int32_t c = 0; c < num_chunks; ++c) {
+        int32_t start = c * kChunkV;
+        int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+        float* cur_buf = (c & 1) ? nram_draft : nram_target;
+        float* next_buf = (c & 1) ? nram_target : nram_draft;
+        __asm__ volatile("sync.pio.csimd;");
+        if (c + 1 < num_chunks) {
+          int32_t next_start = start + kChunkV;
+          int32_t next_len =
+              (my_len - next_start < kChunkV) ? (my_len - next_start) : kChunkV;
+          __memcpy_async(next_buf,
+                         row_ptr + v_begin + next_start,
+                         static_cast<size_t>(next_len) * sizeof(float),
+                         GDRAM2NRAM);
+        }
+        float val;
+        uint32_t idx;
+        mlisa_argmax_f32(cur_buf, static_cast<uint32_t>(len), val, idx);
+        sync_compute_to_io();
+        if (!has_best || val > local_val) {
+          local_val = val;
+          local_idx = v_begin + start + static_cast<int32_t>(idx);
+          has_best = true;
+        }
+      }
+    }
+  }
+  int32_t slot = (sram_iter & 1) * 4;
+  ++sram_iter;
+  __store_sram(sram_val + slot + cid, local_val);
+  __store_sram(sram_idx + slot + cid, local_idx);
+  __sync_all_ipu_within_cluster();
+  float best_val = -INFINITY;
+  int32_t best_idx = 0;
+  bool has_global = false;
+  for (int32_t k = 0; k < 4; ++k) {
+    int32_t ki = __load_sram(sram_idx + slot + k);
+    if (ki >= 0) {
+      float kv = __load_sram(sram_val + slot + k);
+      if (!has_global || kv > best_val) {
+        best_val = kv;
+        best_idx = ki;
+        has_global = true;
+      }
+    }
+  }
+  return best_idx;
+}
+
+__mlu_func__ int32_t cluster_slice_gumbel_sample(const float* row_ptr,
+                                                 int32_t v_begin,
+                                                 int32_t my_len,
+                                                 int32_t cid,
+                                                 uint64_t seed,
+                                                 uint64_t row_offset,
+                                                 uint32_t purpose,
+                                                 uint32_t pos,
+                                                 float* sram_val,
+                                                 int32_t* sram_idx,
+                                                 int32_t& sram_iter) {
+  float local_val = -INFINITY;
+  int32_t local_idx = -1;
+  if (my_len > 0) {
+    uint32_t k0, k1, k2;
+    derive_keys(seed, row_offset, purpose, pos, k0, k1, k2);
+    bool has_best = false;
+    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    int32_t c = 0;
+    for (int32_t start = 0; start < my_len; start += kChunkV, ++c) {
+      int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+      uint32_t ulen = static_cast<uint32_t>(len);
+      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      __memcpy_async(cur_t,
+                     row_ptr + v_begin + start,
+                     static_cast<size_t>(len) * sizeof(float),
+                     GDRAM2NRAM);
+      generate_uniform_chunk(
+          u_buf, static_cast<uint32_t>(v_begin + start), ulen, k0, k1, k2);
+      __bang_log2(u_buf, u_buf, ulen);
+      __bang_mul_scalar(u_buf, u_buf, -1.0f, ulen);
+      __bang_log2(u_buf, u_buf, ulen);
+      __bang_mul_scalar(u_buf, u_buf, -kLn2, ulen);
+      __asm__ volatile("sync.pio.csimd;");
+      __bang_add(cur_t, cur_t, u_buf, ulen);
+      float val;
+      uint32_t idx;
+      mlisa_argmax_f32(cur_t, ulen, val, idx);
+      sync_compute_to_io();
+      if (!has_best || val > local_val) {
+        local_val = val;
+        local_idx = v_begin + start + static_cast<int32_t>(idx);
+        has_best = true;
+      }
+    }
+  }
+  int32_t slot = (sram_iter & 1) * 4;
+  ++sram_iter;
+  __store_sram(sram_val + slot + cid, local_val);
+  __store_sram(sram_idx + slot + cid, local_idx);
+  __sync_all_ipu_within_cluster();
+  float best_val = -INFINITY;
+  int32_t best_idx = 0;
+  bool has_global = false;
+  for (int32_t k = 0; k < 4; ++k) {
+    int32_t ki = __load_sram(sram_idx + slot + k);
+    if (ki >= 0) {
+      float kv = __load_sram(sram_val + slot + k);
+      if (!has_global || kv > best_val) {
+        best_val = kv;
+        best_idx = ki;
+        has_global = true;
+      }
+    }
+  }
+  return best_idx;
+}
+
+__mlu_func__ void cluster_slice_lse_pair(const float* target_row,
+                                         const float* draft_row,
+                                         int32_t v_begin,
+                                         int32_t my_len,
+                                         int32_t cid,
+                                         int32_t draft_id,
+                                         float& lse_p,
+                                         float& lse_q,
+                                         float& t_d,
+                                         float& q_d,
+                                         float* sram_lse,
+                                         int32_t& sram_iter) {
+  float m_p = -INFINITY, s_p = 0.0f;
+  float m_q = -INFINITY, s_q = 0.0f;
+  t_d = __load_gdram(target_row + draft_id);
+  q_d = __load_gdram(draft_row + draft_id);
+  if (my_len > 0) {
+    int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
+    int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
+    __memcpy_async(nram_target,
+                   target_row + v_begin,
+                   static_cast<size_t>(len0) * sizeof(float),
+                   GDRAM2NRAM);
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      int32_t start = c * kChunkV;
+      int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+      uint32_t ulen = static_cast<uint32_t>(len);
+      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
+      float* next_t = (c & 1) ? nram_target : nram_target2;
+      // Wait for cur_t, immediately start loading cur_d while computing target
+      // LSE.
+      __asm__ volatile("sync.pio.csimd;");
+      __memcpy_async(cur_d,
+                     draft_row + v_begin + start,
+                     static_cast<size_t>(len) * sizeof(float),
+                     GDRAM2NRAM);
+      float mc_p = mlisa_max_f32(cur_t, ulen);
+      if (mc_p > -INFINITY) {
+        float m_new = (mc_p > m_p) ? mc_p : m_p;
+        mlisa_sub_clamp_mul_f32(
+            cur_t, cur_t, ulen, m_new, kExpClampMin, kLog2E);
+        __bang_pow2(cur_t, cur_t, ulen);
+        float sc_p = mlisa_sum_f32(cur_t, ulen);
+        if (m_p == -INFINITY) {
+          m_p = m_new;
+          s_p = sc_p;
+        } else if (m_new > m_p) {
+          s_p = s_p * expf(m_p - m_new) + sc_p;
+          m_p = m_new;
+        } else {
+          s_p += sc_p;
+        }
+      }
+      sync_compute_to_io();
+      // Wait for cur_d, immediately start loading next_t while computing draft
+      // LSE.
+      __asm__ volatile("sync.pio.csimd;");
+      if (c + 1 < num_chunks) {
+        int32_t next_start = start + kChunkV;
+        int32_t next_len =
+            (my_len - next_start < kChunkV) ? (my_len - next_start) : kChunkV;
+        __memcpy_async(next_t,
+                       target_row + v_begin + next_start,
+                       static_cast<size_t>(next_len) * sizeof(float),
+                       GDRAM2NRAM);
+      }
+      float mc_q = mlisa_max_f32(cur_d, ulen);
+      if (mc_q > -INFINITY) {
+        float m_new = (mc_q > m_q) ? mc_q : m_q;
+        mlisa_sub_clamp_mul_f32(
+            cur_d, cur_d, ulen, m_new, kExpClampMin, kLog2E);
+        __bang_pow2(cur_d, cur_d, ulen);
+        float sc_q = mlisa_sum_f32(cur_d, ulen);
+        if (m_q == -INFINITY) {
+          m_q = m_new;
+          s_q = sc_q;
+        } else if (m_new > m_q) {
+          s_q = s_q * expf(m_q - m_new) + sc_q;
+          m_q = m_new;
+        } else {
+          s_q += sc_q;
+        }
+      }
+      sync_compute_to_io();
+    }
+  }
+  // 16 floats per slot (4 cores x 4 floats: mp, sp, mq, sq)
+  int32_t slot = (sram_iter & 1) * 16;
+  ++sram_iter;
+  __store_sram(sram_lse + slot + cid * 4 + 0, m_p);
+  __store_sram(sram_lse + slot + cid * 4 + 1, s_p);
+  __store_sram(sram_lse + slot + cid * 4 + 2, m_q);
+  __store_sram(sram_lse + slot + cid * 4 + 3, s_q);
+  __sync_all_ipu_within_cluster();
+
+  float gm_p = -INFINITY, gs_p = 0.0f;
+  float gm_q = -INFINITY, gs_q = 0.0f;
+  for (int32_t k = 0; k < 4; ++k) {
+    float km = __load_sram(sram_lse + slot + k * 4 + 0);
+    if (km > gm_p) {
+      gm_p = km;
+    }
+    float kq = __load_sram(sram_lse + slot + k * 4 + 2);
+    if (kq > gm_q) {
+      gm_q = kq;
+    }
+  }
+  for (int32_t k = 0; k < 4; ++k) {
+    float km = __load_sram(sram_lse + slot + k * 4 + 0);
+    float ks = __load_sram(sram_lse + slot + k * 4 + 1);
+    if (km > -INFINITY && ks > 0.0f) {
+      gs_p += (km == gm_p) ? ks : (ks * expf(km - gm_p));
+    }
+    float kqm = __load_sram(sram_lse + slot + k * 4 + 2);
+    float kqs = __load_sram(sram_lse + slot + k * 4 + 3);
+    if (kqm > -INFINITY && kqs > 0.0f) {
+      gs_q += (kqm == gm_q) ? kqs : (kqs * expf(kqm - gm_q));
+    }
+  }
+  lse_p = (gs_p > 0.0f) ? (gm_p + logf(gs_p)) : -INFINITY;
+  lse_q = (gs_q > 0.0f) ? (gm_q + logf(gs_q)) : -INFINITY;
+}
+
+__mlu_func__ int32_t cluster_slice_recovery_sample(const float* target_row,
+                                                   const float* draft_row,
+                                                   int32_t v_begin,
+                                                   int32_t my_len,
+                                                   int32_t cid,
+                                                   float lse_p,
+                                                   float lse_q,
+                                                   uint64_t seed,
+                                                   uint64_t row_offset,
+                                                   uint32_t pos,
+                                                   float* sram_val,
+                                                   int32_t* sram_idx,
+                                                   int32_t& sram_iter) {
+  if (lse_p == -INFINITY) {
+    lse_p = 0.0f;
+  }
+  if (lse_q == -INFINITY) {
+    lse_q = 0.0f;
+  }
+  float local_score = 0.0f;
+  int32_t local_idx = -1;
+  if (my_len > 0) {
+    uint32_t k0, k1, k2;
+    derive_keys(seed, row_offset, kPurposeSample, pos, k0, k1, k2);
+    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
+    int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
+    __memcpy_async(nram_target,
+                   target_row + v_begin,
+                   static_cast<size_t>(len0) * sizeof(float),
+                   GDRAM2NRAM);
+    __memcpy_async(nram_draft,
+                   draft_row + v_begin,
+                   static_cast<size_t>(len0) * sizeof(float),
+                   GDRAM2NRAM);
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      int32_t start = c * kChunkV;
+      int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+      uint32_t ulen = static_cast<uint32_t>(len);
+      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
+      float* next_t = (c & 1) ? nram_target : nram_target2;
+      float* next_d = (c & 1) ? nram_draft : nram_draft2;
+      // Overlap independent RNG + log2 + recip with in-flight GDRAM load.
+      generate_uniform_chunk(
+          u_buf, static_cast<uint32_t>(v_begin + start), ulen, k0, k1, k2);
+      __bang_log2(u_buf, u_buf, ulen);
+      __bang_recip(u_buf, u_buf, ulen);
+      __asm__ volatile("sync.pio.csimd;");
+      if (c + 1 < num_chunks) {
+        int32_t next_start = start + kChunkV;
+        int32_t next_len =
+            (my_len - next_start < kChunkV) ? (my_len - next_start) : kChunkV;
+        __memcpy_async(next_t,
+                       target_row + v_begin + next_start,
+                       static_cast<size_t>(next_len) * sizeof(float),
+                       GDRAM2NRAM);
+        __memcpy_async(next_d,
+                       draft_row + v_begin + next_start,
+                       static_cast<size_t>(next_len) * sizeof(float),
+                       GDRAM2NRAM);
+      }
+      mlisa_sub_clamp_mul_f32(cur_t, cur_t, ulen, lse_p, kExpClampMin, kLog2E);
+      __bang_pow2(cur_t, cur_t, ulen);
+      mlisa_sub_clamp_mul_f32(cur_d, cur_d, ulen, lse_q, kExpClampMin, kLog2E);
+      __bang_pow2(cur_d, cur_d, ulen);
+      __asm__ volatile(
+          "fuse.nram.f32 [%[dst]], %[n], [%[p]], .sub([%[q]]), .relu(), "
+          ".mul([%[ie]]), .neg();\n\t"
+          :
+          : [dst] "r"(cur_t),
+            [n] "r"(ulen),
+            [p] "r"(cur_t),
+            [q] "r"(cur_d),
+            [ie] "r"(u_buf));
+      float val;
+      uint32_t idx;
+      mlisa_argmax_f32(cur_t, ulen, val, idx);
+      sync_compute_to_io();
+      if (val > local_score) {
+        local_score = val;
+        local_idx = v_begin + start + static_cast<int32_t>(idx);
+      }
+    }
+  }
+  int32_t slot = (sram_iter & 1) * 4;
+  ++sram_iter;
+  __store_sram(sram_val + slot + cid, local_score);
+  __store_sram(sram_idx + slot + cid, local_idx);
+  __sync_all_ipu_within_cluster();
+
+  float best_score = 0.0f;
+  int32_t best_idx = -1;
+  for (int32_t k = 0; k < 4; ++k) {
+    int32_t ki = __load_sram(sram_idx + slot + k);
+    if (ki >= 0) {
+      float kv = __load_sram(sram_val + slot + k);
+      if (kv > best_score) {
+        best_score = kv;
+        best_idx = ki;
+      }
+    }
+  }
+  if (best_idx < 0) {
+    return cluster_slice_gumbel_sample(target_row,
+                                       v_begin,
+                                       my_len,
+                                       cid,
+                                       seed,
+                                       row_offset,
+                                       kPurposeSample,
+                                       pos,
+                                       sram_val,
+                                       sram_idx,
+                                       sram_iter);
+  }
+  return best_idx;
+}
+
+__mlu_global__ void rejection_sample_cluster_random_kernel(
+    const float* target,
+    const int32_t* tokens,
+    const float* draft,
+    const bool* do_sample,
+    uint64_t seed,
+    uint64_t offset,
+    int32_t* output,
+    int64_t batch,
+    int32_t width,
+    int32_t vocab,
+    int64_t mode,
+    int32_t* work_counter) {
+  if (__is_mpu()) {
+    return;
+  }
+  __mlu_shared__ float sram_val[8];
+  __mlu_shared__ int32_t sram_idx[8];
+  __mlu_shared__ float sram_lse[32];
+  __mlu_shared__ int32_t sram_b[2];
+  __nram__ int32_t r_atom[16];
+
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const bool has_draft = (draft != nullptr);
+  const int32_t cid = static_cast<int32_t>(coreId);
+  const int32_t slice = (((vocab + 3) / 4) + 127) & ~127;
+  const int32_t v_begin = cid * slice;
+  const int32_t v_end = (v_begin + slice < vocab) ? (v_begin + slice) : vocab;
+  const int32_t my_len = (v_begin < vocab) ? (v_end - v_begin) : 0;
+  init_idx_table(my_len);
+  const bool dynamic_steal = (batch > static_cast<int64_t>(taskDimY));
+
+  int32_t sram_iter = 0;
+  int32_t lse_iter = 0;
+  int32_t b_iter = 0;
+  int64_t b = static_cast<int64_t>(taskIdY);
+  while (b < batch) {
+    bool is_random = (mode == 1);
+    if (mode == 2) {
+      is_random =
+          (__load_gdram(reinterpret_cast<const uint8_t*>(do_sample) + b) != 0);
+    }
+    const uint64_t row_offset = offset + static_cast<uint64_t>(b);
+
+    const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+    int32_t* out_row = output + b * verify_width;
+    const float* target_base = target + b * verify_width * vocab64;
+    const float* draft_base =
+        has_draft ? (draft + b * static_cast<int64_t>(width) * vocab64)
+                  : nullptr;
+
+    bool use_nram_ids = (width > 0 && width <= 1024);
+    if (use_nram_ids) {
+      __memcpy(nram_draft_ids,
+               tok_row,
+               static_cast<size_t>(width) * sizeof(int32_t),
+               GDRAM2NRAM);
+    }
+    bool use_nram_out = (verify_width <= 1024);
+    if (cid == 0) {
+      if (use_nram_out) {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          nram_out_ids[j] = -1;
+        }
+      } else {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          __store_gdram(out_row + j, -1);
+        }
+      }
+    }
+
+    bool all_accepted = true;
+    for (int32_t j = 0; j < width; ++j) {
+      int32_t d = use_nram_ids ? nram_draft_ids[j] : __load_gdram(tok_row + j);
+      const float* t_row = target_base + static_cast<int64_t>(j) * vocab64;
+      if (!is_random) {
+        int32_t t_id = cluster_slice_greedy_argmax(
+            t_row, v_begin, my_len, cid, sram_val, sram_idx, sram_iter);
+        if (cid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = t_id;
+          } else {
+            __store_gdram(out_row + j, t_id);
+          }
+        }
+        if (t_id != d) {
+          all_accepted = false;
+          break;
+        }
+      } else if (!has_draft) {
+        int32_t t_id = cluster_slice_gumbel_sample(t_row,
+                                                   v_begin,
+                                                   my_len,
+                                                   cid,
+                                                   seed,
+                                                   row_offset,
+                                                   kPurposeSample,
+                                                   static_cast<uint32_t>(j),
+                                                   sram_val,
+                                                   sram_idx,
+                                                   sram_iter);
+        if (cid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = t_id;
+          } else {
+            __store_gdram(out_row + j, t_id);
+          }
+        }
+        if (d < 0 || t_id != d) {
+          all_accepted = false;
+          break;
+        }
+      } else {
+        if (d < 0) {
+          int32_t t_id = cluster_slice_gumbel_sample(t_row,
+                                                     v_begin,
+                                                     my_len,
+                                                     cid,
+                                                     seed,
+                                                     row_offset,
+                                                     kPurposeSample,
+                                                     static_cast<uint32_t>(j),
+                                                     sram_val,
+                                                     sram_idx,
+                                                     sram_iter);
+          if (cid == 0) {
+            if (use_nram_out) {
+              nram_out_ids[j] = t_id;
+            } else {
+              __store_gdram(out_row + j, t_id);
+            }
+          }
+          all_accepted = false;
+          break;
+        }
+        const float* d_row = draft_base + static_cast<int64_t>(j) * vocab64;
+        float lse_p, lse_q, t_d, q_d;
+        cluster_slice_lse_pair(t_row,
+                               d_row,
+                               v_begin,
+                               my_len,
+                               cid,
+                               d,
+                               lse_p,
+                               lse_q,
+                               t_d,
+                               q_d,
+                               sram_lse,
+                               lse_iter);
+        float u_acc = scalar_uniform(
+            seed, row_offset, kPurposeAccept, static_cast<uint32_t>(j));
+        bool accepted = false;
+        if (t_d > -INFINITY) {
+          if (q_d == -INFINITY) {
+            accepted = true;
+          } else {
+            float log_acc = (t_d - lse_p) - (q_d - lse_q);
+            accepted = (logf(u_acc) < log_acc);
+          }
+        }
+        if (accepted) {
+          if (cid == 0) {
+            if (use_nram_out) {
+              nram_out_ids[j] = d;
+            } else {
+              __store_gdram(out_row + j, d);
+            }
+          }
+        } else {
+          int32_t rec_id =
+              cluster_slice_recovery_sample(t_row,
+                                            d_row,
+                                            v_begin,
+                                            my_len,
+                                            cid,
+                                            lse_p,
+                                            lse_q,
+                                            seed,
+                                            row_offset,
+                                            static_cast<uint32_t>(j),
+                                            sram_val,
+                                            sram_idx,
+                                            sram_iter);
+          if (cid == 0) {
+            if (use_nram_out) {
+              nram_out_ids[j] = rec_id;
+            } else {
+              __store_gdram(out_row + j, rec_id);
+            }
+          }
+          all_accepted = false;
+          break;
+        }
+      }
+    }
+
+    if (all_accepted) {
+      const float* bonus_row =
+          target_base + static_cast<int64_t>(width) * vocab64;
+      int32_t bonus_id =
+          is_random ? cluster_slice_gumbel_sample(bonus_row,
+                                                  v_begin,
+                                                  my_len,
+                                                  cid,
+                                                  seed,
+                                                  row_offset,
+                                                  kPurposeBonus,
+                                                  static_cast<uint32_t>(width),
+                                                  sram_val,
+                                                  sram_idx,
+                                                  sram_iter)
+                    : cluster_slice_greedy_argmax(bonus_row,
+                                                  v_begin,
+                                                  my_len,
+                                                  cid,
+                                                  sram_val,
+                                                  sram_idx,
+                                                  sram_iter);
+      if (cid == 0) {
+        if (use_nram_out) {
+          nram_out_ids[width] = bonus_id;
+        } else {
+          __store_gdram(out_row + width, bonus_id);
+        }
+      }
+    }
+
+    if (cid == 0 && use_nram_out) {
+      __memcpy(out_row,
+               nram_out_ids,
+               static_cast<size_t>(width + 1) * sizeof(int32_t),
+               NRAM2GDRAM);
+    }
+    if (!dynamic_steal) {
+      break;
+    }
+    int32_t bslot = b_iter & 1;
+    ++b_iter;
+    if (cid == 0) {
+      __bang_atomic_add_async(
+          r_atom, work_counter, static_cast<int32_t>(1), 1u);
+      __sync_io();
+      uint32_t stolen_idx = static_cast<uint32_t>(__load_nram(r_atom));
+      int32_t next_b =
+          static_cast<int32_t>(taskDimY) + static_cast<int32_t>(stolen_idx);
+      __store_sram(sram_b + bslot, next_b);
+    }
+    __sync_all_ipu_within_cluster();
+    b = static_cast<int64_t>(__load_sram(sram_b + bslot));
+  }
+}
+
+// Hierarchical UnionN (N=2/4/8) GDRAM reduction workspace:
+// Indexed by [job_id (0..3)][slot (0..1)][local_cluster (0..7) * 128]
+// (512B/cluster).
+
+__mlu_func__ int32_t union_reduce_argmax(float local_val,
+                                         int32_t local_idx,
+                                         int32_t cid,
+                                         int32_t local_cluster,
+                                         int32_t num_clusters,
+                                         int32_t job_id,
+                                         float* sram_val,
+                                         int32_t* sram_idx,
+                                         int32_t& sram_iter,
+                                         int32_t& union_iter,
+                                         int32_t* union_slots) {
+  // Level 1: 4-IPU cluster SRAM reduction.
+  int32_t slot = (sram_iter & 1) * 4;
+  ++sram_iter;
+  __store_sram(sram_val + slot + cid, local_val);
+  __store_sram(sram_idx + slot + cid, local_idx);
+  __sync_all_ipu_within_cluster();
+
+  int32_t uslot = union_iter & 1;
+  ++union_iter;
+  if (cid == 0) {
+    float cv = -INFINITY;
+    int32_t ci = -1;
+    bool has_c = false;
+    for (int32_t k = 0; k < 4; ++k) {
+      int32_t ki = __load_sram(sram_idx + slot + k);
+      if (ki >= 0) {
+        float kv = __load_sram(sram_val + slot + k);
+        if (!has_c || kv > cv) {
+          cv = kv;
+          ci = ki;
+          has_c = true;
+        }
+      }
+    }
+    union {
+      float f;
+      int32_t i;
+    } cvt;
+    cvt.f = cv;
+    __store_gdram((union_slots + (job_id * 2 + uslot) * kUnionSlotStride) +
+                      local_cluster * 128,
+                  cvt.i);
+    __store_gdram((union_slots + (job_id * 2 + uslot) * kUnionSlotStride) +
+                      local_cluster * 128 + 1,
+                  ci);
+    __sync_io();
+  }
+  __sync_all_ipu();
+
+  __nram__ int32_t n_cl[16];  // up to 8 clusters x 2 ints
+  __memcpy(n_cl,
+           (union_slots + (job_id * 2 + uslot) * kUnionSlotStride),
+           8,
+           GDRAM2NRAM,
+           8,
+           512,
+           num_clusters - 1);
+  float gv = -INFINITY;
+  int32_t gi = 0;
+  bool has_g = false;
+  for (int32_t c = 0; c < num_clusters; ++c) {
+    int32_t ci = __load_nram(n_cl + c * 2 + 1);
+    if (ci >= 0) {
+      union {
+        int32_t i;
+        float f;
+      } cvt;
+      cvt.i = __load_nram(n_cl + c * 2);
+      if (!has_g || cvt.f > gv) {
+        gv = cvt.f;
+        gi = ci;
+        has_g = true;
+      }
+    }
+  }
+  return gi;
+}
+
+__mlu_func__ int32_t union_slice_greedy_argmax(const float* row_ptr,
+                                               int32_t v_begin,
+                                               int32_t my_len,
+                                               int32_t cid,
+                                               int32_t local_cluster,
+                                               int32_t num_clusters,
+                                               int32_t job_id,
+                                               float* sram_val,
+                                               int32_t* sram_idx,
+                                               int32_t& sram_iter,
+                                               int32_t& union_iter,
+                                               int32_t* union_slots) {
+  float local_val = -INFINITY;
+  int32_t local_idx = -1;
+  if (my_len > 0) {
+    int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
+    if (num_chunks == 1) {
+      __memcpy_async(nram_target,
+                     row_ptr + v_begin,
+                     static_cast<size_t>(my_len) * sizeof(float),
+                     GDRAM2NRAM);
+      __asm__ volatile("sync.pio.csimd;");
+      uint32_t idx;
+      mlisa_argmax_f32(
+          nram_target, static_cast<uint32_t>(my_len), local_val, idx);
+      sync_compute_to_io();
+      local_idx = v_begin + static_cast<int32_t>(idx);
+    } else {
+      bool has_best = false;
+      __memcpy_async(nram_target,
+                     row_ptr + v_begin,
+                     static_cast<size_t>(kChunkV) * sizeof(float),
+                     GDRAM2NRAM);
+      for (int32_t c = 0; c < num_chunks; ++c) {
+        int32_t start = c * kChunkV;
+        int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+        float* cur_buf = (c & 1) ? nram_draft : nram_target;
+        float* next_buf = (c & 1) ? nram_target : nram_draft;
+        __asm__ volatile("sync.pio.csimd;");
+        if (c + 1 < num_chunks) {
+          int32_t next_start = start + kChunkV;
+          int32_t next_len =
+              (my_len - next_start < kChunkV) ? (my_len - next_start) : kChunkV;
+          __memcpy_async(next_buf,
+                         row_ptr + v_begin + next_start,
+                         static_cast<size_t>(next_len) * sizeof(float),
+                         GDRAM2NRAM);
+        }
+        float val;
+        uint32_t idx;
+        mlisa_argmax_f32(cur_buf, static_cast<uint32_t>(len), val, idx);
+        sync_compute_to_io();
+        if (!has_best || val > local_val) {
+          local_val = val;
+          local_idx = v_begin + start + static_cast<int32_t>(idx);
+          has_best = true;
+        }
+      }
+    }
+  }
+  return union_reduce_argmax(local_val,
+                             local_idx,
+                             cid,
+                             local_cluster,
+                             num_clusters,
+                             job_id,
+                             sram_val,
+                             sram_idx,
+                             sram_iter,
+                             union_iter,
+                             union_slots);
+}
+
+__mlu_func__ int32_t union_slice_gumbel_sample(const float* row_ptr,
+                                               int32_t v_begin,
+                                               int32_t my_len,
+                                               int32_t cid,
+                                               int32_t local_cluster,
+                                               int32_t num_clusters,
+                                               int32_t job_id,
+                                               uint64_t seed,
+                                               uint64_t row_offset,
+                                               uint32_t purpose,
+                                               uint32_t pos,
+                                               float* sram_val,
+                                               int32_t* sram_idx,
+                                               int32_t& sram_iter,
+                                               int32_t& union_iter,
+                                               int32_t* union_slots) {
+  float local_val = -INFINITY;
+  int32_t local_idx = -1;
+  if (my_len > 0) {
+    uint32_t k0, k1, k2;
+    derive_keys(seed, row_offset, purpose, pos, k0, k1, k2);
+    bool has_best = false;
+    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    int32_t c = 0;
+    for (int32_t start = 0; start < my_len; start += kChunkV, ++c) {
+      int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+      uint32_t ulen = static_cast<uint32_t>(len);
+      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      __memcpy_async(cur_t,
+                     row_ptr + v_begin + start,
+                     static_cast<size_t>(len) * sizeof(float),
+                     GDRAM2NRAM);
+      generate_uniform_chunk(
+          u_buf, static_cast<uint32_t>(v_begin + start), ulen, k0, k1, k2);
+      __bang_log2(u_buf, u_buf, ulen);
+      __bang_mul_scalar(u_buf, u_buf, -1.0f, ulen);
+      __bang_log2(u_buf, u_buf, ulen);
+      __bang_mul_scalar(u_buf, u_buf, -kLn2, ulen);
+      __asm__ volatile("sync.pio.csimd;");
+      __bang_add(cur_t, cur_t, u_buf, ulen);
+      float val;
+      uint32_t idx;
+      mlisa_argmax_f32(cur_t, ulen, val, idx);
+      sync_compute_to_io();
+      if (!has_best || val > local_val) {
+        local_val = val;
+        local_idx = v_begin + start + static_cast<int32_t>(idx);
+        has_best = true;
+      }
+    }
+  }
+  return union_reduce_argmax(local_val,
+                             local_idx,
+                             cid,
+                             local_cluster,
+                             num_clusters,
+                             job_id,
+                             sram_val,
+                             sram_idx,
+                             sram_iter,
+                             union_iter,
+                             union_slots);
+}
+
+__mlu_func__ void union_slice_lse_pair(const float* target_row,
+                                       const float* draft_row,
+                                       int32_t v_begin,
+                                       int32_t my_len,
+                                       int32_t cid,
+                                       int32_t local_cluster,
+                                       int32_t num_clusters,
+                                       int32_t job_id,
+                                       int32_t draft_id,
+                                       float& lse_p,
+                                       float& lse_q,
+                                       float& t_d,
+                                       float& q_d,
+                                       float* sram_lse,
+                                       int32_t& lse_iter,
+                                       int32_t& union_iter,
+                                       int32_t* union_slots) {
+  float m_p = -INFINITY, s_p = 0.0f;
+  float m_q = -INFINITY, s_q = 0.0f;
+  t_d = __load_gdram(target_row + draft_id);
+  q_d = __load_gdram(draft_row + draft_id);
+  if (my_len > 0) {
+    int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
+    int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
+    __memcpy_async(nram_target,
+                   target_row + v_begin,
+                   static_cast<size_t>(len0) * sizeof(float),
+                   GDRAM2NRAM);
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      int32_t start = c * kChunkV;
+      int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+      uint32_t ulen = static_cast<uint32_t>(len);
+      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
+      float* next_t = (c & 1) ? nram_target : nram_target2;
+      __asm__ volatile("sync.pio.csimd;");
+      __memcpy_async(cur_d,
+                     draft_row + v_begin + start,
+                     static_cast<size_t>(len) * sizeof(float),
+                     GDRAM2NRAM);
+      float mc_p = mlisa_max_f32(cur_t, ulen);
+      if (mc_p > -INFINITY) {
+        float m_new = (mc_p > m_p) ? mc_p : m_p;
+        mlisa_sub_clamp_mul_f32(
+            cur_t, cur_t, ulen, m_new, kExpClampMin, kLog2E);
+        __bang_pow2(cur_t, cur_t, ulen);
+        float sc_p = mlisa_sum_f32(cur_t, ulen);
+        if (m_p == -INFINITY) {
+          m_p = m_new;
+          s_p = sc_p;
+        } else if (m_new > m_p) {
+          s_p = s_p * expf(m_p - m_new) + sc_p;
+          m_p = m_new;
+        } else {
+          s_p += sc_p;
+        }
+      }
+      sync_compute_to_io();
+      __asm__ volatile("sync.pio.csimd;");
+      if (c + 1 < num_chunks) {
+        int32_t next_start = start + kChunkV;
+        int32_t next_len =
+            (my_len - next_start < kChunkV) ? (my_len - next_start) : kChunkV;
+        __memcpy_async(next_t,
+                       target_row + v_begin + next_start,
+                       static_cast<size_t>(next_len) * sizeof(float),
+                       GDRAM2NRAM);
+      }
+      float mc_q = mlisa_max_f32(cur_d, ulen);
+      if (mc_q > -INFINITY) {
+        float m_new = (mc_q > m_q) ? mc_q : m_q;
+        mlisa_sub_clamp_mul_f32(
+            cur_d, cur_d, ulen, m_new, kExpClampMin, kLog2E);
+        __bang_pow2(cur_d, cur_d, ulen);
+        float sc_q = mlisa_sum_f32(cur_d, ulen);
+        if (m_q == -INFINITY) {
+          m_q = m_new;
+          s_q = sc_q;
+        } else if (m_new > m_q) {
+          s_q = s_q * expf(m_q - m_new) + sc_q;
+          m_q = m_new;
+        } else {
+          s_q += sc_q;
+        }
+      }
+      sync_compute_to_io();
+    }
+  }
+  // Level 1: 4-IPU cluster SRAM reduction.
+  int32_t slot = (lse_iter & 1) * 16;
+  ++lse_iter;
+  __store_sram(sram_lse + slot + cid * 4 + 0, m_p);
+  __store_sram(sram_lse + slot + cid * 4 + 1, s_p);
+  __store_sram(sram_lse + slot + cid * 4 + 2, m_q);
+  __store_sram(sram_lse + slot + cid * 4 + 3, s_q);
+  __sync_all_ipu_within_cluster();
+
+  int32_t uslot = union_iter & 1;
+  ++union_iter;
+  if (cid == 0) {
+    float cm_p = -INFINITY, cs_p = 0.0f;
+    float cm_q = -INFINITY, cs_q = 0.0f;
+    for (int32_t k = 0; k < 4; ++k) {
+      float km = __load_sram(sram_lse + slot + k * 4 + 0);
+      if (km > cm_p) {
+        cm_p = km;
+      }
+      float kq = __load_sram(sram_lse + slot + k * 4 + 2);
+      if (kq > cm_q) {
+        cm_q = kq;
+      }
+    }
+    for (int32_t k = 0; k < 4; ++k) {
+      float km = __load_sram(sram_lse + slot + k * 4 + 0);
+      float ks = __load_sram(sram_lse + slot + k * 4 + 1);
+      if (km > -INFINITY && ks > 0.0f) {
+        cs_p += (km == cm_p) ? ks : (ks * expf(km - cm_p));
+      }
+      float kqm = __load_sram(sram_lse + slot + k * 4 + 2);
+      float kqs = __load_sram(sram_lse + slot + k * 4 + 3);
+      if (kqm > -INFINITY && kqs > 0.0f) {
+        cs_q += (kqm == cm_q) ? kqs : (kqs * expf(kqm - cm_q));
+      }
+    }
+    float* g_dst = reinterpret_cast<float*>(
+        (union_slots + (job_id * 2 + uslot) * kUnionSlotStride) +
+        local_cluster * 128);
+    __store_gdram(g_dst + 0, cm_p);
+    __store_gdram(g_dst + 1, cs_p);
+    __store_gdram(g_dst + 2, cm_q);
+    __store_gdram(g_dst + 3, cs_q);
+    __sync_io();
+  }
+  __sync_all_ipu();
+
+  __nram__ float n_cl[32];  // up to 8 clusters x 4 floats
+  __memcpy(n_cl,
+           (union_slots + (job_id * 2 + uslot) * kUnionSlotStride),
+           16,
+           GDRAM2NRAM,
+           16,
+           512,
+           num_clusters - 1);
+  float gm_p = -INFINITY, gs_p = 0.0f;
+  float gm_q = -INFINITY, gs_q = 0.0f;
+  for (int32_t c = 0; c < num_clusters; ++c) {
+    float km = __load_nram(n_cl + c * 4 + 0);
+    if (km > gm_p) {
+      gm_p = km;
+    }
+    float kq = __load_nram(n_cl + c * 4 + 2);
+    if (kq > gm_q) {
+      gm_q = kq;
+    }
+  }
+  for (int32_t c = 0; c < num_clusters; ++c) {
+    float km = __load_nram(n_cl + c * 4 + 0);
+    float ks = __load_nram(n_cl + c * 4 + 1);
+    if (km > -INFINITY && ks > 0.0f) {
+      gs_p += (km == gm_p) ? ks : (ks * expf(km - gm_p));
+    }
+    float kqm = __load_nram(n_cl + c * 4 + 2);
+    float kqs = __load_nram(n_cl + c * 4 + 3);
+    if (kqm > -INFINITY && kqs > 0.0f) {
+      gs_q += (kqm == gm_q) ? kqs : (kqs * expf(kqm - gm_q));
+    }
+  }
+  lse_p = (gs_p > 0.0f) ? (gm_p + logf(gs_p)) : -INFINITY;
+  lse_q = (gs_q > 0.0f) ? (gm_q + logf(gs_q)) : -INFINITY;
+}
+
+__mlu_func__ int32_t union_slice_recovery_sample(const float* target_row,
+                                                 const float* draft_row,
+                                                 int32_t v_begin,
+                                                 int32_t my_len,
+                                                 int32_t cid,
+                                                 int32_t local_cluster,
+                                                 int32_t num_clusters,
+                                                 int32_t job_id,
+                                                 float lse_p,
+                                                 float lse_q,
+                                                 uint64_t seed,
+                                                 uint64_t row_offset,
+                                                 uint32_t pos,
+                                                 float* sram_val,
+                                                 int32_t* sram_idx,
+                                                 int32_t& sram_iter,
+                                                 int32_t& union_iter,
+                                                 int32_t* union_slots) {
+  if (lse_p == -INFINITY) {
+    lse_p = 0.0f;
+  }
+  if (lse_q == -INFINITY) {
+    lse_q = 0.0f;
+  }
+  float local_score = 0.0f;
+  int32_t local_idx = -1;
+  if (my_len > 0) {
+    uint32_t k0, k1, k2;
+    derive_keys(seed, row_offset, kPurposeSample, pos, k0, k1, k2);
+    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
+    int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
+    __memcpy_async(nram_target,
+                   target_row + v_begin,
+                   static_cast<size_t>(len0) * sizeof(float),
+                   GDRAM2NRAM);
+    __memcpy_async(nram_draft,
+                   draft_row + v_begin,
+                   static_cast<size_t>(len0) * sizeof(float),
+                   GDRAM2NRAM);
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      int32_t start = c * kChunkV;
+      int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
+      uint32_t ulen = static_cast<uint32_t>(len);
+      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
+      float* next_t = (c & 1) ? nram_target : nram_target2;
+      float* next_d = (c & 1) ? nram_draft : nram_draft2;
+      generate_uniform_chunk(
+          u_buf, static_cast<uint32_t>(v_begin + start), ulen, k0, k1, k2);
+      __bang_log2(u_buf, u_buf, ulen);
+      __bang_recip(u_buf, u_buf, ulen);
+      __asm__ volatile("sync.pio.csimd;");
+      if (c + 1 < num_chunks) {
+        int32_t next_start = start + kChunkV;
+        int32_t next_len =
+            (my_len - next_start < kChunkV) ? (my_len - next_start) : kChunkV;
+        __memcpy_async(next_t,
+                       target_row + v_begin + next_start,
+                       static_cast<size_t>(next_len) * sizeof(float),
+                       GDRAM2NRAM);
+        __memcpy_async(next_d,
+                       draft_row + v_begin + next_start,
+                       static_cast<size_t>(next_len) * sizeof(float),
+                       GDRAM2NRAM);
+      }
+      mlisa_sub_clamp_mul_f32(cur_t, cur_t, ulen, lse_p, kExpClampMin, kLog2E);
+      __bang_pow2(cur_t, cur_t, ulen);
+      mlisa_sub_clamp_mul_f32(cur_d, cur_d, ulen, lse_q, kExpClampMin, kLog2E);
+      __bang_pow2(cur_d, cur_d, ulen);
+      __asm__ volatile(
+          "fuse.nram.f32 [%[dst]], %[n], [%[p]], .sub([%[q]]), .relu(), "
+          ".mul([%[ie]]), .neg();\n\t"
+          :
+          : [dst] "r"(cur_t),
+            [n] "r"(ulen),
+            [p] "r"(cur_t),
+            [q] "r"(cur_d),
+            [ie] "r"(u_buf));
+      float val;
+      uint32_t idx;
+      mlisa_argmax_f32(cur_t, ulen, val, idx);
+      sync_compute_to_io();
+      if (val > local_score) {
+        local_score = val;
+        local_idx = v_begin + start + static_cast<int32_t>(idx);
+      }
+    }
+  }
+  // Note: for recovery, score must be > 0 (otherwise idx == -1 -> fallback to
+  // target Gumbel).
+  int32_t slot = (sram_iter & 1) * 4;
+  ++sram_iter;
+  __store_sram(sram_val + slot + cid, local_score);
+  __store_sram(sram_idx + slot + cid, local_idx);
+  __sync_all_ipu_within_cluster();
+
+  int32_t uslot = union_iter & 1;
+  ++union_iter;
+  if (cid == 0) {
+    float cv = 0.0f;
+    int32_t ci = -1;
+    for (int32_t k = 0; k < 4; ++k) {
+      int32_t ki = __load_sram(sram_idx + slot + k);
+      if (ki >= 0) {
+        float kv = __load_sram(sram_val + slot + k);
+        if (kv > cv) {
+          cv = kv;
+          ci = ki;
+        }
+      }
+    }
+    union {
+      float f;
+      int32_t i;
+    } cvt;
+    cvt.f = cv;
+    __store_gdram((union_slots + (job_id * 2 + uslot) * kUnionSlotStride) +
+                      local_cluster * 128,
+                  cvt.i);
+    __store_gdram((union_slots + (job_id * 2 + uslot) * kUnionSlotStride) +
+                      local_cluster * 128 + 1,
+                  ci);
+    __sync_io();
+  }
+  __sync_all_ipu();
+
+  __nram__ int32_t n_cl[16];
+  __memcpy(n_cl,
+           (union_slots + (job_id * 2 + uslot) * kUnionSlotStride),
+           8,
+           GDRAM2NRAM,
+           8,
+           512,
+           num_clusters - 1);
+  float gv = 0.0f;
+  int32_t best_idx = -1;
+  for (int32_t c = 0; c < num_clusters; ++c) {
+    int32_t ci = __load_nram(n_cl + c * 2 + 1);
+    if (ci >= 0) {
+      union {
+        int32_t i;
+        float f;
+      } cvt;
+      cvt.i = __load_nram(n_cl + c * 2);
+      if (cvt.f > gv) {
+        gv = cvt.f;
+        best_idx = ci;
+      }
+    }
+  }
+  if (best_idx < 0) {
+    return union_slice_gumbel_sample(target_row,
+                                     v_begin,
+                                     my_len,
+                                     cid,
+                                     local_cluster,
+                                     num_clusters,
+                                     job_id,
+                                     seed,
+                                     row_offset,
+                                     kPurposeSample,
+                                     pos,
+                                     sram_val,
+                                     sram_idx,
+                                     sram_iter,
+                                     union_iter,
+                                     union_slots);
+  }
+  return best_idx;
+}
+
+__mlu_global__ void rejection_sample_union_random_kernel(const float* target,
+                                                         const int32_t* tokens,
+                                                         const float* draft,
+                                                         const bool* do_sample,
+                                                         uint64_t seed,
+                                                         uint64_t offset,
+                                                         int32_t* output,
+                                                         int64_t batch,
+                                                         int32_t width,
+                                                         int32_t vocab,
+                                                         int64_t mode,
+                                                         int32_t* union_slots) {
+  if (__is_mpu()) {
+    return;
+  }
+  __mlu_shared__ float sram_val[8];
+  __mlu_shared__ int32_t sram_idx[8];
+  __mlu_shared__ float sram_lse[32];
+
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const bool has_draft = (draft != nullptr);
+
+  const int32_t job_id = static_cast<int32_t>(taskIdY);
+  const int32_t local_tid = static_cast<int32_t>(taskIdX);
+  const int32_t num_ipus = static_cast<int32_t>(taskDimX);  // 8, 16, or 32
+  const int32_t num_clusters = num_ipus >> 2;               // 2, 4, or 8
+  const int32_t local_cluster = local_tid >> 2;
+  const int32_t cid = local_tid & 3;
+
+  const int32_t slice = (((vocab + num_ipus - 1) / num_ipus) + 127) & ~127;
+  const int32_t v_begin = local_tid * slice;
+  const int32_t v_end = (v_begin + slice < vocab) ? (v_begin + slice) : vocab;
+  const int32_t my_len = (v_begin < vocab) ? (v_end - v_begin) : 0;
+  init_idx_table(my_len);
+
+  const int64_t b = static_cast<int64_t>(job_id);
+  if (b >= batch) {
+    return;
+  }
+
+  bool is_random = (mode == 1);
+  if (mode == 2) {
+    is_random =
+        (__load_gdram(reinterpret_cast<const uint8_t*>(do_sample) + b) != 0);
+  }
+  const uint64_t row_offset = offset + static_cast<uint64_t>(b);
+
+  const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+  int32_t* out_row = output + b * verify_width;
+  const float* target_base = target + b * verify_width * vocab64;
+  const float* draft_base =
+      has_draft ? (draft + b * static_cast<int64_t>(width) * vocab64) : nullptr;
+
+  bool use_nram_ids = (width > 0 && width <= 1024);
+  if (use_nram_ids) {
+    __memcpy(nram_draft_ids,
+             tok_row,
+             static_cast<size_t>(width) * sizeof(int32_t),
+             GDRAM2NRAM);
+  }
+  bool use_nram_out = (verify_width <= 1024);
+  if (local_tid == 0) {
+    if (use_nram_out) {
+      for (int32_t j = 0; j < width + 1; ++j) {
+        nram_out_ids[j] = -1;
+      }
+    } else {
+      for (int32_t j = 0; j < width + 1; ++j) {
+        __store_gdram(out_row + j, -1);
+      }
+    }
+  }
+
+  int32_t sram_iter = 0;
+  int32_t lse_iter = 0;
+  int32_t union_iter = 0;
+  bool all_accepted = true;
+  for (int32_t j = 0; j < width; ++j) {
+    int32_t d = use_nram_ids ? nram_draft_ids[j] : __load_gdram(tok_row + j);
+    const float* t_row = target_base + static_cast<int64_t>(j) * vocab64;
+    if (!is_random) {
+      int32_t t_id = union_slice_greedy_argmax(t_row,
+                                               v_begin,
+                                               my_len,
+                                               cid,
+                                               local_cluster,
+                                               num_clusters,
+                                               job_id,
+                                               sram_val,
+                                               sram_idx,
+                                               sram_iter,
+                                               union_iter,
+                                               union_slots);
+      if (local_tid == 0) {
+        if (use_nram_out) {
+          nram_out_ids[j] = t_id;
+        } else {
+          __store_gdram(out_row + j, t_id);
+        }
+      }
+      if (t_id != d) {
+        all_accepted = false;
+        break;
+      }
+    } else if (!has_draft) {
+      int32_t t_id = union_slice_gumbel_sample(t_row,
+                                               v_begin,
+                                               my_len,
+                                               cid,
+                                               local_cluster,
+                                               num_clusters,
+                                               job_id,
+                                               seed,
+                                               row_offset,
+                                               kPurposeSample,
+                                               static_cast<uint32_t>(j),
+                                               sram_val,
+                                               sram_idx,
+                                               sram_iter,
+                                               union_iter,
+                                               union_slots);
+      if (local_tid == 0) {
+        if (use_nram_out) {
+          nram_out_ids[j] = t_id;
+        } else {
+          __store_gdram(out_row + j, t_id);
+        }
+      }
+      if (d < 0 || t_id != d) {
+        all_accepted = false;
+        break;
+      }
+    } else {
+      if (d < 0) {
+        int32_t t_id = union_slice_gumbel_sample(t_row,
+                                                 v_begin,
+                                                 my_len,
+                                                 cid,
+                                                 local_cluster,
+                                                 num_clusters,
+                                                 job_id,
+                                                 seed,
+                                                 row_offset,
+                                                 kPurposeSample,
+                                                 static_cast<uint32_t>(j),
+                                                 sram_val,
+                                                 sram_idx,
+                                                 sram_iter,
+                                                 union_iter,
+                                                 union_slots);
+        if (local_tid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = t_id;
+          } else {
+            __store_gdram(out_row + j, t_id);
+          }
+        }
+        all_accepted = false;
+        break;
+      }
+      const float* d_row = draft_base + static_cast<int64_t>(j) * vocab64;
+      float lse_p, lse_q, t_d, q_d;
+      union_slice_lse_pair(t_row,
+                           d_row,
+                           v_begin,
+                           my_len,
+                           cid,
+                           local_cluster,
+                           num_clusters,
+                           job_id,
+                           d,
+                           lse_p,
+                           lse_q,
+                           t_d,
+                           q_d,
+                           sram_lse,
+                           lse_iter,
+                           union_iter,
+                           union_slots);
+      float u_acc = scalar_uniform(
+          seed, row_offset, kPurposeAccept, static_cast<uint32_t>(j));
+      bool accepted = false;
+      if (t_d > -INFINITY) {
+        if (q_d == -INFINITY) {
+          accepted = true;
+        } else {
+          float log_acc = (t_d - lse_p) - (q_d - lse_q);
+          accepted = (logf(u_acc) < log_acc);
+        }
+      }
+      if (accepted) {
+        if (local_tid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = d;
+          } else {
+            __store_gdram(out_row + j, d);
+          }
+        }
+      } else {
+        int32_t rec_id = union_slice_recovery_sample(t_row,
+                                                     d_row,
+                                                     v_begin,
+                                                     my_len,
+                                                     cid,
+                                                     local_cluster,
+                                                     num_clusters,
+                                                     job_id,
+                                                     lse_p,
+                                                     lse_q,
+                                                     seed,
+                                                     row_offset,
+                                                     static_cast<uint32_t>(j),
+                                                     sram_val,
+                                                     sram_idx,
+                                                     sram_iter,
+                                                     union_iter,
+                                                     union_slots);
+        if (local_tid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = rec_id;
+          } else {
+            __store_gdram(out_row + j, rec_id);
+          }
+        }
+        all_accepted = false;
+        break;
+      }
+    }
+  }
+
+  if (all_accepted) {
+    const float* bonus_row =
+        target_base + static_cast<int64_t>(width) * vocab64;
+    int32_t bonus_id =
+        is_random ? union_slice_gumbel_sample(bonus_row,
+                                              v_begin,
+                                              my_len,
+                                              cid,
+                                              local_cluster,
+                                              num_clusters,
+                                              job_id,
+                                              seed,
+                                              row_offset,
+                                              kPurposeBonus,
+                                              static_cast<uint32_t>(width),
+                                              sram_val,
+                                              sram_idx,
+                                              sram_iter,
+                                              union_iter,
+                                              union_slots)
+                  : union_slice_greedy_argmax(bonus_row,
+                                              v_begin,
+                                              my_len,
+                                              cid,
+                                              local_cluster,
+                                              num_clusters,
+                                              job_id,
+                                              sram_val,
+                                              sram_idx,
+                                              sram_iter,
+                                              union_iter,
+                                              union_slots);
+    if (local_tid == 0) {
+      if (use_nram_out) {
+        nram_out_ids[width] = bonus_id;
+      } else {
+        __store_gdram(out_row + width, bonus_id);
+      }
+    }
+  }
+
+  if (local_tid == 0 && use_nram_out) {
+    __memcpy(out_row,
+             nram_out_ids,
+             static_cast<size_t>(width + 1) * sizeof(int32_t),
+             NRAM2GDRAM);
+  }
+}
+
+__mlu_global__ void rejection_sample_random_ids_cluster_kernel(
+    const float* target,
+    const int32_t* tokens,
+    const bool* do_sample,
+    uint64_t seed,
+    uint64_t offset,
+    int32_t* output,
+    int64_t batch,
+    int32_t width,
+    int32_t vocab,
+    int64_t mode,
+    int32_t* work_counter) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ float r_target[kChunkRandomIds];
+  __nram__ uint32_t r_rng0[kChunkRandomIds];
+  __nram__ uint32_t r_idx[kChunkRandomIds];
+  __nram__ int32_t r_ids[1024];
+  __nram__ int32_t r_out[1024];
+  __nram__ int32_t r_atom[16];
+  __mlu_shared__ float sram_val[8];
+  __mlu_shared__ int32_t sram_idx[8];
+  __mlu_shared__ int32_t sram_b[2];
+
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const int32_t cid = static_cast<int32_t>(coreId);
+  const int32_t slice = (((vocab + 3) / 4) + 127) & ~127;
+  const int32_t v_begin = cid * slice;
+  const int32_t v_end = (v_begin + slice < vocab) ? (v_begin + slice) : vocab;
+  const int32_t my_len = (v_begin < vocab) ? (v_end - v_begin) : 0;
+  init_idx_buf(r_idx, my_len, kChunkRandomIds);
+  const bool dynamic_steal = (batch > static_cast<int64_t>(taskDimY));
+  float* u_buf = reinterpret_cast<float*>(r_rng0);
+
+  int32_t sram_iter = 0;
+  int32_t b_iter = 0;
+  int64_t b = static_cast<int64_t>(taskIdY);
+  while (b < batch) {
+    bool is_random = (mode == 1);
+    if (mode == 2) {
+      is_random =
+          (__load_gdram(reinterpret_cast<const uint8_t*>(do_sample) + b) != 0);
+    }
+    const uint64_t row_offset = offset + static_cast<uint64_t>(b);
+
+    const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+    int32_t* out_row = output + b * verify_width;
+    const float* target_base = target + b * verify_width * vocab64;
+
+    bool use_nram_ids = (width > 0 && width <= 1024);
+    if (use_nram_ids) {
+      __memcpy(r_ids,
+               tok_row,
+               static_cast<size_t>(width) * sizeof(int32_t),
+               GDRAM2NRAM);
+    }
+    bool use_nram_out = (verify_width <= 1024);
+    if (cid == 0) {
+      if (use_nram_out) {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          r_out[j] = -1;
+        }
+      } else {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          __store_gdram(out_row + j, -1);
+        }
+      }
+    }
+
+    for (int32_t j = 0; j <= width; ++j) {
+      const float* row_ptr = target_base + static_cast<int64_t>(j) * vocab64;
+      float local_val = -INFINITY;
+      int32_t local_idx = -1;
+      if (my_len > 0) {
+        if (!is_random) {
+          int32_t g_chunks =
+              (my_len + kChunkGreedyCluster - 1) / kChunkGreedyCluster;
+          int32_t g_len0 =
+              (my_len < kChunkGreedyCluster) ? my_len : kChunkGreedyCluster;
+          bool has_best = false;
+          __memcpy_async(r_target,
+                         row_ptr + v_begin,
+                         static_cast<size_t>(g_len0) * sizeof(float),
+                         GDRAM2NRAM);
+          for (int32_t c = 0; c < g_chunks; ++c) {
+            int32_t start = c * kChunkGreedyCluster;
+            int32_t len = (my_len - start < kChunkGreedyCluster)
+                              ? (my_len - start)
+                              : kChunkGreedyCluster;
+            float* cur_buf = (c & 1) ? u_buf : r_target;
+            float* next_buf = (c & 1) ? r_target : u_buf;
+            __asm__ volatile("sync.pio.csimd;");
+            if (c + 1 < g_chunks) {
+              int32_t next_start = start + kChunkGreedyCluster;
+              int32_t next_len = (my_len - next_start < kChunkGreedyCluster)
+                                     ? (my_len - next_start)
+                                     : kChunkGreedyCluster;
+              __memcpy_async(next_buf,
+                             row_ptr + v_begin + next_start,
+                             static_cast<size_t>(next_len) * sizeof(float),
+                             GDRAM2NRAM);
+            }
+            float val;
+            uint32_t idx;
+            mlisa_argmax_f32(cur_buf, static_cast<uint32_t>(len), val, idx);
+            sync_compute_to_io();
+            if (!has_best || val > local_val) {
+              local_val = val;
+              local_idx = v_begin + start + static_cast<int32_t>(idx);
+              has_best = true;
+            }
+          }
+        } else {
+          const uint32_t purpose = (j < width) ? kPurposeSample : kPurposeBonus;
+          uint32_t k0, k1, k2;
+          derive_keys(
+              seed, row_offset, purpose, static_cast<uint32_t>(j), k0, k1, k2);
+          bool has_best = false;
+          for (int32_t start = 0; start < my_len; start += kChunkRandomIds) {
+            int32_t len = (my_len - start < kChunkRandomIds) ? (my_len - start)
+                                                             : kChunkRandomIds;
+            uint32_t ulen = static_cast<uint32_t>(len);
+            __memcpy_async(r_target,
+                           row_ptr + v_begin + start,
+                           static_cast<size_t>(len) * sizeof(float),
+                           GDRAM2NRAM);
+            generate_uniform_buf(u_buf,
+                                 r_idx,
+                                 static_cast<uint32_t>(v_begin + start),
+                                 ulen,
+                                 k0,
+                                 k1,
+                                 k2);
+            __bang_log2(u_buf, u_buf, ulen);
+            __bang_mul_scalar(u_buf, u_buf, -1.0f, ulen);
+            __bang_log2(u_buf, u_buf, ulen);
+            __bang_mul_scalar(u_buf, u_buf, -kLn2, ulen);
+            __asm__ volatile("sync.pio.csimd;");
+            __bang_add(r_target, r_target, u_buf, ulen);
+            float val;
+            uint32_t idx;
+            mlisa_argmax_f32(r_target, ulen, val, idx);
+            sync_compute_to_io();
+            if (!has_best || val > local_val) {
+              local_val = val;
+              local_idx = v_begin + start + static_cast<int32_t>(idx);
+              has_best = true;
+            }
+          }
+        }
+      }
+      int32_t slot = (sram_iter & 1) * 4;
+      ++sram_iter;
+      __store_sram(sram_val + slot + cid, local_val);
+      __store_sram(sram_idx + slot + cid, local_idx);
+      __sync_all_ipu_within_cluster();
+      float best_val = -INFINITY;
+      int32_t best_idx = 0;
+      bool has_global = false;
+      for (int32_t k = 0; k < 4; ++k) {
+        int32_t ki = __load_sram(sram_idx + slot + k);
+        if (ki >= 0) {
+          float kv = __load_sram(sram_val + slot + k);
+          if (!has_global || kv > best_val) {
+            best_val = kv;
+            best_idx = ki;
+            has_global = true;
+          }
+        }
+      }
+      if (cid == 0) {
+        if (use_nram_out) {
+          r_out[j] = best_idx;
+        } else {
+          __store_gdram(out_row + j, best_idx);
+        }
+      }
+      if (j < width) {
+        int32_t d = use_nram_ids ? r_ids[j] : __load_gdram(tok_row + j);
+        if (d < 0 || best_idx != d) {
+          break;
+        }
+      }
+    }
+    if (cid == 0 && use_nram_out) {
+      __memcpy(out_row,
+               r_out,
+               static_cast<size_t>(width + 1) * sizeof(int32_t),
+               NRAM2GDRAM);
+    }
+    if (!dynamic_steal) {
+      break;
+    }
+    int32_t bslot = b_iter & 1;
+    ++b_iter;
+    if (cid == 0) {
+      __bang_atomic_add_async(
+          r_atom, work_counter, static_cast<int32_t>(1), 1u);
+      __sync_io();
+      uint32_t stolen_idx = static_cast<uint32_t>(__load_nram(r_atom));
+      int32_t next_b =
+          static_cast<int32_t>(taskDimY) + static_cast<int32_t>(stolen_idx);
+      __store_sram(sram_b + bslot, next_b);
+    }
+    __sync_all_ipu_within_cluster();
+    b = static_cast<int64_t>(__load_sram(sram_b + bslot));
+  }
+}
+
+__mlu_global__ void rejection_sample_random_logits_cluster_kernel(
+    const float* target,
+    const int32_t* tokens,
+    const float* draft,
+    uint64_t seed,
+    uint64_t offset,
+    int32_t* output,
+    int64_t batch,
+    int32_t width,
+    int32_t vocab,
+    int32_t* work_counter) {
+  if (__is_mpu()) {
+    return;
+  }
+  __mlu_shared__ float sram_val[8];
+  __mlu_shared__ int32_t sram_idx[8];
+  __mlu_shared__ float sram_lse[32];
+  __mlu_shared__ int32_t sram_b[2];
+  __nram__ int32_t r_atom[16];
+
+  const int64_t verify_width = static_cast<int64_t>(width) + 1;
+  const int64_t vocab64 = static_cast<int64_t>(vocab);
+  const int32_t cid = static_cast<int32_t>(coreId);
+  const int32_t slice = (((vocab + 3) / 4) + 127) & ~127;
+  const int32_t v_begin = cid * slice;
+  const int32_t v_end = (v_begin + slice < vocab) ? (v_begin + slice) : vocab;
+  const int32_t my_len = (v_begin < vocab) ? (v_end - v_begin) : 0;
+  init_idx_table(my_len);
+  const bool dynamic_steal = (batch > static_cast<int64_t>(taskDimY));
+
+  int32_t sram_iter = 0;
+  int32_t lse_iter = 0;
+  int32_t b_iter = 0;
+  int64_t b = static_cast<int64_t>(taskIdY);
+  while (b < batch) {
+    const uint64_t row_offset = offset + static_cast<uint64_t>(b);
+
+    const int32_t* tok_row = tokens + b * static_cast<int64_t>(width);
+    int32_t* out_row = output + b * verify_width;
+    const float* target_base = target + b * verify_width * vocab64;
+    const float* draft_base = draft + b * static_cast<int64_t>(width) * vocab64;
+
+    bool use_nram_ids = (width > 0 && width <= 1024);
+    if (use_nram_ids) {
+      __memcpy(nram_draft_ids,
+               tok_row,
+               static_cast<size_t>(width) * sizeof(int32_t),
+               GDRAM2NRAM);
+    }
+    bool use_nram_out = (verify_width <= 1024);
+    if (cid == 0) {
+      if (use_nram_out) {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          nram_out_ids[j] = -1;
+        }
+      } else {
+        for (int32_t j = 0; j < width + 1; ++j) {
+          __store_gdram(out_row + j, -1);
+        }
+      }
+    }
+
+    bool all_accepted = true;
+    for (int32_t j = 0; j < width; ++j) {
+      int32_t d = use_nram_ids ? nram_draft_ids[j] : __load_gdram(tok_row + j);
+      const float* t_row = target_base + static_cast<int64_t>(j) * vocab64;
+      if (d < 0) {
+        int32_t t_id = cluster_slice_gumbel_sample(t_row,
+                                                   v_begin,
+                                                   my_len,
+                                                   cid,
+                                                   seed,
+                                                   row_offset,
+                                                   kPurposeSample,
+                                                   static_cast<uint32_t>(j),
+                                                   sram_val,
+                                                   sram_idx,
+                                                   sram_iter);
+        if (cid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = t_id;
+          } else {
+            __store_gdram(out_row + j, t_id);
+          }
+        }
+        all_accepted = false;
+        break;
+      }
+      const float* d_row = draft_base + static_cast<int64_t>(j) * vocab64;
+      float lse_p, lse_q, t_d, q_d;
+      cluster_slice_lse_pair(t_row,
+                             d_row,
+                             v_begin,
+                             my_len,
+                             cid,
+                             d,
+                             lse_p,
+                             lse_q,
+                             t_d,
+                             q_d,
+                             sram_lse,
+                             lse_iter);
+      float u_acc = scalar_uniform(
+          seed, row_offset, kPurposeAccept, static_cast<uint32_t>(j));
+      bool accepted = false;
+      if (t_d > -INFINITY) {
+        if (q_d == -INFINITY) {
+          accepted = true;
+        } else {
+          float log_acc = (t_d - lse_p) - (q_d - lse_q);
+          accepted = (logf(u_acc) < log_acc);
+        }
+      }
+      if (accepted) {
+        if (cid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = d;
+          } else {
+            __store_gdram(out_row + j, d);
+          }
+        }
+      } else {
+        int32_t rec_id = cluster_slice_recovery_sample(t_row,
+                                                       d_row,
+                                                       v_begin,
+                                                       my_len,
+                                                       cid,
+                                                       lse_p,
+                                                       lse_q,
+                                                       seed,
+                                                       row_offset,
+                                                       static_cast<uint32_t>(j),
+                                                       sram_val,
+                                                       sram_idx,
+                                                       sram_iter);
+        if (cid == 0) {
+          if (use_nram_out) {
+            nram_out_ids[j] = rec_id;
+          } else {
+            __store_gdram(out_row + j, rec_id);
+          }
+        }
+        all_accepted = false;
+        break;
+      }
+    }
+
+    if (all_accepted) {
+      const float* bonus_row =
+          target_base + static_cast<int64_t>(width) * vocab64;
+      int32_t bonus_id =
+          cluster_slice_gumbel_sample(bonus_row,
+                                      v_begin,
+                                      my_len,
+                                      cid,
+                                      seed,
+                                      row_offset,
+                                      kPurposeBonus,
+                                      static_cast<uint32_t>(width),
+                                      sram_val,
+                                      sram_idx,
+                                      sram_iter);
+      if (cid == 0) {
+        if (use_nram_out) {
+          nram_out_ids[width] = bonus_id;
+        } else {
+          __store_gdram(out_row + width, bonus_id);
+        }
+      }
+    }
+
+    if (cid == 0 && use_nram_out) {
+      __memcpy(out_row,
+               nram_out_ids,
+               static_cast<size_t>(width + 1) * sizeof(int32_t),
+               NRAM2GDRAM);
+    }
+    if (!dynamic_steal) {
+      break;
+    }
+    int32_t bslot = b_iter & 1;
+    ++b_iter;
+    if (cid == 0) {
+      __bang_atomic_add_async(
+          r_atom, work_counter, static_cast<int32_t>(1), 1u);
+      __sync_io();
+      uint32_t stolen_idx = static_cast<uint32_t>(__load_nram(r_atom));
+      int32_t next_b =
+          static_cast<int32_t>(taskDimY) + static_cast<int32_t>(stolen_idx);
+      __store_sram(sram_b + bslot, next_b);
+    }
+    __sync_all_ipu_within_cluster();
+    b = static_cast<int64_t>(__load_sram(sram_b + bslot));
+  }
+}
+
+// Validate on the caller's stream, before a draft ID can be used as an
+// address. For int64 inputs, validate the original value before narrowing.
+template <typename Id>
+__mlu_global__ void prepare_ids_kernel(const Id* ids,
+                                       int32_t* narrowed_ids,
+                                       int64_t count,
+                                       int32_t vocab) {
+  for (int64_t i = taskId; i < count; i += taskDim) {
+    const Id token = __load_gdram(ids + i);
+    if (token < -1 || token >= vocab) {
+      printf("draft_token_ids outside [-1, vocab)\n");
+      abort();
+    }
+    if constexpr (sizeof(Id) == sizeof(int64_t)) {
+      __store_gdram(narrowed_ids + i, static_cast<int32_t>(token));
+    }
+  }
+}
+
+}  // namespace
+
+void prepare_verify_ids(const void* ids,
+                        bool wide_ids,
+                        int32_t* narrowed_ids,
+                        int64_t count,
+                        int32_t vocab,
+                        cnrtQueue_t queue) {
+  if (count == 0) {
+    return;
+  }
+  cnrtDim3_t dim{static_cast<uint32_t>(count < 32 ? count : 32), 1, 1};
+  if (wide_ids) {
+    prepare_ids_kernel<int64_t><<<dim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const int64_t*>(ids), narrowed_ids, count, vocab);
+  } else {
+    prepare_ids_kernel<int32_t><<<dim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const int32_t*>(ids), nullptr, count, vocab);
+  }
+}
+
+bool launch_verify(const VerifyInputs& inputs, cnrtQueue_t queue) {
+  if (inputs.batch == 0) {
+    return true;
+  }
+  if (inputs.mode == 0) {
+    if (inputs.batch <= 16) {
+      uint32_t clusters =
+          static_cast<uint32_t>(inputs.batch < 8 ? inputs.batch : 8);
+
+      cnrtDim3_t dim{4u, clusters, 1u};
+      rejection_sample_greedy_cluster_kernel<<<dim,
+                                               cnrtFuncTypeUnion1,
+                                               queue>>>(inputs.target,
+                                                        inputs.tokens,
+                                                        inputs.output,
+                                                        inputs.batch,
+                                                        inputs.width,
+                                                        inputs.vocab,
+                                                        inputs.workspace);
+    } else {
+      uint32_t clusters = static_cast<uint32_t>((inputs.batch + 3) / 4);
+      if (clusters > 8) {
+        clusters = 8;
+      }
+      cnrtDim3_t dim{4u, clusters, 1u};
+      rejection_sample_greedy_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+          inputs.target,
+          inputs.tokens,
+          inputs.output,
+          inputs.batch,
+          inputs.width,
+          inputs.vocab);
+    }
+  } else if (inputs.batch == 1 && inputs.vocab >= 4096) {
+    cnrtDim3_t dim{32u, 1u, 1u};
+    rejection_sample_union_random_kernel<<<dim, cnrtFuncTypeUnion8, queue>>>(
+        inputs.target,
+        inputs.tokens,
+        inputs.draft,
+        inputs.do_sample,
+        inputs.seed,
+        inputs.offset,
+        inputs.output,
+        inputs.batch,
+        inputs.width,
+        inputs.vocab,
+        inputs.mode,
+        inputs.workspace);
+  } else if (inputs.batch == 2 && inputs.vocab >= 4096) {
+    cnrtDim3_t dim{16u, 2u, 1u};
+    rejection_sample_union_random_kernel<<<dim, cnrtFuncTypeUnion4, queue>>>(
+        inputs.target,
+        inputs.tokens,
+        inputs.draft,
+        inputs.do_sample,
+        inputs.seed,
+        inputs.offset,
+        inputs.output,
+        inputs.batch,
+        inputs.width,
+        inputs.vocab,
+        inputs.mode,
+        inputs.workspace);
+  } else if ((inputs.batch == 3 || inputs.batch == 4) && inputs.vocab >= 4096) {
+    cnrtDim3_t dim{8u, static_cast<uint32_t>(inputs.batch), 1u};
+    rejection_sample_union_random_kernel<<<dim, cnrtFuncTypeUnion2, queue>>>(
+        inputs.target,
+        inputs.tokens,
+        inputs.draft,
+        inputs.do_sample,
+        inputs.seed,
+        inputs.offset,
+        inputs.output,
+        inputs.batch,
+        inputs.width,
+        inputs.vocab,
+        inputs.mode,
+        inputs.workspace);
+  } else if (inputs.draft == nullptr && inputs.batch <= 128) {
+    uint32_t clusters =
+        static_cast<uint32_t>(inputs.batch < 8 ? inputs.batch : 8);
+
+    cnrtDim3_t dim{4u, clusters, 1u};
+    rejection_sample_random_ids_cluster_kernel<<<dim,
+                                                 cnrtFuncTypeUnion1,
+                                                 queue>>>(inputs.target,
+                                                          inputs.tokens,
+                                                          inputs.do_sample,
+                                                          inputs.seed,
+                                                          inputs.offset,
+                                                          inputs.output,
+                                                          inputs.batch,
+                                                          inputs.width,
+                                                          inputs.vocab,
+                                                          inputs.mode,
+                                                          inputs.workspace);
+  } else if (inputs.mode == 1 && inputs.batch <= 128) {
+    uint32_t clusters =
+        static_cast<uint32_t>(inputs.batch < 8 ? inputs.batch : 8);
+
+    cnrtDim3_t dim{4u, clusters, 1u};
+    rejection_sample_random_logits_cluster_kernel<<<dim,
+                                                    cnrtFuncTypeUnion1,
+                                                    queue>>>(inputs.target,
+                                                             inputs.tokens,
+                                                             inputs.draft,
+                                                             inputs.seed,
+                                                             inputs.offset,
+                                                             inputs.output,
+                                                             inputs.batch,
+                                                             inputs.width,
+                                                             inputs.vocab,
+                                                             inputs.workspace);
+  } else if (inputs.batch <= 128) {
+    uint32_t clusters =
+        static_cast<uint32_t>(inputs.batch < 8 ? inputs.batch : 8);
+
+    cnrtDim3_t dim{4u, clusters, 1u};
+    rejection_sample_cluster_random_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        inputs.target,
+        inputs.tokens,
+        inputs.draft,
+        inputs.do_sample,
+        inputs.seed,
+        inputs.offset,
+        inputs.output,
+        inputs.batch,
+        inputs.width,
+        inputs.vocab,
+        inputs.mode,
+        inputs.workspace);
+  } else {
+    uint32_t clusters = static_cast<uint32_t>((inputs.batch + 3) / 4);
+    if (clusters < 1) {
+      clusters = 1;
+    }
+    if (clusters > 8) {
+      clusters = 8;
+    }
+    cnrtDim3_t dim{4u, clusters, 1u};
+    rejection_sample_rows_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        inputs.target,
+        inputs.tokens,
+        inputs.draft,
+        inputs.do_sample,
+        inputs.seed,
+        inputs.offset,
+        inputs.output,
+        inputs.batch,
+        inputs.width,
+        inputs.vocab,
+        inputs.mode);
+  }
+  return cnrtPeekAtLastError() == cnrtSuccess;
+}
+
+}  // namespace xllm::kernel::mlu::bangc

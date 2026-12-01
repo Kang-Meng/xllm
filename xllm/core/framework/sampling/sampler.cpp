@@ -26,6 +26,9 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "sampling_params.h"
+#ifdef USE_MLU
+#include "kernels/mlu/bangc/include/random_sample.h"
+#endif
 
 namespace xllm {
 
@@ -134,6 +137,19 @@ SampleOutput sample(torch::Tensor& logits,
   torch::Tensor sample_indices;
   if (params.sampling_mode == SamplingMode::GREEDY) {
     sample_indices = greedy_sample(sample_logits);
+#ifdef USE_MLU
+  } else if (sample_logits.device().is_privateuseone()) {
+    CHECK(params.sampling_mode == SamplingMode::RANDOM ||
+          (params.sampling_mode == SamplingMode::MIXED &&
+           params.do_sample.defined()))
+        << "MLU mixed sampling requires a per-row do_sample mask";
+    sample_indices = kernel::mlu::bangc::random_sample(
+        sample_logits.scalar_type() == torch::kBFloat16
+            ? sample_logits.to(/*dtype=*/torch::kFloat32)
+            : sample_logits,
+        params.sampling_mode == SamplingMode::MIXED ? params.do_sample
+                                                    : torch::Tensor());
+#endif
   } else {
     sample_indices = params.sampling_mode == SamplingMode::RANDOM
                          ? gumbel_sample(sample_logits)

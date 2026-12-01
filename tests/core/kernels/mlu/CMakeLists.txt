@@ -2,6 +2,24 @@ include(cc_test)
 
 add_subdirectory(dcp)
 
+cc_test(
+  NAME replace_token_test
+  SRCS replace_token_test.cpp
+  DEPS xllm::mlu_ops torch GTest::gtest_main
+)
+
+cc_test(
+  NAME random_sample_test
+  SRCS random_sample_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt GTest::gtest_main
+)
+
+cc_test(
+  NAME rejection_sample_test
+  SRCS rejection_sample_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu GTest::gtest_main
+)
+
 get_filename_component(_xllm_build_import_root
   "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" DIRECTORY)
 

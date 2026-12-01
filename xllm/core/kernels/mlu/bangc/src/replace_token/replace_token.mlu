@@ -1,0 +1,75 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <stdlib.h>
+
+#include "kernels/mlu/bangc/src/replace_token/launcher.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+
+template <typename Token>
+__mlu_global__ void replace_token_kernel(Token* dst,
+                                         const int64_t* src,
+                                         int64_t num_tokens,
+                                         int64_t num_sampled,
+                                         int64_t dst_stride,
+                                         int64_t src_stride) {
+  for (int64_t i = 0; i < num_tokens; ++i) {
+    const Token token = dst[i * dst_stride];
+    if (token >= 0) {
+      continue;
+    }
+    const int64_t row = -(static_cast<int64_t>(token) + 1);
+    if (row >= num_sampled) {
+      abort();
+      return;
+    }
+    dst[i * dst_stride] = static_cast<Token>(src[row * src_stride]);
+  }
+}
+
+}  // namespace
+
+void launch_replace_token(void* dst,
+                          bool dst_is_int64,
+                          const int64_t* src,
+                          int64_t num_tokens,
+                          int64_t num_sampled,
+                          int64_t dst_stride,
+                          int64_t src_stride,
+                          cnrtQueue_t queue) {
+  const cnrtDim3_t dim = {1, 1, 1};
+  if (dst_is_int64) {
+    replace_token_kernel<<<dim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<int64_t*>(dst),
+        src,
+        num_tokens,
+        num_sampled,
+        dst_stride,
+        src_stride);
+  } else {
+    replace_token_kernel<<<dim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<int32_t*>(dst),
+        src,
+        num_tokens,
+        num_sampled,
+        dst_stride,
+        src_stride);
+  }
+}
+
+}  // namespace xllm::kernel::mlu::bangc

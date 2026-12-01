@@ -1,0 +1,823 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <bang_device_functions.h>
+#include <cnrt.h>
+#include <math.h>
+#include <stdint.h>
+
+#include "kernels/mlu/bangc/src/random_sample/launcher.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+
+static constexpr uint32_t kTileN = 24576;
+static constexpr uint32_t kGfsrRingMax = 32768;
+static constexpr float kLn2 = 0.6931471805599453f;
+
+__mlu_func__ void argmax_tile_f32(const float* scores,
+                                  uint32_t n,
+                                  float* out_val,
+                                  uint32_t* out_idx) {
+  float val = -INFINITY;
+  uint32_t idx = 0;
+  asm volatile("argmax.nram.f32 %[val], %[idx], [%[src]], %[n];\n\t"
+               : [val] "=r"(val), [idx] "=r"(idx)
+               : [src] "r"(scores), [n] "r"(n)
+               : "memory");
+  *out_val = val;
+  *out_idx = idx;
+}
+
+__mlu_func__ void init_iota_vec(uint32_t* iota, uint32_t count) {
+  uint32_t base = count < 16u ? count : 16u;
+  for (uint32_t i = 0; i < base; ++i) {
+    __store_nram(iota + i, i);
+  }
+  uint32_t filled = base;
+  while (filled < count) {
+    uint32_t chunk = (count - filled) < filled ? (count - filled) : filled;
+    __bang_add_scalar(iota + filled, iota, filled, chunk);
+    filled += chunk;
+  }
+}
+
+// Fast SplitMix64 + 3-instruction bijective Murmur3/Mueller-32 PRNG state
+// seeding. Uses tmp_u32 as temporary iota buffer (eliminating dedicated iota
+// NRAM array).
+__mlu_func__ void init_prng_states_fast(uint32_t* state_out,
+                                        uint32_t* tmp_u32,
+                                        uint32_t n_states,
+                                        uint64_t seed,
+                                        uint64_t offset,
+                                        uint32_t stream_id) {
+  uint32_t aligned_n = ((n_states + 63u) >> 6) << 6;
+  init_iota_vec(tmp_u32, aligned_n);
+
+  uint64_t h =
+      seed ^ (offset * 0x9E3779B97F4A7C15ULL) ^
+      ((static_cast<uint64_t>(stream_id) + 1ULL) * 0xBF58476D1CE4E5B9ULL);
+  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+  h = h ^ (h >> 31);
+  uint32_t k0 = static_cast<uint32_t>(h);
+  uint32_t k1 = static_cast<uint32_t>(h >> 32) | 1u;
+  uint32_t m1 = 0x45d9f3bu;
+  uint32_t m2 = 0x119de1f3u;
+
+  asm volatile(
+      "fuse.nram.u32 [%[st]], %[n], [%[io]], .mul(%[k1]), .add(%[k0]);\n\t"
+      "fuse.nram.u32 [%[st]], %[n], [%[st]], .srl(16), .xor([%[st]]), "
+      ".mul(%[m1]);\n\t"
+      "fuse.nram.u32 [%[st]], %[n], [%[st]], .srl(16), .xor([%[st]]), "
+      ".mul(%[m2]);\n\t" ::[st] "r"(state_out),
+      [io] "r"(tmp_u32),
+      [n] "r"(aligned_n),
+      [k0] "r"(k0),
+      [k1] "r"(k1),
+      [m1] "r"(m1),
+      [m2] "r"(m2)
+      : "memory");
+}
+
+// Interleaved GFSR based on primitive trinomial x^127 + x^64 + 1 (period 2^127
+// - 1).
+struct GfsrCtx {
+  uint32_t* ring;
+  uint32_t pos;
+  uint32_t p;
+  uint32_t q;
+  uint32_t max_step;
+  uint32_t ring_size;
+  uint32_t ring_mask;
+};
+
+__mlu_func__ void init_gfsr_ctx(GfsrCtx* ctx,
+                                uint32_t* ring_buf,
+                                uint32_t* tmp_u32,
+                                uint32_t tile_n,
+                                uint64_t seed,
+                                uint64_t offset,
+                                uint32_t stream_id) {
+  uint32_t q = (tile_n >= 16384u) ? 8192u : (tile_n >> 1);
+  uint32_t w = q >> 6;  // 16, 32, 64, or 128 interleaved 32-bit streams
+  ctx->ring = ring_buf;
+  ctx->p = 127u * w;
+  ctx->q = q;
+  ctx->max_step = q;
+  ctx->ring_size = q << 2;
+  ctx->ring_mask = ctx->ring_size - 1u;
+  ctx->pos = ctx->p;
+  init_prng_states_fast(ring_buf, tmp_u32, ctx->p, seed, offset, stream_id);
+}
+
+__mlu_func__ float* step_gfsr_to_exp_base2(GfsrCtx* ctx,
+                                           uint32_t* tmp_u32,
+                                           uint32_t cur_n) {
+  // Keep ring pointer advances 128B-aligned (32 words) for full SIMD
+  // throughput.
+  uint32_t gen_n = ((cur_n + 31u) >> 5) << 5;
+  float* exp_buf = reinterpret_cast<float*>(tmp_u32);
+  uint32_t* ring = ctx->ring;
+  uint32_t pos = ctx->pos;
+  uint32_t p = ctx->p;
+  uint32_t q = ctx->q;
+  uint32_t max_step = ctx->max_step;
+  uint32_t ring_size = ctx->ring_size;
+  uint32_t ring_mask = ctx->ring_mask;
+
+  uint32_t produced = 0u;
+  while (produced < gen_n) {
+    uint32_t dst_idx = pos & ring_mask;
+    uint32_t src0_idx = (pos - p) & ring_mask;
+    uint32_t src1_idx = (pos - q) & ring_mask;
+    uint32_t len = gen_n - produced;
+    if (len > max_step) {
+      len = max_step;
+    }
+    uint32_t d_rem = ring_size - dst_idx;
+    if (len > d_rem) {
+      len = d_rem;
+    }
+    uint32_t s0_rem = ring_size - src0_idx;
+    if (len > s0_rem) {
+      len = s0_rem;
+    }
+    uint32_t s1_rem = ring_size - src1_idx;
+    if (len > s1_rem) {
+      len = s1_rem;
+    }
+
+    uint32_t nbytes = len << 2;
+    asm volatile(
+        "xor.nram.b8 [%[dst]], [%[s0]], [%[s1]], %[nb];\n\t"
+        "cvt.nram.rn.f32.s32 [%[out]], [%[dst]], %[len];\n\t" ::[dst] "r"(
+            ring + dst_idx),
+        [s0] "r"(ring + src0_idx),
+        [s1] "r"(ring + src1_idx),
+        [nb] "r"(nbytes),
+        [out] "r"(exp_buf + produced),
+        [len] "r"(len)
+        : "memory");
+    pos += len;
+    produced += len;
+  }
+  ctx->pos = pos;
+
+  // c_add = 2^31 + 256 (0x4f000001), c_mul = 2^-32 * (1 - 2^-24) (0x2f7fffff):
+  // maps every int32 state [-2^31, 2^31-1] strictly into [2^-24, 1 - 2^-24].
+  float c_add = 2147483904.0f;
+  float c_mul = 2.3283062977608182e-10f;
+  asm volatile(
+      "addmul.nram.f32 [%[tmp]], [%[tmp]], %[cadd], %[cmul], %[cn];\n\t" ::
+          [tmp] "r"(exp_buf),
+      [cn] "r"(cur_n),
+      [cadd] "r"(c_add),
+      [cmul] "r"(c_mul)
+      : "memory");
+
+  __bang_log2(exp_buf, exp_buf, cur_n);
+  __bang_mul_scalar(exp_buf, exp_buf, -1.0f, cur_n);
+  return exp_buf;
+}
+
+__mlu_func__ uint32_t choose_tile_n(uint64_t work) {
+  if (work <= 6144ULL) {
+    return 2048u;
+  }
+  if (work <= 24576ULL) {
+    return 4096u;
+  }
+  if (work <= 65536ULL) {
+    return 8192u;
+  }
+  if (work <= 220000ULL) {
+    return 16384u;
+  }
+  return kTileN;  // 24576
+}
+
+__mlu_func__ void reduce_segment_pingpong(const float* row_logits,
+                                          int64_t col_begin,
+                                          int64_t col_end,
+                                          bool do_sample,
+                                          uint32_t tile_n,
+                                          bool preloaded_buf0,
+                                          float* buf0,
+                                          float* buf1,
+                                          GfsrCtx* gfsr,
+                                          uint32_t* tmp_u32,
+                                          float* out_best_val,
+                                          int64_t* out_best_idx) {
+  float best_val = -INFINITY;
+  int64_t best_idx = col_begin;
+  bool has_best = false;
+
+  int64_t total = col_end - col_begin;
+  if (total <= 0) {
+    *out_best_val = best_val;
+    *out_best_idx = best_idx;
+    return;
+  }
+
+  uint64_t uTile = static_cast<uint64_t>(tile_n);
+  uint32_t n_tiles = static_cast<uint32_t>(
+      (static_cast<uint64_t>(total) + uTile - 1ULL) / uTile);
+  int64_t col = col_begin;
+  uint32_t cur_n = static_cast<uint32_t>(total < static_cast<int64_t>(tile_n)
+                                             ? total
+                                             : static_cast<int64_t>(tile_n));
+
+  // Prologue: async load tile 0 into buf0 unless already prefetched during PRNG
+  // init
+  if (!preloaded_buf0) {
+    __memcpy_async(buf0, row_logits + col, cur_n * sizeof(float), GDRAM2NRAM);
+  }
+
+  for (uint32_t t = 0; t < n_tiles; ++t) {
+    float* cur_buf = (t & 1u) ? buf1 : buf0;
+    float* nxt_buf = (t & 1u) ? buf0 : buf1;
+    int64_t nxt_col = col + static_cast<int64_t>(cur_n);
+    uint32_t nxt_n = 0;
+    if (t + 1u < n_tiles) {
+      int64_t rem = col_end - nxt_col;
+      nxt_n = static_cast<uint32_t>(rem < static_cast<int64_t>(tile_n)
+                                        ? rem
+                                        : static_cast<int64_t>(tile_n));
+    }
+
+    float* exp_ptr = nullptr;
+    if (do_sample) {
+      // Overlap Gumbel noise generation with the independent logits load.
+      exp_ptr = step_gfsr_to_exp_base2(gfsr, tmp_u32, cur_n);
+      __bang_log2(exp_ptr, exp_ptr, cur_n);
+    }
+
+    // Wait for cur_buf IO only right before SIMD consumes cur_buf
+    asm volatile("sync.pio.csimd;\n\t" ::: "memory");
+    if (nxt_n > 0u) {
+      __memcpy_async(
+          nxt_buf, row_logits + nxt_col, nxt_n * sizeof(float), GDRAM2NRAM);
+    }
+
+    float tile_val = -INFINITY;
+    uint32_t tile_idx = 0;
+    if (do_sample) {
+      float neg_ln2 = -kLn2;
+      asm volatile(
+          "muladd.nram.f32 [%[dst]], [%[exp]], %[s], [%[dst]], %[n];\n\t" ::
+              [dst] "r"(cur_buf),
+          [n] "r"(cur_n),
+          [exp] "r"(exp_ptr),
+          [s] "r"(neg_ln2)
+          : "memory");
+    }
+    argmax_tile_f32(cur_buf, cur_n, &tile_val, &tile_idx);
+    // Emit sync.psimd.cio immediately after cur_buf's last SIMD read (argmax),
+    // so tile (t+2)'s DMA won't stall behind tile (t+1)'s independent
+    // PRNG+log2.
+    if (t + 2u < n_tiles || t + 1u == n_tiles) {
+      asm volatile("sync.psimd.cio;\n\t" ::: "memory");
+    }
+
+    if (!has_best || tile_val > best_val) {
+      best_val = tile_val;
+      best_idx = col + static_cast<int64_t>(tile_idx);
+      has_best = true;
+    }
+
+    col = nxt_col;
+    cur_n = nxt_n;
+  }
+
+  *out_best_val = best_val;
+  *out_best_idx = best_idx;
+}
+
+template <bool HasMask>
+__mlu_global__ void random_sample_rows_kernel(const float* logits,
+                                              const uint8_t* mask,
+                                              int64_t* out,
+                                              int64_t B,
+                                              int64_t V,
+                                              uint64_t seed,
+                                              uint64_t offset) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  __nram__ float logits_buf0[kTileN];
+  __nram__ float logits_buf1[kTileN];
+  __nram__ uint32_t prng_state[kGfsrRingMax];
+  __nram__ uint32_t tmp_u32[kTileN];
+
+  __nram__ int64_t nram_out[64];
+  __mlu_shared__ int64_t sram_out[64];
+
+  uint64_t uB = static_cast<uint64_t>(B);
+  uint64_t uDim = static_cast<uint64_t>(taskDim);
+  uint64_t uId = static_cast<uint64_t>(taskId);
+  int64_t row_begin = static_cast<int64_t>((uB * uId) / uDim);
+  int64_t row_end = static_cast<int64_t>((uB * (uId + 1ULL)) / uDim);
+  if (row_begin >= row_end) {
+    return;
+  }
+
+  bool use_sram_out = (B >= 32 && B <= 512 && taskDim == 32);
+  int64_t c_row_begin =
+      use_sram_out ? static_cast<int64_t>(
+                         (uB * (static_cast<uint64_t>(clusterId) << 2)) >> 5)
+                   : 0;
+  int64_t c_row_end =
+      use_sram_out
+          ? static_cast<int64_t>(
+                (uB * (static_cast<uint64_t>(clusterId + 1u) << 2)) >> 5)
+          : 0;
+
+  uint64_t core_work =
+      static_cast<uint64_t>(row_end - row_begin) * static_cast<uint64_t>(V);
+  uint32_t tile_n = choose_tile_n(core_work);
+  uint32_t first_n =
+      V < static_cast<int64_t>(tile_n) ? static_cast<uint32_t>(V) : tile_n;
+  __memcpy_async(
+      logits_buf0, logits + row_begin * V, first_n * sizeof(float), GDRAM2NRAM);
+
+  GfsrCtx gfsr;
+  init_gfsr_ctx(&gfsr, prng_state, tmp_u32, tile_n, seed, offset, taskId);
+
+  for (int64_t row = row_begin; row < row_end; ++row) {
+    bool do_sample = true;
+    if constexpr (HasMask) {
+      do_sample = (__load_gdram(mask + row) != 0);
+    }
+
+    float best_val = -INFINITY;
+    int64_t best_idx = 0;
+    reduce_segment_pingpong(logits + row * V,
+                            0,
+                            V,
+                            do_sample,
+                            tile_n,
+                            (row == row_begin),
+                            logits_buf0,
+                            logits_buf1,
+                            &gfsr,
+                            tmp_u32,
+                            &best_val,
+                            &best_idx);
+    if (use_sram_out) {
+      __store_sram(&sram_out[row - c_row_begin], best_idx);
+    } else {
+      __store_gdram(out + row, best_idx);
+    }
+  }
+
+  if (use_sram_out) {
+    __sync_all_ipu_within_cluster();
+    if (coreId == 0u) {
+      uint32_t bytes =
+          static_cast<uint32_t>(c_row_end - c_row_begin) * sizeof(int64_t);
+      __memcpy(nram_out, sram_out, bytes, SRAM2NRAM);
+      __memcpy(out + c_row_begin, nram_out, bytes, NRAM2GDRAM);
+    }
+  }
+}
+
+// 64B-aligned per-core partial reduction slots in GDRAM (32 cores * 64B = 2
+// KB). Each core can touch at most 2 partial rows (its first and last row in a
+// linear slice).
+struct PartialRow {
+  int64_t row;  // -1 if unused
+  int64_t idx;
+  float val;
+  uint32_t pad;
+};  // 24 bytes
+
+struct alignas(64) CorePartialPair {
+  PartialRow p[2];  // 48 bytes
+  uint64_t pad[2];  // 16 bytes -> total 64 bytes
+};
+
+static_assert(sizeof(CorePartialPair) * 32 == kRandomSampleWorkspaceBytes);
+
+template <bool HasMask>
+__mlu_global__ void random_sample_linear_split_kernel(CorePartialPair* partials,
+                                                      const float* logits,
+                                                      const uint8_t* mask,
+                                                      int64_t* out,
+                                                      int64_t B,
+                                                      int64_t V,
+                                                      uint64_t seed,
+                                                      uint64_t offset) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  __nram__ float logits_buf0[kTileN];
+  __nram__ float logits_buf1[kTileN];
+  __nram__ uint32_t prng_state[kGfsrRingMax];
+  __nram__ uint32_t tmp_u32[kTileN];
+  __nram__ CorePartialPair local_pair;
+  __nram__ CorePartialPair all_pairs[32];
+  __nram__ uint8_t mask_nram[256];
+
+  uint64_t uV = static_cast<uint64_t>(V);
+  uint64_t g_begin = 0ULL;
+  uint64_t g_end = 0ULL;
+  uint64_t total_w = 0ULL;
+  bool use_mask_cache = HasMask && (B <= 256);
+
+  if constexpr (HasMask) {
+    if (use_mask_cache) {
+      __memcpy(mask_nram,
+               mask,
+               static_cast<uint32_t>(B) * sizeof(uint8_t),
+               GDRAM2NRAM);
+      for (int64_t r = 0; r < B; ++r) {
+        total_w += (mask_nram[r] != 0) ? 5ULL : 1ULL;
+      }
+      uint64_t total_wu = total_w * uV;
+      uint64_t wb = (total_wu * static_cast<uint64_t>(taskId)) >> 5;
+      uint64_t we = (total_wu * static_cast<uint64_t>(taskId + 1u)) >> 5;
+
+      uint64_t acc = 0ULL;
+      g_begin = static_cast<uint64_t>(B) * uV;
+      g_end = static_cast<uint64_t>(B) * uV;
+      bool found_b = false;
+      bool found_e = false;
+      for (int64_t r = 0; r < B; ++r) {
+        bool is_rand = (mask_nram[r] != 0);
+        uint64_t rw = is_rand ? 5ULL : 1ULL;
+        uint64_t next_acc = acc + rw * uV;
+        if (!found_b && wb < next_acc) {
+          g_begin = static_cast<uint64_t>(r) * uV +
+                    (is_rand ? ((wb - acc) / 5ULL) : (wb - acc));
+          found_b = true;
+        }
+        if (!found_e && we <= next_acc) {
+          g_end = static_cast<uint64_t>(r) * uV +
+                  (is_rand ? ((we - acc) / 5ULL) : (we - acc));
+          found_e = true;
+          break;
+        }
+        acc = next_acc;
+      }
+    } else {
+      uint64_t total_elems = static_cast<uint64_t>(B) * uV;
+      g_begin = (total_elems * static_cast<uint64_t>(taskId)) >> 5;
+      g_end = (total_elems * static_cast<uint64_t>(taskId + 1u)) >> 5;
+    }
+  } else {
+    uint64_t total_elems = static_cast<uint64_t>(B) * uV;
+    g_begin = (total_elems * static_cast<uint64_t>(taskId)) >> 5;
+    g_end = (total_elems * static_cast<uint64_t>(taskId + 1u)) >> 5;
+  }
+
+  local_pair.p[0].row = -1;
+  local_pair.p[0].idx = 0;
+  local_pair.p[0].val = -INFINITY;
+  local_pair.p[1].row = -1;
+  local_pair.p[1].idx = 0;
+  local_pair.p[1].val = -INFINITY;
+
+  GfsrCtx gfsr;
+  bool prng_inited = false;
+  uint32_t partial_cnt = 0;
+
+  if (g_begin < g_end) {
+    int64_t cur_row = static_cast<int64_t>(g_begin / uV);
+    int64_t cur_col = static_cast<int64_t>(g_begin % uV);
+    uint64_t rem_total = g_end - g_begin;
+
+    while (rem_total > 0ULL) {
+      int64_t row_rem = V - cur_col;
+      int64_t seg_len =
+          static_cast<int64_t>(rem_total < static_cast<uint64_t>(row_rem)
+                                   ? rem_total
+                                   : static_cast<uint64_t>(row_rem));
+      int64_t seg_end = cur_col + seg_len;
+
+      bool do_sample = true;
+      if constexpr (HasMask) {
+        if (use_mask_cache) {
+          do_sample = (mask_nram[cur_row] != 0);
+        } else {
+          do_sample = (__load_gdram(mask + cur_row) != 0);
+        }
+      }
+
+      uint32_t tile_n = choose_tile_n(g_end - g_begin);
+      bool preloaded = false;
+      if (do_sample && !prng_inited) {
+        uint32_t first_n = seg_len < static_cast<int64_t>(tile_n)
+                               ? static_cast<uint32_t>(seg_len)
+                               : tile_n;
+        __memcpy_async(logits_buf0,
+                       logits + cur_row * V + cur_col,
+                       first_n * sizeof(float),
+                       GDRAM2NRAM);
+        preloaded = true;
+
+        init_gfsr_ctx(&gfsr, prng_state, tmp_u32, tile_n, seed, offset, taskId);
+        prng_inited = true;
+      }
+
+      float best_val = -INFINITY;
+      int64_t best_idx = cur_col;
+      reduce_segment_pingpong(logits + cur_row * V,
+                              cur_col,
+                              seg_end,
+                              do_sample,
+                              tile_n,
+                              preloaded,
+                              logits_buf0,
+                              logits_buf1,
+                              &gfsr,
+                              tmp_u32,
+                              &best_val,
+                              &best_idx);
+
+      if (cur_col == 0 && seg_end == V) {
+        __store_gdram(out + cur_row, best_idx);
+      } else {
+        local_pair.p[partial_cnt].row = cur_row;
+        local_pair.p[partial_cnt].idx = best_idx;
+        local_pair.p[partial_cnt].val = best_val;
+        partial_cnt++;
+      }
+
+      rem_total -= static_cast<uint64_t>(seg_len);
+      cur_row += 1;
+      cur_col = 0;
+    }
+  }
+
+  __memcpy(&partials[taskId], &local_pair, sizeof(CorePartialPair), NRAM2GDRAM);
+  __sync();
+  __sync_all_ipu();
+
+  if (partial_cnt > 0) {
+    uint32_t start_c = (taskId > 0u) ? (taskId - 1u) : 0u;
+    uint32_t end_c = 32u;
+    if constexpr (!HasMask) {
+      uint32_t uB = static_cast<uint32_t>(B);
+      uint32_t max_span = ((32u + uB - 1u) / uB) + 1u;
+      end_c = taskId + max_span;
+      if (end_c > 32u) {
+        end_c = 32u;
+      }
+    } else if (use_mask_cache && total_w > 0ULL) {
+      uint32_t tw = static_cast<uint32_t>(total_w);
+      uint32_t max_span = ((160u + tw - 1u) / tw) + 1u;
+      end_c = taskId + max_span;
+      if (end_c > 32u) {
+        end_c = 32u;
+      }
+    }
+    __memcpy(&all_pairs[start_c],
+             &partials[start_c],
+             (end_c - start_c) * sizeof(CorePartialPair),
+             GDRAM2NRAM);
+    for (uint32_t s = 0; s < partial_cnt; ++s) {
+      int64_t target_row = local_pair.p[s].row;
+      // Check if an earlier core already owns reducing target_row
+      bool is_first = true;
+      if (taskId > 0) {
+        const CorePartialPair& prev = all_pairs[taskId - 1];
+        if (prev.p[0].row == target_row || prev.p[1].row == target_row) {
+          is_first = false;
+        }
+      }
+      if (!is_first) {
+        continue;
+      }
+      float final_val = local_pair.p[s].val;
+      int64_t final_idx = local_pair.p[s].idx;
+      for (uint32_t c = taskId + 1u; c < end_c; ++c) {
+        bool matched = false;
+        for (uint32_t k = 0; k < 2u; ++k) {
+          if (all_pairs[c].p[k].row == target_row) {
+            float v = all_pairs[c].p[k].val;
+            if (v > final_val) {
+              final_val = v;
+              final_idx = all_pairs[c].p[k].idx;
+            }
+            matched = true;
+          }
+        }
+        if (!matched) {
+          break;
+        }
+      }
+      __store_gdram(out + target_row, final_idx);
+    }
+  }
+}
+
+template <bool HasMask>
+__mlu_global__ void random_sample_pow2_split_kernel(CorePartialPair* partials,
+                                                    const float* logits,
+                                                    const uint8_t* mask,
+                                                    int64_t* out,
+                                                    int64_t B,
+                                                    int64_t V,
+                                                    uint64_t seed,
+                                                    uint64_t offset) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  __nram__ float logits_buf0[kTileN];
+  __nram__ float logits_buf1[kTileN];
+  __nram__ uint32_t prng_state[kGfsrRingMax];
+  __nram__ uint32_t tmp_u32[kTileN];
+  __nram__ CorePartialPair local_pair;
+  __nram__ CorePartialPair cluster_pairs[8];
+  __mlu_shared__ float sram_vals[4];
+  __mlu_shared__ int64_t sram_idxs[4];
+
+  uint32_t uB = static_cast<uint32_t>(B);
+  uint32_t shift =
+      (uB == 1u)
+          ? 5u
+          : ((uB == 2u) ? 4u : ((uB == 4u) ? 3u : ((uB == 8u) ? 2u : 1u)));
+  uint32_t cores_per_row = 1u << shift;  // 32, 16, 8, 4, or 2
+  uint32_t clusters_per_row = (cores_per_row >= 4u) ? (cores_per_row >> 2) : 0u;
+
+  uint32_t row = taskId >> shift;
+  uint32_t part = taskId & (cores_per_row - 1u);
+
+  uint64_t uV = static_cast<uint64_t>(V);
+  int64_t col_begin =
+      static_cast<int64_t>((uV * static_cast<uint64_t>(part)) >> shift);
+  int64_t col_end =
+      static_cast<int64_t>((uV * static_cast<uint64_t>(part + 1u)) >> shift);
+
+  bool do_sample = true;
+  if constexpr (HasMask) {
+    do_sample = (__load_gdram(mask + row) != 0);
+  }
+
+  const float* row_logits = logits + static_cast<int64_t>(row) * V;
+  int64_t chunk_len = col_end - col_begin;
+  uint32_t tile_n =
+      choose_tile_n(chunk_len > 0 ? static_cast<uint64_t>(chunk_len) : 0ULL);
+  bool preloaded = false;
+  GfsrCtx gfsr;
+  if (chunk_len > 0) {
+    uint32_t first_n = chunk_len < static_cast<int64_t>(tile_n)
+                           ? static_cast<uint32_t>(chunk_len)
+                           : tile_n;
+    __memcpy_async(logits_buf0,
+                   row_logits + col_begin,
+                   first_n * sizeof(float),
+                   GDRAM2NRAM);
+    preloaded = true;
+    if (do_sample) {
+      init_gfsr_ctx(&gfsr, prng_state, tmp_u32, tile_n, seed, offset, taskId);
+    }
+  }
+
+  float best_val = -INFINITY;
+  int64_t best_idx = col_begin;
+  reduce_segment_pingpong(row_logits,
+                          col_begin,
+                          col_end,
+                          do_sample,
+                          tile_n,
+                          preloaded,
+                          logits_buf0,
+                          logits_buf1,
+                          &gfsr,
+                          tmp_u32,
+                          &best_val,
+                          &best_idx);
+
+  // Stage 1: Intra-cluster reduction via direct scalar SRAM load/store (zero
+  // MOVE DMA!)
+  __store_sram(&sram_vals[coreId], best_val);
+  __store_sram(&sram_idxs[coreId], best_idx);
+  __sync_all_ipu_within_cluster();
+
+  if (clusters_per_row == 0u) {
+    // B == 16: 2 cores per row, 2 rows per cluster -> 100% SRAM-only, ZERO
+    // global barrier.
+    if ((coreId & 1u) == 0u) {
+      float v0 = __load_sram(&sram_vals[coreId]);
+      float v1 = __load_sram(&sram_vals[coreId + 1u]);
+      int64_t c_idx = (v1 > v0) ? __load_sram(&sram_idxs[coreId + 1u])
+                                : __load_sram(&sram_idxs[coreId]);
+      __store_gdram(out + row, c_idx);
+    }
+    return;
+  }
+
+  if (clusters_per_row == 1u) {
+    // B == 8: 1 cluster per row -> 100% SRAM-only, ZERO GDRAM reduction, ZERO
+    // global barrier.
+    if (coreId == 0u) {
+      float c_val = __load_sram(&sram_vals[0]);
+      int64_t c_idx = __load_sram(&sram_idxs[0]);
+      for (uint32_t k = 1u; k < 4u; ++k) {
+        float v = __load_sram(&sram_vals[k]);
+        if (v > c_val) {
+          c_val = v;
+          c_idx = __load_sram(&sram_idxs[k]);
+        }
+      }
+      __store_gdram(out + row, c_idx);
+    }
+    return;
+  }
+
+  if (coreId == 0u) {
+    float c_val = __load_sram(&sram_vals[0]);
+    int64_t c_idx = __load_sram(&sram_idxs[0]);
+    for (uint32_t k = 1u; k < 4u; ++k) {
+      float v = __load_sram(&sram_vals[k]);
+      if (v > c_val) {
+        c_val = v;
+        c_idx = __load_sram(&sram_idxs[k]);
+      }
+    }
+    local_pair.p[0].val = c_val;
+    local_pair.p[0].idx = c_idx;
+    __memcpy(
+        &partials[clusterId], &local_pair, sizeof(CorePartialPair), NRAM2GDRAM);
+  }
+  __sync();
+  __sync_all_ipu();
+
+  // Stage 2: One core per row reduces clusters_per_row winners (2, 4, or 8
+  // slots) in parallel.
+  if (coreId == 0u && ((clusterId & (clusters_per_row - 1u)) == 0u)) {
+    __memcpy(cluster_pairs,
+             &partials[clusterId],
+             clusters_per_row * sizeof(CorePartialPair),
+             GDRAM2NRAM);
+    float final_val = cluster_pairs[0].p[0].val;
+    int64_t final_idx = cluster_pairs[0].p[0].idx;
+    for (uint32_t c = 1u; c < clusters_per_row; ++c) {
+      float v = cluster_pairs[c].p[0].val;
+      if (v > final_val) {
+        final_val = v;
+        final_idx = cluster_pairs[c].p[0].idx;
+      }
+    }
+    __store_gdram(out + row, final_idx);
+  }
+}
+
+}  // namespace
+
+void launch_random_sample(const float* logits,
+                          const uint8_t* mask,
+                          int64_t* out,
+                          int64_t B,
+                          int64_t V,
+                          uint64_t seed,
+                          uint64_t offset,
+                          void* workspace,
+                          cnrtQueue_t queue) {
+  auto* partials = static_cast<CorePartialPair*>(workspace);
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtFunctionType_t ktype = cnrtFuncTypeUnion8;
+  if (mask == nullptr) {
+    if (V >= 256 && (B == 1 || B == 2 || B == 4 || B == 8 || B == 16)) {
+      random_sample_pow2_split_kernel<false><<<dim, ktype, queue>>>(
+          partials, logits, nullptr, out, B, V, seed, offset);
+    } else if (V >= 256 && (B % 32 != 0)) {
+      random_sample_linear_split_kernel<false><<<dim, ktype, queue>>>(
+          partials, logits, nullptr, out, B, V, seed, offset);
+    } else {
+      random_sample_rows_kernel<false>
+          <<<dim, ktype, queue>>>(logits, nullptr, out, B, V, seed, offset);
+    }
+  } else {
+    if (V >= 256 && (B == 1 || B == 2)) {
+      random_sample_pow2_split_kernel<true><<<dim, ktype, queue>>>(
+          partials, logits, mask, out, B, V, seed, offset);
+    } else if (V >= 256 && B <= 256 && (B % 64 != 0)) {
+      random_sample_linear_split_kernel<true><<<dim, ktype, queue>>>(
+          partials, logits, mask, out, B, V, seed, offset);
+    } else {
+      random_sample_rows_kernel<true>
+          <<<dim, ktype, queue>>>(logits, mask, out, B, V, seed, offset);
+    }
+  }
+}
+
+}  // namespace xllm::kernel::mlu::bangc

@@ -38,6 +38,7 @@ cc_library(
     :decode_input_builder
     :util
     :sampler
+    $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
     :json_object_grammar
     :common_layers
     $<$<BOOL:${USE_NPU}>:xllm_ops>

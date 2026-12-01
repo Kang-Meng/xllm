@@ -304,15 +304,14 @@ TEST(DeepseekV41DpDecodeTest, IdleShardPreservesProposalAndGraphReplay) {
     ASSERT_GT(candidate, 0);
     port = candidate;
   }
-  test::ForkedRankSession session(
-      kWorldSize,
-      ports[0],
-      {{"IdleShardPreservesProposalAndGraphReplay",
-        [&ports, &config](int32_t rank, int32_t /*unused*/) {
-          return run_rank(rank, ports);
-        }}},
-      /*cleanup=*/{},
-      /*timeout=*/std::chrono::seconds(90));
+  test::ForkedRankSession session(kWorldSize,
+                                  ports[0],
+                                  {{"IdleShardPreservesProposalAndGraphReplay",
+                                    [&ports](int32_t rank, int32_t /*unused*/) {
+                                      return run_rank(rank, ports);
+                                    }}},
+                                  /*cleanup=*/{},
+                                  /*timeout=*/std::chrono::seconds(90));
   const auto result = session.run("IdleShardPreservesProposalAndGraphReplay");
   test::expect_rank_result(result);
   test::expect_rank_result(session.close());

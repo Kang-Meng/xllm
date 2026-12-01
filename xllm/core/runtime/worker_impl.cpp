@@ -35,6 +35,8 @@ limitations under the License.
 #include "kernels/npu/xllm_ops/xllm_ops_api.h"
 #elif defined(USE_MLU)
 #include <framework/core/caching_allocator.h>
+
+#include "kernels/mlu/bangc/include/replace_token.h"
 #elif defined(USE_CUDA) || defined(USE_ILU)
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
@@ -926,6 +928,9 @@ ForwardInput WorkerImpl::update_input_by_last_step_output(
   xllm::kernel::musa::replace_token(inputs.token_ids,
                                     last_step_output_.sample_output.next_tokens,
                                     /*synchronize_stream=*/false);
+#elif defined(USE_MLU)
+  kernel::mlu::bangc::replace_token(
+      inputs.token_ids, last_step_output_.sample_output.next_tokens);
 #else
   auto& flatten_tokens = inputs.token_ids;
   auto neg_mask = (flatten_tokens < 0);
@@ -2286,8 +2291,12 @@ bool WorkerImpl::load_lora_adapter(const std::string& lora_name,
     }
     try {
       py::object installer = slots.attr("install_adapter");
-      const bool ok = installer(lora_int_id, lora_path, lora_name, max_loras,
-                                device_index, py_dtype)
+      const bool ok = installer(lora_int_id,
+                                lora_path,
+                                lora_name,
+                                max_loras,
+                                device_index,
+                                py_dtype)
                           .cast<bool>();
       if (!ok) {
         LOG(ERROR) << "Python LoRA slot install failed for '" << lora_name
@@ -2311,7 +2320,8 @@ bool WorkerImpl::unload_lora_adapter(const std::string& lora_name) {
     py::gil_scoped_acquire gil;
     py::module_ slots = py::module_::import("xllm.python.lora_slots");
     try {
-      return slots.attr("uninstall_adapter")(py::none(), lora_name).cast<bool>();
+      return slots.attr("uninstall_adapter")(py::none(), lora_name)
+          .cast<bool>();
     } catch (const py::error_already_set& error) {
       LOG(ERROR) << "Python LoRA slot uninstall raised for '" << lora_name
                  << "': " << error.what();

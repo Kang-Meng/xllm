@@ -50,6 +50,7 @@ cc_library(
     glog::glog
     torch
     :kernels
+    $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
     $<$<BOOL:${USE_NPU}>:xllm_ops>
     $<$<BOOL:${USE_NPU}>:tilelang_kernels>
 )
