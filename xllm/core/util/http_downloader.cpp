@@ -69,8 +69,9 @@ bool HttpDownloader::parse_url(const std::string& url, std::string& host) {
 }
 
 BRpcDownloader::BRpcDownloader(
-    std::unordered_map<std::string, std::string> default_headers)
-    : default_headers_(std::move(default_headers)) {}
+    std::unordered_map<std::string, std::string> default_headers,
+    int32_t timeout_ms)
+    : default_headers_(std::move(default_headers)), timeout_ms_(timeout_ms) {}
 
 std::shared_ptr<brpc::Channel> BRpcDownloader::get_channel(
     const std::string& host) {
@@ -118,7 +119,7 @@ bool BRpcDownloader::download(
   for (const auto& [k, v] : headers) {
     cntl.http_request().SetHeader(k, v);
   }
-  cntl.set_timeout_ms(2000);
+  cntl.set_timeout_ms(timeout_ms_);
   auto channel = get_channel(host);
   if (!channel) {
     LOG(ERROR) << "Channel is null";

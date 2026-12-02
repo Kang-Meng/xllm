@@ -91,6 +91,11 @@ DEFINE_string(mm_download_headers,
               "as a JSON object. Per-request headers take precedence. "
               "Example: '{\"Authorization\":\"Bearer xxx\"}'");
 
+DEFINE_int32(mm_download_timeout_ms,
+             2000,
+             "Timeout in milliseconds for each multimodal HTTP download. "
+             "Must be positive.");
+
 DEFINE_bool(
     use_audio_in_video,
     false,
@@ -132,6 +137,7 @@ void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_processor_cache_items);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_mm_full_embeddings);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_download_headers);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_download_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_audio_in_video);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
@@ -153,6 +159,7 @@ void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_processor_cache_items);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_mm_full_embeddings);
   XLLM_CONFIG_ASSIGN_FROM_JSON(mm_download_headers);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mm_download_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_audio_in_video);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
@@ -187,6 +194,8 @@ void MultimodalConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, mm_download_headers);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mm_download_timeout_ms);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, use_audio_in_video);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, audio_max_upload_file_mb);
@@ -210,6 +219,7 @@ void MultimodalConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK_GT(mm_download_timeout_ms(), 0);
   CHECK_GT(video_decode_max_mib(), 0);
   CHECK_GE(video_decode_total_mib(), video_decode_max_mib());
   processor_args_ = nlohmann::json::object();

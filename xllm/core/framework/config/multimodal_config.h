@@ -55,6 +55,7 @@ class MultimodalConfig final {
          "max_processor_cache_items",
          "enable_return_mm_full_embeddings",
          "mm_download_headers",
+         "mm_download_timeout_ms",
          "use_audio_in_video",
          "audio_max_upload_file_mb",
          "audio_max_decode_duration_s",
@@ -87,6 +88,8 @@ class MultimodalConfig final {
   PROPERTY(bool, enable_return_mm_full_embeddings) = false;
 
   PROPERTY(std::string, mm_download_headers) = "";
+
+  PROPERTY(int32_t, mm_download_timeout_ms) = 2000;
 
   PROPERTY(bool, use_audio_in_video) = false;
 

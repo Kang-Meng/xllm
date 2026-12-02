@@ -149,7 +149,9 @@ MMErrCode MMHandlerBase::load_from_http(
     const std::string& url,
     std::string& data,
     const std::unordered_map<std::string, std::string>& headers) {
-  BRpcDownloader downloader(global_download_headers());
+  BRpcDownloader downloader(
+      global_download_headers(),
+      MultimodalConfig::get_instance().mm_download_timeout_ms());
   if (!downloader.fetch_data(url, data, headers)) {
     return MMErrCode::LOAD_HTTP_ERR;
   }

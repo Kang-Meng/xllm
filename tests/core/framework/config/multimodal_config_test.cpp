@@ -135,6 +135,24 @@ TEST_F(MultimodalConfigTest, LoadsConfigFileAndHonorsCommandLinePrecedence) {
   std::filesystem::remove(path);
 }
 
+TEST_F(MultimodalConfigTest, ResolvesHttpDownloadTimeoutFromJsonAndFlags) {
+  MultimodalConfig config;
+  config.from_flags();
+  EXPECT_EQ(config.mm_download_timeout_ms(), 2000);
+
+  const auto json =
+      config::parse_json_string(R"({"mm_download_timeout_ms":5000})");
+  config.from_json(json);
+  EXPECT_EQ(config.mm_download_timeout_ms(), 5000);
+
+  google::SetCommandLineOption("mm_download_timeout_ms", "10000");
+  config.from_flags();
+  config.from_json(json);
+  nlohmann::ordered_json output;
+  config.append_config_json(output);
+  EXPECT_EQ(output.at("mm_download_timeout_ms"), 10000);
+}
+
 TEST_F(MultimodalConfigTest, ReinitializationClearsPreviousOverrides) {
   auto config = service_config(R"({"image":{"max_pixels":1048576}})");
   google::SetCommandLineOption("mm_args", "{}");

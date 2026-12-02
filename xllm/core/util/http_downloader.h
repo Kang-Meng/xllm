@@ -19,6 +19,7 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <bthread/rwlock.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -51,7 +52,8 @@ class BRpcDownloader : public HttpDownloader {
   // `default_headers` are applied before per-request headers, so a
   // per-request header with the same name overrides the default one.
   explicit BRpcDownloader(
-      std::unordered_map<std::string, std::string> default_headers);
+      std::unordered_map<std::string, std::string> default_headers,
+      int32_t timeout_ms = kDefaultTimeoutMs);
   ~BRpcDownloader() = default;
 
   bool download(const std::string& host,
@@ -64,7 +66,9 @@ class BRpcDownloader : public HttpDownloader {
   std::shared_ptr<brpc::Channel> get_channel(const std::string& host);
 
  private:
+  static constexpr int32_t kDefaultTimeoutMs = 2000;
   std::unordered_map<std::string, std::string> default_headers_;
+  int32_t timeout_ms_ = kDefaultTimeoutMs;
 
   inline static bthread::RWLock rw_lock_;
   inline static std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>

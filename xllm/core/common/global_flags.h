@@ -57,6 +57,7 @@ DECLARE_int32(fps_max_frames);
 DECLARE_int32(video_max_token_num);
 
 DECLARE_string(mm_download_headers);
+DECLARE_int32(mm_download_timeout_ms);
 
 DECLARE_string(engram_config);
 DECLARE_bool(enable_swa_bounded_replay);
