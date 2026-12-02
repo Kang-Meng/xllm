@@ -1,0 +1,1265 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
+
+#include "kernels/mlu/bangc/src/gdn/launch.h"
+
+namespace {
+constexpr int dim = 128;
+
+// Each job owns consecutive value rows of a single state head. State slots for
+// independent active sequences are disjoint as in the production decode path.
+template<int rows>
+__mlu_global__ void packed_decode(const bfloat16_t* qkv, const bfloat16_t* a,
+    const bfloat16_t* b, const bfloat16_t* log, const bfloat16_t* bias,
+    float* cache, bfloat16_t* out, const int32_t* slots, int n, int h,
+    int hv, float scale, bool normalize, int num_slots) {
+  if (__is_mpu()) return;
+  // 3-slot state/output ring + 2-slot Q/K/V ping-pong for full IO1(i-1) || IO0(i+1) || Compute(i) overlap!
+  __nram__ float state_buffer[3][rows * dim], vectors[2 * dim], tmp[dim];
+  float* key = vectors;
+  float* query = vectors + dim;
+  __nram__ float value[rows], projection[2 * rows], projected_t[2 * rows], result[rows];
+  __nram__ bfloat16_t raw_q_buf[2][dim], raw_k_buf[2][dim], raw_v_buf[2][rows], raw_out_buf[3 * rows];
+  __wram__ uint8_t wram_pool[524288];
+  auto* weights = reinterpret_cast<float*>(wram_pool);
+  float* w_kq = weights;
+  float* w_k = weights + 256;
+  float* w_kq1 = weights + 512;
+  float* w_k1 = weights + 768;
+  constexpr int tiles = dim / rows;
+  const int total_jobs = n * hv * tiles;
+  const int heads_per_q = hv / h;
+  const int64_t qkv_stride = static_cast<int64_t>(2 * h + hv) * dim;
+  constexpr int max_heads = 128;
+  constexpr int max_batch = 256;
+  constexpr int max_gate_elems = 1024;
+  __nram__ bfloat16_t a_local[max_gate_elems], b_local[max_gate_elems];
+  __nram__ bfloat16_t log_local[max_heads], bias_local[max_heads];
+  __nram__ int slots_local[max_batch];
+  const bool multi_job = (taskId + taskDim < total_jobs);
+  const bool cached = multi_job && (n <= max_batch) && (hv <= max_heads) && (n * hv <= max_gate_elems);
+  if (cached) {
+    __memcpy_async(a_local, a, n * hv * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(b_local, b, n * hv * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(log_local, log, hv * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(bias_local, bias, hv * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(slots_local, slots, n * sizeof(int), GDRAM2NRAM);
+    __sync_io();
+  }
+
+  // Launch job-0 state + Q/K/V IO0 IMMEDIATELY so 100% of gate table (or single-job scalar gate) overlaps with HBM RTT!
+  const uint32_t u_hv = static_cast<uint32_t>(hv);
+  const uint32_t u_hv_tiles = u_hv * static_cast<uint32_t>(tiles);
+  const uint32_t u_hpq = static_cast<uint32_t>(heads_per_q);
+  bool prefetched0_all = false;
+  int slot0_cached = 0;
+  float decay0_scalar = 0.f, beta0_scalar = 0.f;
+  if (taskId < total_jobs) {
+    const uint32_t u_tid = static_cast<uint32_t>(taskId);
+    const int seq0 = static_cast<int>(u_tid / u_hv_tiles);
+    slot0_cached = cached ? slots_local[seq0] : __load_gdram(slots + seq0);
+    if (slot0_cached > 0 && slot0_cached < num_slots) {
+      const int head0 = static_cast<int>((u_tid / static_cast<uint32_t>(tiles)) % u_hv);
+      const int row0 = static_cast<int>(u_tid % static_cast<uint32_t>(tiles)) * rows;
+      const int qhead0 = static_cast<int>(static_cast<uint32_t>(head0) / u_hpq);
+      const float* state_g0 = cache + ((static_cast<int64_t>(slot0_cached) * hv + head0) * dim + row0) * dim;
+      const auto* tok0 = qkv + static_cast<int64_t>(seq0) * qkv_stride;
+      __memcpy_async(state_buffer[0], state_g0, rows * dim * sizeof(float), GDRAM2NRAM);
+      __memcpy_async(raw_q_buf[0], tok0 + qhead0 * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(raw_k_buf[0], tok0 + (h + qhead0) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(raw_v_buf[0], tok0 + (2 * h + head0) * dim + row0, rows * sizeof(bfloat16_t), GDRAM2NRAM);
+      prefetched0_all = true;
+      if (!cached) {
+        const int64_t gate0 = static_cast<int64_t>(seq0) * hv + head0;
+        const float x0 = static_cast<float>(__load_gdram(a + gate0)) + static_cast<float>(__load_gdram(bias + head0));
+        decay0_scalar = expf(-expf(static_cast<float>(__load_gdram(log + head0))) * (x0 <= 20.f ? log1pf(expf(x0)) : x0));
+        beta0_scalar = 1.f / (1.f + expf(-static_cast<float>(__load_gdram(b + gate0))));
+      }
+    }
+  }
+
+  __nram__ float decay_table[max_gate_elems], beta_table[max_gate_elems];
+  __nram__ float softplus_work[max_gate_elems], head_params[max_heads];
+  if(cached) {
+    const int count=n*hv;
+    __bang_bfloat162float(decay_table,a_local,count);
+    __bang_bfloat162float(head_params,bias_local,hv);
+    __bang_cycle_add(decay_table,decay_table,head_params,count,hv);
+    __bang_abs(softplus_work,decay_table,count);
+    __bang_mul_scalar(softplus_work,softplus_work,-1.44269504089f,count);
+    __bang_pow2(softplus_work,softplus_work,count);
+    __bang_add_scalar(softplus_work,softplus_work,1.f,count);
+    __bang_log(softplus_work,softplus_work,count);
+    __bang_relu(decay_table,decay_table,count);
+    __bang_add(decay_table,decay_table,softplus_work,count);
+    __bang_bfloat162float(head_params,log_local,hv);
+    __bang_mul_scalar(head_params,head_params,1.44269504089f,hv);
+    __bang_pow2(head_params,head_params,hv);
+    __bang_mul_scalar(head_params,head_params,-1.44269504089f,hv);
+    __bang_cycle_mul(decay_table,decay_table,head_params,count,hv);
+    __bang_pow2(decay_table,decay_table,count);
+    __bang_bfloat162float(beta_table,b_local,count);
+    __bang_mul_scalar(beta_table,beta_table,-1.44269504089f,count);
+    __bang_pow2(beta_table,beta_table,count);
+    __bang_add_scalar(beta_table,beta_table,1.f,count);
+    __bang_recip(beta_table,beta_table,count);
+    __sync_compute();
+  }
+  if (prefetched0_all) {
+    __sync_io();
+  }
+
+  bool prefetched = prefetched0_all;
+  int cur = 0;
+  int qbuf = 0;
+  bool pending_store = false;
+  bool pending_zero_out = false;
+  int pending_buf = 0;
+  float* pending_state_g = nullptr;
+  bfloat16_t* pending_out_g = nullptr;
+
+  for (int job = taskId; job < total_jobs; job += taskDim) {
+    const int nxt = (cur == 2) ? 0 : (cur + 1);
+    const int nqbuf = 1 - qbuf;
+    float* state = state_buffer[cur];
+    bfloat16_t* raw_out = raw_out_buf + cur * rows;
+    const uint32_t u_job = static_cast<uint32_t>(job);
+    const int seq = static_cast<int>(u_job / u_hv_tiles);
+    const int head = static_cast<int>((u_job / static_cast<uint32_t>(tiles)) % u_hv);
+    const int row = static_cast<int>(u_job % static_cast<uint32_t>(tiles)) * rows;
+    const int slot = (job == taskId) ? slot0_cached : (cached ? slots_local[seq] : __load_gdram(slots + seq));
+    auto* output = out + (static_cast<int64_t>(seq) * hv + head) * dim + row;
+
+    // 1. Launch IO1 writeback for previous job (from pending_buf, disjoint from cur & nxt!)
+    if (pending_store) {
+      if (!pending_zero_out) {
+        __memcpy_async(pending_state_g, state_buffer[pending_buf],
+                       rows * dim * sizeof(float), NRAM2GDRAM);
+      }
+      __memcpy_async(pending_out_g, raw_out_buf + pending_buf * rows,
+                     rows * sizeof(bfloat16_t), NRAM2GDRAM);
+      pending_store = false;
+    }
+
+    // 2. Handle padding slot <= 0
+    if (slot <= 0 || slot >= num_slots) {
+      __bang_write_value(raw_out, rows, static_cast<bfloat16_t>(0.f));
+      pending_store = true;
+      pending_zero_out = true;
+      pending_buf = cur;
+      pending_out_g = output;
+      prefetched = false;
+      __sync_io_move_compute();
+      cur = nxt;
+      qbuf = nqbuf;
+      continue;
+    }
+
+    // 3. Ensure current job's state + Q/K/V are loaded (only runs if prior job was padding)
+    float* state_g = cache + ((static_cast<int64_t>(slot) * hv + head) * dim + row) * dim;
+    if (!prefetched) {
+      const auto* token = qkv + static_cast<int64_t>(seq) * qkv_stride;
+      const int qhead = static_cast<int>(static_cast<uint32_t>(head) / u_hpq);
+      __memcpy_async(state, state_g, rows * dim * sizeof(float), GDRAM2NRAM);
+      __memcpy_async(raw_q_buf[qbuf], token + qhead * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(raw_k_buf[qbuf], token + (h + qhead) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(raw_v_buf[qbuf], token + (2 * h + head) * dim + row, rows * sizeof(bfloat16_t), GDRAM2NRAM);
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+    }
+
+    // 4. Launch IO0 prefetch for next job's state + Q/K/V into disjoint (nxt, nqbuf)!
+    const int next = job + taskDim;
+    bool next_prefetched = false;
+    if (next < total_jobs) {
+      const uint32_t u_next = static_cast<uint32_t>(next);
+      const int next_seq = static_cast<int>(u_next / u_hv_tiles);
+      const int next_slot = cached ? slots_local[next_seq] : __load_gdram(slots + next_seq);
+      if (next_slot > 0 && next_slot < num_slots) {
+        const int next_head = static_cast<int>((u_next / static_cast<uint32_t>(tiles)) % u_hv);
+        const int next_row = static_cast<int>(u_next % static_cast<uint32_t>(tiles)) * rows;
+        const int next_qhead = static_cast<int>(static_cast<uint32_t>(next_head) / u_hpq);
+        const auto* source = cache + ((static_cast<int64_t>(next_slot) * hv + next_head) * dim + next_row) * dim;
+        const auto* ntok = qkv + static_cast<int64_t>(next_seq) * qkv_stride;
+        __memcpy_async(state_buffer[nxt], source, rows * dim * sizeof(float), GDRAM2NRAM);
+        __memcpy_async(raw_q_buf[nqbuf], ntok + next_qhead * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(raw_k_buf[nqbuf], ntok + (h + next_qhead) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(raw_v_buf[nqbuf], ntok + (2 * h + next_head) * dim + next_row, rows * sizeof(bfloat16_t), GDRAM2NRAM);
+        next_prefetched = true;
+      }
+    }
+
+    // 5. Compute current job overlapped 100% with IO1(i-1) AND IO0(i+1)!
+    const int64_t gate = static_cast<int64_t>(seq) * hv + head;
+    float decay, beta;
+    if (cached) {
+      decay = decay_table[gate];
+      beta = beta_table[gate];
+    } else if (job == taskId && prefetched0_all) {
+      decay = decay0_scalar;
+      beta = beta0_scalar;
+    } else {
+      const float x = static_cast<float>(__load_gdram(a + gate)) + static_cast<float>(__load_gdram(bias + head));
+      decay = expf(-expf(static_cast<float>(__load_gdram(log + head))) * (x <= 20.f ? log1pf(expf(x)) : x));
+      beta = 1.f / (1.f + expf(-static_cast<float>(__load_gdram(b + gate))));
+    }
+
+    __bang_bfloat162float(query, raw_q_buf[qbuf], dim);
+    __bang_bfloat162float(key, raw_k_buf[qbuf], dim);
+    __bang_bfloat162float(value, raw_v_buf[qbuf], rows);
+    if (normalize) {
+      __bang_mul(tmp, query, query, dim);
+      __bang_mul_scalar(query, query, scale / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+      __bang_mul(tmp, key, key, dim);
+      __bang_mul_scalar(key, key, 1.f / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+    } else {
+      __bang_mul_scalar(query, query, scale, dim);
+    }
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+    __bang_load_matrix_async(w_kq, vectors, NRAM2WRAM, 2, dim, dim * sizeof(float), false);
+    __bang_load_matrix_async(w_k, key, NRAM2WRAM, dim, 1, sizeof(float), false);
+    __bang_mul(tmp, key, query, dim);
+    const float key_query = __bang_sum(tmp, dim);
+
+    __bang_mul_scalar(state, state, decay, rows * dim);
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    __bang_conv(projection, state, w_kq, dim, rows, 1, 1, 1, 1, 1, 2);
+    __bang_transpose(projected_t, projection, rows, 2);
+    __bang_sub(value, value, projected_t, rows);
+    __bang_mul_scalar(value, value, beta, rows);
+    __bang_conv_partial(state, value, w_k, state, 1, rows, 1, 1, 1, 1, 1, dim);
+    __bang_fusion(FUSION_FMA, result, value, key_query, projected_t + rows, rows, rows);
+    __bang_float2bfloat16_rn(raw_out, result, rows);
+
+    pending_store = true;
+    pending_zero_out = false;
+    pending_buf = cur;
+    pending_state_g = state_g;
+    pending_out_g = output;
+    prefetched = next_prefetched;
+    __sync_io_move_compute();
+    cur = nxt;
+    qbuf = nqbuf;
+  }
+  if (pending_store) {
+    if (!pending_zero_out) {
+      __memcpy_async(pending_state_g, state_buffer[pending_buf],
+                     rows * dim * sizeof(float), NRAM2GDRAM);
+    }
+    __memcpy_async(pending_out_g, raw_out_buf + pending_buf * rows,
+                   rows * sizeof(bfloat16_t), NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+// Q-head paired Decode kernel for hv == 2 * h and n * h >= 32:
+//   - TRUE 3-stage hardware pipeline (IO1(i-1) || IO0(i+1) || MV+CSIMD(i)) using 3 static 128 KB
+//     NRAM state slots (384 KB) + 80 KB preloaded qkv_all + compact 768 B precomputed K/Q norms & dots
+//   - Single __sync_io_move_compute() per iteration eliminates IO1-vs-Compute serialization completely!
+template <int kRatio>
+__mlu_global__ void packed_decode_paired(const bfloat16_t* qkv, const bfloat16_t* a,
+    const bfloat16_t* b, const bfloat16_t* log, const bfloat16_t* bias,
+    float* cache, bfloat16_t* out, const int32_t* slots, int n, int h,
+    int hv, float scale, bool normalize, int num_slots) {
+  if (__is_mpu()) return;
+  constexpr bool kIs2to1 = (kRatio == 2);
+  constexpr bool kEvenRatio = (kRatio == 2 || kRatio == 4 || kRatio == 8);
+  constexpr int pair_rows = 2 * dim;  // 256
+  constexpr int max_heads = kIs2to1 ? 32 : 128;
+  constexpr int max_slice_seqs = 16;
+  constexpr int max_slice_elems = kIs2to1 ? 512 : 1024;
+  constexpr int qkv_tile_rows = kIs2to1 ? 128 : 160;
+  constexpr int max_core_pairs = 64;
+
+  const int p_per_seq = kIs2to1 ? h : (hv >> 1);
+  const int hpq = (kRatio > 0) ? kRatio : (hv / h);
+  const uint32_t u_total_pairs = static_cast<uint32_t>(n * p_per_seq);
+  const uint32_t u_tdim = static_cast<uint32_t>(taskDim);
+  const uint32_t u_pps = static_cast<uint32_t>(p_per_seq);
+  const uint32_t u_hpq = static_cast<uint32_t>(hpq);
+  const int base_jobs = static_cast<int>(u_total_pairs / u_tdim);
+  const int rem_jobs = static_cast<int>(u_total_pairs % u_tdim);
+  const int my_start = taskId * base_jobs + (taskId < rem_jobs ? taskId : rem_jobs);
+  const int my_end = my_start + base_jobs + (taskId < rem_jobs ? 1 : 0);
+  if (my_start >= my_end) return;
+
+  // 3 static 128 KB NRAM state slots (384 KB total) for full 3-stage IO0 || Compute || IO1 overlap
+  __nram__ float state_buf0[pair_rows * dim];
+  __nram__ float state_buf1[pair_rows * dim];
+  __nram__ float state_buf2[pair_rows * dim];
+  __nram__ float vectors[2 * dim], tmp[dim];
+  float* key = vectors;
+  float* query = vectors + dim;
+  __nram__ float value[pair_rows], projection[2 * pair_rows], projected_t[2 * pair_rows], result[pair_rows];
+  __nram__ bfloat16_t raw_q_fb[dim], raw_k_fb[dim], raw_v_fb[pair_rows];
+  __nram__ bfloat16_t raw_out_buf[3 * pair_rows];
+  __nram__ bfloat16_t qkv_ping[2][qkv_tile_rows * dim];
+  // Compact 768 B precomputed K/Q scale + dot across up to 64 pairs per core
+  __nram__ float q_scale_all[max_core_pairs], k_scale_all[max_core_pairs], kq_dot_all[max_core_pairs];
+  __nram__ float sum_sq_buf[max_core_pairs], inv_norms_buf[max_core_pairs], nr_tmp_buf[max_core_pairs];
+  __wram__ uint8_t wram_pool[524288];
+  auto* weights = reinterpret_cast<float*>(wram_pool);
+  float* w_kq = weights;
+  float* w_k = weights + 256;
+  float* w_kq1 = weights + 512;
+  float* w_k1 = weights + 768;
+
+  __nram__ bfloat16_t a_local[max_slice_elems], b_local[max_slice_elems];
+  __nram__ bfloat16_t log_local[max_heads], bias_local[max_heads];
+  __nram__ int32_t slots_local[max_slice_seqs];
+  __nram__ float decay_table[max_slice_elems], beta_table[max_slice_elems];
+  __nram__ float softplus_work[max_slice_elems], head_bias_f[max_heads], head_rate_f[max_heads];
+
+  const int qkv_rows_per_seq = 2 * h + hv;
+  const int64_t qkv_stride = static_cast<int64_t>(qkv_rows_per_seq) * dim;
+  const bool heads_ok = (hv <= max_heads);
+  const bool ping_pong_qkv = (qkv_rows_per_seq <= qkv_tile_rows);
+  const int seqs_per_tile = ping_pong_qkv
+                                ? (qkv_tile_rows / qkv_rows_per_seq)
+                                : ((qkv_rows_per_seq <= 2 * qkv_tile_rows) ? 1 : 0);
+
+  auto get_state_buf = [&](int idx) -> float* {
+    return (idx == 0) ? state_buf0 : ((idx == 1) ? state_buf1 : state_buf2);
+  };
+  auto get_out_buf = [&](int idx) -> bfloat16_t* {
+    return raw_out_buf + idx * pair_rows;
+  };
+
+  bool heads_prepped = false;
+  int cached_sq0 = -1, cached_sq1 = -1;
+  float cached_kq0 = 0.f, cached_kq1 = 0.f;
+
+  const int max_seqs_eff = (hv <= max_heads && hv > 0)
+                               ? ((max_slice_elems / hv < max_slice_seqs) ? (max_slice_elems / hv) : max_slice_seqs)
+                               : max_slice_seqs;
+  // Single-chunk loop covers up to 16 seqs/core (TP1/2/4/8 up to B=512) with zero chunk-boundary flush!
+  for (int c_start = my_start; c_start < my_end; ) {
+    const uint32_t u_cstart = static_cast<uint32_t>(c_start);
+    const int seq_lo = static_cast<int>(u_cstart / u_pps);
+    const int seq_cap_end = (seq_lo + max_seqs_eff) * p_per_seq;
+    int c_end = (my_end < seq_cap_end) ? my_end : seq_cap_end;
+    if (c_end <= c_start) c_end = c_start + 1;
+
+    const int num_pairs = c_end - c_start;
+    const int seq_hi = static_cast<int>(static_cast<uint32_t>(c_end - 1) / u_pps);
+    const int num_seqs = seq_hi - seq_lo + 1;
+    const bool cached = heads_ok && (num_seqs <= max_seqs_eff);
+    const bool qkv_tiled = cached && (seqs_per_tile >= 1) && !(num_pairs <= 2 && qkv_rows_per_seq > 64);
+    const int init_tseqs = qkv_tiled ? ((num_seqs < seqs_per_tile) ? num_seqs : seqs_per_tile) : 0;
+    const bool single_qkv_tile = qkv_tiled && (init_tseqs == num_seqs);
+    // Batch-transpose K/Q only for single-tile medium-B (5..64 pairs) with 2:1 ratio; larger ratios hide inline norm behind IO0+IO1!
+    const bool vec_cached = (hv == 2 * h) && single_qkv_tile && (num_pairs >= 5) && (num_pairs <= max_core_pairs);
+
+    // Fuse log/bias DMA into chunk-0 metadata+qkv DMA -> eliminates 1 full HBM RTT on every launch!
+    const bool load_heads_now = heads_ok && !heads_prepped;
+    if (load_heads_now) {
+      __memcpy_async(log_local, log, hv * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(bias_local, bias, hv * sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+    if (cached) {
+      const int slice_count = num_seqs * hv;
+      __memcpy_async(a_local, a + static_cast<int64_t>(seq_lo) * hv,
+                     slice_count * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(b_local, b + static_cast<int64_t>(seq_lo) * hv,
+                     slice_count * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(slots_local, slots + seq_lo, num_seqs * sizeof(int32_t), GDRAM2NRAM);
+      if (qkv_tiled && vec_cached) {
+        __memcpy_async(qkv_ping[0], qkv + static_cast<int64_t>(seq_lo) * qkv_stride,
+                       static_cast<int64_t>(init_tseqs) * qkv_stride * sizeof(bfloat16_t), GDRAM2NRAM);
+      }
+    }
+    if (load_heads_now || cached) {
+      __sync_io();
+    }
+
+    // Overlap pair 0 state load (into state_buf0) + qkv_ping[0] (when !vec_cached) with head params + gate table!
+    bool loaded0 = false, loaded1 = false, loaded2 = false;
+    auto set_loaded = [&](int idx, bool v) {
+      if (idx == 0) loaded0 = v;
+      else if (idx == 1) loaded1 = v;
+      else loaded2 = v;
+    };
+    auto is_loaded = [&](int idx) -> bool {
+      return (idx == 0) ? loaded0 : ((idx == 1) ? loaded1 : loaded2);
+    };
+
+    bool prefetched0_fb = false;
+    {
+      const int seq0 = seq_lo;
+      const int slot0 = cached ? slots_local[0] : __load_gdram(slots + seq0);
+      if (slot0 > 0 && slot0 < num_slots) {
+        const int p0 = static_cast<int>(u_cstart % u_pps);
+        const int h0 = p0 * 2;
+        const float* source = cache + (static_cast<int64_t>(slot0) * hv + h0) * dim * dim;
+        __memcpy_async(state_buf0, source, pair_rows * dim * sizeof(float), GDRAM2NRAM);
+        loaded0 = true;
+        if (!qkv_tiled) {
+          const int qh0 = static_cast<int>(static_cast<uint32_t>(h0) / u_hpq);
+          const auto* tok0 = qkv + static_cast<int64_t>(seq0) * qkv_stride;
+          __memcpy_async(raw_q_fb, tok0 + qh0 * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(raw_k_fb, tok0 + (h + qh0) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(raw_v_fb, tok0 + (2 * h + h0) * dim, pair_rows * sizeof(bfloat16_t), GDRAM2NRAM);
+          prefetched0_fb = true;
+        }
+      }
+      if (qkv_tiled && !vec_cached) {
+        __memcpy_async(qkv_ping[0], qkv + static_cast<int64_t>(seq_lo) * qkv_stride,
+                       static_cast<int64_t>(init_tseqs) * qkv_stride * sizeof(bfloat16_t), GDRAM2NRAM);
+      }
+    }
+
+    if (load_heads_now) {
+      __bang_bfloat162float(head_bias_f, bias_local, hv);
+      __bang_bfloat162float(head_rate_f, log_local, hv);
+      __bang_mul_scalar(head_rate_f, head_rate_f, 1.44269504089f, hv);
+      __bang_pow2(head_rate_f, head_rate_f, hv);
+      __bang_mul_scalar(head_rate_f, head_rate_f, -1.44269504089f, hv);
+      heads_prepped = true;
+    }
+
+    if (cached) {
+      const int slice_count = num_seqs * hv;
+      __bang_bfloat162float(decay_table, a_local, slice_count);
+      __bang_cycle_add(decay_table, decay_table, head_bias_f, slice_count, hv);
+      __bang_abs(softplus_work, decay_table, slice_count);
+      __bang_mul_scalar(softplus_work, softplus_work, -1.44269504089f, slice_count);
+      __bang_pow2(softplus_work, softplus_work, slice_count);
+      __bang_add_scalar(softplus_work, softplus_work, 1.f, slice_count);
+      __bang_log(softplus_work, softplus_work, slice_count);
+      __bang_relu(decay_table, decay_table, slice_count);
+      __bang_add(decay_table, decay_table, softplus_work, slice_count);
+      __bang_cycle_mul(decay_table, decay_table, head_rate_f, slice_count, hv);
+      __bang_pow2(decay_table, decay_table, slice_count);
+      __bang_bfloat162float(beta_table, b_local, slice_count);
+      __bang_mul_scalar(beta_table, beta_table, -1.44269504089f, slice_count);
+      __bang_pow2(beta_table, beta_table, slice_count);
+      __bang_add_scalar(beta_table, beta_table, 1.f, slice_count);
+      __bang_recip(beta_table, beta_table, slice_count);
+      __sync_compute();
+    }
+
+    // Vectorized compact K/Q scale + dot across ALL chunk pairs using idle state_buf1 (128 KB) as scratch!
+    if (vec_cached) {
+      const int m_pad = (num_pairs <= 32) ? 32 : 64;
+      float* slot_a = state_buf1;                  // 8192 floats (32 KB)
+      float* slot_b = state_buf1 + 8192;           // 8192 floats (32 KB)
+      float* slot_c = state_buf1 + 16384;          // 8192 floats (32 KB)
+      float* slot_d = state_buf1 + 24576;          // 8192 floats (32 KB)
+      bfloat16_t* k_bf16_buf = reinterpret_cast<bfloat16_t*>(slot_c);
+      bfloat16_t* q_bf16_buf = reinterpret_cast<bfloat16_t*>(slot_c) + max_core_pairs * dim;
+
+      if (num_pairs < m_pad) {
+        __bang_write_value(k_bf16_buf, m_pad * dim, static_cast<bfloat16_t>(0.f));
+        __bang_write_value(q_bf16_buf, m_pad * dim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+      }
+
+      int p_off = 0;
+      for (int s = seq_lo; s <= seq_hi; ++s) {
+        const int qh_lo = (s == seq_lo) ? static_cast<int>(u_cstart % u_pps) : 0;
+        const int qh_hi = (s == seq_hi) ? (static_cast<int>(static_cast<uint32_t>(c_end - 1) % u_pps) + 1) : p_per_seq;
+        const int qh_cnt = qh_hi - qh_lo;
+        const bfloat16_t* tok_n = qkv_ping[0] + (s - seq_lo) * qkv_rows_per_seq * dim;
+        __memcpy_async(k_bf16_buf + p_off * dim, tok_n + (h + qh_lo) * dim,
+                       qh_cnt * dim * sizeof(bfloat16_t), NRAM2NRAM);
+        __memcpy_async(q_bf16_buf + p_off * dim, tok_n + qh_lo * dim,
+                       qh_cnt * dim * sizeof(bfloat16_t), NRAM2NRAM);
+        p_off += qh_cnt;
+      }
+      __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+
+      __bang_bfloat162float(slot_a, k_bf16_buf, m_pad * dim);
+      __bang_bfloat162float(slot_b, q_bf16_buf, m_pad * dim);
+      __bang_transpose(slot_c, slot_a, m_pad, dim);  // K_t [128, m_pad]
+      __bang_transpose(slot_d, slot_b, m_pad, dim);  // Q_t [128, m_pad]
+
+      if (normalize) {
+        __bang_mul(slot_a, slot_c, slot_c, dim * m_pad);
+        __bang_sumpool(sum_sq_buf, slot_a, m_pad, 1, dim, 1, dim, 1, 1);
+        __bang_add_scalar(sum_sq_buf, sum_sq_buf, 1.e-6f, m_pad);
+        __bang_rsqrt(inv_norms_buf, sum_sq_buf, m_pad);
+        __bang_mul(nr_tmp_buf, inv_norms_buf, inv_norms_buf, m_pad);
+        __bang_mul(nr_tmp_buf, nr_tmp_buf, sum_sq_buf, m_pad);
+        __bang_mul_scalar(nr_tmp_buf, nr_tmp_buf, -0.5f, m_pad);
+        __bang_add_scalar(nr_tmp_buf, nr_tmp_buf, 1.5f, m_pad);
+        __bang_mul(k_scale_all, inv_norms_buf, nr_tmp_buf, m_pad);
+        __bang_cycle_mul(slot_c, slot_c, k_scale_all, dim * m_pad, m_pad);
+
+        __bang_mul(slot_a, slot_d, slot_d, dim * m_pad);
+        __bang_sumpool(sum_sq_buf, slot_a, m_pad, 1, dim, 1, dim, 1, 1);
+        __bang_add_scalar(sum_sq_buf, sum_sq_buf, 1.e-6f, m_pad);
+        __bang_rsqrt(inv_norms_buf, sum_sq_buf, m_pad);
+        __bang_mul(nr_tmp_buf, inv_norms_buf, inv_norms_buf, m_pad);
+        __bang_mul(nr_tmp_buf, nr_tmp_buf, sum_sq_buf, m_pad);
+        __bang_mul_scalar(nr_tmp_buf, nr_tmp_buf, -0.5f, m_pad);
+        __bang_add_scalar(nr_tmp_buf, nr_tmp_buf, 1.5f, m_pad);
+        __bang_mul(inv_norms_buf, inv_norms_buf, nr_tmp_buf, m_pad);
+        __bang_mul_scalar(q_scale_all, inv_norms_buf, scale, m_pad);
+        __bang_cycle_mul(slot_d, slot_d, q_scale_all, dim * m_pad, m_pad);
+      } else {
+        __bang_write_value(k_scale_all, m_pad, 1.f);
+        __bang_write_value(q_scale_all, m_pad, scale);
+        __bang_mul_scalar(slot_d, slot_d, scale, dim * m_pad);
+      }
+
+      __bang_mul(slot_a, slot_c, slot_d, dim * m_pad);
+      __bang_sumpool(kq_dot_all, slot_a, m_pad, 1, dim, 1, dim, 1, 1);
+      __sync_compute();
+    }
+    __sync_io();  // Pair 0 state_buf0 ready; state_buf1 & state_buf2 completely free!
+
+    // Zero-division incremental seq/pair_in_seq + 3-slot ring indices + 2-slot QKV tile ping-pong
+    int seq = seq_lo;
+    int pair_in_seq = static_cast<int>(u_cstart % u_pps);
+    int qh0_3 = (kRatio == 3) ? ((pair_in_seq * 2) / 3) : 0;
+    int mod3 = (kRatio == 3) ? ((pair_in_seq * 2) - qh0_3 * 3) : 0;
+    int cur = 0;
+    int tile_seq_lo = seq_lo;
+    int tile_seq_hi = seq_lo + init_tseqs;
+    int qtile_slot = 0;
+    bool next_qtile_issued = false;
+    bool pending_store = false;
+    bool pending_zero_out = false;
+    int pending_buf = 0;
+    float* pending_state_g = nullptr;
+    bfloat16_t* pending_out_g = nullptr;
+
+    for (int p_idx = 0; p_idx < num_pairs; ++p_idx) {
+      const int nxt = (cur == 2) ? 0 : (cur + 1);
+      float* state = get_state_buf(cur);
+      bfloat16_t* raw_out = get_out_buf(cur);
+
+      if (qkv_tiled) {
+        if (ping_pong_qkv) {
+          if (seq >= tile_seq_hi) {
+            tile_seq_lo = tile_seq_hi;
+            tile_seq_hi = (tile_seq_lo + seqs_per_tile <= seq_hi + 1) ? (tile_seq_lo + seqs_per_tile) : (seq_hi + 1);
+            qtile_slot ^= 1;
+            next_qtile_issued = false;
+          }
+          if (!next_qtile_issued && tile_seq_hi <= seq_hi) {
+            const int n_tseqs = (tile_seq_hi + seqs_per_tile <= seq_hi + 1) ? seqs_per_tile : (seq_hi + 1 - tile_seq_hi);
+            __memcpy_async(qkv_ping[1 - qtile_slot], qkv + static_cast<int64_t>(tile_seq_hi) * qkv_stride,
+                           static_cast<int64_t>(n_tseqs) * qkv_stride * sizeof(bfloat16_t), GDRAM2NRAM);
+            next_qtile_issued = true;
+          }
+        } else if (seq >= tile_seq_hi) {
+          // Single-slot 64 KB QKV cache for wide tokens (e.g. 8:1 TP1: 160 rows = 40 KB), reloaded once per 64 pairs!
+          tile_seq_lo = seq;
+          tile_seq_hi = seq + 1;
+          __memcpy_async(qkv_ping[0], qkv + static_cast<int64_t>(seq) * qkv_stride,
+                         qkv_stride * sizeof(bfloat16_t), GDRAM2NRAM);
+          __sync_io();
+        }
+      }
+
+      // 1. Launch IO1 writeback for previous pair (p_idx - 1) from pending_buf (disjoint from cur & nxt!)
+      if (pending_store) {
+        if (!pending_zero_out) {
+          __memcpy_async(pending_state_g, get_state_buf(pending_buf),
+                         pair_rows * dim * sizeof(float), NRAM2GDRAM);
+        }
+        __memcpy_async(pending_out_g, get_out_buf(pending_buf),
+                       pair_rows * sizeof(bfloat16_t), NRAM2GDRAM);
+        pending_store = false;
+      }
+
+      // 2. Launch IO0 prefetch for next pair (p_idx + 1) into nxt (disjoint from cur & pending_buf!)
+      int next_seq = seq;
+      int next_pair = pair_in_seq + 1;
+      if (next_pair == p_per_seq) {
+        next_pair = 0;
+        ++next_seq;
+      }
+      set_loaded(nxt, false);
+      if (p_idx + 1 < num_pairs) {
+        const int next_slot = cached ? slots_local[next_seq - seq_lo] : __load_gdram(slots + next_seq);
+        if (next_slot > 0 && next_slot < num_slots) {
+          const int next_h0 = next_pair * 2;
+          const float* source = cache + (static_cast<int64_t>(next_slot) * hv + next_h0) * dim * dim;
+          __memcpy_async(get_state_buf(nxt), source, pair_rows * dim * sizeof(float), GDRAM2NRAM);
+          set_loaded(nxt, true);
+        }
+      }
+
+      // 3. Compute current pair p_idx on state (cur) -> raw_out (cur), 100% overlapped with IO1(i-1) & IO0(i+1)!
+      const int h0 = pair_in_seq * 2;
+      const int qhead0 = (kRatio == 2) ? pair_in_seq
+                       : (kRatio == 4) ? (pair_in_seq >> 1)
+                       : (kRatio == 8) ? (pair_in_seq >> 2)
+                       : (kRatio == 3) ? qh0_3
+                                       : static_cast<int>(static_cast<uint32_t>(h0) / u_hpq);
+      const int qhead1 = kEvenRatio ? qhead0
+                       : (kRatio == 3) ? (qh0_3 + (mod3 == 2 ? 1 : 0))
+                                       : static_cast<int>(static_cast<uint32_t>(h0 + 1) / u_hpq);
+      const bool same_q = kEvenRatio ? true
+                        : (kRatio == 3) ? (mod3 != 2)
+                                        : (qhead0 == qhead1);
+      const int slot = cached ? slots_local[seq - seq_lo] : __load_gdram(slots + seq);
+      auto* output = out + (static_cast<int64_t>(seq) * hv + h0) * dim;
+      if (slot <= 0 || slot >= num_slots) {
+        __bang_write_value(raw_out, pair_rows, static_cast<bfloat16_t>(0.f));
+        pending_store = true;
+        pending_zero_out = true;
+        pending_buf = cur;
+        pending_out_g = output;
+        __sync_io_move_compute();
+        seq = next_seq;
+        pair_in_seq = next_pair;
+        if constexpr (kRatio == 3) {
+          if (pair_in_seq == 0) { qh0_3 = 0; mod3 = 0; }
+          else if (mod3 == 0) { mod3 = 2; }
+          else if (mod3 == 2) { mod3 = 1; ++qh0_3; }
+          else { mod3 = 0; ++qh0_3; }
+        }
+        cur = nxt;
+        continue;
+      }
+
+      float* state_g = cache + (static_cast<int64_t>(slot) * hv + h0) * dim * dim;
+      const bfloat16_t* rq_ptr;
+      const bfloat16_t* rk_ptr;
+      const bfloat16_t* rq1_ptr = nullptr;
+      const bfloat16_t* rk1_ptr = nullptr;
+      const bfloat16_t* rv_ptr;
+      if (qkv_tiled) {
+        const bfloat16_t* tok_n = (ping_pong_qkv ? qkv_ping[qtile_slot] : qkv_ping[0]) +
+                                  (seq - tile_seq_lo) * qkv_rows_per_seq * dim;
+        rq_ptr = tok_n + qhead0 * dim;
+        rk_ptr = tok_n + (h + qhead0) * dim;
+        if (!same_q) {
+          rq1_ptr = tok_n + qhead1 * dim;
+          rk1_ptr = tok_n + (h + qhead1) * dim;
+        }
+        rv_ptr = tok_n + (2 * h + h0) * dim;
+        if (!is_loaded(cur)) {
+          __memcpy_async(state, state_g, pair_rows * dim * sizeof(float), GDRAM2NRAM);
+          __sync_io();
+        }
+      } else {
+        if (!(p_idx == 0 && prefetched0_fb)) {
+          const auto* token = qkv + static_cast<int64_t>(seq) * qkv_stride;
+          __sync_io();
+          __memcpy_async(raw_q_fb, token + qhead0 * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(raw_k_fb, token + (h + qhead0) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(raw_v_fb, token + (2 * h + h0) * dim, pair_rows * sizeof(bfloat16_t), GDRAM2NRAM);
+          if (!is_loaded(cur)) {
+            __memcpy_async(state, state_g, pair_rows * dim * sizeof(float), GDRAM2NRAM);
+          }
+          __sync_io();
+        }
+        rq_ptr = raw_q_fb;
+        rk_ptr = raw_k_fb;
+        rv_ptr = raw_v_fb;
+      }
+
+      float decay0, beta0, decay1, beta1;
+      if (cached) {
+        const int gate0 = (seq - seq_lo) * hv + h0;
+        decay0 = decay_table[gate0]; beta0 = beta_table[gate0];
+        decay1 = decay_table[gate0 + 1]; beta1 = beta_table[gate0 + 1];
+      } else {
+        const int64_t gate0 = static_cast<int64_t>(seq) * hv + h0;
+        const int64_t gate1 = gate0 + 1;
+        const float x0 = static_cast<float>(__load_gdram(a + gate0)) + static_cast<float>(__load_gdram(bias + h0));
+        decay0 = expf(-expf(static_cast<float>(__load_gdram(log + h0))) * (x0 <= 20.f ? log1pf(expf(x0)) : x0));
+        beta0 = 1.f / (1.f + expf(-static_cast<float>(__load_gdram(b + gate0))));
+        const float x1 = static_cast<float>(__load_gdram(a + gate1)) + static_cast<float>(__load_gdram(bias + h0 + 1));
+        decay1 = expf(-expf(static_cast<float>(__load_gdram(log + h0 + 1))) * (x1 <= 20.f ? log1pf(expf(x1)) : x1));
+        beta1 = 1.f / (1.f + expf(-static_cast<float>(__load_gdram(b + gate1))));
+      }
+
+      __bang_bfloat162float(value, rv_ptr, pair_rows);
+      const int sq0 = seq * h + qhead0;
+      const int sq1 = seq * h + qhead1;
+      int wslot0 = 0;
+      bool hit0 = false;
+      if constexpr (!kIs2to1) {
+        if (!vec_cached) {
+          if (sq0 == cached_sq0) { wslot0 = 0; hit0 = true; }
+          else if (!kEvenRatio && sq0 == cached_sq1) { wslot0 = 1; hit0 = true; }
+        }
+      }
+      const int wslot1 = kEvenRatio ? 0 : (1 - wslot0);
+      const bool hit1 = kEvenRatio ? true : (same_q || ((wslot1 == 0) ? (sq1 == cached_sq0) : (sq1 == cached_sq1)));
+      float* wkq0_p = kEvenRatio ? w_kq : ((wslot0 == 0) ? w_kq : w_kq1);
+      float* wk0_p = kEvenRatio ? w_k : ((wslot0 == 0) ? w_k : w_k1);
+      float* wkq1_p = kEvenRatio ? w_kq : ((wslot1 == 0) ? w_kq : w_kq1);
+      float* wk1_p = kEvenRatio ? w_k : ((wslot1 == 0) ? w_k : w_k1);
+
+      float key_query = (wslot0 == 0) ? cached_kq0 : cached_kq1;
+      float key_query1 = (wslot1 == 0) ? cached_kq0 : cached_kq1;
+      bool mv_loaded = false;
+      if (vec_cached) {
+        __bang_bfloat162float(query, rq_ptr, dim);
+        __bang_bfloat162float(key, rk_ptr, dim);
+        __bang_mul_scalar(query, query, q_scale_all[p_idx], dim);
+        __bang_mul_scalar(key, key, k_scale_all[p_idx], dim);
+        key_query = kq_dot_all[p_idx];
+        __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+        __bang_load_matrix_async(w_kq, vectors, NRAM2WRAM, 2, dim, dim * sizeof(float), false);
+        __bang_load_matrix_async(w_k, key, NRAM2WRAM, dim, 1, sizeof(float), false);
+        cached_sq0 = sq0;
+        cached_kq0 = key_query;
+        mv_loaded = true;
+      } else {
+        if (!hit0) {
+          __bang_bfloat162float(query, rq_ptr, dim);
+          __bang_bfloat162float(key, rk_ptr, dim);
+          if (normalize) {
+            __bang_mul(tmp, query, query, dim);
+            __bang_mul_scalar(query, query, scale / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+            __bang_mul(tmp, key, key, dim);
+            __bang_mul_scalar(key, key, 1.f / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+          } else {
+            __bang_mul_scalar(query, query, scale, dim);
+          }
+          __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+          __bang_load_matrix_async(wkq0_p, vectors, NRAM2WRAM, 2, dim, dim * sizeof(float), false);
+          __bang_load_matrix_async(wk0_p, key, NRAM2WRAM, dim, 1, sizeof(float), false);
+          __bang_mul(tmp, key, query, dim);
+          key_query = __bang_sum(tmp, dim);
+          if (wslot0 == 0) { cached_sq0 = sq0; cached_kq0 = key_query; }
+          else { cached_sq1 = sq0; cached_kq1 = key_query; }
+          mv_loaded = true;
+        }
+        if (!same_q && !hit1) {
+          if (!qkv_tiled) {
+            const auto* token = qkv + static_cast<int64_t>(seq) * qkv_stride;
+            __memcpy_async(raw_q_fb, token + qhead1 * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+            __memcpy_async(raw_k_fb, token + (h + qhead1) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+            __sync_io();
+            rq1_ptr = raw_q_fb;
+            rk1_ptr = raw_k_fb;
+          }
+          if (mv_loaded) {
+            __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+          }
+          __bang_bfloat162float(query, rq1_ptr, dim);
+          __bang_bfloat162float(key, rk1_ptr, dim);
+          if (normalize) {
+            __bang_mul(tmp, query, query, dim);
+            __bang_mul_scalar(query, query, scale / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+            __bang_mul(tmp, key, key, dim);
+            __bang_mul_scalar(key, key, 1.f / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+          } else {
+            __bang_mul_scalar(query, query, scale, dim);
+          }
+          __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+          __bang_load_matrix_async(wkq1_p, vectors, NRAM2WRAM, 2, dim, dim * sizeof(float), false);
+          __bang_load_matrix_async(wk1_p, key, NRAM2WRAM, dim, 1, sizeof(float), false);
+          __bang_mul(tmp, key, query, dim);
+          key_query1 = __bang_sum(tmp, dim);
+          if (wslot1 == 0) { cached_sq0 = sq1; cached_kq0 = key_query1; }
+          else { cached_sq1 = sq1; cached_kq1 = key_query1; }
+          mv_loaded = true;
+        }
+      }
+
+      // Overlap w_kq & w_k WRAM loads with state decay SIMD!
+      __bang_mul_scalar(state, state, decay0, dim * dim);
+      __bang_mul_scalar(state + dim * dim, state + dim * dim, decay1, dim * dim);
+      if (mv_loaded) {
+        __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+      }
+      if constexpr (kEvenRatio) {
+        __bang_conv(projection, state, w_kq, dim, pair_rows, 1, 1, 1, 1, 1, 2);
+        __bang_transpose(projected_t, projection, pair_rows, 2);
+        __bang_sub(value, value, projected_t, pair_rows);
+        __bang_mul_scalar(value, value, beta0, dim);
+        __bang_mul_scalar(value + dim, value + dim, beta1, dim);
+        __bang_conv_partial(state, value, w_k, state, 1, pair_rows, 1, 1, 1, 1, 1, dim);
+        __bang_fusion(FUSION_FMA, result, value, key_query, projected_t + pair_rows, pair_rows, pair_rows);
+      } else if (same_q) {
+        __bang_conv(projection, state, wkq0_p, dim, pair_rows, 1, 1, 1, 1, 1, 2);
+        __bang_transpose(projected_t, projection, pair_rows, 2);
+        __bang_sub(value, value, projected_t, pair_rows);
+        __bang_mul_scalar(value, value, beta0, dim);
+        __bang_mul_scalar(value + dim, value + dim, beta1, dim);
+        __bang_conv_partial(state, value, wk0_p, state, 1, pair_rows, 1, 1, 1, 1, 1, dim);
+        __bang_fusion(FUSION_FMA, result, value, key_query, projected_t + pair_rows, pair_rows, pair_rows);
+      } else {
+        __bang_conv(projection, state, wkq0_p, dim, dim, 1, 1, 1, 1, 1, 2);
+        __bang_transpose(projected_t, projection, dim, 2);
+        __bang_sub(value, value, projected_t, dim);
+        __bang_mul_scalar(value, value, beta0, dim);
+        __bang_conv_partial(state, value, wk0_p, state, 1, dim, 1, 1, 1, 1, 1, dim);
+        __bang_fusion(FUSION_FMA, result, value, key_query, projected_t + dim, dim, dim);
+
+        __bang_conv(projection, state + dim * dim, wkq1_p, dim, dim, 1, 1, 1, 1, 1, 2);
+        __bang_transpose(projected_t, projection, dim, 2);
+        __bang_sub(value + dim, value + dim, projected_t, dim);
+        __bang_mul_scalar(value + dim, value + dim, beta1, dim);
+        __bang_conv_partial(state + dim * dim, value + dim, wk1_p, state + dim * dim, 1, dim, 1, 1, 1, 1, 1, dim);
+        __bang_fusion(FUSION_FMA, result + dim, value + dim, key_query1, projected_t + dim, dim, dim);
+      }
+      __bang_float2bfloat16_rn(raw_out, result, pair_rows);
+
+      pending_store = true;
+      pending_zero_out = false;
+      pending_buf = cur;
+      pending_state_g = state_g;
+      pending_out_g = output;
+
+      // Single pipeline barrier: finishes IO1(i-1), IO0(i+1), MV(i), CSIMD(i) together!
+      __sync_io_move_compute();
+      seq = next_seq;
+      pair_in_seq = next_pair;
+      if constexpr (kRatio == 3) {
+        if (pair_in_seq == 0) { qh0_3 = 0; mod3 = 0; }
+        else if (mod3 == 0) { mod3 = 2; }
+        else if (mod3 == 2) { mod3 = 1; ++qh0_3; }
+        else { mod3 = 0; ++qh0_3; }
+      }
+      cur = nxt;
+    }
+
+    // Chunk epilogue: flush final pair's state & output writeback before next chunk reuses state_bufs
+    if (pending_store) {
+      if (!pending_zero_out) {
+        __memcpy_async(pending_state_g, get_state_buf(pending_buf),
+                       pair_rows * dim * sizeof(float), NRAM2GDRAM);
+      }
+      __memcpy_async(pending_out_g, get_out_buf(pending_buf),
+                     pair_rows * sizeof(bfloat16_t), NRAM2GDRAM);
+      __sync_io();
+    }
+    c_start = c_end;
+  }
+}
+
+// 1D-contiguous single-head (Th=1, Tv=128) Decode kernel with 3-slot 64 KB NRAM ring:
+//   - Strictly replaces 2D-strided paired_half (2, 64) on odd waves AND beats cross-Q paired on 3:1!
+//   - Zero cross-Q branches, zero 2D strided DMA, full 64 KB flat 1D GDRAM<->NRAM bursts,
+//     and WRAM Q/K reuse across consecutive V-heads of the same Q-head (67% hit in 3:1, 75% in 4:1, 87.5% in 8:1!).
+template <int kRatio>
+__mlu_global__ void packed_decode_single128(const bfloat16_t* qkv, const bfloat16_t* a,
+    const bfloat16_t* b, const bfloat16_t* log, const bfloat16_t* bias,
+    float* cache, bfloat16_t* out, const int32_t* slots, int n, int h,
+    int hv, float scale, bool normalize, int num_slots) {
+  if (__is_mpu()) return;
+  constexpr bool kIs2to1 = (kRatio == 2);
+  constexpr int max_heads = kIs2to1 ? 32 : 128;
+  constexpr int max_slice_seqs = 16;
+  constexpr int max_slice_elems = kIs2to1 ? 512 : 1024;
+  constexpr int max_qkv_rows = kIs2to1 ? 256 : 320;
+
+  const uint32_t u_total_jobs = static_cast<uint32_t>(n * hv);
+  const uint32_t u_tdim = static_cast<uint32_t>(taskDim);
+  const uint32_t u_hv = static_cast<uint32_t>(hv);
+  const uint32_t u_hpq = static_cast<uint32_t>((kRatio > 0) ? kRatio : (hv / h));
+  const int base_jobs = static_cast<int>(u_total_jobs / u_tdim);
+  const int rem_jobs = static_cast<int>(u_total_jobs % u_tdim);
+  const int my_start = taskId * base_jobs + (taskId < rem_jobs ? taskId : rem_jobs);
+  const int my_end = my_start + base_jobs + (taskId < rem_jobs ? 1 : 0);
+  if (my_start >= my_end) return;
+
+  // 3 static 64 KB NRAM state slots (192 KB total) for full IO1(i-1) || IO0(i+1) || Compute(i)
+  __nram__ float state_buf0[dim * dim];
+  __nram__ float state_buf1[dim * dim];
+  __nram__ float state_buf2[dim * dim];
+  __nram__ float vectors[2 * dim], tmp[dim];
+  float* key = vectors;
+  float* query = vectors + dim;
+  __nram__ float value[dim], projection[2 * dim], projected_t[2 * dim], result[dim];
+  __nram__ bfloat16_t raw_q_fb[dim], raw_k_fb[dim], raw_v_fb[dim];
+  __nram__ bfloat16_t raw_out_buf[3 * dim];
+  __nram__ bfloat16_t qkv_all[max_qkv_rows * dim];
+  __wram__ uint8_t wram_pool[524288];
+  auto* weights = reinterpret_cast<float*>(wram_pool);
+  float* w_kq = weights;
+  float* w_k = weights + 256;
+
+  __nram__ bfloat16_t a_local[max_slice_elems], b_local[max_slice_elems];
+  __nram__ bfloat16_t log_local[max_heads], bias_local[max_heads];
+  __nram__ int32_t slots_local[max_slice_seqs];
+  __nram__ float decay_table[max_slice_elems], beta_table[max_slice_elems];
+  __nram__ float softplus_work[max_slice_elems], head_bias_f[max_heads], head_rate_f[max_heads];
+
+  const int qkv_rows_per_seq = 2 * h + hv;
+  const int64_t qkv_stride = static_cast<int64_t>(qkv_rows_per_seq) * dim;
+  const bool heads_ok = (hv <= max_heads);
+  const int max_seqs_gate = (hv <= max_heads && hv > 0) ? (max_slice_elems / hv) : 1;
+  const int max_seqs_qkv = (qkv_rows_per_seq <= max_qkv_rows) ? (max_qkv_rows / qkv_rows_per_seq) : 1;
+  int max_chunk_seqs = (max_seqs_qkv < max_slice_seqs) ? max_seqs_qkv : max_slice_seqs;
+  if (max_seqs_gate < max_chunk_seqs) max_chunk_seqs = max_seqs_gate;
+  if (max_chunk_seqs < 1) max_chunk_seqs = 1;
+
+  auto get_state_buf = [&](int idx) -> float* {
+    return (idx == 0) ? state_buf0 : ((idx == 1) ? state_buf1 : state_buf2);
+  };
+  auto get_out_buf = [&](int idx) -> bfloat16_t* {
+    return raw_out_buf + idx * dim;
+  };
+
+  bool heads_prepped = false;
+  int cached_sq = -1;
+  float cached_kq = 0.f;
+
+  for (int c_start = my_start; c_start < my_end; ) {
+    const uint32_t u_cstart = static_cast<uint32_t>(c_start);
+    const int seq_lo = static_cast<int>(u_cstart / u_hv);
+    const int seq_cap_end = (seq_lo + max_chunk_seqs) * hv;
+    int c_end = (my_end < seq_cap_end) ? my_end : seq_cap_end;
+    if (c_end <= c_start) c_end = c_start + 1;
+
+    const int num_jobs = c_end - c_start;
+    const int seq_hi = static_cast<int>(static_cast<uint32_t>(c_end - 1) / u_hv);
+    const int num_seqs = seq_hi - seq_lo + 1;
+    const bool cached = heads_ok && (num_seqs <= max_slice_seqs) && (num_seqs * hv <= max_slice_elems);
+    const bool qkv_cached = cached && (num_seqs * qkv_rows_per_seq <= max_qkv_rows);
+
+    const bool load_heads_now = heads_ok && !heads_prepped;
+    if (load_heads_now) {
+      __memcpy_async(log_local, log, hv * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(bias_local, bias, hv * sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+    if (cached) {
+      const int slice_count = num_seqs * hv;
+      __memcpy_async(a_local, a + static_cast<int64_t>(seq_lo) * hv,
+                     slice_count * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(b_local, b + static_cast<int64_t>(seq_lo) * hv,
+                     slice_count * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(slots_local, slots + seq_lo, num_seqs * sizeof(int32_t), GDRAM2NRAM);
+      if (qkv_cached) {
+        __memcpy_async(qkv_all, qkv + static_cast<int64_t>(seq_lo) * qkv_stride,
+                       static_cast<int64_t>(num_seqs) * qkv_stride * sizeof(bfloat16_t), GDRAM2NRAM);
+      }
+    }
+    if (load_heads_now || cached) {
+      __sync_io();
+    }
+
+    bool loaded0 = false, loaded1 = false, loaded2 = false;
+    auto set_loaded = [&](int idx, bool v) {
+      if (idx == 0) loaded0 = v;
+      else if (idx == 1) loaded1 = v;
+      else loaded2 = v;
+    };
+    auto is_loaded = [&](int idx) -> bool {
+      return (idx == 0) ? loaded0 : ((idx == 1) ? loaded1 : loaded2);
+    };
+
+    {
+      const int slot0 = cached ? slots_local[0] : __load_gdram(slots + seq_lo);
+      if (slot0 > 0 && slot0 < num_slots) {
+        const int h0 = static_cast<int>(u_cstart % u_hv);
+        const float* source = cache + (static_cast<int64_t>(slot0) * hv + h0) * dim * dim;
+        __memcpy_async(state_buf0, source, dim * dim * sizeof(float), GDRAM2NRAM);
+        loaded0 = true;
+      }
+    }
+
+    if (load_heads_now) {
+      __bang_bfloat162float(head_bias_f, bias_local, hv);
+      __bang_bfloat162float(head_rate_f, log_local, hv);
+      __bang_mul_scalar(head_rate_f, head_rate_f, 1.44269504089f, hv);
+      __bang_pow2(head_rate_f, head_rate_f, hv);
+      __bang_mul_scalar(head_rate_f, head_rate_f, -1.44269504089f, hv);
+      heads_prepped = true;
+    }
+    if (cached) {
+      const int slice_count = num_seqs * hv;
+      __bang_bfloat162float(decay_table, a_local, slice_count);
+      __bang_cycle_add(decay_table, decay_table, head_bias_f, slice_count, hv);
+      __bang_abs(softplus_work, decay_table, slice_count);
+      __bang_mul_scalar(softplus_work, softplus_work, -1.44269504089f, slice_count);
+      __bang_pow2(softplus_work, softplus_work, slice_count);
+      __bang_add_scalar(softplus_work, softplus_work, 1.f, slice_count);
+      __bang_log(softplus_work, softplus_work, slice_count);
+      __bang_relu(decay_table, decay_table, slice_count);
+      __bang_add(decay_table, decay_table, softplus_work, slice_count);
+      __bang_cycle_mul(decay_table, decay_table, head_rate_f, slice_count, hv);
+      __bang_pow2(decay_table, decay_table, slice_count);
+      __bang_bfloat162float(beta_table, b_local, slice_count);
+      __bang_mul_scalar(beta_table, beta_table, -1.44269504089f, slice_count);
+      __bang_pow2(beta_table, beta_table, slice_count);
+      __bang_add_scalar(beta_table, beta_table, 1.f, slice_count);
+      __bang_recip(beta_table, beta_table, slice_count);
+      __sync_compute();
+    }
+    __sync_io();
+
+    int seq = seq_lo;
+    int head = static_cast<int>(u_cstart % u_hv);
+    int qh3 = (kRatio == 3) ? (head / 3) : 0;
+    int sub3 = (kRatio == 3) ? (head - qh3 * 3) : 0;
+    int cur = 0;
+    bool pending_store = false;
+    bool pending_zero_out = false;
+    int pending_buf = 0;
+    float* pending_state_g = nullptr;
+    bfloat16_t* pending_out_g = nullptr;
+
+    for (int j_idx = 0; j_idx < num_jobs; ++j_idx) {
+      const int nxt = (cur == 2) ? 0 : (cur + 1);
+      float* state = get_state_buf(cur);
+      bfloat16_t* raw_out = get_out_buf(cur);
+
+      if (pending_store) {
+        if (!pending_zero_out) {
+          __memcpy_async(pending_state_g, get_state_buf(pending_buf),
+                         dim * dim * sizeof(float), NRAM2GDRAM);
+        }
+        __memcpy_async(pending_out_g, get_out_buf(pending_buf),
+                       dim * sizeof(bfloat16_t), NRAM2GDRAM);
+        pending_store = false;
+      }
+
+      int next_head = head + 1;
+      int next_seq = seq;
+      if (next_head == hv) {
+        next_head = 0;
+        ++next_seq;
+      }
+      set_loaded(nxt, false);
+      if (j_idx + 1 < num_jobs) {
+        const int next_slot = cached ? slots_local[next_seq - seq_lo] : __load_gdram(slots + next_seq);
+        if (next_slot > 0 && next_slot < num_slots) {
+          const float* source = cache + (static_cast<int64_t>(next_slot) * hv + next_head) * dim * dim;
+          __memcpy_async(get_state_buf(nxt), source, dim * dim * sizeof(float), GDRAM2NRAM);
+          set_loaded(nxt, true);
+        }
+      }
+
+      const int qhead = (kRatio == 2) ? (head >> 1)
+                      : (kRatio == 4) ? (head >> 2)
+                      : (kRatio == 8) ? (head >> 3)
+                      : (kRatio == 3) ? qh3
+                                      : static_cast<int>(static_cast<uint32_t>(head) / u_hpq);
+      const int slot = cached ? slots_local[seq - seq_lo] : __load_gdram(slots + seq);
+      auto* output = out + (static_cast<int64_t>(seq) * hv + head) * dim;
+      if (slot <= 0 || slot >= num_slots) {
+        __bang_write_value(raw_out, dim, static_cast<bfloat16_t>(0.f));
+        pending_store = true;
+        pending_zero_out = true;
+        pending_buf = cur;
+        pending_out_g = output;
+        __sync_io_move_compute();
+        seq = next_seq;
+        head = next_head;
+        if constexpr (kRatio == 3) {
+          if (head == 0) { qh3 = 0; sub3 = 0; }
+          else if (++sub3 == 3) { sub3 = 0; ++qh3; }
+        }
+        cur = nxt;
+        continue;
+      }
+
+      float* state_g = cache + (static_cast<int64_t>(slot) * hv + head) * dim * dim;
+      const int sq = seq * h + qhead;
+      const bool hit = (sq == cached_sq);
+
+      const bfloat16_t* rq_ptr = nullptr;
+      const bfloat16_t* rk_ptr = nullptr;
+      const bfloat16_t* rv_ptr = nullptr;
+      if (qkv_cached) {
+        const bfloat16_t* tok_n = qkv_all + (seq - seq_lo) * qkv_rows_per_seq * dim;
+        rq_ptr = tok_n + qhead * dim;
+        rk_ptr = tok_n + (h + qhead) * dim;
+        rv_ptr = tok_n + (2 * h + head) * dim;
+        if (!is_loaded(cur)) {
+          __memcpy_async(state, state_g, dim * dim * sizeof(float), GDRAM2NRAM);
+          __sync_io();
+        }
+      } else {
+        const auto* token = qkv + static_cast<int64_t>(seq) * qkv_stride;
+        __sync_io();
+        if (!hit) {
+          __memcpy_async(raw_q_fb, token + qhead * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(raw_k_fb, token + (h + qhead) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+        }
+        __memcpy_async(raw_v_fb, token + (2 * h + head) * dim, dim * sizeof(bfloat16_t), GDRAM2NRAM);
+        if (!is_loaded(cur)) {
+          __memcpy_async(state, state_g, dim * dim * sizeof(float), GDRAM2NRAM);
+        }
+        __sync_io();
+        rq_ptr = raw_q_fb;
+        rk_ptr = raw_k_fb;
+        rv_ptr = raw_v_fb;
+      }
+
+      float decay, beta;
+      if (cached) {
+        const int gate = (seq - seq_lo) * hv + head;
+        decay = decay_table[gate];
+        beta = beta_table[gate];
+      } else {
+        const int64_t gate = static_cast<int64_t>(seq) * hv + head;
+        const float x = static_cast<float>(__load_gdram(a + gate)) + static_cast<float>(__load_gdram(bias + head));
+        decay = expf(-expf(static_cast<float>(__load_gdram(log + head))) * (x <= 20.f ? log1pf(expf(x)) : x));
+        beta = 1.f / (1.f + expf(-static_cast<float>(__load_gdram(b + gate))));
+      }
+
+      __bang_bfloat162float(value, rv_ptr, dim);
+      float key_query = cached_kq;
+      if (!hit) {
+        __bang_bfloat162float(query, rq_ptr, dim);
+        __bang_bfloat162float(key, rk_ptr, dim);
+        if (normalize) {
+          __bang_mul(tmp, query, query, dim);
+          __bang_mul_scalar(query, query, scale / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+          __bang_mul(tmp, key, key, dim);
+          __bang_mul_scalar(key, key, 1.f / sqrtf(__bang_sum(tmp, dim) + 1.e-6f), dim);
+        } else {
+          __bang_mul_scalar(query, query, scale, dim);
+        }
+        __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+        __bang_load_matrix_async(w_kq, vectors, NRAM2WRAM, 2, dim, dim * sizeof(float), false);
+        __bang_load_matrix_async(w_k, key, NRAM2WRAM, dim, 1, sizeof(float), false);
+        __bang_mul(tmp, key, query, dim);
+        key_query = __bang_sum(tmp, dim);
+        cached_sq = sq;
+        cached_kq = key_query;
+      }
+
+      __bang_mul_scalar(state, state, decay, dim * dim);
+      if (!hit) {
+        __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+      }
+      __bang_conv(projection, state, w_kq, dim, dim, 1, 1, 1, 1, 1, 2);
+      __bang_transpose(projected_t, projection, dim, 2);
+      __bang_sub(value, value, projected_t, dim);
+      __bang_mul_scalar(value, value, beta, dim);
+      __bang_conv_partial(state, value, w_k, state, 1, dim, 1, 1, 1, 1, 1, dim);
+      __bang_fusion(FUSION_FMA, result, value, key_query, projected_t + dim, dim, dim);
+      __bang_float2bfloat16_rn(raw_out, result, dim);
+
+      pending_store = true;
+      pending_zero_out = false;
+      pending_buf = cur;
+      pending_state_g = state_g;
+      pending_out_g = output;
+
+      __sync_io_move_compute();
+      seq = next_seq;
+      head = next_head;
+      if constexpr (kRatio == 3) {
+        if (head == 0) { qh3 = 0; sub3 = 0; }
+        else if (++sub3 == 3) { sub3 = 0; ++qh3; }
+      }
+      cur = nxt;
+    }
+
+    if (pending_store) {
+      if (!pending_zero_out) {
+        __memcpy_async(pending_state_g, get_state_buf(pending_buf),
+                       dim * dim * sizeof(float), NRAM2GDRAM);
+      }
+      __memcpy_async(pending_out_g, get_out_buf(pending_buf),
+                     dim * sizeof(bfloat16_t), NRAM2GDRAM);
+      __sync_io();
+    }
+    c_start = c_end;
+  }
+}
+
+}  // namespace
+
+extern "C" int32_t bangc_gdn_decode(void* queue,
+                                    const void* qkv_raw,
+                                    const void* a_raw,
+                                    const void* b_raw,
+                                    const void* log_raw,
+                                    const void* bias_raw,
+                                    float* cache,
+                                    void* out_raw,
+                                    const int32_t* slots,
+                                    int32_t n,
+                                    int32_t h,
+                                    int32_t hv,
+                                    float scale,
+                                    bool normalize,
+                                    int32_t num_slots) {
+  const auto* qkv = static_cast<const bfloat16_t*>(qkv_raw);
+  const auto* a = static_cast<const bfloat16_t*>(a_raw);
+  const auto* b = static_cast<const bfloat16_t*>(b_raw);
+  const auto* log = static_cast<const bfloat16_t*>(log_raw);
+  const auto* bias = static_cast<const bfloat16_t*>(bias_raw);
+  auto* out = static_cast<bfloat16_t*>(out_raw);
+  if (!n) return 0;
+  if (n < 0 || h <= 0 || hv <= 0 || hv % h || num_slots < 0) return 1;
+  auto make_grid = [](int64_t jobs) -> cnrtDim3_t {
+    const int64_t clusters = (jobs + 3) / 4;
+    const uint32_t y = static_cast<uint32_t>(clusters < 1 ? 1 : (clusters > 8 ? 8 : clusters));
+    return cnrtDim3_t{4, y, 1};
+  };
+  const int64_t nhv = static_cast<int64_t>(n) * hv;
+  const int64_t npairs = nhv >> 1;
+  const int ratio = hv / h;
+  auto q = static_cast<cnrtQueue_t>(queue);
+  auto launch_single128 = [&]() {
+    if (ratio == 2) {
+      packed_decode_single128<2><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else if (ratio == 3) {
+      packed_decode_single128<3><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else if (ratio == 4) {
+      packed_decode_single128<4><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else if (ratio == 8) {
+      packed_decode_single128<8><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else {
+      packed_decode_single128<0><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    }
+  };
+  // Refined MILP wave-optimal Decode dispatch:
+  //   - Clean full-wave large/med batches (npairs >= 32, even hv): 128 KB 1D paired<2/4/8/0>
+  //   - Odd-wave batches (rows_s128 <= 0.90 * rows_paired) and odd-ratio batches with cross-Q
+  //     overhead or any wave-tail imbalance (odd_ratio && (rows_s128 < rows_paired || nhv <= 512)):
+  //     1D-contiguous single128<2/3/4/8/0> (zero cross-Q split, 64 KB 3-slot ring)
+  //   - Small batches (nhv < 64, 1-2 waves): zero-overhead direct packed_decode<32/64/128> (zero qkv_tiled setup!)
+  const int64_t rows_paired = ((npairs + 31) / 32) * 256;
+  const int64_t rows_s128 = ((nhv + 31) / 32) * 128;
+  const bool odd_ratio = (ratio & 1) != 0;
+  if ((hv & 1) == 0 && npairs >= 32) {
+    if (rows_s128 * 100 <= rows_paired * 90 ||
+        (odd_ratio && (rows_s128 < rows_paired || nhv <= 512))) {
+      launch_single128();
+    } else if (ratio == 2) {
+      packed_decode_paired<2><<<make_grid(npairs), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else if (ratio == 4) {
+      packed_decode_paired<4><<<make_grid(npairs), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else if (ratio == 8) {
+      packed_decode_paired<8><<<make_grid(npairs), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    } else {
+      packed_decode_paired<0><<<make_grid(npairs), cnrtFuncTypeUnion1, q>>>(
+          qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+    }
+  } else if (nhv <= 8) {
+    packed_decode<32><<<make_grid(nhv * 4), cnrtFuncTypeUnion1, q>>>(
+        qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+  } else if (nhv < 32) {
+    packed_decode<64><<<make_grid(nhv * 2), cnrtFuncTypeUnion1, q>>>(
+        qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+  } else if (nhv < 64) {
+    packed_decode<128><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+        qkv, a, b, log, bias, cache, out, slots, n, h, hv, scale, normalize, num_slots);
+  } else {
+    launch_single128();
+  }
+  return static_cast<int>(cnrtGetLastError());
+}

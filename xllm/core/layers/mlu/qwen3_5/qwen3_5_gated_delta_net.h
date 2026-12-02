@@ -27,7 +27,6 @@ limitations under the License.
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
-#include "kernels/mlu/chunk_gated_delta_rule.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/common/linear.h"
 #include "layers/common/rms_norm_gated.h"
@@ -69,9 +68,8 @@ class Qwen3_5GatedDeltaNetImpl : public torch::nn::Module {
 
  private:
   torch::Tensor get_linear_state_indices(const ModelInputParams& input_params,
-                                         const torch::Device& device) const;
-  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> split_mixed_qkv(
-      const torch::Tensor& mixed_qkv) const;
+                                         const torch::Device& device,
+                                         int64_t max_logical_slots) const;
   int64_t get_checkpoint_stride(const KVCache& kv_cache) const;
 
   int64_t num_k_heads_ = 0;
@@ -91,7 +89,6 @@ class Qwen3_5GatedDeltaNetImpl : public torch::nn::Module {
   ColumnParallelLinear in_proj_a_{nullptr};
   RowParallelLinear o_proj_{nullptr};
   RmsNormGated norm_{nullptr};
-  xllm::kernel::mlu::ChunkGatedDeltaRule chunk_gated_delta_rule_{nullptr};
 
   DEFINE_WEIGHT(dt_bias);
   DEFINE_WEIGHT(A_log);

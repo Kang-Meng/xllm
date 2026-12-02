@@ -19,20 +19,41 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/types.h>
 
+#include <array>
+#include <atomic>
+#include <cstdint>
 #include <optional>
 
 namespace xllm::kernel::mlu::bangc::detail {
 
 // Both fused MoE kernels use an eight-cluster Union8 launch on MTP 592.
 [[nodiscard]] inline bool supports_mtp592_union8(torch::Device device) {
+  if (!device.is_privateuseone()) {
+    return false;
+  }
+  const int32_t dev_idx = device.index();
+  constexpr int32_t kMaxCachedDevices = 64;
+  struct CachedFlag {
+    std::atomic<int8_t> value{-1};
+  };
+  static std::array<CachedFlag, kMaxCachedDevices> cache;
+  if (dev_idx >= 0 && dev_idx < kMaxCachedDevices) {
+    const int8_t cached = cache[dev_idx].value.load(std::memory_order_relaxed);
+    if (cached >= 0) {
+      return cached == 1;
+    }
+  }
   int32_t isa = 0;
   int32_t clusters = 0;
-  CHECK_EQ(cnrtDeviceGetAttribute(&isa, cnrtAttrISAVersion, device.index()),
+  CHECK_EQ(cnrtDeviceGetAttribute(&isa, cnrtAttrISAVersion, dev_idx),
            cnrtSuccess);
-  CHECK_EQ(
-      cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device.index()),
-      cnrtSuccess);
-  return isa == 592 && clusters >= 8;
+  CHECK_EQ(cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, dev_idx),
+           cnrtSuccess);
+  const bool supported = (isa == 592 && clusters >= 8);
+  if (dev_idx >= 0 && dev_idx < kMaxCachedDevices) {
+    cache[dev_idx].value.store(supported ? 1 : 0, std::memory_order_relaxed);
+  }
+  return supported;
 }
 
 // Shape, supported dtype sets and kernel-specific strides belong to the caller.

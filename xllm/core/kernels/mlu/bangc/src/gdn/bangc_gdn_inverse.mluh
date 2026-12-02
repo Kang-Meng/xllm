@@ -1,0 +1,485 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <bang.h>
+
+#include <cstdint>
+
+// Unit lower-triangular inverse shared by the KDA chunk kernels.
+namespace xllm::kernel::mlu::gdn_inverse {
+
+// Fast exact FP32 block-recursive 16->32->64 inverse of (I - P) for 64x64 strictly
+// lower-triangular P. Pipelines all 4 16x16 diagonal inversions concurrently using
+// double-buffered 8x(1KB) WRAM slots (cutting 48 barriers -> 12) and pipelines both
+// 16->32 merges concurrently before the final 2x(32x32) Schur merge.
+// Scratch: scratch0 (4096 floats = 16 KB) and scratch1 (4096 floats = 16 KB);
+// weights (WRAM >= 8 KB at base offset < 32 KB).
+__mlu_func__ inline void init_eye4x16(float* eye4x16) {
+  __bang_write_value(eye4x16, 1024, 0.f);
+  __sync_compute();
+  for (int32_t r = 0; r < 16; ++r) {
+    const int32_t diag = r * 16 + r;
+    eye4x16[diag] = 1.f;
+    eye4x16[256 + diag] = 1.f;
+    eye4x16[512 + diag] = 1.f;
+    eye4x16[768 + diag] = 1.f;
+  }
+}
+
+__mlu_func__ inline void invert_unit_lower_64_schur(float* inverse,
+                                                    const float* power,
+                                                    float* scratch0,
+                                                    float* scratch1,
+                                                    float* weights,
+                                                    const float* eye4x16) {
+  float* d_blk0 = scratch0;
+  float* d_blk1 = scratch0 + 256;
+  float* d_blk2 = scratch0 + 512;
+  float* d_blk3 = scratch0 + 768;
+  float* p_blk0 = scratch0 + 1024;
+  float* p_blk1 = scratch0 + 1280;
+  float* p_blk2 = scratch0 + 1536;
+  float* p_blk3 = scratch0 + 1792;
+  float* a0 = scratch0 + 2048;
+  float* a1 = scratch0 + 2304;
+  float* a2 = scratch0 + 2560;
+  float* a3 = scratch0 + 2816;
+  float* b0 = scratch0 + 3072;
+  float* b1 = scratch0 + 3328;
+  float* b2 = scratch0 + 3584;
+  float* b3 = scratch0 + 3840;
+
+  float* T0 = scratch1;
+  float* T1 = scratch1 + 1024;
+  float* A_bot = scratch1 + 2048;
+  float* M32 = scratch1 + 3072;
+
+  float* w0 = weights;
+  float* w1 = weights + 256;
+  float* w2 = weights + 512;
+  float* w3 = weights + 768;
+  // Second disjoint 4x(16x16) WRAM bank at +4096..+7232 B (< 8192 B) for 100% MV||CSIMD overlap!
+  float* w4 = weights + 1024;
+  float* w5 = weights + 1280;
+  float* w6 = weights + 1536;
+  float* w7 = weights + 1792;
+
+  // 1. Extract all 4 16x16 diagonal blocks + P10/P32 (into dead T0/T0+256) + bottom-left 32x32 block from P
+  __sync_compute();
+  __memcpy_async(p_blk0, power, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
+  __memcpy_async(p_blk1, power + 16 * 64 + 16, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
+  __memcpy_async(p_blk2, power + 32 * 64 + 32, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
+  __memcpy_async(p_blk3, power + 48 * 64 + 48, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
+  __memcpy_async(T0, power + 16 * 64, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
+  __memcpy_async(T0 + 256, power + 48 * 64 + 32, 16 * 4, NRAM2NRAM, 16 * 4, 64 * 4, 15);
+  __memcpy_async(A_bot, power + 32 * 64, 32 * 4, NRAM2NRAM, 32 * 4, 64 * 4, 31);
+  // Zero inverse (4096 floats) overlapped with the 7 NRAM2NRAM extracts!
+  __bang_write_value(inverse, 4096, 0.f);
+  __sync_move();
+
+  // Overlap p_blk0..3 WRAM load (w0..w3) with d_blk = eye4x16 + p_blk0 (ZERO scalar loop!)
+  __bang_load_matrix_async(w0, p_blk0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w1, p_blk1, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w2, p_blk2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w3, p_blk3, NRAM2WRAM, 16, 16, 64, true);
+  __bang_add(d_blk0, eye4x16, p_blk0, 1024);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Stage A: P^2 (reads w0..w3) OVERLAPPED with loading d_blk0..3 into w4..w7!
+  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w5, d_blk1, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w6, d_blk2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w7, d_blk3, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv(a0, p_blk0, w0, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a1, p_blk1, w1, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a2, p_blk2, w2, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a3, p_blk3, w3, 16, 16, 1, 1, 1, 1, 1, 16);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Stage B: D[2:16] += P^2[2:16] * D (rows 0..1 of P^2 are 0!) OVERLAPPED with loading a0..a3 into w0..w3!
+  __bang_load_matrix_async(w0, a0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w1, a1, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w2, a2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w3, a3, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv_partial(d_blk0 + 32, a0 + 32, w4, d_blk0 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk1 + 32, a1 + 32, w5, d_blk1 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk2 + 32, a2 + 32, w6, d_blk2 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk3 + 32, a3 + 32, w7, d_blk3 + 32, 16, 14, 1, 1, 1, 1, 1, 16);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Stage C: P^4 (reads w0..w3) OVERLAPPED with loading updated d_blk0..3 into w4..w7!
+  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w5, d_blk1, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w6, d_blk2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w7, d_blk3, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv(b0, a0, w0, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(b1, a1, w1, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(b2, a2, w2, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(b3, a3, w3, 16, 16, 1, 1, 1, 1, 1, 16);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Stage D: D[4:16] += P^4[4:16] * D (rows 0..3 of P^4 are 0!) OVERLAPPED with loading b0..b3 into w0..w3!
+  __bang_load_matrix_async(w0, b0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w1, b1, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w2, b2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w3, b3, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv_partial(d_blk0 + 64, b0 + 64, w4, d_blk0 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk1 + 64, b1 + 64, w5, d_blk1 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk2 + 64, b2 + 64, w6, d_blk2 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk3 + 64, b3 + 64, w7, d_blk3 + 64, 16, 12, 1, 1, 1, 1, 1, 16);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Stage E: P^8 rows 8..15 ONLY (rows 0..7 are identically 0 for strictly LT 16x16 P!)
+  // Overlapped with loading updated d_blk0..3 into w4..w7!
+  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w5, d_blk1, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w6, d_blk2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w7, d_blk3, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv(a0 + 128, b0 + 128, w0, 16, 8, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a1 + 128, b1 + 128, w1, 16, 8, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a2 + 128, b2 + 128, w2, 16, 8, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a3 + 128, b3 + 128, w3, 16, 8, 1, 1, 1, 1, 1, 16);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Stage F: D[8:16] += P^8[8:16] * D (reads w4..w7) OVERLAPPED with loading pre-extracted P10/P32 into w0/w1!
+  __bang_load_matrix_async(w0, T0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w1, T0 + 256, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv_partial(d_blk0 + 128, a0 + 128, w4, d_blk0 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk1 + 128, a1 + 128, w5, d_blk1 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk2 + 128, a2 + 128, w6, d_blk2 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
+  __bang_conv_partial(d_blk3 + 128, a3 + 128, w7, d_blk3 + 128, 16, 8, 1, 1, 1, 1, 1, 16);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // 2. Pipelined 16->32 merge: w0(P10) & w1(P32) ALREADY LOADED!
+  // Overlap w4(d_blk0) & w5(d_blk2) WRAM loads with b1=d_blk1@w0, b3=d_blk3@w1, and T0/T1 zeroing!
+  __bang_load_matrix_async(w4, d_blk0, NRAM2WRAM, 16, 16, 64, true);
+  __bang_load_matrix_async(w5, d_blk2, NRAM2WRAM, 16, 16, 64, true);
+  __bang_conv(b1, d_blk1, w0, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(b3, d_blk3, w1, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_write_value(T0, 2048, 0.f);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+  // Overlap w32_a (A_bot into +0) + 4x d_blk0..3->T0/T1 scatters with a0=b1@w4 & a2=b3@w5 (reads +4096/+5120)!
+  float* w32_a = weights;
+  float* w32_b = weights + 1024;
+  __bang_load_matrix_async(w32_a, A_bot, NRAM2WRAM, 32, 32, 32 * sizeof(float), true);
+  __memcpy_async(T0, d_blk0, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
+  __memcpy_async(T0 + 16 * 32 + 16, d_blk1, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
+  __memcpy_async(T1, d_blk2, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
+  __memcpy_async(T1 + 16 * 32 + 16, d_blk3, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
+  __bang_conv(a0, b1, w4, 16, 16, 1, 1, 1, 1, 1, 16);
+  __bang_conv(a2, b3, w5, 16, 16, 1, 1, 1, 1, 1, 16);
+  __sync_compute();
+
+  __memcpy_async(T0 + 16 * 32, a0, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
+  __memcpy_async(T1 + 16 * 32, a2, 16 * 4, NRAM2NRAM, 32 * 4, 16 * 4, 15);
+  __sync_move();
+
+  // 3. Merge 32->64: overlap w32_b (T0) WRAM load with M32 = T1 @ w32_a (A_bot),
+  // then overlap T0 & T1 NRAM2NRAM scatter into inverse with final 32x32x32 MMA (A_bot = M32 @ w32_b)!
+  __bang_load_matrix_async(w32_b, T0, NRAM2WRAM, 32, 32, 32 * sizeof(float), true);
+  __bang_conv(M32, T1, w32_a, 32, 32, 1, 1, 1, 1, 1, 32);
+  __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+  __memcpy_async(inverse, T0, 32 * 4, NRAM2NRAM, 64 * 4, 32 * 4, 31);
+  __memcpy_async(inverse + 32 * 64 + 32, T1, 32 * 4, NRAM2NRAM, 64 * 4, 32 * 4, 31);
+  __bang_conv(A_bot, M32, w32_b, 32, 32, 1, 1, 1, 1, 1, 32);
+  __sync_compute();
+  __memcpy_async(inverse + 32 * 64, A_bot, 32 * 4, NRAM2NRAM, 64 * 4, 32 * 4, 31);
+  __sync_move();
+}
+
+// ============================================================================
+// Batched 2-matrix 4->8->16->32->64 unit lower-triangular inverse for (I + A)^{-1}
+// (adapted for MLU590 mtp_592): inverts TWO 64x64 matrices simultaneously in-place!
+//   - 4x4 diagonal blocks: closed-form 7-op SIMD FMA/FMS across all 32 blocks at once
+//   - K = 4, 8, 16, 32 merges: trans.tiling.async.wram.nram.b32 + CO=32 conv.nram
+//     overlapped across mat0 & mat1 (16 convs total vs 60 CO=16 convs!).
+//   - WRAM footprint: mat0 at weights+0..+1024B/bank, mat1 at weights+4096..+5120B/bank
+//     (strictly within [0, 8192) B/bank -> disjoint from w_k_trans/+8192 & w_state/+16384!).
+// ============================================================================
+
+__mlu_func__ inline void init_4x4_pair_offsets(uint32_t* offsets_192) {
+  constexpr int32_t kDim64 = 64;
+  constexpr int32_t kN4 = 16;
+  constexpr int32_t kDataNum = 32;  // 2 matrices x 16 blocks
+  for (int32_t m = 0; m < 2; ++m) {
+    for (int32_t b = 0; b < kN4; ++b) {
+      const uint32_t a_off = static_cast<uint32_t>((m * kDim64 * kDim64 + b * 4 * (kDim64 + 1) + kDim64) * 4);
+      const int32_t idx = m * kN4 + b;
+      offsets_192[idx] = a_off;                               // a: (4b+1, 4b+0)
+      offsets_192[kDataNum + idx] = a_off + kDim64 * 4;       // b: (4b+2, 4b+0)
+      offsets_192[2 * kDataNum + idx] = a_off + (kDim64 + 1) * 4;  // c: (4b+2, 4b+1)
+      offsets_192[3 * kDataNum + idx] = a_off + (2 * kDim64) * 4;  // d: (4b+3, 4b+0)
+      offsets_192[4 * kDataNum + idx] = a_off + (2 * kDim64 + 1) * 4;  // e: (4b+3, 4b+1)
+      offsets_192[5 * kDataNum + idx] = a_off + (2 * kDim64 + 2) * 4;  // f: (4b+3, 4b+2)
+    }
+  }
+}
+
+__mlu_func__ inline void fuse_conv_f32_mul_scalar(float* dst,
+                                                  const float* src,
+                                                  const float* wram_w,
+                                                  float alpha,
+                                                  int m,
+                                                  int n,
+                                                  int k) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[kernel]], %[k], "
+      "1, %[m], 1, 1, 1, 1, %[n], .mul.scalar(%[scalar]);\n\t"
+      ::[dst] "r"(dst), [src] "r"(src), [kernel] "r"(wram_w),
+        [k] "r"(k), [m] "r"(m), [n] "r"(n), [scalar] "r"(alpha)
+      : "memory");
+}
+
+__mlu_func__ inline void move_nxkxk_from_dxd(float* dst,
+                                             const float* src,
+                                             int n,
+                                             int k,
+                                             int k_stride,
+                                             int n_stride) {
+  __memcpy_async(dst, const_cast<float*>(src), k * sizeof(float), NRAM2NRAM,
+                 k * sizeof(float), k - 1, k * k * sizeof(float), n - 1,
+                 k_stride * sizeof(float), k - 1, n_stride * sizeof(float), n - 1);
+}
+
+template <bool USE_MEMCPY>
+__mlu_func__ inline void move_nxkxk_to_dxd(float* dst,
+                                           const float* src,
+                                           int n,
+                                           int k,
+                                           int dst_k_stride,
+                                           int dst_n_stride,
+                                           int src_k_stride,
+                                           int src_n_stride) {
+  if constexpr (USE_MEMCPY) {
+    __memcpy_async(dst, const_cast<float*>(src), k * sizeof(float), NRAM2NRAM,
+                   dst_k_stride * sizeof(float), k - 1, dst_n_stride * sizeof(float), n - 1,
+                   src_k_stride * sizeof(float), k - 1, src_n_stride * sizeof(float), n - 1);
+  } else {
+    __bang_move(dst, const_cast<float*>(src), k * sizeof(float),
+                dst_k_stride * sizeof(float), k - 1, dst_n_stride * sizeof(float), n - 1,
+                src_k_stride * sizeof(float), k - 1, src_n_stride * sizeof(float), n - 1);
+  }
+}
+
+template <int K>
+__mlu_func__ inline void trans_tiling_ab_to_wram_64(float* wram_dst, const float* nram_src) {
+  constexpr int DIM = 64;
+  constexpr int CO = 32;
+  constexpr int pad_k_size = ((K * 4 + 63) / 64) * 64;
+  constexpr int k_stride = DIM;
+  constexpr int n_stride = K * (DIM + 1) * 2;
+  constexpr int LT_ROW_NUM = 4;
+  const int lt = __wram_size__ / __wram_num__;
+  if constexpr (K == 4 || K == 8 || K == 16) {
+    const int n = CO / K;
+    const int in0 = K * 4;
+    const int in1 = K;
+    const int is1 = k_stride * 4;
+    const int in2 = 1;
+    const int is2 = 0;
+    const int in3 = 2;
+    const int is3 = k_stride * K * 4;
+    const int in4 = n;
+    const int is4 = n_stride * 4;
+    const int in5 = 1;
+    const int is5 = 0;
+    const int dn0 = K * 4;
+    const int dn1 = LT_ROW_NUM;
+    const int ds1 = pad_k_size;
+    const int dn2 = K / LT_ROW_NUM;
+    const int ds2 = lt;
+    const int dn3 = in3;
+    const int ds3 = pad_k_size * LT_ROW_NUM;
+    const int dn4 = in4;
+    const int ds4 = lt * dn2;
+    const int dn5 = 1;
+    const int ds5 = 0;
+    __asm__ volatile(
+        "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+        "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+        "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+        ::[dst] "r"(wram_dst), [src] "r"(nram_src),
+          [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+          [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+          [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+          [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+        : "memory");
+  } else if constexpr (K == 32) {
+    const int in0 = 16 * 4;
+    const int in1 = 16;
+    const int is1 = k_stride * 4;
+    const int in2 = 1;
+    const int is2 = 0;
+    const int in3 = 2;
+    const int is3 = 16 * 4;
+    const int in4 = 2;
+    const int is4 = k_stride * 16 * 4;
+    const int in5 = 2;
+    const int is5 = k_stride * K * 4;
+    const int dn0 = 16 * 4;
+    const int dn1 = LT_ROW_NUM;
+    const int ds1 = pad_k_size;
+    const int dn2 = 4;
+    const int ds2 = lt;
+    const int dn3 = in3;
+    const int ds3 = lt * 4;
+    const int dn4 = in4;
+    const int ds4 = 16 * 4;
+    const int dn5 = in5;
+    const int ds5 = LT_ROW_NUM * pad_k_size;
+    __asm__ volatile(
+        "trans.tiling.async.wram.nram.b32 [%[dst]], [%[src]], "
+        "%[in0], %[in1], %[is1], %[in2], %[is2], %[in3], %[is3], %[in4], %[is4], %[in5], %[is5], "
+        "%[dn0], %[dn1], %[ds1], %[dn2], %[ds2], %[dn3], %[ds3], %[dn4], %[ds4], %[dn5], %[ds5];\n\t"
+        ::[dst] "r"(wram_dst), [src] "r"(nram_src),
+          [in0] "r"(in0), [in1] "r"(in1), [is1] "r"(is1), [in2] "r"(in2), [is2] "r"(is2),
+          [in3] "r"(in3), [is3] "r"(is3), [in4] "r"(in4), [is4] "r"(is4), [in5] "r"(in5), [is5] "r"(is5),
+          [dn0] "r"(dn0), [dn1] "r"(dn1), [ds1] "r"(ds1), [dn2] "r"(dn2), [ds2] "r"(ds2),
+          [dn3] "r"(dn3), [ds3] "r"(ds3), [dn4] "r"(dn4), [ds4] "r"(ds4), [dn5] "r"(dn5), [ds5] "r"(ds5)
+        : "memory");
+  }
+}
+
+template <int K>
+__mlu_func__ inline void merge_two_tril_64_step(float* mat0,
+                                                float* mat1,
+                                                float* cb0,
+                                                float* cb1,
+                                                float* wram_base) {
+  constexpr int DIM = 64;
+  constexpr int CO = 32;
+  constexpr int N = DIM / (K * 2);
+  constexpr int tril_stride = K * (DIM + 1) * 2;
+  constexpr int pad_k = ((K + 15) / 16) * 16;
+  constexpr int LT_ROW_NUM = 4;
+  // Per-bank stride = 1024 floats (4096 B) -> mat0 in [0..1024B), mat1 in [4096..5120B) (< 8192 B!)
+  constexpr int wram_batch_stride = 1024;
+
+  float* A0 = mat0;
+  float* B0 = A0 + K * DIM;
+  float* C0 = A0 + K * (DIM + 1);
+  float* A1 = mat1;
+  float* B1 = A1 + K * DIM;
+  float* C1 = A1 + K * (DIM + 1);
+  float* Aw0 = wram_base;
+  float* Bw0 = Aw0 + LT_ROW_NUM * pad_k;
+  float* Aw1 = wram_base + wram_batch_stride;
+  float* Bw1 = Aw1 + LT_ROW_NUM * pad_k;
+  float* conv_src_0 = cb0;
+  float* conv_dst_0 = cb0 + CO * CO;
+  float* conv_src_1 = cb1;
+  float* conv_dst_1 = cb1 + CO * CO;
+
+  trans_tiling_ab_to_wram_64<K>(Aw0, A0);
+  move_nxkxk_from_dxd(conv_src_0, C0, N, K, DIM, tril_stride);
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+
+  fuse_conv_f32_mul_scalar(conv_dst_0, conv_src_0, Bw0, 1.0f, CO, CO, K);
+  trans_tiling_ab_to_wram_64<K>(Aw1, A1);
+  move_nxkxk_from_dxd(conv_src_1, C1, N, K, DIM, tril_stride);
+
+  if constexpr (K == 32) {
+    __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+    fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Bw1, 1.0f, CO, CO, K);
+    fuse_conv_f32_mul_scalar(conv_src_0, conv_dst_0, Aw0, -1.0f, CO, CO, K);
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+    move_nxkxk_to_dxd<true>(B0, conv_src_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    fuse_conv_f32_mul_scalar(conv_src_1, conv_dst_1, Aw1, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B1, conv_src_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+  } else {
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+    move_nxkxk_from_dxd(conv_src_0, conv_dst_0, N, K, CO, K * (CO + 1));
+    fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Bw1, 1.0f, CO, CO, K);
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+    fuse_conv_f32_mul_scalar(conv_dst_0, conv_src_0, Aw0, -1.0f, CO, CO, K);
+    move_nxkxk_from_dxd(conv_src_1, conv_dst_1, N, K, CO, K * (CO + 1));
+    __sync_io0_io1_move_compute<false, false, true, true, false, false, true, true>();
+
+    move_nxkxk_to_dxd<true>(B0, conv_dst_0, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    fuse_conv_f32_mul_scalar(conv_dst_1, conv_src_1, Aw1, -1.0f, CO, CO, K);
+    move_nxkxk_to_dxd<false>(B1, conv_dst_1, N, K, DIM, tril_stride, CO, K * (CO + 1));
+    __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  }
+}
+
+// In-place inversion of TWO contiguous 64x64 strictly lower-triangular matrices:
+//   mats_pair[0..4095]    = A0  ->  (I + A0)^{-1}
+//   mats_pair[4096..8191] = A1  ->  (I + A1)^{-1}
+// scratch_cb: >= 4480 floats (cb0[2048] + cb1[2048] + abcdef[192] + abcdef_ivs[192])
+// weights: WRAM base with [0..8192) B/bank free
+// offsets_192: precomputed by init_4x4_pair_offsets()
+__mlu_func__ inline void invert_two_unit_lower_64_batched(float* mats_pair,
+                                                          float* scratch_cb,
+                                                          float* weights,
+                                                          const uint32_t* offsets_192) {
+  float* mat0 = mats_pair;
+  float* mat1 = mats_pair + 4096;
+  float* cb0 = scratch_cb;
+  float* cb1 = scratch_cb + 2048;
+  float* abcdef = scratch_cb + 4096;
+  float* abcdef_ivs = scratch_cb + 4096 + 192;
+  constexpr int kDataNum = 32;
+
+  // 1. Set unit diagonals (1.0f) on BOTH matrices + gather all 32 4x4 sub-blocks via MV
+  __bang_write_value(mats_pair, 1, 1.0f, 65 * sizeof(float), 63, 4096 * sizeof(float), 1);
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+  __asm__ volatile(
+      "gather.async.nram.nram.nram.b32.u32 [%[dst]], [%[src]], [%[off]], 192;\n\t"
+      ::[dst] "r"(abcdef), [src] "r"(mats_pair), [off] "r"(offsets_192)
+      : "memory");
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+
+  // 2. Closed-form 7-op SIMD 4x4 inverse across all 32 blocks simultaneously
+  float* a = abcdef;
+  float* b = a + kDataNum;
+  float* c = a + 2 * kDataNum;
+  float* d = a + 3 * kDataNum;
+  float* e = a + 4 * kDataNum;
+  float* f = a + 5 * kDataNum;
+  float* a_ivs = abcdef_ivs;
+  float* b_ivs = a_ivs + kDataNum;
+  float* c_ivs = a_ivs + 2 * kDataNum;
+  float* d_ivs = a_ivs + 3 * kDataNum;
+  float* e_ivs = a_ivs + 4 * kDataNum;
+  float* f_ivs = a_ivs + 5 * kDataNum;
+  __bang_fusion(FUSION_FMS, e_ivs, c, f, e, kDataNum, kDataNum);
+  __bang_fusion(FUSION_FMS, d_ivs, b, f, d, kDataNum, kDataNum);
+  __bang_mul_scalar(a_ivs, a, -1.0f, kDataNum);
+  __bang_fusion(FUSION_FMA, d_ivs, a_ivs, e_ivs, d_ivs, kDataNum, kDataNum);
+  __bang_mul_scalar(c_ivs, c, -1.0f, kDataNum);
+  __bang_mul_scalar(f_ivs, f, -1.0f, kDataNum);
+  __bang_fusion(FUSION_FMS, b_ivs, a, c, b, kDataNum, kDataNum);
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+
+  // 3. Scatter inverted 4x4 blocks back into mats_pair (in-order on MV before K=4 trans_tiling!)
+  __asm__ volatile(
+      "scatter.async.nram.nram.nram.b32.u32 [%[dst]], [%[src]], [%[off]], 192;\n\t"
+      ::[dst] "r"(mats_pair), [src] "r"(abcdef_ivs), [off] "r"(offsets_192)
+      : "memory");
+
+  // 4. Pipelined 4 -> 8 -> 16 -> 32 -> 64 Schur merges across BOTH matrices simultaneously!
+  merge_two_tril_64_step<4>(mat0, mat1, cb0, cb1, weights);
+  merge_two_tril_64_step<8>(mat0, mat1, cb0, cb1, weights);
+  merge_two_tril_64_step<16>(mat0, mat1, cb0, cb1, weights);
+  merge_two_tril_64_step<32>(mat0, mat1, cb0, cb1, weights);
+}
+
+}  // namespace xllm::kernel::mlu::gdn_inverse

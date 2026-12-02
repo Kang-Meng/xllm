@@ -97,8 +97,6 @@ cc_test(
   RUN_SERIAL
   SRCS
     causal_conv1d_update_decode_test.cpp
-    fused_recurrent_gated_delta_rule_packed_decode_test.cpp
-    chunk_gated_delta_rule_regression_test.cpp
     chunk_kda_test.cpp
     fused_sigmoid_update_regression_test.cpp
   DEPS
@@ -218,4 +216,12 @@ cc_test(
   NAME shared_swiglu_mlu_test
   SRCS shared_swiglu_test.cpp
   DEPS :mlu_kernels xllm_mlu_ops torch glog::glog GTest::gtest_main
+)
+
+cc_test(
+  NAME bangc_gdn_mlu_test
+  RUN_SERIAL
+  SRCS bangc_gdn_test.cpp
+  DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
+  ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )

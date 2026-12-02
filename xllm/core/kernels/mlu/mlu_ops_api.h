@@ -579,34 +579,6 @@ torch::Tensor causal_conv1d_fn(
     bool inplace_final_state = true,
     const std::optional<torch::Tensor>& read_cache_indices_opt = std::nullopt);
 
-std::pair<torch::Tensor, torch::Tensor>
-fused_recurrent_gated_delta_rule_packed_decode(
-    const torch::Tensor& mixed_qkv,
-    const torch::Tensor& a,
-    const torch::Tensor& b,
-    const torch::Tensor& A_log,
-    const torch::Tensor& dt_bias,
-    double scale,
-    torch::Tensor& ssm_cache,
-    const torch::Tensor& ssm_state_indices,
-    bool use_qk_l2norm_in_kernel = true);
-
-std::tuple<torch::Tensor,
-           torch::Tensor,
-           torch::Tensor,
-           torch::Tensor,
-           torch::Tensor>
-fused_post_conv_prep(const torch::Tensor& conv_output,
-                     const torch::Tensor& a,
-                     const torch::Tensor& b,
-                     const torch::Tensor& A_log,
-                     const torch::Tensor& dt_bias,
-                     int64_t num_k_heads,
-                     int64_t head_k_dim,
-                     int64_t head_v_dim,
-                     bool apply_l2norm = true,
-                     bool output_g_exp = false);
-
 std::pair<torch::Tensor, torch::Tensor> fused_sigmoid_gating_delta_rule_update(
     const torch::Tensor& A_log,
     torch::Tensor& a,

@@ -1,0 +1,4346 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+#include <cmath>
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/gdn/bangc_gdn_inverse.mluh"
+#include "kernels/mlu/bangc/src/gdn/launch.h"
+
+namespace xllm::kernel::mlu {
+namespace {
+
+constexpr int32_t kDim = 128;
+constexpr int32_t kBT = 64;
+constexpr float kScale = 0.08838834764831845f;
+constexpr float kLog2E = 1.4426950408889634f;
+
+__mlu_func__ inline void conv_bf16_f32(float* dst,
+                                       const bfloat16_t* src,
+                                       const bfloat16_t* filter,
+                                       uint32_t K,
+                                       uint32_t M,
+                                       uint32_t N) {
+  __bang_conv(dst, src, filter, K, M, 1, 1, 1, 1, 1, N);
+}
+
+__mlu_func__ inline bool gdn_cu_is_full_partition(const int32_t* cu_g,
+                                                  int32_t* cu_buf,
+                                                  bool is_cached,
+                                                  int32_t n,
+                                                  int32_t tokens) {
+  if (n <= 0 || tokens < 0) {
+    return tokens == 0;
+  }
+  if (is_cached) {
+    if (cu_buf[0] != 0 || cu_buf[n] != tokens) {
+      return false;
+    }
+    int32_t prev = 0;
+    for (int32_t s = 0; s < n; ++s) {
+      const int32_t cur = cu_buf[s + 1];
+      if (cur < prev) {
+        return false;
+      }
+      prev = cur;
+    }
+    return true;
+  }
+  const int64_t total_entries = static_cast<int64_t>(n) + 1;
+  int32_t prev = 0;
+  for (int64_t base = 0; base < total_entries; base += 256) {
+    const int64_t rem = total_entries - base;
+    const int32_t chunk = (rem < 256) ? static_cast<int32_t>(rem) : 256;
+    __memcpy(cu_buf, cu_g + base,
+             static_cast<size_t>(chunk) * sizeof(int32_t), GDRAM2NRAM);
+    for (int32_t i = 0; i < chunk; ++i) {
+      const int32_t val = cu_buf[i];
+      if (base == 0 && i == 0) {
+        if (val != 0) {
+          return false;
+        }
+        prev = 0;
+      } else {
+        if (val < prev) {
+          return false;
+        }
+        prev = val;
+      }
+    }
+  }
+  return prev == tokens;
+}
+
+__mlu_func__ inline void gdn_zero_output_all_cores(bfloat16_t* out_g,
+                                                   int32_t tokens,
+                                                   int32_t heads,
+                                                   bfloat16_t* zero_buf,
+                                                   int32_t zero_buf_rows) {
+  const int64_t total_rows =
+      static_cast<int64_t>(tokens) * static_cast<int64_t>(heads);
+  if (total_rows <= 0 || zero_buf_rows <= 0) {
+    return;
+  }
+  const int64_t r_lo = (total_rows * taskId) / taskDim;
+  const int64_t r_hi = (total_rows * (taskId + 1)) / taskDim;
+  if (r_lo >= r_hi) {
+    return;
+  }
+  __bang_write_value(
+      zero_buf, zero_buf_rows * kDim, static_cast<bfloat16_t>(0.f));
+  __sync_compute();
+  for (int64_t r = r_lo; r < r_hi; r += zero_buf_rows) {
+    const int64_t rem = r_hi - r;
+    const int32_t cnt =
+        (rem < zero_buf_rows) ? static_cast<int32_t>(rem) : zero_buf_rows;
+    __memcpy(out_g + r * kDim,
+             zero_buf,
+             static_cast<size_t>(cnt) * kDim * sizeof(bfloat16_t),
+             NRAM2GDRAM);
+  }
+}
+
+__mlu_func__ inline void conv_partial_bf16_f32(float* dst,
+                                               const bfloat16_t* src,
+                                               const bfloat16_t* filter,
+                                               const float* partial,
+                                               uint32_t K,
+                                               uint32_t M,
+                                               uint32_t N) {
+  __bang_conv_partial(dst, src, filter, partial, K, M, 1, 1, 1, 1, 1, N);
+}
+
+__mlu_func__ inline void conv_bf16_cvt_dst(bfloat16_t* dst,
+                                           const bfloat16_t* src,
+                                           const bfloat16_t* filter,
+                                           uint32_t K,
+                                           uint32_t M,
+                                           uint32_t N) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[filter]], "
+      "%[ci], %[h], 0x1, 0x1, 0x1, 0x1, 0x1, %[co], .cvt.dst.rn.bf16();\n\t"
+      ::[dst] "p"(dst), [src] "p"(src), [filter] "p"(filter),
+        [ci] "r"(K), [h] "r"(M), [co] "r"(N)
+      : "memory");
+}
+
+__mlu_func__ inline void conv_partial_bf16_cvt_dst(bfloat16_t* dst,
+                                                   const bfloat16_t* src,
+                                                   const bfloat16_t* filter,
+                                                   const float* partial,
+                                                   uint32_t K,
+                                                   uint32_t M,
+                                                   uint32_t N) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[filter]], "
+      "%[ci], %[h], 0x1, 0x1, 0x1, 0x1, 0x1, %[co], "
+      ".add.partial.rn([%[partial]]), .cvt.dst.rn.bf16();\n\t"
+      ::[dst] "p"(dst), [src] "p"(src), [filter] "p"(filter),
+        [ci] "r"(K), [h] "r"(M), [co] "r"(N), [partial] "p"(partial)
+      : "memory");
+}
+
+// Row-wise multiply: dst[i, j] *= vec[i] for i in [0, rows), j in [0, cols) via 1-op conv!
+__mlu_func__ inline void row_mul_vec_conv(float* dst,
+                                          const float* vec,
+                                          const float* ones_w,
+                                          uint32_t rows,
+                                          uint32_t cols) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[filter]], "
+      "0x1, %[h], 0x1, 0x1, 0x1, 0x1, 0x1, %[co], "
+      ".mul.partial.rn([%[partial]]);\n\t"
+      ::[dst] "p"(dst), [src] "p"(vec), [filter] "p"(ones_w),
+        [h] "r"(rows), [co] "r"(cols), [partial] "p"(dst)
+      : "memory");
+}
+
+// Out-of-place row-wise multiply + fused FP32->BF16 cast: dst_bf16[i, j] = bf16(partial[i, j] * vec[i])!
+// Read-only on partial so it overlaps 100% with MV reading partial (e.g. trans_tiling_wram_b32_cvt_bf16)!
+__mlu_func__ inline void row_mul_vec_conv_bf16(bfloat16_t* dst,
+                                               const float* vec,
+                                               const float* ones_w,
+                                               const float* partial,
+                                               uint32_t rows,
+                                               uint32_t cols) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[filter]], "
+      "0x1, %[h], 0x1, 0x1, 0x1, 0x1, 0x1, %[co], "
+      ".mul.partial.rn([%[partial]]), .cvt.dst.rn.bf16();\n\t"
+      ::[dst] "p"(dst), [src] "p"(vec), [filter] "p"(ones_w),
+        [h] "r"(rows), [co] "r"(cols), [partial] "p"(partial)
+      : "memory");
+}
+
+// Outer difference: dst[i, j] = gv[i] - gv[j] via 1-op conv + sub.bias!
+__mlu_func__ inline void gate_diff_outer_conv(float* dst,
+                                              const float* gv,
+                                              const float* ones_w,
+                                              uint32_t bt) {
+  __asm__ volatile(
+      "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[filter]], "
+      "0x1, %[h], 0x1, 0x1, 0x1, 0x1, 0x1, %[co], "
+      ".sub.bias.rn([%[bias]]);\n\t"
+      ::[dst] "p"(dst), [src] "p"(gv), [filter] "p"(ones_w),
+        [h] "r"(bt), [co] "r"(bt), [bias] "p"(gv)
+      : "memory");
+}
+
+__mlu_func__ inline void mult_crn_f32_to_bf16(bfloat16_t* dst,
+                                              const float* a,
+                                              const float* b,
+                                              uint32_t n) {
+  __asm__ volatile(
+      "mult.nram.crn.bf16.f32 [%[d]], [%[a]], [%[b]], %[n];\n\t"
+      ::[d] "p"(dst), [a] "p"(a), [b] "p"(b), [n] "r"(n)
+      : "memory");
+}
+
+__mlu_func__ inline void mult_cycle_crn_f32_to_bf16(bfloat16_t* dst,
+                                                    const float* a,
+                                                    const float* b,
+                                                    uint32_t n,
+                                                    uint32_t cyc) {
+  __asm__ volatile(
+      "mult.cycle.nram.rn.crn.bf16.f32 [%[d]], [%[a]], [%[b]], %[n], %[c];\n\t"
+      ::[d] "p"(dst), [a] "p"(a), [b] "p"(b), [n] "r"(n), [c] "r"(cyc)
+      : "memory");
+}
+
+__mlu_func__ inline void sync_pmv_csimd() {
+  __asm__ volatile("sync.pmv.csimd;\n\t" : : : "memory");
+}
+
+__mlu_func__ inline void sync_psimd_cmv() {
+  __asm__ volatile("sync.psimd.cmv;\n\t" : : : "memory");
+}
+
+__mlu_func__ inline void sync_psimd_cio() {
+  __asm__ volatile("sync.psimd.cio;\n\t" : : : "memory");
+}
+
+__mlu_func__ inline void sync_pmv_cio() {
+  __asm__ volatile("sync.pmv.cio;\n\t" : : : "memory");
+}
+
+// Async NRAM BF16 [n, k] row-major -> WRAM BF16 (n multiple of 64, k in {64, 128}, ZERO hidden sync!)
+template <int n, int k>
+__mlu_func__ inline void move_tiling_wram_bf16(bfloat16_t* wram_dst,
+                                               const bfloat16_t* nram_src) {
+  uint32_t lt = __wram_size__ / __wram_num__;
+  constexpr int p0 = (2 * k < 64) ? 2 * k : 64;
+  constexpr int p5 = (k / 32 < 1) ? 1 : k / 32;
+  constexpr int G = n / 64;
+  __asm__ volatile(
+      "move.tiling.async.wram.nram.b8 [%[w]], [%[s]], "
+      "%[p0], "
+      "64, %[rowb], 1, 0, %[p5], 64, %[G], %[totb], 1, 0, "
+      "64, "
+      "4, %[rowb], 16, %[lt], %[p5], 64, %[G], %[k4b], 1, 0;\n\t"
+      ::[w] "p"(wram_dst), [s] "p"(nram_src), [p0] "r"(p0), [p5] "r"(p5),
+        [G] "r"(G), [rowb] "r"(2 * k), [totb] "r"(64 * 2 * k),
+        [k4b] "r"(8 * k), [lt] "r"(lt)
+      : "memory");
+}
+
+// Async NRAM BF16 [A, B] -> WRAM BF16 [B, A] transposed (ZERO hidden sync!)
+template <int A, int B>
+__mlu_func__ inline void trans_tiling_wram_bf16(bfloat16_t* wram_dst,
+                                                const bfloat16_t* nram_src) {
+  uint32_t lt = __wram_size__ / __wram_num__;
+  constexpr int Ac = (A + 31) / 32;
+  constexpr int Bseg = (B + 63) / 64;
+  __asm__ volatile(
+      "trans.tiling.async.wram.nram.b16 [%[w]], [%[s]], "
+      "64, 32, %[rowb], 1, 64, %[Ac], %[blk], 2, 64, %[Bseg], 128, "
+      "64, 4, %[colb], 8, %[rA], %[Ac], 64, 2, %[rB], %[Bseg], %[blkb];\n\t"
+      ::[w] "p"(wram_dst), [s] "p"(nram_src), [rowb] "r"(2 * B), [Ac] "r"(Ac),
+        [blk] "r"(2 * B * 32), [Bseg] "r"(Bseg), [colb] "r"(2 * A),
+        [rA] "r"(lt), [rB] "r"(lt * 8), [blkb] "r"(8 * A)
+      : "memory");
+}
+
+// Async NRAM FP32 [A, B] -> WRAM BF16 [B, A] transposed + converted in 1 MV op (stride-conv layout!)
+template <int A, int B>
+__mlu_func__ inline void trans_tiling_wram_b32_cvt_bf16(bfloat16_t* wram_dst,
+                                                        const float* nram_src) {
+  uint32_t lt = __wram_size__ / __wram_num__;
+  constexpr int Ac = (A + 15) / 16;
+  constexpr int Bseg = (B + 63) / 64;
+  __asm__ volatile(
+      "trans.tiling.async.wram.nram.b32 [%[w]], [%[s]], "
+      "64, 16, %[rowb], 1, 0, %[Ac], %[blk], 4, 64, %[Bseg], 256, "
+      "64, 4, %[colb], 4, %[rA], %[Ac], 32, 4, %[rB], %[Bseg], %[blkb], "
+      ".cvt.rn.bf16.f32();\n\t"
+      ::[w] "p"(wram_dst), [s] "p"(nram_src), [rowb] "r"(4 * B), [Ac] "r"(Ac),
+        [blk] "r"(B * 64), [Bseg] "r"(Bseg), [colb] "r"(2 * A), [rA] "r"(lt),
+        [rB] "r"(lt * 4), [blkb] "r"(8 * A)
+      : "memory");
+}
+
+// Stride-conv consumer for trans_tiling_wram_b32_cvt_bf16 with fused .add.partial + .cvt.dst!
+__mlu_func__ inline void conv_partial_bf16_cvt_dst_stride(bfloat16_t* dst,
+                                                          const bfloat16_t* src,
+                                                          const bfloat16_t* filter,
+                                                          const float* partial,
+                                                          uint32_t K,
+                                                          uint32_t M,
+                                                          uint32_t N) {
+  uint32_t ks = K * 2u;
+  __asm__ volatile(
+      "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[filter]], "
+      "%[ci], 0x1, %[h], 0x1, 0x1, 0x1, 0x1, %[co], "
+      ".mstride(64), .kstride(%[ks]), .indilation(1, 1), "
+      ".add.partial.rn([%[partial]]), .cvt.dst.rn.bf16();\n\t"
+      ::[dst] "p"(dst), [src] "p"(src), [filter] "p"(filter),
+        [ci] "r"(K), [h] "r"(M), [co] "r"(N), [ks] "r"(ks), [partial] "p"(partial)
+      : "memory");
+}
+
+// Async MV-engine NRAM->NRAM BF16 [64, 128] -> [128, 64] transpose (overlaps with CSIMD!)
+__mlu_func__ inline void trans_nram_nram_async_b16_64x128(bfloat16_t* dst,
+                                                          const bfloat16_t* src) {
+  __asm__ volatile(
+      "trans.tiling.async.nram.nram.b16 [%[d]], [%[s]], "
+      "64, 32, 256, 1, 16384, 2, 8192, 4, 64, 1, 16384, "
+      "64, 32, 128, 1, 16384, 2, 64, 4, 4096, 1, 2;\n\t"
+      ::[d] "p"(dst), [s] "p"(src)
+      : "memory");
+}
+
+// Async MV-engine NRAM->NRAM BF16 [128, 64] -> [64, 128] transpose (symmetric to 64x128!)
+__mlu_func__ inline void trans_nram_nram_async_b16_128x64(bfloat16_t* dst,
+                                                          const bfloat16_t* src) {
+  __asm__ volatile(
+      "trans.tiling.async.nram.nram.b16 [%[d]], [%[s]], "
+      "64, 32, 128, 1, 16384, 4, 4096, 2, 64, 1, 16384, "
+      "64, 32, 256, 1, 16384, 4, 64, 2, 8192, 1, 2;\n\t"
+      ::[d] "p"(dst), [s] "p"(src)
+      : "memory");
+}
+
+// Async MV-engine NRAM->NRAM BF16 [64, 64] -> [64, 64] transpose (overlaps with CSIMD!)
+__mlu_func__ inline void trans_nram_nram_async_b16_64x64(bfloat16_t* dst,
+                                                         const bfloat16_t* src) {
+  __asm__ volatile(
+      "trans.tiling.async.nram.nram.b16 [%[d]], [%[s]], "
+      "64, 32, 128, 1, 8192, 2, 4096, 2, 64, 1, 8192, "
+      "64, 32, 128, 1, 8192, 2, 64, 2, 4096, 1, 2;\n\t"
+      ::[d] "p"(dst), [s] "p"(src)
+      : "memory");
+}
+
+__mlu_func__ inline void init_tril_masks(float* strict_f32, float* incl_f32) {
+  __bang_write_value(strict_f32, kBT * kBT, 0.f);
+  __bang_write_value(incl_f32, kBT * kBT, 0.f);
+  __sync_compute();
+  for (int32_t i = 0; i < kBT; ++i) {
+    for (int32_t j = 0; j < i; ++j) {
+      strict_f32[i * kBT + j] = 1.f;
+      incl_f32[i * kBT + j] = 1.f;
+    }
+    incl_f32[i * kBT + i] = 1.f;
+  }
+}
+
+// Stage 1: Chunk-parallel Q-head-paired WY preparation across all (chunk_id, q_head).
+// Shares Q/K GDRAM loads, L2-normalization, and gram_k/gram_q MMAs across all
+// heads_per_q = HV/H value heads, loads a/b contiguously, keeps Q_norm_t/K_norm_t
+// in FP32 to avoid redundant BF16<->FP32+transpose roundtrips, and uses disjoint
+// BF16 output buffers to eliminate mid-head __sync_io() stalls.
+__mlu_global__ void gdn_prefill_stage1_wu(
+    const bfloat16_t* packed,
+    const bfloat16_t* a_g,
+    const bfloat16_t* b_g,
+    const bfloat16_t* log_g,
+    const bfloat16_t* bias_g,
+    const int32_t* cu_g,
+    const int32_t* chunk_indices_g,
+    bfloat16_t* W_ws,
+    bfloat16_t* U_ws,
+    bfloat16_t* Q_ws,
+    bfloat16_t* K_ws,
+    bfloat16_t* Aqk_ws,
+    float* gate_ws,
+    int32_t total_chunks,
+    int32_t n,
+    int32_t heads,
+    int32_t key_heads,
+    int32_t tokens) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  // Single full-WRAM banked pool (16 banks x 32 KB = 512 KB; 3 disjoint slots):
+  //   +0     : w_bf16 / w_f32 (<= 16 KB, <= 1 KB/bank + Schur double-bank w0..w7 up to 7,232 B)
+  //   +8192  : w_k_trans (16 KB chunk-shared transposed K for W = M_w @ K, 1 KB/bank)
+  //   +16384 : w_incl (16 KB constant 64x64 FP32 lower-triangular 1s, 1 KB/bank)
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_bf16 = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_f32 = reinterpret_cast<float*>(wram_pool);
+  auto* w_k_trans = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_incl = reinterpret_cast<float*>(wram_pool + 16384);
+  auto* w_ones_64 = reinterpret_cast<float*>(wram_pool + 20480);
+
+  // Double-buffered Q/K/a/b across qjobs + raw_v across V-heads!
+  // Eliminates Q_norm_t (32KB), K_norm_t (32KB), out_qg_buf (32KB), out_kt_buf (32KB)
+  // by writing shared Q_norm/K_norm ONCE per qhead and applying exp_gcs/alpha in Stage 2!
+  __nram__ bfloat16_t raw_q_buf[2][kBT * kDim];   // 32 KB
+  __nram__ bfloat16_t raw_k_buf[2][kBT * kDim];   // 32 KB
+  __nram__ bfloat16_t raw_v_buf[2][kBT * kDim];   // 32 KB
+  __nram__ bfloat16_t a_chunk_buf[2][kBT * 128];  // 32 KB (supports bulk_ab up to hv=128!)
+  __nram__ bfloat16_t b_chunk_buf[2][kBT * 128];  // 32 KB
+  __nram__ bfloat16_t a_t[kBT * 16];              // 2 KB (compact h_base..h_base+hpq-1 slice)
+  __nram__ bfloat16_t b_t[kBT * 16];              // 2 KB
+  __nram__ bfloat16_t raw_a[kBT];                 // 128 B (fallback only)
+  __nram__ bfloat16_t raw_b[kBT];                 // 128 B (fallback only)
+
+  __nram__ bfloat16_t out_u[kBT * kDim];          // 16 KB
+  __nram__ bfloat16_t out_w[kBT * kDim];          // 16 KB
+  __nram__ bfloat16_t mat_aqk_pair[2][kBT * kBT]; // 16 KB
+  bfloat16_t* mat_aqk = mat_aqk_pair[0];
+  __nram__ bfloat16_t mat_bf16[kBT * kBT];        // 8 KB
+  __nram__ bfloat16_t tmp_bf16_t[kDim * kBT];     // 16 KB
+  __nram__ float gate_out_pair[2][2 * kBT];       // 1 KB ([0..63]=exp_gcs, [64..127]=alpha)
+  float* gate_out = gate_out_pair[0];
+
+  __nram__ float buf_a[kBT * kDim];               // 32 KB (L2-norm temp, decay_mat, W/U MMA)
+  __nram__ float buf_b[kBT * kDim];               // 32 KB
+  float* decay_mat = buf_a;
+
+  __nram__ float gram_k[kBT * kBT];               // 16 KB
+  __nram__ float gram_q[kBT * kBT];               // 16 KB
+  __nram__ float inv_scratch[4 * kBT * kBT];      // 64 KB (batched inv_mat0/inv_mat1/inv_cb OR fallback inverse/power/power_tmp/off_diag)
+  float* inverse = inv_scratch;
+  float* power = inv_scratch + kBT * kBT;
+  float* power_tmp = inv_scratch + 2 * kBT * kBT;
+  float* off_diag = inv_scratch + 3 * kBT * kBT;
+  float* inv_mat0 = inv_scratch;
+  float* inv_mat1 = inv_scratch + kBT * kBT;
+  float* inv_cb = inv_scratch + 2 * kBT * kBT;
+  __nram__ float strict_mask[kBT * kBT];          // 16 KB
+  __nram__ float incl_mask[kBT * kBT];            // 16 KB
+
+  // Cached metadata eliminates ALL per-qjob synchronous __load_gdram RTTs!
+  constexpr int32_t kMaxCachedSeqs = 256;
+  constexpr int32_t kMaxCachedChunks = 2048;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];  // 1 KB
+  __nram__ int32_t ci_local[2 * kMaxCachedChunks]; // 16 KB
+
+  __nram__ float g_pair[8 * kBT];
+  __nram__ float g_cs_pair[8 * kBT];
+  __nram__ float beta_pair[8 * kBT];
+  __nram__ float exp_gcs_pair[8 * kBT];
+  __nram__ float vec_tmp[8 * kBT];
+  __nram__ float head_log_n[128];
+  __nram__ float head_bias_n[128];
+  __nram__ bfloat16_t head_raw[128];
+  __nram__ float eye4x16[1024];
+  __nram__ uint32_t inv_offsets[192];
+
+  const uint32_t u_kh = static_cast<uint32_t>(key_heads);
+  const int32_t heads_per_q = static_cast<int32_t>(static_cast<uint32_t>(heads) / u_kh);
+  const bool cache_cu = (n <= kMaxCachedSeqs);
+  const bool cache_ci = (chunk_indices_g != nullptr) && (total_chunks <= kMaxCachedChunks);
+  const bool cache_heads = (heads <= 128);
+  const bool bulk_ab = (heads <= 128) && (heads_per_q <= 16);
+
+  if (cache_cu) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+  }
+  if (cache_ci) {
+    __memcpy_async(ci_local, chunk_indices_g, 2 * total_chunks * sizeof(int32_t), GDRAM2NRAM);
+  }
+
+  init_tril_masks(strict_mask, incl_mask);
+  gdn_inverse::init_eye4x16(eye4x16);
+  gdn_inverse::init_4x4_pair_offsets(inv_offsets);
+  if (cache_heads) {
+    __bang_write_value(head_raw, 128, static_cast<bfloat16_t>(0.f));
+  }
+  __bang_write_value(vec_tmp, kBT, 1.f);
+  __sync_compute();
+  __bang_load_matrix_async(w_incl, incl_mask, NRAM2WRAM, kBT, kBT, kBT * sizeof(float), false);
+  __bang_load_matrix_async(w_ones_64, vec_tmp, NRAM2WRAM, kBT, 1, sizeof(float), false);
+  if (cache_heads) {
+    __memcpy(head_raw, log_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+    __bang_bfloat162float(head_log_n, head_raw, 128);
+    __bang_mul_scalar(head_log_n, head_log_n, kLog2E, 128);
+    __bang_pow2(head_log_n, head_log_n, 128);
+    __memcpy(head_raw, bias_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+    __bang_bfloat162float(head_bias_n, head_raw, 128);
+    __sync_compute();
+  }
+  __sync_io();
+  __sync_move();
+  // Convert incl_mask in-place to additive upper-triangle -1e10f mask (0 on lower+diag -> single-op pow2 mask!)
+  __bang_add_scalar(incl_mask, incl_mask, -1.f, kBT * kBT);
+  __bang_mul_scalar(incl_mask, incl_mask, 1.e10f, kBT * kBT);
+  __sync_compute();
+
+  int32_t eff_chunks = total_chunks;
+  bool has_prefix = false;
+  if (chunk_indices_g == nullptr) {
+    const int64_t cap64 = total_chunks > 0 ? static_cast<int64_t>(total_chunks) : 0;
+    int64_t eff_chunks64 = 0;
+    if (cache_cu) {
+      // Reuse unused ci_local (16 KB) as NRAM chunk prefix-sum table [0..n] (<= 1 KB)
+      // so Stage 1 gets O(1)/O(log n) lookup from authoritative cu_seqlens with 0 extra NRAM.
+      ci_local[0] = 0;
+      has_prefix = true;
+      int32_t bos_s = cu_local[0];
+      for (int32_t s = 0; s < n; ++s) {
+        const int32_t eos_s = cu_local[s + 1];
+        if (bos_s >= 0 && eos_s > bos_s && eos_s <= tokens) {
+          eff_chunks64 += (static_cast<int64_t>(eos_s) - static_cast<int64_t>(bos_s) + kBT - 1) >> 6;
+          if (eff_chunks64 > cap64) {
+            eff_chunks64 = cap64;
+          }
+        }
+        ci_local[s + 1] = static_cast<int32_t>(eff_chunks64);
+        bos_s = eos_s;
+      }
+    } else {
+      for (int32_t s = 0; s < n; ++s) {
+        const int32_t bos_s = __load_gdram(cu_g + s);
+        const int32_t eos_s = __load_gdram(cu_g + s + 1);
+        if (bos_s >= 0 && eos_s > bos_s && eos_s <= tokens) {
+          eff_chunks64 += (static_cast<int64_t>(eos_s) - static_cast<int64_t>(bos_s) + kBT - 1) >> 6;
+          if (eff_chunks64 > cap64) {
+            eff_chunks64 = cap64;
+            break;
+          }
+        }
+      }
+    }
+    eff_chunks = static_cast<int32_t>(eff_chunks64);
+  }
+  const int32_t total_qjobs = eff_chunks * key_heads;
+  const bool fast_pair_gates = bulk_ab && (heads_per_q <= 8);
+  const int64_t packed_stride = static_cast<int64_t>(2 * key_heads + heads) * kDim;
+  bool io1_pending = false;
+  int qslot = 0;
+  int vslot = 0;
+  bool prefetched_qjob = false;
+  int32_t pf_begin = 0, pf_length = 0;
+  int32_t seq_hint = 0;
+
+  auto get_chunk_span = [&](int32_t cid_arg, int32_t& out_begin, int32_t& out_len) -> bool {
+    int32_t seq, local_c;
+    if (chunk_indices_g != nullptr) {
+      seq = cache_ci ? ci_local[cid_arg * 2] : __load_gdram(chunk_indices_g + cid_arg * 2);
+      local_c = cache_ci ? ci_local[cid_arg * 2 + 1] : __load_gdram(chunk_indices_g + cid_arg * 2 + 1);
+    } else if (has_prefix) {
+      if (cid_arg < 0 || cid_arg >= eff_chunks) {
+        out_begin = 0;
+        out_len = 0;
+        return false;
+      }
+      // Monotonic O(1) fast path + O(log n) upper_bound fallback (handles empty/invalid seqs).
+      if (seq_hint < n && cid_arg >= ci_local[seq_hint] && cid_arg < ci_local[seq_hint + 1]) {
+        seq = seq_hint;
+      } else if (seq_hint + 1 < n && cid_arg >= ci_local[seq_hint + 1] && cid_arg < ci_local[seq_hint + 2]) {
+        seq = seq_hint + 1;
+        seq_hint = seq;
+      } else {
+        int32_t lo = 0;
+        int32_t hi = n;
+        while (lo < hi) {
+          const int32_t mid = (lo + hi + 1) >> 1;
+          if (ci_local[mid] <= cid_arg) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        seq = lo;
+        seq_hint = (seq < n) ? seq : 0;
+      }
+      local_c = cid_arg - ci_local[seq];
+    } else {
+      int32_t rem_c = cid_arg;
+      seq = 0;
+      for (; seq < n - 1; ++seq) {
+        const int32_t b_s = cache_cu ? cu_local[seq] : __load_gdram(cu_g + seq);
+        const int32_t e_s = cache_cu ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+        const int64_t l = (b_s >= 0 && e_s > b_s && e_s <= tokens)
+                              ? (static_cast<int64_t>(e_s) - static_cast<int64_t>(b_s))
+                              : 0;
+        const int32_t nc = (l > 0) ? static_cast<int32_t>((l + kBT - 1) >> 6) : 0;
+        if (rem_c < nc) break;
+        rem_c -= nc;
+      }
+      local_c = rem_c;
+    }
+    if (seq < 0 || seq >= n || local_c < 0) {
+      out_begin = 0;
+      out_len = 0;
+      return false;
+    }
+    const int32_t bos = cache_cu ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_cu ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos <= bos || eos > tokens) {
+      out_begin = 0;
+      out_len = 0;
+      return false;
+    }
+    const int64_t begin64 = static_cast<int64_t>(bos) + static_cast<int64_t>(local_c) * kBT;
+    if (begin64 >= eos) {
+      out_begin = 0;
+      out_len = 0;
+      return false;
+    }
+    out_begin = static_cast<int32_t>(begin64);
+    const int32_t rem = eos - out_begin;
+    out_len = rem < kBT ? rem : kBT;
+    return out_len > 0;
+  };
+
+  for (int32_t qjob = taskId; qjob < total_qjobs; qjob += taskDim) {
+    const uint32_t u_qjob = static_cast<uint32_t>(qjob);
+    const int32_t cid = static_cast<int32_t>(u_qjob / u_kh);
+    const int32_t qhead = static_cast<int32_t>(u_qjob % u_kh);
+    const int32_t h_base = qhead * heads_per_q;
+
+    bfloat16_t* raw_q = raw_q_buf[qslot];
+    bfloat16_t* raw_k = raw_k_buf[qslot];
+    bfloat16_t* a_chunk = a_chunk_buf[qslot];
+    bfloat16_t* b_chunk = b_chunk_buf[qslot];
+
+    int32_t begin, length;
+    if (prefetched_qjob) {
+      begin = pf_begin;
+      length = pf_length;
+      prefetched_qjob = false;
+    } else {
+      if (!get_chunk_span(cid, begin, length)) {
+        continue;
+      }
+      if (length < kBT) {
+        __bang_write_value(raw_q, kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __bang_write_value(raw_k, kBT * kDim, static_cast<bfloat16_t>(0.f));
+        if (bulk_ab) {
+          __bang_write_value(a_chunk, kBT * heads, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(b_chunk, kBT * heads, static_cast<bfloat16_t>(0.f));
+        }
+        __sync_compute();
+      }
+      const bfloat16_t* src0 = packed + static_cast<int64_t>(begin) * packed_stride;
+      __memcpy_async(raw_q, src0 + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+      __memcpy_async(raw_k, src0 + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+      if (bulk_ab) {
+        __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads,
+                       length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads,
+                       length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+      }
+    }
+    const bfloat16_t* src = packed + static_cast<int64_t>(begin) * packed_stride;
+    // Wait ONLY for IO0 (chunk Q/K/a/b) -> MV + CSIMD; let previous qjob's IO1 workspace stores keep draining!
+    __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+
+    // Launch raw_v NOW so it overlaps 100% with K/Q L2-norm + gates + Gram MMAs!
+    // When fast_pair_gates && heads_per_q == 2, load BOTH V-heads (raw_v_buf[0] & [1]) up front!
+    const bool use_batched_pair_inv = fast_pair_gates && (heads <= 32) && (heads_per_q == 2);
+    if (use_batched_pair_inv) {
+      if (length < kBT) {
+        __bang_write_value(raw_v_buf[0], kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __bang_write_value(raw_v_buf[1], kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+      }
+      __memcpy_async(raw_v_buf[0], src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+      __memcpy_async(raw_v_buf[1], src + (2 * key_heads + h_base + 1) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+    } else {
+      if (length < kBT) {
+        __bang_write_value(raw_v_buf[vslot], kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+      }
+      __memcpy_async(raw_v_buf[vslot], src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+    }
+
+    // Overlap BOTH K and Q [64, 128] -> [128, 64] MV transposes behind fast_pair_gates!
+    auto* tmp_k_t = reinterpret_cast<bfloat16_t*>(inv_scratch);
+    auto* tmp_q_t = reinterpret_cast<bfloat16_t*>(inv_scratch) + kBT * kDim;
+    sync_psimd_cmv();
+    trans_nram_nram_async_b16_64x128(tmp_k_t, raw_k);
+    trans_nram_nram_async_b16_64x128(tmp_q_t, raw_q);
+
+    if (fast_pair_gates) {
+      const int32_t gcnt = heads_per_q * kBT;
+      auto* a_t_tmp = reinterpret_cast<bfloat16_t*>(buf_a);
+      auto* b_t_tmp = reinterpret_cast<bfloat16_t*>(buf_b);
+      __bang_transpose(a_t_tmp, a_chunk, kBT, heads);
+      __bang_transpose(b_t_tmp, b_chunk, kBT, heads);
+      __bang_bfloat162float(beta_pair, b_t_tmp + h_base * kBT, gcnt);
+      __bang_mul_scalar(beta_pair, beta_pair, -kLog2E, gcnt);
+      __bang_pow2(beta_pair, beta_pair, gcnt);
+      __bang_add_scalar(beta_pair, beta_pair, 1.f, gcnt);
+      __bang_recip(beta_pair, beta_pair, gcnt);
+
+      __bang_bfloat162float(g_pair, a_t_tmp + h_base * kBT, gcnt);
+      for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+        __bang_add_scalar(g_pair + sub * kBT, g_pair + sub * kBT, head_bias_n[h_base + sub], kBT);
+      }
+      __bang_abs(vec_tmp, g_pair, gcnt);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, gcnt);
+      __bang_pow2(vec_tmp, vec_tmp, gcnt);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.f, gcnt);
+      __bang_log(vec_tmp, vec_tmp, gcnt);
+      __bang_relu(g_pair, g_pair, gcnt);
+      __bang_add(g_pair, g_pair, vec_tmp, gcnt);
+      for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+        __bang_mul_scalar(g_pair + sub * kBT, g_pair + sub * kBT, -head_log_n[h_base + sub], kBT);
+      }
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+          for (int32_t t = length; t < kBT; ++t) {
+            g_pair[sub * kBT + t] = 0.f;
+            beta_pair[sub * kBT + t] = 0.f;
+          }
+        }
+      }
+      __bang_conv(g_cs_pair, g_pair, w_incl, kBT, heads_per_q, 1, 1, 1, 1, 1, kBT);
+      __bang_mul_scalar(g_cs_pair, g_cs_pair, kLog2E, gcnt);
+      __bang_pow2(exp_gcs_pair, g_cs_pair, gcnt);
+    } else if (bulk_ab) {
+      auto* a_t_tmp = reinterpret_cast<bfloat16_t*>(buf_a);
+      auto* b_t_tmp = reinterpret_cast<bfloat16_t*>(buf_b);
+      __bang_transpose(a_t_tmp, a_chunk, kBT, heads);
+      __bang_transpose(b_t_tmp, b_chunk, kBT, heads);
+      sync_psimd_cmv();
+      __memcpy_async(a_t, a_t_tmp + h_base * kBT, heads_per_q * kBT * sizeof(bfloat16_t), NRAM2NRAM);
+      __memcpy_async(b_t, b_t_tmp + h_base * kBT, heads_per_q * kBT * sizeof(bfloat16_t), NRAM2NRAM);
+    }
+
+    // L2-normalize K FIRST (tmp_k_t ALREADY transposed by MV!) -> direct WRAM tiling + MV transpose -> K_ws IO1!
+    sync_pmv_csimd();
+    __bang_bfloat162float(buf_a, tmp_k_t, kDim * kBT);
+    __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+    __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+    __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+    __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+    mult_cycle_crn_f32_to_bf16(tmp_k_t, buf_a, vec_tmp, kDim * kBT, kBT);
+    sync_psimd_cmv();
+    move_tiling_wram_bf16<kDim, kBT>(w_k_trans, tmp_k_t);
+    trans_tiling_wram_bf16<kDim, kBT>(w_bf16, tmp_k_t);
+    trans_nram_nram_async_b16_128x64(raw_k, tmp_k_t);
+    const int64_t qws_off = static_cast<int64_t>(qjob) * kBT * kDim;
+    sync_pmv_cio();
+    __memcpy_async(K_ws + qws_off, raw_k, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+    // L2-normalize Q (tmp_q_t ALREADY transposed by MV!) overlapped 100% with K MV ops!
+    __bang_bfloat162float(buf_a, tmp_q_t, kDim * kBT);
+    __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+    __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+    __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+    __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+    __bang_mul_scalar(vec_tmp, vec_tmp, kScale, kBT);
+    mult_cycle_crn_f32_to_bf16(tmp_q_t, buf_a, vec_tmp, kDim * kBT, kBT);
+
+    // Overlap Q 128x64 MV transpose -> raw_q + Q_ws IO1 behind gram_k (+ s=0 prep in batched path)!
+    sync_pmv_csimd();
+    sync_psimd_cmv();
+    trans_nram_nram_async_b16_128x64(raw_q, tmp_q_t);
+    sync_pmv_cio();
+    __memcpy_async(Q_ws + qws_off, raw_q, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+    conv_bf16_f32(gram_k, raw_k, w_bf16, kDim, kBT, kBT);
+    __bang_mul(gram_k, gram_k, strict_mask, kBT * kBT);
+
+    if (use_batched_pair_inv) {
+      // s=0 gate_out + decay_mat + inv_mat0 (inv_mat0 is [0..16KB], disjoint from tmp_q_t [16..32KB]!)
+      // runs 100% overlapped with Q 128x64 MV transpose!
+      // Note: prior qjob's sub==1 already drained gate_out_pair & mat_aqk_pair IO1.
+      __sync_compute();
+      {
+        const int32_t job_0 = cid * heads + h_base;
+        const float g_last0 = g_cs_pair[length - 1];
+        __bang_mul_scalar(gate_out_pair[0], exp_gcs_pair, 1.f, kBT);
+        __bang_mul_scalar(gate_out_pair[0] + kBT, g_cs_pair, -1.f, kBT);
+        __bang_add_scalar(gate_out_pair[0] + kBT, gate_out_pair[0] + kBT, g_last0, kBT);
+        __bang_pow2(gate_out_pair[0] + kBT, gate_out_pair[0] + kBT, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            gate_out_pair[0][kBT + t] = 0.f;
+          }
+        }
+        sync_psimd_cio();
+        __memcpy_async(gate_ws + static_cast<int64_t>(job_0) * 2 * kBT,
+                       gate_out_pair[0], 2 * kBT * sizeof(float), NRAM2GDRAM);
+
+        gate_diff_outer_conv(decay_mat, g_cs_pair, w_ones_64, kBT);
+        __bang_add(decay_mat, decay_mat, incl_mask, kBT * kBT);
+        __bang_pow2(decay_mat, decay_mat, kBT * kBT);
+
+        __bang_mul(inv_mat0, gram_k, decay_mat, kBT * kBT);
+        row_mul_vec_conv(inv_mat0, beta_pair, w_ones_64, kBT, kBT);
+      }
+
+      // Q MV transpose is now 100% done -> gram_q + Aqk[0] + s=1!
+      sync_pmv_csimd();
+      conv_bf16_f32(gram_q, raw_q, w_bf16, kDim, kBT, kBT);
+      mult_crn_f32_to_bf16(mat_aqk_pair[0], gram_q, decay_mat, kBT * kBT);
+      sync_psimd_cio();
+      __memcpy_async(Aqk_ws + static_cast<int64_t>(cid * heads + h_base) * kBT * kBT,
+                     mat_aqk_pair[0], kBT * kBT * sizeof(bfloat16_t), NRAM2GDRAM);
+
+      {
+        const int32_t job_1 = cid * heads + (h_base + 1);
+        float* g_cs_1 = g_cs_pair + kBT;
+        float* beta_1 = beta_pair + kBT;
+        float* exp_gcs_1 = exp_gcs_pair + kBT;
+        const float g_last1 = g_cs_1[length - 1];
+        __bang_mul_scalar(gate_out_pair[1], exp_gcs_1, 1.f, kBT);
+        __bang_mul_scalar(gate_out_pair[1] + kBT, g_cs_1, -1.f, kBT);
+        __bang_add_scalar(gate_out_pair[1] + kBT, gate_out_pair[1] + kBT, g_last1, kBT);
+        __bang_pow2(gate_out_pair[1] + kBT, gate_out_pair[1] + kBT, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            gate_out_pair[1][kBT + t] = 0.f;
+          }
+        }
+        sync_psimd_cio();
+        __memcpy_async(gate_ws + static_cast<int64_t>(job_1) * 2 * kBT,
+                       gate_out_pair[1], 2 * kBT * sizeof(float), NRAM2GDRAM);
+
+        gate_diff_outer_conv(decay_mat, g_cs_1, w_ones_64, kBT);
+        __bang_add(decay_mat, decay_mat, incl_mask, kBT * kBT);
+        __bang_pow2(decay_mat, decay_mat, kBT * kBT);
+
+        mult_crn_f32_to_bf16(mat_aqk_pair[1], gram_q, decay_mat, kBT * kBT);
+        sync_psimd_cio();
+        __memcpy_async(Aqk_ws + static_cast<int64_t>(job_1) * kBT * kBT,
+                       mat_aqk_pair[1], kBT * kBT * sizeof(bfloat16_t), NRAM2GDRAM);
+
+        __bang_mul(inv_mat1, gram_k, decay_mat, kBT * kBT);
+        row_mul_vec_conv(inv_mat1, beta_1, w_ones_64, kBT, kBT);
+      }
+      // Drain prior qjob's sub==1 out_w/out_u IO1 (and current K/Q/gate/Aqk IO1 already in flight)
+      // before sub==0 overwrites out_w/out_u!
+      io1_pending = true;
+
+      // Batched 2-head 4->8->16->32->64 Schur inverse!
+      gdn_inverse::invert_two_unit_lower_64_batched(inv_mat0, inv_cb, w_f32, inv_offsets);
+
+      // Wait ONLY for IO0 (both raw_v_buf[0] & raw_v_buf[1] ready) -> MV!
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, false>();
+
+      for (int32_t sub = 0; sub < 2; ++sub) {
+        const int32_t head = h_base + sub;
+        const int32_t job = cid * heads + head;
+        const int64_t ws_offset_128 = static_cast<int64_t>(job) * kBT * kDim;
+        float* inv_cur = (sub == 0) ? inv_mat0 : inv_mat1;
+        float* beta_vec = beta_pair + sub * kBT;
+        float* exp_gcs = exp_gcs_pair + sub * kBT;
+
+        if (sub == 1) {
+          sync_psimd_cmv();
+        }
+        trans_tiling_wram_bf16<kBT, kDim>(w_bf16, raw_v_buf[sub]);
+
+        __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+        __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, vec_tmp, kBT * kBT, kBT);
+        if (io1_pending) {
+          __sync_io0_io1_move_compute<true, true, false, false, false, false, false, true>();
+          io1_pending = false;
+        }
+        if (sub == 1 && cache_heads && qjob + taskDim < total_qjobs) {
+          const uint32_t u_nqj = static_cast<uint32_t>(qjob + taskDim);
+          const int32_t ncid = static_cast<int32_t>(u_nqj / u_kh);
+          const int32_t nqh = static_cast<int32_t>(u_nqj % u_kh);
+          int32_t nbegin, nlen;
+          if (get_chunk_span(ncid, nbegin, nlen) && nlen == kBT) {
+            const int nqslot = 1 - qslot;
+            const bfloat16_t* nsrc = packed + static_cast<int64_t>(nbegin) * packed_stride;
+            __memcpy_async(raw_q_buf[nqslot], nsrc + nqh * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            __memcpy_async(raw_k_buf[nqslot], nsrc + (key_heads + nqh) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            __memcpy_async(a_chunk_buf[nqslot], a_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            __memcpy_async(b_chunk_buf[nqslot], b_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            pf_begin = nbegin;
+            pf_length = kBT;
+            prefetched_qjob = true;
+          }
+        }
+        conv_bf16_cvt_dst(out_w, mat_bf16, w_k_trans, kBT, kBT, kDim);
+        sync_psimd_cio();
+        __memcpy_async(W_ws + ws_offset_128, out_w, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, beta_vec, kBT * kBT, kBT);
+        if (sub == 1) {
+          sync_pmv_cio();
+        }
+        sync_pmv_csimd();
+        conv_bf16_cvt_dst(out_u, mat_bf16, w_bf16, kBT, kBT, kDim);
+        sync_psimd_cio();
+        __memcpy_async(U_ws + ws_offset_128, out_u, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+        io1_pending = true;
+      }
+      qslot = 1 - qslot;
+      continue;
+    }
+
+    io1_pending = true;
+    sync_pmv_csimd();
+    conv_bf16_f32(gram_q, raw_q, w_bf16, kDim, kBT, kBT);
+
+    // Fallback for heads_per_q != 2 or !cache_heads: process each V-head individually
+    for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+      const int32_t head = h_base + sub;
+      const int32_t job = cid * heads + head;
+      const int64_t ws_offset_128 = static_cast<int64_t>(job) * kBT * kDim;
+      bfloat16_t* cur_raw_v = raw_v_buf[vslot];
+
+      // Prefetch next V-head's raw_v into disjoint raw_v_buf[1 - vslot] right now!
+      if (sub + 1 < heads_per_q) {
+        if (length < kBT) {
+          __bang_write_value(raw_v_buf[1 - vslot], kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        }
+        __memcpy_async(raw_v_buf[1 - vslot], src + (2 * key_heads + head + 1) * kDim, kDim * 2,
+                       GDRAM2NRAM, kDim * 2, packed_stride * 2, length - 1);
+      }
+
+      float* g_cs = g_cs_pair + (fast_pair_gates ? sub * kBT : 0);
+      float* beta_vec = beta_pair + (fast_pair_gates ? sub * kBT : 0);
+      float* exp_gcs = exp_gcs_pair + (fast_pair_gates ? sub * kBT : 0);
+
+      if (!fast_pair_gates) {
+        const float rate = cache_heads ? head_log_n[head] : expf(static_cast<float>(log_g[head]));
+        const float bias_val = cache_heads ? head_bias_n[head] : static_cast<float>(bias_g[head]);
+        const bfloat16_t* a_src_1 = raw_a;
+        const bfloat16_t* b_src_1 = raw_b;
+        if (bulk_ab) {
+          a_src_1 = a_t + sub * kBT;
+          b_src_1 = b_t + sub * kBT;
+        } else {
+          __bang_write_value(raw_a, kBT, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(raw_b, kBT, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+          __memcpy_async(raw_a, a_g + static_cast<int64_t>(begin) * heads + head, 2, GDRAM2NRAM,
+                         2, heads * 2, length - 1);
+          __memcpy_async(raw_b, b_g + static_cast<int64_t>(begin) * heads + head, 2, GDRAM2NRAM,
+                         2, heads * 2, length - 1);
+          __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+        }
+        __bang_bfloat162float(beta_vec, b_src_1, kBT);
+        __bang_mul_scalar(beta_vec, beta_vec, -kLog2E, kBT);
+        __bang_pow2(beta_vec, beta_vec, kBT);
+        __bang_add_scalar(beta_vec, beta_vec, 1.f, kBT);
+        __bang_recip(beta_vec, beta_vec, kBT);
+        __bang_bfloat162float(g_pair, a_src_1, kBT);
+        __bang_add_scalar(g_pair, g_pair, bias_val, kBT);
+        __bang_abs(vec_tmp, g_pair, kBT);
+        __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, 1.f, kBT);
+        __bang_log(vec_tmp, vec_tmp, kBT);
+        __bang_relu(g_pair, g_pair, kBT);
+        __bang_add(g_pair, g_pair, vec_tmp, kBT);
+        __bang_mul_scalar(g_pair, g_pair, -rate, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            g_pair[t] = 0.f;
+            beta_vec[t] = 0.f;
+          }
+        }
+        __bang_conv(g_cs, g_pair, w_incl, kBT, 1, 1, 1, 1, 1, 1, kBT);
+        __bang_mul_scalar(g_cs, g_cs, kLog2E, kBT);
+        __bang_pow2(exp_gcs, g_cs, kBT);
+      }
+
+      __sync_compute();
+      const float g_last = g_cs[length - 1];
+
+      __bang_mul_scalar(gate_out, exp_gcs, 1.f, kBT);
+      __bang_mul_scalar(gate_out + kBT, g_cs, -1.f, kBT);
+      __bang_add_scalar(gate_out + kBT, gate_out + kBT, g_last, kBT);
+      __bang_pow2(gate_out + kBT, gate_out + kBT, kBT);
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t t = length; t < kBT; ++t) {
+          gate_out[kBT + t] = 0.f;
+        }
+      }
+      __sync_compute();
+      __memcpy_async(gate_ws + static_cast<int64_t>(job) * 2 * kBT,
+                     gate_out, 2 * kBT * sizeof(float), NRAM2GDRAM);
+
+      gate_diff_outer_conv(decay_mat, g_cs, w_ones_64, kBT);
+      __bang_add(decay_mat, decay_mat, incl_mask, kBT * kBT);
+      __bang_pow2(decay_mat, decay_mat, kBT * kBT);
+
+      mult_crn_f32_to_bf16(mat_aqk, gram_q, decay_mat, kBT * kBT);
+      __sync_compute();
+      __memcpy_async(Aqk_ws + static_cast<int64_t>(job) * kBT * kBT,
+                     mat_aqk, kBT * kBT * sizeof(bfloat16_t), NRAM2GDRAM);
+
+      __bang_mul(power, gram_k, decay_mat, kBT * kBT);
+      __bang_mul_scalar(vec_tmp + kBT, beta_vec, -1.f, kBT);
+      row_mul_vec_conv(power, vec_tmp + kBT, w_ones_64, kBT, kBT);
+
+      // Unit lower-triangular inverse: (I - P)^{-1} in FP32 (overlaps 100% with prior head's W+U IO1!)
+      gdn_inverse::invert_unit_lower_64_schur(inverse, power, power_tmp, off_diag, w_f32, eye4x16);
+
+      // Wait ONLY for IO0 (cur_raw_v ready) -> MV, then load w_bf16 (+0) from cur_raw_v!
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+      trans_tiling_wram_bf16<kBT, kDim>(w_bf16, cur_raw_v);
+
+      // On final V-head of this qjob: prefetch next qjob into disjoint [1 - qslot] buffers
+      // (already drained by prior IO1 sync!) overlapped 100% with W_ws and U_ws MMAs!
+      if (sub == heads_per_q - 1 && qjob + taskDim < total_qjobs) {
+        const uint32_t u_nqj = static_cast<uint32_t>(qjob + taskDim);
+        const int32_t ncid = static_cast<int32_t>(u_nqj / u_kh);
+        const int32_t nqh = static_cast<int32_t>(u_nqj % u_kh);
+        int32_t nbegin, nlen;
+        if (get_chunk_span(ncid, nbegin, nlen) && nlen == kBT) {
+          const int nqslot = 1 - qslot;
+          const bfloat16_t* nsrc = packed + static_cast<int64_t>(nbegin) * packed_stride;
+          __memcpy_async(raw_q_buf[nqslot], nsrc + nqh * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, kBT - 1);
+          __memcpy_async(raw_k_buf[nqslot], nsrc + (key_heads + nqh) * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, kBT - 1);
+          if (bulk_ab) {
+            __memcpy_async(a_chunk_buf[nqslot], a_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            __memcpy_async(b_chunk_buf[nqslot], b_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+          }
+          pf_begin = nbegin;
+          pf_length = kBT;
+          prefetched_qjob = true;
+        }
+      }
+
+      // -W = -(A_inv * (beta * exp(g_cs))[None,:]) @ K (sign-negated for fused Stage-2 conv_partial!)
+      __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+      mult_cycle_crn_f32_to_bf16(mat_bf16, inverse, vec_tmp, kBT * kBT, kBT);
+      // Deferred IO1 drain: completes K_ws/Q_ws/gate_ws/Aqk_ws + prior head's W_ws/U_ws!
+      if (io1_pending) {
+        __sync_io0_io1_move_compute<true, true, false, false, false, false, false, true>();
+        io1_pending = false;
+      }
+      conv_bf16_cvt_dst(out_w, mat_bf16, w_k_trans, kBT, kBT, kDim);
+      __sync_compute();
+      __memcpy_async(W_ws + ws_offset_128, out_w, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+      // U = (A_inv * beta[None,:]) @ V (w_bf16 already loaded during W MMA!)
+      mult_cycle_crn_f32_to_bf16(mat_bf16, inverse, beta_vec, kBT * kBT, kBT);
+      __sync_compute();
+      __sync_move();
+      conv_bf16_cvt_dst(out_u, mat_bf16, w_bf16, kBT, kBT, kDim);
+      __sync_compute();
+      __memcpy_async(U_ws + ws_offset_128, out_u, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+      io1_pending = true;
+      vslot = 1 - vslot;
+    }
+    qslot = 1 - qslot;
+  }
+  if (io1_pending) {
+    __sync_io();
+  }
+}
+
+// Stage 2: Fused chunk state recurrence + output projection per (seq, head, v_tile).
+// Reads shared Q_ws/K_ws (2x smaller workspace & better L2 reuse) and applies exp_gcs/alpha
+// in FP32 overlapped with w_vnew WRAM load!
+template <int32_t BV>
+__mlu_global__ void gdn_prefill_stage2_recurrence_o(
+    const bfloat16_t* W_ws,
+    const bfloat16_t* U_ws,
+    const bfloat16_t* Q_ws,
+    const bfloat16_t* K_ws,
+    const bfloat16_t* Aqk_ws,
+    const float* gate_ws,
+    float* cache,
+    const int32_t* slots,
+    const bool* has_initial,
+    const int32_t* cu_g,
+    bfloat16_t* out_g,
+    int32_t n,
+    int32_t heads,
+    int32_t key_heads,
+    int32_t max_chunks,
+    int32_t tokens,
+    int32_t num_slots,
+    int32_t cu_offset = 0,
+    int32_t full_n = -1) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t kTiles = kDim / BV;
+
+  // 3 disjoint WRAM slots inside 512 KB banked pool:
+  //   +0     : w_kt (16 KB, 1 KB/bank)
+  //   +8192  : w_vnew (<= 16 KB, <= 1 KB/bank)
+  //   +16384 : w_state (<= 32 KB, <= 2 KB/bank)
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_kt = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_vnew = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_state = reinterpret_cast<bfloat16_t*>(wram_pool + 16384);
+  auto* w_ones_bv = reinterpret_cast<float*>(wram_pool + 24576);
+
+  __nram__ float state[BV * kDim];
+  __nram__ bfloat16_t state_bf16[BV * kDim];
+
+  __nram__ bfloat16_t W_buf0[kBT * kDim];
+  __nram__ bfloat16_t W_buf1[kBT * kDim];
+  __nram__ bfloat16_t Q_buf0[kBT * kDim];
+  __nram__ bfloat16_t Q_buf1[kBT * kDim];
+  __nram__ bfloat16_t K_buf0[kBT * kDim];
+  __nram__ bfloat16_t K_buf1[kBT * kDim];
+  __nram__ bfloat16_t U_buf0[kBT * BV];
+  __nram__ bfloat16_t U_buf1[kBT * BV];
+  __nram__ bfloat16_t Aqk_buf0[kBT * kBT];
+  __nram__ bfloat16_t Aqk_buf1[kBT * kBT];
+  __nram__ float gate_buf0[2 * kBT];
+  __nram__ float gate_buf1[2 * kBT];
+
+  __nram__ float O_f32[kBT * BV];
+  __nram__ float dS_f32[BV * kDim];
+  float* P_f32 = dS_f32;
+  float* U_f32 = dS_f32 + kBT * BV;
+  __nram__ bfloat16_t vnew_bf16[kBT * BV];
+  __nram__ bfloat16_t vnew_t_bf16[BV * kBT];
+  __nram__ bfloat16_t out_bf16_0[kBT * BV];
+  __nram__ bfloat16_t out_bf16_1[kBT * BV];
+  constexpr int32_t kMaxCachedSeqs = 256;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];
+  __nram__ int32_t slots_local[kMaxCachedSeqs];
+  __nram__ uint8_t has_init_local[kMaxCachedSeqs];
+  const bool cache_meta = (n <= kMaxCachedSeqs);
+  if (cache_meta) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(slots_local, slots, n * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(has_init_local, reinterpret_cast<const uint8_t*>(has_initial),
+                   n * sizeof(uint8_t), GDRAM2NRAM);
+  }
+  __bang_write_value(O_f32, BV, 1.f);
+  __sync_compute();
+  __bang_load_matrix_async(w_ones_bv, O_f32, NRAM2WRAM, BV, 1, sizeof(float), false);
+  if (cache_meta) {
+    __sync_io();
+  }
+  __sync_move();
+
+  const int32_t chk_n = (full_n >= 0) ? full_n : n;
+  const bool chk_cached = cache_meta && (cu_offset == 0);
+  if (!gdn_cu_is_full_partition(
+          cu_g - cu_offset,
+          chk_cached ? cu_local : reinterpret_cast<int32_t*>(O_f32),
+          chk_cached,
+          chk_n,
+          tokens)) {
+    gdn_zero_output_all_cores(
+        out_g, tokens, heads, out_bf16_0, (kBT * BV) / kDim);
+    return;
+  }
+
+  const int32_t total_jobs = n * heads * kTiles;
+  const uint32_t u_heads = static_cast<uint32_t>(heads);
+  const uint32_t u_hpq = static_cast<uint32_t>(heads / key_heads);
+  const uint32_t u_htiles = u_heads * static_cast<uint32_t>(kTiles);
+  for (int32_t job = taskId; job < total_jobs; job += taskDim) {
+    const uint32_t u_job = static_cast<uint32_t>(job);
+    const int32_t seq = static_cast<int32_t>(u_job / u_htiles);
+    const int32_t head = static_cast<int32_t>((u_job / static_cast<uint32_t>(kTiles)) % u_heads);
+    const int32_t qhead = static_cast<int32_t>(static_cast<uint32_t>(head) / u_hpq);
+    const int32_t vt = static_cast<int32_t>(u_job % static_cast<uint32_t>(kTiles));
+    const int32_t v_off = vt * BV;
+
+    const int32_t bos = cache_meta ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_meta ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos < bos || eos > tokens) {
+      continue;
+    }
+    const int32_t seq_len = eos - bos;
+    const int32_t num_chunks = (seq_len + kBT - 1) >> 6;
+
+    int32_t chunk_base = 0;
+    for (int32_t s = 0; s < seq; ++s) {
+      const int32_t b_s = cache_meta ? cu_local[s] : __load_gdram(cu_g + s);
+      const int32_t e_s = cache_meta ? cu_local[s + 1] : __load_gdram(cu_g + s + 1);
+      if (b_s >= 0 && e_s > b_s && e_s <= tokens) {
+        chunk_base += (e_s - b_s + kBT - 1) >> 6;
+      }
+    }
+
+    const int32_t slot = cache_meta ? slots_local[seq] : __load_gdram(slots + seq);
+    if (slot <= 0 || slot >= num_slots) {
+      if (seq_len > 0) {
+        __bang_write_value(out_bf16_0, kBT * BV, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+        for (int32_t c = 0; c < num_chunks; ++c) {
+          const int32_t begin = bos + c * kBT;
+          const int32_t rem = eos - begin;
+          const int32_t length = rem < kBT ? rem : kBT;
+          const int64_t out_off =
+              (static_cast<int64_t>(begin) * heads + head) * kDim + v_off;
+          __memcpy(out_g + out_off,
+                   out_bf16_0,
+                   BV * sizeof(bfloat16_t),
+                   NRAM2GDRAM,
+                   heads * kDim * sizeof(bfloat16_t),
+                   BV * sizeof(bfloat16_t),
+                   length - 1);
+        }
+      }
+      continue;
+    }
+    const int64_t state_offset =
+        (static_cast<int64_t>(slot) * heads + head) * kDim * kDim +
+        static_cast<int64_t>(v_off) * kDim;
+    const bool has_init =
+        cache_meta ? (has_init_local[seq] != 0)
+                   : (__load_gdram(reinterpret_cast<const uint8_t*>(has_initial) + seq) != 0);
+    if (has_init) {
+      __memcpy_async(state, cache + state_offset, sizeof(state), GDRAM2NRAM);
+    } else {
+      __bang_write_value(state, BV * kDim, 0.f);
+    }
+
+    if (num_chunks <= 0) {
+      __sync_io();
+      __sync_compute();
+      __memcpy(cache + state_offset, state, sizeof(state), NRAM2GDRAM);
+      continue;
+    }
+    if (chunk_base < 0 || chunk_base + num_chunks > max_chunks) {
+      __sync_io();
+      __bang_write_value(out_bf16_0, kBT * BV, static_cast<bfloat16_t>(0.f));
+      __sync_compute();
+      for (int32_t c = 0; c < num_chunks; ++c) {
+        const int32_t begin = bos + c * kBT;
+        const int32_t rem = eos - begin;
+        const int32_t length = rem < kBT ? rem : kBT;
+        const int64_t out_off =
+            (static_cast<int64_t>(begin) * heads + head) * kDim + v_off;
+        __memcpy(out_g + out_off,
+                 out_bf16_0,
+                 BV * sizeof(bfloat16_t),
+                 NRAM2GDRAM,
+                 heads * kDim * sizeof(bfloat16_t),
+                 BV * sizeof(bfloat16_t),
+                 length - 1);
+      }
+      continue;
+    }
+
+    auto issue_chunk_load = [&](int32_t c_idx,
+                                bfloat16_t* W_dst,
+                                bfloat16_t* Q_dst,
+                                bfloat16_t* K_dst,
+                                bfloat16_t* U_dst,
+                                bfloat16_t* Aqk_dst,
+                                float* gate_dst) {
+      const int64_t g_job = static_cast<int64_t>(chunk_base + c_idx) * heads + head;
+      const int64_t q_job = static_cast<int64_t>(chunk_base + c_idx) * key_heads + qhead;
+      const int64_t off128 = g_job * kBT * kDim;
+      const int64_t qoff128 = q_job * kBT * kDim;
+      __memcpy_async(W_dst, W_ws + off128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(Q_dst, Q_ws + qoff128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(K_dst, K_ws + qoff128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      if constexpr (BV == kDim) {
+        __memcpy_async(U_dst, U_ws + off128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      } else {
+        __memcpy_async(U_dst, U_ws + off128 + v_off, BV * sizeof(bfloat16_t), GDRAM2NRAM,
+                       BV * sizeof(bfloat16_t), kDim * sizeof(bfloat16_t), kBT - 1);
+      }
+      __memcpy_async(Aqk_dst, Aqk_ws + g_job * kBT * kBT,
+                     kBT * kBT * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(gate_dst, gate_ws + g_job * 2 * kBT,
+                     2 * kBT * sizeof(float), GDRAM2NRAM);
+    };
+
+    auto run_one_chunk = [&](int32_t c,
+                             bfloat16_t* W_c,
+                             bfloat16_t* Q_c,
+                             bfloat16_t* K_c,
+                             bfloat16_t* U_c,
+                             bfloat16_t* Aqk_c,
+                             float* gate_c,
+                             bfloat16_t* out_c,
+                             bfloat16_t* W_n,
+                             bfloat16_t* Q_n,
+                             bfloat16_t* K_n,
+                             bfloat16_t* U_n,
+                             bfloat16_t* Aqk_n,
+                             float* gate_n) {
+      const int32_t begin = bos + c * kBT;
+      const int32_t rem = eos - begin;
+      const int32_t length = rem < kBT ? rem : kBT;
+      const float* exp_gcs = gate_c;
+      const float* alpha_vec = gate_c + kBT;
+      const float decay = exp_gcs[length - 1];
+
+      if (c + 1 < num_chunks) {
+        if (c >= 1) {
+          sync_pmv_cio();
+        }
+        issue_chunk_load(c + 1, W_n, Q_n, K_n, U_n, Aqk_n, gate_n);
+      }
+
+      // w_state (+16384) was ALREADY preloaded during previous chunk's IO0 (or prologue)!
+      __bang_bfloat162float(U_f32, U_c, kBT * BV);
+
+      sync_pmv_csimd();
+      // Hide zero-sync 16 KB w_kt (+0) WRAM load 100% behind fused U+(-W)@S^T and O_f32 MMAs!
+      trans_tiling_wram_bf16<kBT, kDim>(w_kt, K_c);
+      conv_partial_bf16_f32(U_f32, W_c, w_state, U_f32, kDim, kBT, BV);
+      conv_bf16_f32(O_f32, Q_c, w_state, kDim, kBT, BV);
+
+      if constexpr (BV >= 64) {
+        sync_psimd_cmv();
+        // MV-fused FP32 U_f32 -> WRAM w_vnew (+8192) BF16 (ZERO float2bfloat16!)
+        trans_tiling_wram_b32_cvt_bf16<kBT, BV>(w_vnew, U_f32);
+        // Out-of-place row_mul_vec_conv_bf16 is read-only on U_f32 -> 100% overlapped with w_vnew MV!
+        row_mul_vec_conv_bf16(vnew_bf16, alpha_vec, w_ones_bv, U_f32, kBT, BV);
+        row_mul_vec_conv(O_f32, exp_gcs, w_ones_bv, kBT, BV);
+        __bang_mul_scalar(state, state, decay, BV * kDim);
+
+        sync_pmv_csimd();  // Both w_kt (+0) and w_vnew (+8192) ready!
+        sync_psimd_cmv();  // vnew_bf16 ready for MV transpose!
+        if constexpr (BV == 128) {
+          trans_nram_nram_async_b16_64x128(vnew_t_bf16, vnew_bf16);
+        } else {
+          trans_nram_nram_async_b16_64x64(vnew_t_bf16, vnew_bf16);
+        }
+        if (c >= 2) {
+          __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+        }
+        conv_partial_bf16_cvt_dst_stride(out_c, Aqk_c, w_vnew, O_f32, kBT, kBT, BV);
+        sync_psimd_cio();
+      } else {
+        __bang_float2bfloat16_rn(vnew_bf16, U_f32, kBT * BV);
+        sync_psimd_cmv();
+        __bang_load_matrix_async(w_vnew, vnew_bf16, NRAM2WRAM, kBT, BV, BV * sizeof(bfloat16_t), true);
+        auto* vnew_scaled_bf16 = reinterpret_cast<bfloat16_t*>(P_f32);
+        row_mul_vec_conv_bf16(vnew_scaled_bf16, alpha_vec, w_ones_bv, U_f32, kBT, BV);
+        __bang_transpose(vnew_t_bf16, vnew_scaled_bf16, kBT, BV);
+
+        row_mul_vec_conv(O_f32, exp_gcs, w_ones_bv, kBT, BV);
+        __bang_mul_scalar(state, state, decay, BV * kDim);
+
+        sync_pmv_csimd();  // Both w_kt (+0) and w_vnew (+8192) ready!
+        if (c >= 2) {
+          __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+        }
+        conv_partial_bf16_cvt_dst(out_c, Aqk_c, w_vnew, O_f32, kBT, kBT, BV);
+        sync_psimd_cio();
+      }
+      // Issue out_c IO1 store BEFORE state += vnew_t @ w_kt MMA so IO1 overlaps with final MMA!
+      const int64_t out_off = (static_cast<int64_t>(begin) * heads + head) * kDim + v_off;
+      __memcpy_async(out_g + out_off,
+                     out_c,
+                     BV * sizeof(bfloat16_t),
+                     NRAM2GDRAM,
+                     heads * kDim * sizeof(bfloat16_t),
+                     BV * sizeof(bfloat16_t),
+                     length - 1);
+
+      if constexpr (BV >= 64) {
+        sync_pmv_csimd();  // vnew_t_bf16 MV transpose ready!
+      }
+      conv_partial_bf16_f32(state, vnew_t_bf16, w_kt, state, kBT, BV, kDim);
+      if (c + 1 < num_chunks) {
+        // Pre-cast state -> state_bf16 and preload next chunk's w_state (+16384) OVERLAPPED with chunk c+1 IO0!
+        __bang_float2bfloat16_rn(state_bf16, state, BV * kDim);
+        sync_psimd_cmv();
+        if constexpr (BV >= 64) {
+          move_tiling_wram_bf16<BV, kDim>(w_state, state_bf16);
+        } else {
+          __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim, kDim * sizeof(bfloat16_t), false);
+        }
+        // Wait ONLY for IO0 (chunk c+1 buffers ready) before chunk c+1 CSIMD/MV; out_c IO1 and in-flight w_state MV keep running!
+        __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+      } else {
+        __sync_compute();
+      }
+    };
+
+    // Prefetch chunk 0 into buf0 and overlap chunk-0 w_state WRAM load when !has_init!
+    issue_chunk_load(0, W_buf0, Q_buf0, K_buf0, U_buf0, Aqk_buf0, gate_buf0);
+    if (!has_init) {
+      __bang_write_value(state_bf16, BV * kDim, static_cast<bfloat16_t>(0.f));
+      __sync_compute();
+      __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim, kDim * sizeof(bfloat16_t), false);
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+    } else {
+      __sync_io();
+      __bang_float2bfloat16_rn(state_bf16, state, BV * kDim);
+      __sync_compute();
+      __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim, kDim * sizeof(bfloat16_t), false);
+    }
+
+    for (int32_t c = 0; c < num_chunks; c += 2) {
+      run_one_chunk(c,
+                    W_buf0, Q_buf0, K_buf0, U_buf0, Aqk_buf0, gate_buf0, out_bf16_0,
+                    W_buf1, Q_buf1, K_buf1, U_buf1, Aqk_buf1, gate_buf1);
+      if (c + 1 < num_chunks) {
+        run_one_chunk(c + 1,
+                      W_buf1, Q_buf1, K_buf1, U_buf1, Aqk_buf1, gate_buf1, out_bf16_1,
+                      W_buf0, Q_buf0, K_buf0, U_buf0, Aqk_buf0, gate_buf0);
+      }
+    }
+
+    __sync_compute();
+    __memcpy_async(cache + state_offset, state, sizeof(state), NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+// Single-pass Fused Q-head-paired BT=64 Prefill for hv == 2*h, hv <= 32, n*h >= 32:
+// Eliminates the entire 590 MB GDRAM workspace (zero ws alloc, zero ws writes,
+// zero ws reads, zero Stage1->Stage2 sync) and keeps U_f32 in FP32 without
+// BF16 roundtrip. Both V-heads (h0=2*qh, h1=2*qh+1) stay resident in NRAM
+// (128 KB contiguous state burst) while sharing Q/K loads, L2-norm, gates,
+// and Gram MMAs per chunk.
+__mlu_global__ void gdn_prefill_fused_paired(
+    const bfloat16_t* packed,
+    const bfloat16_t* a_g,
+    const bfloat16_t* b_g,
+    const bfloat16_t* log_g,
+    const bfloat16_t* bias_g,
+    float* cache,
+    const int32_t* slots,
+    const bool* has_initial,
+    const int32_t* cu_g,
+    bfloat16_t* out_g,
+    int32_t n,
+    int32_t heads,
+    int32_t key_heads,
+    int32_t pair_limit,
+    int32_t pair_stride,
+    int32_t tokens,
+    int32_t num_slots) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  // Full-WRAM banked pool (16 banks x 32 KB = 512 KB; 6 disjoint slots):
+  //   +0     : w_bf16 / w_f32 / w_vnew (<= 16 KB, <= 1 KB/bank + Schur w32_b at +4096 B)
+  //   +8192  : w_k_trans (16 KB chunk-shared transposed K for W = M_w @ K AND Step H state update, 1 KB/bank)
+  //   +16384 : w_state (32 KB, 128x128 BF16, <= 2 KB/bank; disjoint from w_vnew +0 and w_k_trans +8192!)
+  //   +24576 : w_incl (16 KB loop-invariant 64x64 FP32 inclusive mask, 1 KB/bank)
+  //   +28672 : w_ones_64 (256 B loop-invariant [64] all-1s FP32 filter, 16 B/bank)
+  //   +29696 : w_ones_128 (512 B loop-invariant [128] all-1s FP32 filter, 32 B/bank; max bank off < 30 KB)
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_bf16 = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_f32 = reinterpret_cast<float*>(wram_pool);
+  auto* w_vnew = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_k_trans = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_state = reinterpret_cast<bfloat16_t*>(wram_pool + 16384);
+  auto* w_incl = reinterpret_cast<float*>(wram_pool + 24576);
+  auto* w_ones_64 = reinterpret_cast<float*>(wram_pool + 28672);
+  auto* w_ones_128 = reinterpret_cast<float*>(wram_pool + 29696);
+
+  // Persistent per-(seq, qhead) states for BOTH V-heads h0=2*qh and h1=2*qh+1 (128 KB)
+  __nram__ float states[2 * kDim * kDim];
+  float* state0 = states;
+  float* state1 = states + kDim * kDim;
+
+  // Shared per-chunk Q_norm BF16 & Gram matrices (48 KB — Q_norm_t & K_norm_t both eliminated, freeing 48 KB NRAM!)
+  __nram__ bfloat16_t Q_norm_bf16[kBT * kDim]; // 16 KB (with kScale folded in!)
+  __nram__ float gram_k[kBT * kBT];           // 16 KB
+  __nram__ float gram_q[kBT * kBT];           // 16 KB
+
+  // Work FP32 buffers (128 KB):
+  //   buf_a (32 KB)      : decay_mat (early) -> P_f32 -> vnew_f32 (Stage 2)
+  //   buf_b (32 KB)      : L2-norm sq / chunk-0 state0_bf16 (early) -> O_f32 (Stage 2)
+  //   scratch64k (64 KB) : [0..16KB]=inv_mat0, [16..32KB]=inv_mat1,
+  //                        [32..64KB]=inv_cb0/1+abcdef (Step D) -> U_f32 (Step E) -> state_next_bf16 (Step G)
+  __nram__ float buf_a[kBT * kDim];           // 32 KB
+  __nram__ float buf_b[kBT * kDim];           // 32 KB
+  __nram__ float scratch64k[kDim * kDim];     // 64 KB
+  float* inv_mat0 = scratch64k;
+  float* inv_mat1 = scratch64k + kBT * kBT;
+  float* inv_cb = scratch64k + 2 * kBT * kBT;
+
+  // Constant triangular masks (32 KB)
+  __nram__ float strict_mask[kBT * kBT];      // 16 KB
+  __nram__ float incl_mask[kBT * kBT];        // 16 KB
+
+  // BF16 staging & aliased buffers (104 KB total):
+  //   raw_q_or_t1 (16 KB)   : raw_q before sub loop -> tmp_bf16_1 / vnew_t_bf16 inside sub loop
+  //   raw_k (16 KB)         : shared across sub=0,1
+  //   raw_v (16 KB)         : per sub
+  //   tmp_bf16_0 (16 KB)    : tmp / W staging
+  //   out_bf16 (16 KB)      : async NRAM2GDRAM output store
+  //   mat_aqk_pair[2] (16KB): [0]=a_chunk(4KB)+b_chunk(4KB) before sub loop -> Aqk[0], Aqk[1]
+  //   mat_bf16 (8 KB)       : a_t(4KB)+b_t(4KB) before sub loop -> mat_bf16 inside sub loop
+  __nram__ bfloat16_t raw_q_or_t1[kBT * kDim];
+  __nram__ bfloat16_t raw_k[kBT * kDim];
+  __nram__ bfloat16_t raw_v[kBT * kDim];
+  __nram__ bfloat16_t tmp_bf16_0[kBT * kDim];
+  __nram__ bfloat16_t out_bf16[kBT * kDim];
+  __nram__ bfloat16_t mat_aqk_pair[2][kBT * kBT];
+  __nram__ bfloat16_t mat_bf16[kBT * kBT];
+
+  bfloat16_t* a_chunk = reinterpret_cast<bfloat16_t*>(gram_k);    // 16 KB (supports bulk_ab up to hv=128!)
+  bfloat16_t* b_chunk = reinterpret_cast<bfloat16_t*>(inv_mat0);  // 16 KB
+  bfloat16_t* a_t = reinterpret_cast<bfloat16_t*>(buf_a);         // 32 KB (dead during gate phase)
+  bfloat16_t* b_t = reinterpret_cast<bfloat16_t*>(buf_b);         // 32 KB
+
+  __nram__ float g_pair[8 * kBT];
+  __nram__ float g_cs_pair[8 * kBT];
+  __nram__ float beta_pair[8 * kBT];
+  __nram__ float exp_gcs_pair[8 * kBT];
+  __nram__ float vec_tmp[8 * kBT];
+  __nram__ float head_log_n[128];
+  __nram__ float head_bias_n[128];
+  __nram__ bfloat16_t head_raw[128];
+  __nram__ uint32_t inv_offsets[192];
+
+  constexpr int32_t kMaxCachedSeqs = 256;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];
+  __nram__ int32_t slots_local[kMaxCachedSeqs];
+  __nram__ uint8_t has_init_local[kMaxCachedSeqs];
+  const bool cache_meta = (n <= kMaxCachedSeqs);
+  const bool bulk_ab = (heads <= 64);
+  if (cache_meta) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(slots_local, slots, n * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(has_init_local, reinterpret_cast<const uint8_t*>(has_initial),
+                   n * sizeof(uint8_t), GDRAM2NRAM);
+  }
+
+  init_tril_masks(strict_mask, incl_mask);
+  gdn_inverse::init_4x4_pair_offsets(inv_offsets);
+  __bang_write_value(head_raw, 128, static_cast<bfloat16_t>(0.f));
+  __bang_write_value(vec_tmp, kDim, 1.f);
+  __sync_compute();
+  // Preload loop-invariant w_incl + w_ones_64 + w_ones_128 ONCE into persistent WRAM!
+  __bang_load_matrix_async(w_incl, incl_mask, NRAM2WRAM, kBT, kBT, kBT * sizeof(float), false);
+  __bang_load_matrix_async(w_ones_64, vec_tmp, NRAM2WRAM, kBT, 1, sizeof(float), false);
+  __bang_load_matrix_async(w_ones_128, vec_tmp, NRAM2WRAM, kDim, 1, sizeof(float), false);
+  __memcpy(head_raw, log_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+  __bang_bfloat162float(head_log_n, head_raw, 128);
+  __bang_mul_scalar(head_log_n, head_log_n, kLog2E, 128);
+  __bang_pow2(head_log_n, head_log_n, 128);
+  __memcpy(head_raw, bias_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+  __bang_bfloat162float(head_bias_n, head_raw, 128);
+  __sync_io();
+  __sync_compute();
+  __sync_move();
+  if (!gdn_cu_is_full_partition(cu_g, cu_local, cache_meta, n, tokens)) {
+    gdn_zero_output_all_cores(out_g, tokens, heads, out_bf16, kBT);
+    return;
+  }
+  __bang_add_scalar(incl_mask, incl_mask, -1.f, kBT * kBT);
+  __bang_mul_scalar(incl_mask, incl_mask, 1.e10f, kBT * kBT);
+  __sync_compute();
+
+  const int32_t total_jobs = pair_limit;
+  const int32_t p_per_seq = (pair_stride == 2) ? (heads >> 1) : key_heads;
+  const int32_t pairs_per_q = (pair_stride == 2) ? (p_per_seq / key_heads) : 1;
+  const uint32_t u_pps = static_cast<uint32_t>(p_per_seq);
+  const uint32_t u_ppq = static_cast<uint32_t>(pairs_per_q);
+  const int64_t packed_stride = static_cast<int64_t>(2 * key_heads + heads) * kDim;
+
+  for (int32_t job = taskId; job < total_jobs; job += taskDim) {
+    const uint32_t u_job = static_cast<uint32_t>(job);
+    const int32_t seq = static_cast<int32_t>(u_job / u_pps);
+    const int32_t pair_in_seq = static_cast<int32_t>(u_job % u_pps);
+    const int32_t qhead = (pair_stride == 2)
+                              ? static_cast<int32_t>(static_cast<uint32_t>(pair_in_seq) / u_ppq)
+                              : pair_in_seq;
+    const int32_t h_base = pair_in_seq * pair_stride;
+
+    const int32_t bos = cache_meta ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_meta ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos < bos || eos > tokens) {
+      continue;
+    }
+    const int32_t seq_len = eos - bos;
+    const int32_t num_chunks = (seq_len + kBT - 1) >> 6;
+
+    const int32_t slot = cache_meta ? slots_local[seq] : __load_gdram(slots + seq);
+    if (slot <= 0 || slot >= num_slots) {
+      if (seq_len > 0) {
+        __bang_write_value(out_bf16, kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+        for (int32_t c = 0; c < num_chunks; ++c) {
+          const int32_t begin = bos + c * kBT;
+          const int32_t rem = eos - begin;
+          const int32_t length = rem < kBT ? rem : kBT;
+          for (int32_t sub = 0; sub < 2; ++sub) {
+            const int64_t out_off =
+                (static_cast<int64_t>(begin) * heads + (h_base + sub)) * kDim;
+            __memcpy(out_g + out_off,
+                     out_bf16,
+                     kDim * sizeof(bfloat16_t),
+                     NRAM2GDRAM,
+                     heads * kDim * sizeof(bfloat16_t),
+                     kDim * sizeof(bfloat16_t),
+                     length - 1);
+          }
+        }
+      }
+      continue;
+    }
+    const int64_t state_offset =
+        (static_cast<int64_t>(slot) * heads + h_base) * kDim * kDim;
+    const bool has_init =
+        cache_meta ? (has_init_local[seq] != 0)
+                   : (__load_gdram(reinterpret_cast<const uint8_t*>(has_initial) + seq) != 0);
+
+    if (num_chunks <= 0) {
+      if (has_init) {
+        __memcpy(states, cache + state_offset, sizeof(states), GDRAM2NRAM);
+      } else {
+        __bang_write_value(states, 2 * kDim * kDim, 0.f);
+        __sync_compute();
+      }
+      __memcpy(cache + state_offset, states, sizeof(states), NRAM2GDRAM);
+      continue;
+    }
+    if (!has_init) {
+      __bang_write_value(states, 2 * kDim * kDim, 0.f);
+      __sync_compute();
+    }
+    bool states_io0_pending = false;
+
+    // Dead-buffer aliases used during sub=1 Steps E-H to prefetch chunk c+1 with ZERO extra NRAM!
+    auto* next_q_buf = Q_norm_bf16;
+    auto* next_k_buf = reinterpret_cast<bfloat16_t*>(gram_q);
+    auto* next_a_buf = reinterpret_cast<bfloat16_t*>(gram_k);
+    auto* next_b_buf = reinterpret_cast<bfloat16_t*>(inv_mat0);
+
+    bool prefetched_chunk = false;
+    bool prefetched_v0 = false;
+    bool out_io1_pending = false;
+    bool preloaded_w_state0 = false;
+
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      const int32_t begin = bos + c * kBT;
+      const int32_t rem = eos - begin;
+      const int32_t length = rem < kBT ? rem : kBT;
+      const bfloat16_t* src = packed + static_cast<int64_t>(begin) * packed_stride;
+
+      const bfloat16_t* q_in_ptr = raw_q_or_t1;
+      const bfloat16_t* k_in_ptr = raw_k;
+      const bfloat16_t* a_in_ptr = a_chunk;
+      const bfloat16_t* b_in_ptr = b_chunk;
+
+      if (prefetched_chunk) {
+        q_in_ptr = next_q_buf;
+        k_in_ptr = next_k_buf;
+        a_in_ptr = next_a_buf;
+        b_in_ptr = next_b_buf;
+      } else {
+        if (length < kBT) {
+          __bang_write_value(raw_q_or_t1, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(raw_k, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          const int32_t ab_elems = bulk_ab ? (kBT * heads) : (2 * kBT);
+          __bang_write_value(a_chunk, ab_elems, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(b_chunk, ab_elems, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        } else if (c > 0) {
+          sync_psimd_cio();
+        }
+        __memcpy_async(raw_q_or_t1, src + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+        __memcpy_async(raw_k, src + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+        if (bulk_ab) {
+          __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads,
+                         length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads,
+                         length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else {
+          __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads + h_base,
+                         sizeof(bfloat16_t), GDRAM2NRAM,
+                         sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+          __memcpy_async(a_chunk + kBT, a_g + static_cast<int64_t>(begin) * heads + h_base + 1,
+                         sizeof(bfloat16_t), GDRAM2NRAM,
+                         sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+          __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads + h_base,
+                         sizeof(bfloat16_t), GDRAM2NRAM,
+                         sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+          __memcpy_async(b_chunk + kBT, b_g + static_cast<int64_t>(begin) * heads + h_base + 1,
+                         sizeof(bfloat16_t), GDRAM2NRAM,
+                         sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+        }
+      }
+      // Wait ONLY for IO0 (chunk Q/K/a/b) -> MV + CSIMD; let previous chunk's out_bf16 IO1 keep draining!
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+
+      // Overlap K (& prefetched Q) [64, 128] -> [128, 64] MV transposes 100% behind SIMD gate compute!
+      trans_nram_nram_async_b16_64x128(tmp_bf16_0, k_in_ptr);
+      if (prefetched_chunk) {
+        sync_psimd_cmv();  // ensure prior chunk's Step H finished reading raw_q_or_t1 before MV overwrites it!
+        trans_nram_nram_async_b16_64x128(raw_q_or_t1, q_in_ptr);
+      }
+
+      // On chunk 0 with has_init: launch 128 KB states IO0 NOW so it hides 100% behind
+      // chunk-0 batched gate SIMD + K/Q L2-norm + Gram MMAs!
+      if (c == 0 && has_init) {
+        __memcpy_async(states, cache + state_offset, sizeof(states), GDRAM2NRAM);
+        states_io0_pending = true;
+      }
+
+      // Batched SIMD gates + 1-op WRAM LT prefix sum for BOTH V-heads (w_incl already resident!)
+      constexpr int32_t gcnt = 2 * kBT;
+      const bfloat16_t* a_pair_src = a_in_ptr;
+      const bfloat16_t* b_pair_src = b_in_ptr;
+      if (bulk_ab) {
+        __bang_transpose(a_t, a_in_ptr, kBT, heads);
+        __bang_transpose(b_t, b_in_ptr, kBT, heads);
+        a_pair_src = a_t + h_base * kBT;
+        b_pair_src = b_t + h_base * kBT;
+      }
+      __bang_bfloat162float(beta_pair, b_pair_src, gcnt);
+      __bang_mul_scalar(beta_pair, beta_pair, -kLog2E, gcnt);
+      __bang_pow2(beta_pair, beta_pair, gcnt);
+      __bang_add_scalar(beta_pair, beta_pair, 1.f, gcnt);
+      __bang_recip(beta_pair, beta_pair, gcnt);
+
+      __bang_bfloat162float(g_pair, a_pair_src, gcnt);
+      __bang_add_scalar(g_pair, g_pair, head_bias_n[h_base], kBT);
+      __bang_add_scalar(g_pair + kBT, g_pair + kBT, head_bias_n[h_base + 1], kBT);
+      __bang_abs(vec_tmp, g_pair, gcnt);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, gcnt);
+      __bang_pow2(vec_tmp, vec_tmp, gcnt);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.f, gcnt);
+      __bang_log(vec_tmp, vec_tmp, gcnt);
+      __bang_relu(g_pair, g_pair, gcnt);
+      __bang_add(g_pair, g_pair, vec_tmp, gcnt);
+      __bang_mul_scalar(g_pair, g_pair, -head_log_n[h_base], kBT);
+      __bang_mul_scalar(g_pair + kBT, g_pair + kBT, -head_log_n[h_base + 1], kBT);
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t t = length; t < kBT; ++t) {
+          g_pair[t] = 0.f;
+          g_pair[kBT + t] = 0.f;
+          beta_pair[t] = 0.f;
+          beta_pair[kBT + t] = 0.f;
+        }
+      }
+      __bang_conv(g_cs_pair, g_pair, w_incl, kBT, 2, 1, 1, 1, 1, 1, kBT);
+      __bang_mul_scalar(g_cs_pair, g_cs_pair, kLog2E, gcnt);
+      __bang_pow2(exp_gcs_pair, g_cs_pair, gcnt);
+
+      // L2-normalize K FIRST (tmp_bf16_0 = K^T ALREADY transposed by MV during gate!)
+      // ZERO CSIMD 128x64 transpose: directly move tmp_bf16_0 -> w_k_trans [128,64],
+      // trans_tiling -> w_bf16 [64,128], and MV transpose -> raw_k [64,128] overlapped with Q L2-norm!
+      sync_pmv_csimd();
+      __bang_bfloat162float(buf_a, tmp_bf16_0, kDim * kBT);
+      __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+      __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+      __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+      mult_cycle_crn_f32_to_bf16(tmp_bf16_0, buf_a, vec_tmp, kDim * kBT, kBT);
+      sync_psimd_cmv();
+      move_tiling_wram_bf16<kDim, kBT>(w_k_trans, tmp_bf16_0);
+      trans_tiling_wram_bf16<kDim, kBT>(w_bf16, tmp_bf16_0);
+      trans_nram_nram_async_b16_128x64(raw_k, tmp_bf16_0);
+
+      // L2-normalize Q (with kScale folded in ONCE per chunk!) overlapped 100% with K MV ops!
+      const bfloat16_t* qt_src = raw_q_or_t1;
+      if (!prefetched_chunk) {
+        sync_pmv_csimd();
+        __bang_transpose(tmp_bf16_0, q_in_ptr, kBT, kDim);
+        qt_src = tmp_bf16_0;
+      }
+      __bang_bfloat162float(buf_a, qt_src, kDim * kBT);
+      __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+      __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+      __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, kScale, kBT);
+      mult_cycle_crn_f32_to_bf16(raw_q_or_t1, buf_a, vec_tmp, kDim * kBT, kBT);
+
+      // Overlap Q_norm^T -> Q_norm_bf16 128x64 MV transpose 100% behind gram_k + s=0 decay_mat + inv_mat0!
+      sync_pmv_csimd();
+      sync_psimd_cmv();
+      trans_nram_nram_async_b16_128x64(Q_norm_bf16, raw_q_or_t1);
+      conv_bf16_f32(gram_k, raw_k, w_bf16, kDim, kBT, kBT);
+      __bang_mul(gram_k, gram_k, strict_mask, kBT * kBT);
+
+      bool prefetched_v1 = false;
+      bool next_chunk_ready = false;
+      bool next_v0_ready = false;
+      bool preloaded_w_state1 = false;
+      bool next_w_state0_ready = false;
+
+      // Launch sub=0 raw_v IO0 NOW so it hides 100% behind Step C + batched 2-head inverse!
+      if (!prefetched_v0) {
+        if (length < kBT) {
+          __bang_write_value(raw_v, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        }
+        __memcpy_async(raw_v, src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+      }
+
+      // s=0 decay_mat + inv_mat0 runs 100% overlapped with Q_norm_bf16 MV transpose!
+      gate_diff_outer_conv(buf_a, g_cs_pair, w_ones_64, kBT);
+      __bang_add(buf_a, buf_a, incl_mask, kBT * kBT);
+      __bang_pow2(buf_a, buf_a, kBT * kBT);
+      __bang_mul(inv_mat0, gram_k, buf_a, kBT * kBT);
+      row_mul_vec_conv(inv_mat0, beta_pair, w_ones_64, kBT, kBT);
+
+      // Q_norm_bf16 MV transpose is now 100% done with zero stall -> gram_q + mat_aqk_pair[0]!
+      sync_pmv_csimd();
+      conv_bf16_f32(gram_q, Q_norm_bf16, w_bf16, kDim, kBT, kBT);
+      // raw_q_or_t1 is now FREE to serve as tmp_bf16_1 / vnew_t_bf16!
+      mult_crn_f32_to_bf16(mat_aqk_pair[0], gram_q, buf_a, kBT * kBT);
+
+      // Chunk-0 Step A: load state0 -> w_state (+16384) via buf_b (32KB) overlapped with s=1 Step C + Step D!
+      if (!preloaded_w_state0) {
+        if (states_io0_pending) {
+          __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+          states_io0_pending = false;
+        }
+        auto* state0_bf16 = reinterpret_cast<bfloat16_t*>(buf_b);
+        __bang_float2bfloat16_rn(state0_bf16, state0, kDim * kDim);
+        sync_psimd_cmv();
+        move_tiling_wram_bf16<kDim, kDim>(w_state, state0_bf16);
+        preloaded_w_state0 = true;
+      }
+
+      // s=1 decay_mat + mat_aqk_pair[1] + inv_mat1
+      gate_diff_outer_conv(buf_a, g_cs_pair + kBT, w_ones_64, kBT);
+      __bang_add(buf_a, buf_a, incl_mask, kBT * kBT);
+      __bang_pow2(buf_a, buf_a, kBT * kBT);
+      mult_crn_f32_to_bf16(mat_aqk_pair[1], gram_q, buf_a, kBT * kBT);
+      __bang_mul(inv_mat1, gram_k, buf_a, kBT * kBT);
+      row_mul_vec_conv(inv_mat1, beta_pair + kBT, w_ones_64, kBT, kBT);
+
+      // Batched Step D: Invert BOTH 64x64 unit lower-triangular matrices (I + A0)^{-1} & (I + A1)^{-1}
+      // simultaneously via 4x4 closed-form SIMD + pipelined K=4,8,16,32 CO=32 Schur merges!
+      // (Uses w_f32 +0..+5120 B/bank; w_k_trans +8192 & w_state +16384 intact!)
+      gdn_inverse::invert_two_unit_lower_64_batched(inv_mat0, inv_cb, w_f32, inv_offsets);
+
+      for (int32_t sub = 0; sub < 2; ++sub) {
+        const int32_t head = h_base + sub;
+        float* state_ptr = (sub == 0) ? state0 : state1;
+        float* g_cs = g_cs_pair + sub * kBT;
+        float* beta_vec = beta_pair + sub * kBT;
+        float* exp_gcs = exp_gcs_pair + sub * kBT;
+        float* inv_cur = (sub == 0) ? inv_mat0 : inv_mat1;
+        bfloat16_t* mat_aqk_cur = mat_aqk_pair[sub];
+
+        if (sub == 1 && !prefetched_v1) {
+          if (length < kBT) {
+            __bang_write_value(raw_v, kBT * kDim, static_cast<bfloat16_t>(0.f));
+            __sync_compute();
+          }
+          __memcpy_async(raw_v, src + (2 * key_heads + head) * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, length - 1);
+        }
+
+        const float g_last = g_cs[length - 1];
+        const float decay = exp_gcs[length - 1];
+
+        // Step B (ZERO-TRANSPOSE!): w_state (+16384) already finished during batched Step D (sub=0) or prior Step H (sub=1)!
+        if (sub == 1) {
+          sync_pmv_csimd();  // drain sub=0's Step G w_state load BEFORE queuing sub=1's w_bf16!
+        }
+        // Step F MV prefetch: wait ONLY for raw_v IO0 -> MV, then overlap 16 KB raw_v -> w_bf16 (+0)
+        // behind Step B (O_f32 = Q_norm @ w_state * exp_gcs) + Step F (W_bf16 + P_f32)!
+        __sync_io0_io1_move_compute<true, false, false, false, false, false, true, false>();
+        trans_tiling_wram_bf16<kBT, kDim>(w_bf16, raw_v);
+
+        conv_bf16_f32(buf_b, Q_norm_bf16, w_state, kDim, kBT, kDim);
+        row_mul_vec_conv(buf_b, exp_gcs, w_ones_128, kBT, kDim);
+        // NOTE: buf_b now holds O_f32 (first term); preserve buf_b until Step G!
+
+        // Step F: -W_bf16 = (-M_w) @ w_k_trans (+8192), -P_f32 = (-W_bf16) @ w_state (+16384) -> buf_a!
+        __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+        __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, vec_tmp, kBT * kBT, kBT);
+        conv_bf16_cvt_dst(tmp_bf16_0, mat_bf16, w_k_trans, kBT, kBT, kDim);
+        conv_bf16_f32(buf_a, tmp_bf16_0, w_state, kDim, kBT, kDim);
+
+        // Step E: M_u -> U_f32 = M_u @ w_bf16 (+0) -> vnew = U_f32 - P_f32
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, beta_vec, kBT * kBT, kBT);
+        // Drain MV (w_bf16 from raw_v) -> IO0 + CSIMD; on sub=1 also drain CSIMD -> IO0 (Q_norm_bf16)!
+        if (sub == 0) {
+          __sync_io0_io1_move_compute<false, false, true, false, true, false, false, true>();
+        } else {
+          __sync_io0_io1_move_compute<false, false, true, true, true, false, false, true>();
+        }
+
+        // Overlap IO0 prefetch with U_f32, Step G, Step H:
+        //   - On sub==0: prefetch sub==1's raw_v into raw_v!
+        //   - On sub==1: Q_norm_bf16, gram_q, gram_k, and raw_v are ALL dead -> prefetch chunk c+1's q, k, a, b, v0!
+        if (sub == 0) {
+          if (length == kBT) {
+            __memcpy_async(raw_v, src + (2 * key_heads + h_base + 1) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            prefetched_v1 = true;
+          }
+        } else if (c + 1 < num_chunks) {
+          const int32_t next_begin = bos + (c + 1) * kBT;
+          const int32_t next_rem = eos - next_begin;
+          if (next_rem >= kBT) {
+            const bfloat16_t* next_src = packed + static_cast<int64_t>(next_begin) * packed_stride;
+            __memcpy_async(next_q_buf, next_src + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            __memcpy_async(next_k_buf, next_src + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            if (bulk_ab) {
+              __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(next_begin) * heads,
+                             kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+              __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(next_begin) * heads,
+                             kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            } else {
+              __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(next_begin) * heads + h_base,
+                             sizeof(bfloat16_t), GDRAM2NRAM,
+                             sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+              __memcpy_async(next_a_buf + kBT, a_g + static_cast<int64_t>(next_begin) * heads + h_base + 1,
+                             sizeof(bfloat16_t), GDRAM2NRAM,
+                             sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+              __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(next_begin) * heads + h_base,
+                             sizeof(bfloat16_t), GDRAM2NRAM,
+                             sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+              __memcpy_async(next_b_buf + kBT, b_g + static_cast<int64_t>(next_begin) * heads + h_base + 1,
+                             sizeof(bfloat16_t), GDRAM2NRAM,
+                             sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+            }
+            __memcpy_async(raw_v, next_src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            next_chunk_ready = true;
+            next_v0_ready = true;
+          }
+        }
+
+        // Fused V_new = M_u @ w_bf16 + (-P_f32) directly in-place in buf_a (ZERO scratch64k R/W, ZERO __bang_sub!)
+        conv_partial_bf16_f32(buf_a, mat_bf16, w_bf16, buf_a, kBT, kBT, kDim);
+        sync_psimd_cmv();
+
+        // Step G (MV-fused trans.tiling.b32.cvt + fused out-of-place row_mul_vec_conv_bf16 + stride-conv!):
+        //   1) MV: FP32 buf_a [64, 128] -> WRAM w_vnew [128, 64] BF16 directly in 1 async op,
+        //      overlapped 100% with alpha[64], out-of-place row_mul_vec_conv_bf16 (read-only on buf_a!),
+        //      and state_ptr *= decay!
+        trans_tiling_wram_b32_cvt_bf16<kBT, kDim>(w_vnew, buf_a);
+
+        __bang_mul_scalar(vec_tmp, g_cs, -1.f, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, g_last, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            vec_tmp[t] = 0.f;
+          }
+        }
+        row_mul_vec_conv_bf16(tmp_bf16_0, vec_tmp, w_ones_128, buf_a, kBT, kDim);
+        __bang_mul_scalar(state_ptr, state_ptr, decay, kDim * kDim);
+        sync_pmv_csimd();  // w_vnew (+0) ready!
+        sync_psimd_cmv();  // tmp_bf16_0 ready for MV!
+
+        //   2) MV: async [64, 128] -> [128, 64] NRAM transpose overlapped 100% with O_bf16 stride-conv + next state BF16 cast!
+        trans_nram_nram_async_b16_64x128(raw_q_or_t1, tmp_bf16_0);
+
+        if (out_io1_pending) {
+          __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+          out_io1_pending = false;
+        }
+        conv_partial_bf16_cvt_dst_stride(out_bf16, mat_aqk_cur, w_vnew, buf_b, kBT, kBT, kDim);
+        sync_psimd_cio();
+        const int64_t out_off = (static_cast<int64_t>(begin) * heads + head) * kDim;
+        __memcpy_async(out_g + out_off,
+                       out_bf16,
+                       kDim * sizeof(bfloat16_t),
+                       NRAM2GDRAM,
+                       heads * kDim * sizeof(bfloat16_t),
+                       kDim * sizeof(bfloat16_t),
+                       length - 1);
+        out_io1_pending = true;
+
+        if (sub == 0) {
+          auto* state1_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+          __bang_float2bfloat16_rn(state1_bf16, state1, kDim * kDim);
+        } else if (c + 1 < num_chunks) {
+          auto* state0_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+          __bang_float2bfloat16_rn(state0_bf16, state0, kDim * kDim);
+        }
+
+        //   4) Drain raw_q_or_t1 transpose, then overlap 32 KB next w_state (+16384) WRAM load
+        //      with Step H (128x64x128 MMA) AND next sub's Step C!
+        sync_pmv_csimd();
+        if (sub == 0) {
+          sync_psimd_cmv();
+          auto* state1_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+          move_tiling_wram_bf16<kDim, kDim>(w_state, state1_bf16);
+          preloaded_w_state1 = true;
+        } else if (c + 1 < num_chunks) {
+          sync_psimd_cmv();
+          auto* state0_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+          move_tiling_wram_bf16<kDim, kDim>(w_state, state0_bf16);
+          next_w_state0_ready = true;
+        }
+
+        // Step H: state += vnew_t_scaled @ w_k_trans (+8192) — 100% overlapped with next w_state (+16384)!
+        conv_partial_bf16_f32(state_ptr, raw_q_or_t1, w_k_trans, state_ptr, kBT, kDim, kDim);
+      }
+      prefetched_chunk = next_chunk_ready;
+      prefetched_v0 = next_v0_ready;
+      preloaded_w_state0 = next_w_state0_ready;
+    }
+
+    __sync_compute();
+    __sync_io();
+    __memcpy_async(cache + state_offset, states, sizeof(states), NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+// Single-pass True-3:1 Fused Q-head-tripled BT=64 Prefill for hv == 3 * h, hv <= 128:
+//   - Each job owns 1 (seq, qhead) = ALL 3 contiguous V-heads (3*q, 3*q+1, 3*q+2) in ONE single kernel launch!
+//   - Eliminates the dual-launch (paired + fused_tile<128>) overhead, cutting Q/K DMA, L2-norm,
+//     and Gram MMAs in HALF for 3:1 models while keeping 0 workspace and 192 KB contiguous state I/O!
+//   - Fits cleanly in 512 KB NRAM (~492 KB total) by aliasing raw_k (16 KB) & mat_bf16 (8 KB) onto
+//     disjoint lifetimes of inv_cb (upper 32 KB of scratch64k), and running batched 2-head Schur inverse
+//     on (sub=0,1) followed by single-head Schur inverse on (sub=2) reusing inv_mat0/inv_mat1/mat_aqk_pair[0].
+__mlu_global__ void gdn_prefill_fused_triple(
+    const bfloat16_t* packed,
+    const bfloat16_t* a_g,
+    const bfloat16_t* b_g,
+    const bfloat16_t* log_g,
+    const bfloat16_t* bias_g,
+    float* cache,
+    const int32_t* slots,
+    const bool* has_initial,
+    const int32_t* cu_g,
+    bfloat16_t* out_g,
+    int32_t n,
+    int32_t heads,
+    int32_t key_heads,
+    int32_t qjob_limit,
+    int32_t tokens,
+    int32_t num_slots) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  // Full-WRAM banked pool (16 banks x 32 KB = 512 KB; 6 disjoint slots):
+  //   +0     : w_bf16 / w_f32 / w_vnew (<= 16 KB, <= 7168 B/bank for single & batched Schur inverse)
+  //   +8192  : w_k_trans (16 KB chunk-shared transposed K)
+  //   +16384 : w_state (32 KB, 128x128 BF16)
+  //   +24576 : w_incl (16 KB loop-invariant 64x64 FP32 inclusive mask)
+  //   +28672 : w_ones_64 (256 B loop-invariant [64] all-1s FP32 filter)
+  //   +29696 : w_ones_128 (512 B loop-invariant [128] all-1s FP32 filter)
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_bf16 = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_f32 = reinterpret_cast<float*>(wram_pool);
+  auto* w_vnew = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_k_trans = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_state = reinterpret_cast<bfloat16_t*>(wram_pool + 16384);
+  auto* w_incl = reinterpret_cast<float*>(wram_pool + 24576);
+  auto* w_ones_64 = reinterpret_cast<float*>(wram_pool + 28672);
+  auto* w_ones_128 = reinterpret_cast<float*>(wram_pool + 29696);
+
+  // Persistent per-(seq, qhead) states for ALL 3 V-heads h0=3*qh, h1=3*qh+1, h2=3*qh+2 (192 KB)
+  __nram__ float states[3 * kDim * kDim];
+  float* state0 = states;
+  float* state1 = states + kDim * kDim;
+  float* state2 = states + 2 * kDim * kDim;
+
+  // Shared per-chunk Q_norm BF16 & Gram matrices (48 KB)
+  __nram__ bfloat16_t Q_norm_bf16[kBT * kDim];  // 16 KB
+  __nram__ float gram_k[kBT * kBT];             // 16 KB
+  __nram__ float gram_q[kBT * kBT];             // 16 KB
+
+  // Work FP32 buffers (128 KB)
+  __nram__ float buf_a[kBT * kDim];             // 32 KB
+  __nram__ float buf_b[kBT * kDim];             // 32 KB
+  __nram__ float scratch64k[kDim * kDim];       // 64 KB
+  float* inv_mat0 = scratch64k;
+  float* inv_mat1 = scratch64k + kBT * kBT;
+  float* inv_cb = scratch64k + 2 * kBT * kBT;   // 32 KB (disjointly aliases raw_k & mat_bf16!)
+
+  // Constant triangular masks (32 KB)
+  __nram__ float strict_mask[kBT * kBT];        // 16 KB
+  __nram__ float incl_mask[kBT * kBT];          // 16 KB
+
+  // BF16 staging (80 KB total; raw_k & mat_bf16 aliased onto disjoint lifetimes of inv_cb!)
+  __nram__ bfloat16_t raw_q_or_t1[kBT * kDim];  // 16 KB
+  __nram__ bfloat16_t raw_v[kBT * kDim];        // 16 KB
+  __nram__ bfloat16_t tmp_bf16_0[kBT * kDim];   // 16 KB
+  __nram__ bfloat16_t out_bf16[kBT * kDim];     // 16 KB
+  __nram__ bfloat16_t mat_aqk_pair[2][kBT * kBT]; // 16 KB
+
+  bfloat16_t* raw_k = reinterpret_cast<bfloat16_t*>(inv_cb);      // 16 KB (alive: chunk start -> gram_k)
+  bfloat16_t* mat_bf16 = reinterpret_cast<bfloat16_t*>(inv_cb);   // 8 KB  (alive: Steps F & E only)
+  bfloat16_t* a_chunk = reinterpret_cast<bfloat16_t*>(gram_k);    // 16 KB
+  bfloat16_t* b_chunk = reinterpret_cast<bfloat16_t*>(inv_mat0);  // 16 KB
+  bfloat16_t* a_t = reinterpret_cast<bfloat16_t*>(buf_a);         // 32 KB
+  bfloat16_t* b_t = reinterpret_cast<bfloat16_t*>(buf_b);         // 32 KB
+
+  __nram__ float eye4x16[1024];                 // 4 KB (for sub=2 single-head Schur inverse)
+  __nram__ float g_triple[3 * kBT];
+  __nram__ float g_cs_triple[3 * kBT];
+  __nram__ float beta_triple[3 * kBT];
+  __nram__ float exp_gcs_triple[3 * kBT];
+  __nram__ float vec_tmp[3 * kBT];
+  __nram__ float head_log_n[128];
+  __nram__ float head_bias_n[128];
+  __nram__ bfloat16_t head_raw[128];
+  __nram__ uint32_t inv_offsets[192];
+
+  constexpr int32_t kMaxCachedSeqs = 256;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];
+  __nram__ int32_t slots_local[kMaxCachedSeqs];
+  __nram__ uint8_t has_init_local[kMaxCachedSeqs];
+  const bool cache_meta = (n <= kMaxCachedSeqs);
+  const bool bulk_ab = (heads <= 64);
+  if (cache_meta) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(slots_local, slots, n * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(has_init_local, reinterpret_cast<const uint8_t*>(has_initial),
+                   n * sizeof(uint8_t), GDRAM2NRAM);
+  }
+
+  init_tril_masks(strict_mask, incl_mask);
+  gdn_inverse::init_4x4_pair_offsets(inv_offsets);
+  gdn_inverse::init_eye4x16(eye4x16);
+  __bang_write_value(head_raw, 128, static_cast<bfloat16_t>(0.f));
+  __bang_write_value(vec_tmp, kDim, 1.f);
+  __sync_compute();
+  __bang_load_matrix_async(w_incl, incl_mask, NRAM2WRAM, kBT, kBT, kBT * sizeof(float), false);
+  __bang_load_matrix_async(w_ones_64, vec_tmp, NRAM2WRAM, kBT, 1, sizeof(float), false);
+  __bang_load_matrix_async(w_ones_128, vec_tmp, NRAM2WRAM, kDim, 1, sizeof(float), false);
+  __memcpy(head_raw, log_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+  __bang_bfloat162float(head_log_n, head_raw, 128);
+  __bang_mul_scalar(head_log_n, head_log_n, kLog2E, 128);
+  __bang_pow2(head_log_n, head_log_n, 128);
+  __memcpy(head_raw, bias_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+  __bang_bfloat162float(head_bias_n, head_raw, 128);
+  __sync_io();
+  __sync_compute();
+  __sync_move();
+  if (!gdn_cu_is_full_partition(cu_g, cu_local, cache_meta, n, tokens)) {
+    gdn_zero_output_all_cores(out_g, tokens, heads, out_bf16, kBT);
+    return;
+  }
+  __bang_add_scalar(incl_mask, incl_mask, -1.f, kBT * kBT);
+  __bang_mul_scalar(incl_mask, incl_mask, 1.e10f, kBT * kBT);
+  __sync_compute();
+
+  const uint32_t u_kh = static_cast<uint32_t>(key_heads);
+  const int64_t packed_stride = static_cast<int64_t>(2 * key_heads + heads) * kDim;
+
+  for (int32_t job = taskId; job < qjob_limit; job += taskDim) {
+    const uint32_t u_job = static_cast<uint32_t>(job);
+    const int32_t seq = static_cast<int32_t>(u_job / u_kh);
+    const int32_t qhead = static_cast<int32_t>(u_job % u_kh);
+    const int32_t h_base = qhead * 3;
+
+    const int32_t bos = cache_meta ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_meta ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos < bos || eos > tokens) {
+      continue;
+    }
+    const int32_t seq_len = eos - bos;
+    const int32_t num_chunks = (seq_len + kBT - 1) >> 6;
+
+    const int32_t slot = cache_meta ? slots_local[seq] : __load_gdram(slots + seq);
+    if (slot <= 0 || slot >= num_slots) {
+      if (seq_len > 0) {
+        __bang_write_value(out_bf16, kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+        for (int32_t c = 0; c < num_chunks; ++c) {
+          const int32_t begin = bos + c * kBT;
+          const int32_t rem = eos - begin;
+          const int32_t length = rem < kBT ? rem : kBT;
+          for (int32_t sub = 0; sub < 3; ++sub) {
+            const int64_t out_off =
+                (static_cast<int64_t>(begin) * heads + (h_base + sub)) * kDim;
+            __memcpy(out_g + out_off,
+                     out_bf16,
+                     kDim * sizeof(bfloat16_t),
+                     NRAM2GDRAM,
+                     heads * kDim * sizeof(bfloat16_t),
+                     kDim * sizeof(bfloat16_t),
+                     length - 1);
+          }
+        }
+      }
+      continue;
+    }
+    const int64_t state_offset =
+        (static_cast<int64_t>(slot) * heads + h_base) * kDim * kDim;
+    const bool has_init =
+        cache_meta ? (has_init_local[seq] != 0)
+                   : (__load_gdram(reinterpret_cast<const uint8_t*>(has_initial) + seq) != 0);
+
+    if (num_chunks <= 0) {
+      if (has_init) {
+        __memcpy(states, cache + state_offset, sizeof(states), GDRAM2NRAM);
+      } else {
+        __bang_write_value(states, 3 * kDim * kDim, 0.f);
+        __sync_compute();
+      }
+      __memcpy(cache + state_offset, states, sizeof(states), NRAM2GDRAM);
+      continue;
+    }
+    if (!has_init) {
+      __bang_write_value(states, 3 * kDim * kDim, 0.f);
+      __sync_compute();
+    }
+    bool states_io0_pending = false;
+
+    auto* next_q_buf = Q_norm_bf16;
+    auto* next_k_buf = reinterpret_cast<bfloat16_t*>(gram_q);
+    auto* next_a_buf = reinterpret_cast<bfloat16_t*>(gram_k);
+    auto* next_b_buf = reinterpret_cast<bfloat16_t*>(inv_mat0);
+
+    bool prefetched_chunk = false;
+    bool prefetched_v0 = false;
+    bool out_io1_pending = false;
+    bool preloaded_w_state0 = false;
+
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      const int32_t begin = bos + c * kBT;
+      const int32_t rem = eos - begin;
+      const int32_t length = rem < kBT ? rem : kBT;
+      const bfloat16_t* src = packed + static_cast<int64_t>(begin) * packed_stride;
+
+      const bfloat16_t* q_in_ptr = raw_q_or_t1;
+      const bfloat16_t* k_in_ptr = raw_k;
+      const bfloat16_t* a_in_ptr = a_chunk;
+      const bfloat16_t* b_in_ptr = b_chunk;
+
+      if (prefetched_chunk) {
+        q_in_ptr = next_q_buf;
+        k_in_ptr = next_k_buf;
+        a_in_ptr = next_a_buf;
+        b_in_ptr = next_b_buf;
+      } else {
+        if (c > 0) {
+          // Ensure prior chunk's sub=2 Step G w_state MV (reading inv_cb == raw_k!) & Step H CSIMD finished!
+          sync_pmv_csimd();
+          sync_pmv_cio();
+          sync_psimd_cio();
+        }
+        if (length < kBT) {
+          __bang_write_value(raw_q_or_t1, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(raw_k, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          const int32_t ab_elems = bulk_ab ? (kBT * heads) : (3 * kBT);
+          __bang_write_value(a_chunk, ab_elems, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(b_chunk, ab_elems, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        }
+        __memcpy_async(raw_q_or_t1, src + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+        __memcpy_async(raw_k, src + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+        if (bulk_ab) {
+          __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads,
+                         length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads,
+                         length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else {
+          for (int32_t s = 0; s < 3; ++s) {
+            __memcpy_async(a_chunk + s * kBT, a_g + static_cast<int64_t>(begin) * heads + h_base + s,
+                           sizeof(bfloat16_t), GDRAM2NRAM,
+                           sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+            __memcpy_async(b_chunk + s * kBT, b_g + static_cast<int64_t>(begin) * heads + h_base + s,
+                           sizeof(bfloat16_t), GDRAM2NRAM,
+                           sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+          }
+        }
+      }
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+
+      trans_nram_nram_async_b16_64x128(tmp_bf16_0, k_in_ptr);
+      if (prefetched_chunk) {
+        sync_psimd_cmv();
+        trans_nram_nram_async_b16_64x128(raw_q_or_t1, q_in_ptr);
+      }
+
+      if (c == 0 && has_init) {
+        __memcpy_async(states, cache + state_offset, sizeof(states), GDRAM2NRAM);
+        states_io0_pending = true;
+      }
+
+      // Batched SIMD gates + 1-op WRAM LT prefix sum for ALL 3 V-heads (gcnt = 192, M = 3!)
+      constexpr int32_t gcnt = 3 * kBT;
+      const bfloat16_t* a_tri_src = a_in_ptr;
+      const bfloat16_t* b_tri_src = b_in_ptr;
+      if (bulk_ab) {
+        __bang_transpose(a_t, a_in_ptr, kBT, heads);
+        __bang_transpose(b_t, b_in_ptr, kBT, heads);
+        a_tri_src = a_t + h_base * kBT;
+        b_tri_src = b_t + h_base * kBT;
+      }
+      __bang_bfloat162float(beta_triple, b_tri_src, gcnt);
+      __bang_mul_scalar(beta_triple, beta_triple, -kLog2E, gcnt);
+      __bang_pow2(beta_triple, beta_triple, gcnt);
+      __bang_add_scalar(beta_triple, beta_triple, 1.f, gcnt);
+      __bang_recip(beta_triple, beta_triple, gcnt);
+
+      __bang_bfloat162float(g_triple, a_tri_src, gcnt);
+      __bang_add_scalar(g_triple, g_triple, head_bias_n[h_base], kBT);
+      __bang_add_scalar(g_triple + kBT, g_triple + kBT, head_bias_n[h_base + 1], kBT);
+      __bang_add_scalar(g_triple + 2 * kBT, g_triple + 2 * kBT, head_bias_n[h_base + 2], kBT);
+      __bang_abs(vec_tmp, g_triple, gcnt);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, gcnt);
+      __bang_pow2(vec_tmp, vec_tmp, gcnt);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.f, gcnt);
+      __bang_log(vec_tmp, vec_tmp, gcnt);
+      __bang_relu(g_triple, g_triple, gcnt);
+      __bang_add(g_triple, g_triple, vec_tmp, gcnt);
+      __bang_mul_scalar(g_triple, g_triple, -head_log_n[h_base], kBT);
+      __bang_mul_scalar(g_triple + kBT, g_triple + kBT, -head_log_n[h_base + 1], kBT);
+      __bang_mul_scalar(g_triple + 2 * kBT, g_triple + 2 * kBT, -head_log_n[h_base + 2], kBT);
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t t = length; t < kBT; ++t) {
+          g_triple[t] = 0.f;
+          g_triple[kBT + t] = 0.f;
+          g_triple[2 * kBT + t] = 0.f;
+          beta_triple[t] = 0.f;
+          beta_triple[kBT + t] = 0.f;
+          beta_triple[2 * kBT + t] = 0.f;
+        }
+      }
+      __bang_conv(g_cs_triple, g_triple, w_incl, kBT, 3, 1, 1, 1, 1, 1, kBT);
+      __bang_mul_scalar(g_cs_triple, g_cs_triple, kLog2E, gcnt);
+      __bang_pow2(exp_gcs_triple, g_cs_triple, gcnt);
+
+      // L2-normalize K ONCE for all 3 V-heads (sync_pmv_csimd also guarantees prior chunk's w_state MV finished reading inv_cb!)
+      sync_pmv_csimd();
+      __bang_bfloat162float(buf_a, tmp_bf16_0, kDim * kBT);
+      __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+      __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+      __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+      mult_cycle_crn_f32_to_bf16(tmp_bf16_0, buf_a, vec_tmp, kDim * kBT, kBT);
+      sync_psimd_cmv();
+      move_tiling_wram_bf16<kDim, kBT>(w_k_trans, tmp_bf16_0);
+      trans_tiling_wram_bf16<kDim, kBT>(w_bf16, tmp_bf16_0);
+      trans_nram_nram_async_b16_128x64(raw_k, tmp_bf16_0);
+
+      // L2-normalize Q ONCE for all 3 V-heads (with kScale folded in)
+      const bfloat16_t* qt_src = raw_q_or_t1;
+      if (!prefetched_chunk) {
+        sync_pmv_csimd();
+        __bang_transpose(tmp_bf16_0, q_in_ptr, kBT, kDim);
+        qt_src = tmp_bf16_0;
+      }
+      __bang_bfloat162float(buf_a, qt_src, kDim * kBT);
+      __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+      __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+      __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, kScale, kBT);
+      mult_cycle_crn_f32_to_bf16(raw_q_or_t1, buf_a, vec_tmp, kDim * kBT, kBT);
+
+      sync_pmv_csimd();
+      sync_psimd_cmv();
+      trans_nram_nram_async_b16_128x64(Q_norm_bf16, raw_q_or_t1);
+      conv_bf16_f32(gram_k, raw_k, w_bf16, kDim, kBT, kBT);
+      __bang_mul(gram_k, gram_k, strict_mask, kBT * kBT);
+
+      bool prefetched_v_next = false;
+      bool next_chunk_ready = false;
+      bool next_v0_ready = false;
+      bool next_w_state0_ready = false;
+
+      if (!prefetched_v0) {
+        if (length < kBT) {
+          __bang_write_value(raw_v, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        }
+        __memcpy_async(raw_v, src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+      }
+
+      // s=0 decay_mat + inv_mat0
+      gate_diff_outer_conv(buf_a, g_cs_triple, w_ones_64, kBT);
+      __bang_add(buf_a, buf_a, incl_mask, kBT * kBT);
+      __bang_pow2(buf_a, buf_a, kBT * kBT);
+      __bang_mul(inv_mat0, gram_k, buf_a, kBT * kBT);
+      row_mul_vec_conv(inv_mat0, beta_triple, w_ones_64, kBT, kBT);
+
+      // Q_norm_bf16 ready -> gram_q + mat_aqk_pair[0]
+      sync_pmv_csimd();
+      conv_bf16_f32(gram_q, Q_norm_bf16, w_bf16, kDim, kBT, kBT);
+      mult_crn_f32_to_bf16(mat_aqk_pair[0], gram_q, buf_a, kBT * kBT);
+
+      // Chunk-0 Step A: load state0 -> w_state (+16384)
+      if (!preloaded_w_state0) {
+        if (states_io0_pending) {
+          __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+          states_io0_pending = false;
+        }
+        auto* state0_bf16 = reinterpret_cast<bfloat16_t*>(buf_b);
+        __bang_float2bfloat16_rn(state0_bf16, state0, kDim * kDim);
+        sync_psimd_cmv();
+        move_tiling_wram_bf16<kDim, kDim>(w_state, state0_bf16);
+        preloaded_w_state0 = true;
+      }
+
+      // s=1 decay_mat + mat_aqk_pair[1] + inv_mat1
+      gate_diff_outer_conv(buf_a, g_cs_triple + kBT, w_ones_64, kBT);
+      __bang_add(buf_a, buf_a, incl_mask, kBT * kBT);
+      __bang_pow2(buf_a, buf_a, kBT * kBT);
+      mult_crn_f32_to_bf16(mat_aqk_pair[1], gram_q, buf_a, kBT * kBT);
+      __bang_mul(inv_mat1, gram_k, buf_a, kBT * kBT);
+      row_mul_vec_conv(inv_mat1, beta_triple + kBT, w_ones_64, kBT, kBT);
+
+      // Batched Step D for sub=0 & sub=1 (inv_cb/raw_k is dead after gram_k!)
+      gdn_inverse::invert_two_unit_lower_64_batched(inv_mat0, inv_cb, w_f32, inv_offsets);
+
+      for (int32_t sub = 0; sub < 3; ++sub) {
+        const int32_t head = h_base + sub;
+        float* state_ptr = (sub == 0) ? state0 : ((sub == 1) ? state1 : state2);
+        float* g_cs = g_cs_triple + sub * kBT;
+        float* beta_vec = beta_triple + sub * kBT;
+        float* exp_gcs = exp_gcs_triple + sub * kBT;
+
+        if (sub == 2) {
+          // sub=0 & sub=1 finished -> inv_mat0, inv_mat1, mat_aqk_pair[0] are ALL free!
+          // gram_k and gram_q are still alive -> compute sub=2 mat_aqk + single-head Schur inverse!
+          gate_diff_outer_conv(buf_a, g_cs, w_ones_64, kBT);
+          __bang_add(buf_a, buf_a, incl_mask, kBT * kBT);
+          __bang_pow2(buf_a, buf_a, kBT * kBT);
+          mult_crn_f32_to_bf16(mat_aqk_pair[0], gram_q, buf_a, kBT * kBT);
+          __bang_mul(inv_mat1, gram_k, buf_a, kBT * kBT);
+          __bang_mul_scalar(vec_tmp, beta_vec, -1.f, kBT);
+          row_mul_vec_conv(inv_mat1, vec_tmp, w_ones_64, kBT, kBT);
+          // Drain sub=1's Step G w_state MV (reading inv_cb) BEFORE single-head Schur writes inv_cb & w_f32!
+          sync_pmv_csimd();
+          gdn_inverse::invert_unit_lower_64_schur(inv_mat0, inv_mat1, inv_cb, inv_cb + kBT * kBT, w_f32, eye4x16);
+        }
+
+        float* inv_cur = (sub == 1) ? inv_mat1 : inv_mat0;
+        bfloat16_t* mat_aqk_cur = (sub == 1) ? mat_aqk_pair[1] : mat_aqk_pair[0];
+
+        if (sub > 0 && !prefetched_v_next) {
+          if (length < kBT) {
+            __bang_write_value(raw_v, kBT * kDim, static_cast<bfloat16_t>(0.f));
+            __sync_compute();
+          }
+          __memcpy_async(raw_v, src + (2 * key_heads + head) * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, length - 1);
+        }
+        prefetched_v_next = false;
+
+        const float g_last = g_cs[length - 1];
+        const float decay = exp_gcs[length - 1];
+
+        if (sub == 1) {
+          sync_pmv_csimd();  // drain sub=0's Step G w_state MV BEFORE writing mat_bf16 (==inv_cb) & w_bf16!
+        }
+        __sync_io0_io1_move_compute<true, false, false, false, false, false, true, false>();
+        trans_tiling_wram_bf16<kBT, kDim>(w_bf16, raw_v);
+
+        // Step B: O_f32 = Q_norm @ w_state * exp_gcs -> buf_b
+        conv_bf16_f32(buf_b, Q_norm_bf16, w_state, kDim, kBT, kDim);
+        row_mul_vec_conv(buf_b, exp_gcs, w_ones_128, kBT, kDim);
+
+        // Step F: -W_bf16 = (-M_w) @ w_k_trans, -P_f32 = (-W_bf16) @ w_state -> buf_a
+        __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+        __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, vec_tmp, kBT * kBT, kBT);
+        conv_bf16_cvt_dst(tmp_bf16_0, mat_bf16, w_k_trans, kBT, kBT, kDim);
+        conv_bf16_f32(buf_a, tmp_bf16_0, w_state, kDim, kBT, kDim);
+
+        // Step E: M_u -> U_f32 - P_f32 -> buf_a
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, beta_vec, kBT * kBT, kBT);
+        if (sub < 2) {
+          __sync_io0_io1_move_compute<false, false, true, false, true, false, false, true>();
+        } else {
+          __sync_io0_io1_move_compute<false, false, true, true, true, false, false, true>();
+        }
+
+        if (sub < 2) {
+          if (length == kBT) {
+            __memcpy_async(raw_v, src + (2 * key_heads + head + 1) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            prefetched_v_next = true;
+          }
+        } else if (c + 1 < num_chunks) {
+          const int32_t next_begin = bos + (c + 1) * kBT;
+          const int32_t next_rem = eos - next_begin;
+          if (next_rem >= kBT) {
+            const bfloat16_t* next_src = packed + static_cast<int64_t>(next_begin) * packed_stride;
+            __memcpy_async(next_q_buf, next_src + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            __memcpy_async(next_k_buf, next_src + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            if (bulk_ab) {
+              __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(next_begin) * heads,
+                             kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+              __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(next_begin) * heads,
+                             kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            } else {
+              for (int32_t s = 0; s < 3; ++s) {
+                __memcpy_async(next_a_buf + s * kBT, a_g + static_cast<int64_t>(next_begin) * heads + h_base + s,
+                               sizeof(bfloat16_t), GDRAM2NRAM,
+                               sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+                __memcpy_async(next_b_buf + s * kBT, b_g + static_cast<int64_t>(next_begin) * heads + h_base + s,
+                               sizeof(bfloat16_t), GDRAM2NRAM,
+                               sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+              }
+            }
+            __memcpy_async(raw_v, next_src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            next_chunk_ready = true;
+            next_v0_ready = true;
+          }
+        }
+
+        conv_partial_bf16_f32(buf_a, mat_bf16, w_bf16, buf_a, kBT, kBT, kDim);
+        sync_psimd_cmv();
+
+        // Step G: w_vnew MV + scaled vnew_bf16 + state *= decay + O_bf16
+        trans_tiling_wram_b32_cvt_bf16<kBT, kDim>(w_vnew, buf_a);
+
+        __bang_mul_scalar(vec_tmp, g_cs, -1.f, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, g_last, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            vec_tmp[t] = 0.f;
+          }
+        }
+        row_mul_vec_conv_bf16(tmp_bf16_0, vec_tmp, w_ones_128, buf_a, kBT, kDim);
+        __bang_mul_scalar(state_ptr, state_ptr, decay, kDim * kDim);
+        sync_pmv_csimd();
+        sync_psimd_cmv();
+
+        trans_nram_nram_async_b16_64x128(raw_q_or_t1, tmp_bf16_0);
+
+        if (out_io1_pending) {
+          __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+          out_io1_pending = false;
+        }
+        conv_partial_bf16_cvt_dst_stride(out_bf16, mat_aqk_cur, w_vnew, buf_b, kBT, kBT, kDim);
+        sync_psimd_cio();
+        const int64_t out_off = (static_cast<int64_t>(begin) * heads + head) * kDim;
+        __memcpy_async(out_g + out_off,
+                       out_bf16,
+                       kDim * sizeof(bfloat16_t),
+                       NRAM2GDRAM,
+                       heads * kDim * sizeof(bfloat16_t),
+                       kDim * sizeof(bfloat16_t),
+                       length - 1);
+        out_io1_pending = true;
+
+        float* next_state_ptr = (sub == 0) ? state1 : ((sub == 1) ? state2 : ((c + 1 < num_chunks) ? state0 : nullptr));
+        if (next_state_ptr != nullptr) {
+          auto* next_state_bf16 = reinterpret_cast<bfloat16_t*>(inv_cb);
+          __bang_float2bfloat16_rn(next_state_bf16, next_state_ptr, kDim * kDim);
+        }
+
+        sync_pmv_csimd();
+        if (next_state_ptr != nullptr) {
+          sync_psimd_cmv();
+          auto* next_state_bf16 = reinterpret_cast<bfloat16_t*>(inv_cb);
+          move_tiling_wram_bf16<kDim, kDim>(w_state, next_state_bf16);
+          if (sub == 2) {
+            next_w_state0_ready = true;
+          }
+        }
+
+        // Step H: state += vnew_t_scaled @ w_k_trans
+        conv_partial_bf16_f32(state_ptr, raw_q_or_t1, w_k_trans, state_ptr, kBT, kDim, kDim);
+      }
+      prefetched_chunk = next_chunk_ready;
+      prefetched_v0 = next_v0_ready;
+      preloaded_w_state0 = next_w_state0_ready;
+    }
+
+    __sync_compute();
+    __sync_io();
+    __memcpy_async(cache + state_offset, states, sizeof(states), NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+// Single-pass Fused V-tiled BT=64 Prefill for hv <= 32 (BV in {32, 64, 128}):
+//   - Serves BOTH nhv == 32 standalone (vh_start = 0, BV = 128) AND the exact-1-wave
+//     zero-workspace tail after gdn_prefill_fused_paired (vh_start = full_pairs * 2)!
+//   - For rem_vh <= 8 -> BV=32 (4 tiles/V-head), <= 16 -> BV=64 (2 tiles/V-head),
+//     <= 32 -> BV=128 (1 tile/V-head): eliminates 100% of workspace allocation and
+//     turns partial-wave tails into a single fast full-core wave!
+template <int32_t BV>
+__mlu_global__ void gdn_prefill_fused_tile(
+    const bfloat16_t* packed,
+    const bfloat16_t* a_g,
+    const bfloat16_t* b_g,
+    const bfloat16_t* log_g,
+    const bfloat16_t* bias_g,
+    float* cache,
+    const int32_t* slots,
+    const bool* has_initial,
+    const int32_t* cu_g,
+    bfloat16_t* out_g,
+    int32_t n,
+    int32_t heads,
+    int32_t key_heads,
+    int32_t tokens,
+    int32_t num_slots,
+    int32_t vh_start,
+    int32_t vh_step = 1,
+    int32_t vh_end = -1) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t kTiles = kDim / BV;
+
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_bf16 = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_f32 = reinterpret_cast<float*>(wram_pool);
+  auto* w_vnew = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_k_trans = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_state = reinterpret_cast<bfloat16_t*>(wram_pool + 16384);
+  auto* w_incl = reinterpret_cast<float*>(wram_pool + 24576);
+  auto* w_ones_64 = reinterpret_cast<float*>(wram_pool + 28672);
+  auto* w_ones_bv = reinterpret_cast<float*>(wram_pool + 29696);
+
+  // Persistent [BV, 128] FP32 state slice for this (seq, head, v_tile)
+  __nram__ float state0[BV * kDim];
+
+  __nram__ bfloat16_t Q_norm_bf16[kBT * kDim]; // 16 KB (with kScale folded in!)
+  __nram__ float gram_k[kBT * kBT];           // 16 KB
+  __nram__ float gram_q[kBT * kBT];           // 16 KB
+
+  __nram__ float buf_a[kBT * kDim];           // 32 KB
+  __nram__ float buf_b[kBT * kDim];           // 32 KB
+  __nram__ float scratch64k[kDim * kDim];     // 64 KB
+  float* inverse = scratch64k;
+  float* power = scratch64k + kBT * kBT;
+  float* power_tmp = scratch64k + 2 * kBT * kBT;
+  float* off_diag = scratch64k + 3 * kBT * kBT;
+
+  __nram__ float strict_mask[kBT * kBT];      // 16 KB
+  __nram__ float incl_mask[kBT * kBT];        // 16 KB
+
+  __nram__ bfloat16_t raw_q_or_t1[kBT * kDim];
+  __nram__ bfloat16_t raw_k[kBT * kDim];
+  __nram__ bfloat16_t raw_v[kBT * BV];
+  __nram__ bfloat16_t tmp_bf16_0[kBT * kDim];
+  __nram__ bfloat16_t out_bf16[kBT * BV];
+  __nram__ bfloat16_t mat_aqk[kBT * kBT];
+  __nram__ bfloat16_t mat_bf16[kBT * kBT];
+
+  bfloat16_t* a_chunk = reinterpret_cast<bfloat16_t*>(gram_k);   // 16 KB (supports bulk_ab up to hv=128!)
+  bfloat16_t* b_chunk = reinterpret_cast<bfloat16_t*>(inverse);  // 16 KB
+  bfloat16_t* a_t = reinterpret_cast<bfloat16_t*>(buf_a);        // 32 KB (dead during gate phase)
+  bfloat16_t* b_t = reinterpret_cast<bfloat16_t*>(buf_b);        // 32 KB
+
+  __nram__ float g_vec[kBT];
+  __nram__ float g_cs[kBT];
+  __nram__ float beta_vec[kBT];
+  __nram__ float exp_gcs[kBT];
+  __nram__ float vec_tmp[kDim];
+  __nram__ float head_log_n[128];
+  __nram__ float head_bias_n[128];
+  __nram__ bfloat16_t head_raw[128];
+  __nram__ float eye4x16[1024];
+
+  constexpr int32_t kMaxCachedSeqs = 256;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];
+  __nram__ int32_t slots_local[kMaxCachedSeqs];
+  __nram__ uint8_t has_init_local[kMaxCachedSeqs];
+  const bool cache_meta = (n <= kMaxCachedSeqs);
+  const bool bulk_ab = (heads <= 64);
+  if (cache_meta) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(slots_local, slots, n * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(has_init_local, reinterpret_cast<const uint8_t*>(has_initial),
+                   n * sizeof(uint8_t), GDRAM2NRAM);
+  }
+
+  init_tril_masks(strict_mask, incl_mask);
+  gdn_inverse::init_eye4x16(eye4x16);
+  __bang_write_value(head_raw, 128, static_cast<bfloat16_t>(0.f));
+  __bang_write_value(vec_tmp, kDim, 1.f);
+  __sync_compute();
+  __bang_load_matrix_async(w_incl, incl_mask, NRAM2WRAM, kBT, kBT, kBT * sizeof(float), false);
+  __bang_load_matrix_async(w_ones_64, vec_tmp, NRAM2WRAM, kBT, 1, sizeof(float), false);
+  __bang_load_matrix_async(w_ones_bv, vec_tmp, NRAM2WRAM, BV, 1, sizeof(float), false);
+  __memcpy(head_raw, log_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+  __bang_bfloat162float(head_log_n, head_raw, 128);
+  __bang_mul_scalar(head_log_n, head_log_n, kLog2E, 128);
+  __bang_pow2(head_log_n, head_log_n, 128);
+  __memcpy(head_raw, bias_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+  __bang_bfloat162float(head_bias_n, head_raw, 128);
+  __sync_io();
+  __sync_compute();
+  __sync_move();
+  if (!gdn_cu_is_full_partition(cu_g, cu_local, cache_meta, n, tokens)) {
+    gdn_zero_output_all_cores(
+        out_g, tokens, heads, out_bf16, (kBT * BV) / kDim);
+    return;
+  }
+  __bang_add_scalar(incl_mask, incl_mask, -1.f, kBT * kBT);
+  __bang_mul_scalar(incl_mask, incl_mask, 1.e10f, kBT * kBT);
+  __sync_compute();
+
+  const int32_t eff_vh_end = (vh_end > 0) ? vh_end : (n * heads);
+  const int32_t rem_vh = (eff_vh_end - vh_start + vh_step - 1) / vh_step;
+  const int32_t total_jobs = rem_vh * kTiles;
+  const uint32_t u_heads = static_cast<uint32_t>(heads);
+  const uint32_t u_hpq = static_cast<uint32_t>(heads / key_heads);
+  const int64_t packed_stride = static_cast<int64_t>(2 * key_heads + heads) * kDim;
+
+  for (int32_t job = taskId; job < total_jobs; job += taskDim) {
+    const uint32_t u_job = static_cast<uint32_t>(job);
+    const int32_t vh_idx = vh_start + static_cast<int32_t>(u_job / static_cast<uint32_t>(kTiles)) * vh_step;
+    const int32_t v_tile = static_cast<int32_t>(u_job % static_cast<uint32_t>(kTiles));
+    const int32_t v_off = v_tile * BV;
+    const int32_t seq = static_cast<int32_t>(static_cast<uint32_t>(vh_idx) / u_heads);
+    const int32_t head = static_cast<int32_t>(static_cast<uint32_t>(vh_idx) % u_heads);
+    const int32_t qhead = static_cast<int32_t>(static_cast<uint32_t>(head) / u_hpq);
+
+    const int32_t bos = cache_meta ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_meta ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos < bos || eos > tokens) {
+      continue;
+    }
+    const int32_t seq_len = eos - bos;
+    const int32_t num_chunks = (seq_len + kBT - 1) >> 6;
+
+    const int32_t slot = cache_meta ? slots_local[seq] : __load_gdram(slots + seq);
+    if (slot <= 0 || slot >= num_slots) {
+      if (seq_len > 0) {
+        __bang_write_value(out_bf16, kBT * BV, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+        for (int32_t c = 0; c < num_chunks; ++c) {
+          const int32_t begin = bos + c * kBT;
+          const int32_t rem = eos - begin;
+          const int32_t length = rem < kBT ? rem : kBT;
+          const int64_t out_off =
+              (static_cast<int64_t>(begin) * heads + head) * kDim + v_off;
+          __memcpy(out_g + out_off,
+                   out_bf16,
+                   BV * sizeof(bfloat16_t),
+                   NRAM2GDRAM,
+                   heads * kDim * sizeof(bfloat16_t),
+                   BV * sizeof(bfloat16_t),
+                   length - 1);
+        }
+      }
+      continue;
+    }
+    const int64_t state_offset =
+        (static_cast<int64_t>(slot) * heads + head) * kDim * kDim +
+        static_cast<int64_t>(v_off) * kDim;
+    const bool has_init =
+        cache_meta ? (has_init_local[seq] != 0)
+                   : (__load_gdram(reinterpret_cast<const uint8_t*>(has_initial) + seq) != 0);
+
+    if (num_chunks <= 0) {
+      if (has_init) {
+        __memcpy(state0, cache + state_offset, sizeof(state0), GDRAM2NRAM);
+      } else {
+        __bang_write_value(state0, BV * kDim, 0.f);
+        __sync_compute();
+      }
+      __memcpy(cache + state_offset, state0, sizeof(state0), NRAM2GDRAM);
+      continue;
+    }
+    if (!has_init) {
+      __bang_write_value(state0, BV * kDim, 0.f);
+      __sync_compute();
+    }
+    bool state_io0_pending = false;
+
+    auto* next_q_buf = Q_norm_bf16;
+    auto* next_k_buf = reinterpret_cast<bfloat16_t*>(gram_q);
+    auto* next_a_buf = reinterpret_cast<bfloat16_t*>(gram_k);
+    auto* next_b_buf = reinterpret_cast<bfloat16_t*>(inverse);
+
+    bool prefetched_chunk = false;
+    bool prefetched_v = false;
+    bool out_io1_pending = false;
+    bool preloaded_w_state = false;
+
+    for (int32_t c = 0; c < num_chunks; ++c) {
+      const int32_t begin = bos + c * kBT;
+      const int32_t rem = eos - begin;
+      const int32_t length = rem < kBT ? rem : kBT;
+      const bfloat16_t* src = packed + static_cast<int64_t>(begin) * packed_stride;
+
+      const bfloat16_t* q_in_ptr = raw_q_or_t1;
+      const bfloat16_t* k_in_ptr = raw_k;
+      const bfloat16_t* a_in_ptr = a_chunk;
+      const bfloat16_t* b_in_ptr = b_chunk;
+
+      if (prefetched_chunk) {
+        q_in_ptr = next_q_buf;
+        k_in_ptr = next_k_buf;
+        a_in_ptr = next_a_buf;
+        b_in_ptr = next_b_buf;
+      } else {
+        if (length < kBT) {
+          __bang_write_value(raw_q_or_t1, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(raw_k, kBT * kDim, static_cast<bfloat16_t>(0.f));
+          const int32_t ab_elems = bulk_ab ? (kBT * heads) : kBT;
+          __bang_write_value(a_chunk, ab_elems, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(b_chunk, ab_elems, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        } else if (c > 0) {
+          sync_psimd_cio();
+        }
+        __memcpy_async(raw_q_or_t1, src + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+        __memcpy_async(raw_k, src + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                       kDim * 2, packed_stride * 2, length - 1);
+        if (bulk_ab) {
+          __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads,
+                         length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+          __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads,
+                         length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else {
+          __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads + head,
+                         sizeof(bfloat16_t), GDRAM2NRAM,
+                         sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+          __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads + head,
+                         sizeof(bfloat16_t), GDRAM2NRAM,
+                         sizeof(bfloat16_t), heads * sizeof(bfloat16_t), length - 1);
+        }
+      }
+      // Wait ONLY for IO0 (chunk Q/K/a/b) -> MV + CSIMD; let previous chunk's out_bf16 IO1 & w_state MV keep running!
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+
+      // Overlap K (& prefetched Q) [64, 128] -> [128, 64] MV transposes 100% behind SIMD gate compute!
+      trans_nram_nram_async_b16_64x128(tmp_bf16_0, k_in_ptr);
+      if (prefetched_chunk) {
+        sync_psimd_cmv();
+        trans_nram_nram_async_b16_64x128(raw_q_or_t1, q_in_ptr);
+      }
+
+      // Launch chunk-0 initial state load & raw_v (if not prefetched) overlapped with gates + L2-norm + Gram MMAs!
+      if (c == 0 && has_init) {
+        __memcpy_async(state0, cache + state_offset, sizeof(state0), GDRAM2NRAM);
+        state_io0_pending = true;
+      }
+      if (!prefetched_v) {
+        if (length < kBT) {
+          __bang_write_value(raw_v, kBT * BV, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        }
+        __memcpy_async(raw_v, src + (2 * key_heads + head) * kDim + v_off,
+                       BV * sizeof(bfloat16_t), GDRAM2NRAM,
+                       BV * sizeof(bfloat16_t), packed_stride * sizeof(bfloat16_t), length - 1);
+      }
+
+      // Single-head SIMD gates + 1-op WRAM LT prefix sum
+      const bfloat16_t* a_src_1 = a_in_ptr;
+      const bfloat16_t* b_src_1 = b_in_ptr;
+      if (bulk_ab) {
+        __bang_transpose(a_t, a_in_ptr, kBT, heads);
+        __bang_transpose(b_t, b_in_ptr, kBT, heads);
+        a_src_1 = a_t + head * kBT;
+        b_src_1 = b_t + head * kBT;
+      }
+      __bang_bfloat162float(beta_vec, b_src_1, kBT);
+      __bang_mul_scalar(beta_vec, beta_vec, -kLog2E, kBT);
+      __bang_pow2(beta_vec, beta_vec, kBT);
+      __bang_add_scalar(beta_vec, beta_vec, 1.f, kBT);
+      __bang_recip(beta_vec, beta_vec, kBT);
+
+      __bang_bfloat162float(g_vec, a_src_1, kBT);
+      __bang_add_scalar(g_vec, g_vec, head_bias_n[head], kBT);
+      __bang_abs(vec_tmp, g_vec, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, kBT);
+      __bang_pow2(vec_tmp, vec_tmp, kBT);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.f, kBT);
+      __bang_log(vec_tmp, vec_tmp, kBT);
+      __bang_relu(g_vec, g_vec, kBT);
+      __bang_add(g_vec, g_vec, vec_tmp, kBT);
+      __bang_mul_scalar(g_vec, g_vec, -head_log_n[head], kBT);
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t t = length; t < kBT; ++t) {
+          g_vec[t] = 0.f;
+          beta_vec[t] = 0.f;
+        }
+      }
+      __bang_conv(g_cs, g_vec, w_incl, kBT, 1, 1, 1, 1, 1, 1, kBT);
+      __bang_mul_scalar(g_cs, g_cs, kLog2E, kBT);
+      __bang_pow2(exp_gcs, g_cs, kBT);
+
+      // L2-normalize K first (tmp_bf16_0 = K^T already ready from MV!)
+      // ZERO CSIMD 128x64 transpose: direct move/trans WRAM tiling + MV transpose overlapped with Q L2-norm!
+      sync_pmv_csimd();
+      __bang_bfloat162float(buf_a, tmp_bf16_0, kDim * kBT);
+      __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+      __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+      __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+      mult_cycle_crn_f32_to_bf16(tmp_bf16_0, buf_a, vec_tmp, kDim * kBT, kBT);
+      sync_psimd_cmv();
+      move_tiling_wram_bf16<kDim, kBT>(w_k_trans, tmp_bf16_0);
+      trans_tiling_wram_bf16<kDim, kBT>(w_bf16, tmp_bf16_0);
+      trans_nram_nram_async_b16_128x64(raw_k, tmp_bf16_0);
+
+      // L2-normalize Q (with kScale folded in) overlapped 100% with K MV ops!
+      const bfloat16_t* qt_src = raw_q_or_t1;
+      if (!prefetched_chunk) {
+        sync_pmv_csimd();
+        __bang_transpose(tmp_bf16_0, q_in_ptr, kBT, kDim);
+        qt_src = tmp_bf16_0;
+      }
+      __bang_bfloat162float(buf_a, qt_src, kDim * kBT);
+      __bang_mul(buf_b, buf_a, buf_a, kDim * kBT);
+      __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+      __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, kScale, kBT);
+      mult_cycle_crn_f32_to_bf16(raw_q_or_t1, buf_a, vec_tmp, kDim * kBT, kBT);
+
+      // Overlap Q_norm^T -> Q_norm_bf16 128x64 MV transpose 100% behind gram_k + Step A + Step C (decay_mat + power)!
+      sync_pmv_csimd();
+      sync_psimd_cmv();
+      trans_nram_nram_async_b16_128x64(Q_norm_bf16, raw_q_or_t1);
+      conv_bf16_f32(gram_k, raw_k, w_bf16, kDim, kBT, kBT);
+
+      // Step A: on chunk 0, cast state0 -> state_bf16 (scratch64k+8192) and load w_state (+16384) overlapped with Step C!
+      if (!preloaded_w_state) {
+        if (state_io0_pending) {
+          __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+          state_io0_pending = false;
+        }
+        auto* state_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+        __bang_float2bfloat16_rn(state_bf16, state0, BV * kDim);
+        sync_psimd_cmv();
+        if constexpr (BV >= 64) {
+          move_tiling_wram_bf16<BV, kDim>(w_state, state_bf16);
+        } else {
+          __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim,
+                                   kDim * sizeof(bfloat16_t), false);
+        }
+      }
+
+      // Step C BEFORE gram_q & Step B so BOTH Q_norm_bf16 MV transpose AND chunk-0 w_state load hide 100% behind Step C!
+      const float g_last = g_cs[length - 1];
+      const float decay = exp_gcs[length - 1];
+      gate_diff_outer_conv(buf_a, g_cs, w_ones_64, kBT);
+      __bang_add(buf_a, buf_a, incl_mask, kBT * kBT);
+      __bang_pow2(buf_a, buf_a, kBT * kBT);
+
+      __bang_mul(power, gram_k, buf_a, kBT * kBT);
+      __bang_mul(power, power, strict_mask, kBT * kBT);
+      __bang_mul_scalar(vec_tmp, beta_vec, -1.f, kBT);
+      row_mul_vec_conv(power, vec_tmp, w_ones_64, kBT, kBT);
+
+      // Both Q_norm_bf16 AND w_state are now 100% ready -> gram_q + mat_aqk + Step B!
+      sync_pmv_csimd();
+      conv_bf16_f32(gram_q, Q_norm_bf16, w_bf16, kDim, kBT, kBT);
+      mult_crn_f32_to_bf16(mat_aqk, gram_q, buf_a, kBT * kBT);
+      conv_bf16_f32(buf_b, Q_norm_bf16, w_state, kDim, kBT, BV);
+      row_mul_vec_conv(buf_b, exp_gcs, w_ones_bv, kBT, BV);
+
+      // Step D: Exact FP32 16->32->64 Schur inverse
+      gdn_inverse::invert_unit_lower_64_schur(inverse, power, power_tmp, off_diag, w_f32, eye4x16);
+
+      // Step F before E: wait ONLY for raw_v IO0 -> MV, hide raw_v -> w_bf16 (+0) behind W_bf16 + P_f32 MMAs!
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, false>();
+      if constexpr (BV >= 64) {
+        trans_tiling_wram_bf16<kBT, BV>(w_bf16, raw_v);
+      } else {
+        __bang_load_matrix_async(w_bf16, raw_v, NRAM2WRAM, kBT, BV, BV * sizeof(bfloat16_t), true);
+      }
+
+      __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+      mult_cycle_crn_f32_to_bf16(mat_bf16, inverse, vec_tmp, kBT * kBT, kBT);
+      conv_bf16_cvt_dst(tmp_bf16_0, mat_bf16, w_k_trans, kBT, kBT, kDim);
+      conv_bf16_f32(buf_a, tmp_bf16_0, w_state, kDim, kBT, BV);
+
+      // Step E: M_u -> U_f32 ([kBT, BV])
+      mult_cycle_crn_f32_to_bf16(mat_bf16, inverse, beta_vec, kBT * kBT, kBT);
+      // Drain MV (raw_v->w_bf16) + CSIMD (Q_norm_bf16/gram_q/gram_k dead) -> IO0 + CSIMD!
+      __sync_io0_io1_move_compute<false, false, true, true, true, false, false, true>();
+
+      // Q_norm_bf16, gram_q, gram_k, and raw_v are ALL dead -> prefetch chunk c+1's Q/K/a/b/V overlapped with U/O/H MMAs!
+      bool next_chunk_ready = false;
+      bool next_v_ready = false;
+      if (c + 1 < num_chunks) {
+        const int32_t next_begin = bos + (c + 1) * kBT;
+        const int32_t next_rem = eos - next_begin;
+        if (next_rem >= kBT) {
+          const bfloat16_t* next_src = packed + static_cast<int64_t>(next_begin) * packed_stride;
+          __memcpy_async(next_q_buf, next_src + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, kBT - 1);
+          __memcpy_async(next_k_buf, next_src + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, kBT - 1);
+          if (bulk_ab) {
+            __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(next_begin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(next_begin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+          } else {
+            __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(next_begin) * heads + head,
+                           sizeof(bfloat16_t), GDRAM2NRAM,
+                           sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+            __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(next_begin) * heads + head,
+                           sizeof(bfloat16_t), GDRAM2NRAM,
+                           sizeof(bfloat16_t), heads * sizeof(bfloat16_t), kBT - 1);
+          }
+          __memcpy_async(raw_v, next_src + (2 * key_heads + head) * kDim + v_off,
+                         BV * sizeof(bfloat16_t), GDRAM2NRAM,
+                         BV * sizeof(bfloat16_t), packed_stride * sizeof(bfloat16_t), kBT - 1);
+          next_chunk_ready = true;
+          next_v_ready = true;
+        }
+      }
+
+      conv_partial_bf16_f32(buf_a, mat_bf16, w_bf16, buf_a, kBT, kBT, BV);
+
+      if constexpr (BV >= 64) {
+        // Step G (MV-fused trans.tiling.b32.cvt + fused out-of-place row_mul_vec_conv_bf16 + stride-conv!):
+        sync_psimd_cmv();
+        trans_tiling_wram_b32_cvt_bf16<kBT, BV>(w_vnew, buf_a);
+
+        __bang_mul_scalar(vec_tmp, g_cs, -1.f, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, g_last, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            vec_tmp[t] = 0.f;
+          }
+        }
+        row_mul_vec_conv_bf16(tmp_bf16_0, vec_tmp, w_ones_bv, buf_a, kBT, BV);
+        __bang_mul_scalar(state0, state0, decay, BV * kDim);
+        sync_pmv_csimd();
+        sync_psimd_cmv();
+
+        if constexpr (BV == 128) {
+          trans_nram_nram_async_b16_64x128(raw_q_or_t1, tmp_bf16_0);
+        } else {
+          trans_nram_nram_async_b16_64x64(raw_q_or_t1, tmp_bf16_0);
+        }
+
+        if (out_io1_pending) {
+          __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+          out_io1_pending = false;
+        }
+        conv_partial_bf16_cvt_dst_stride(out_bf16, mat_aqk, w_vnew, buf_b, kBT, kBT, BV);
+        sync_psimd_cio();
+        const int64_t out_off = (static_cast<int64_t>(begin) * heads + head) * kDim + v_off;
+        __memcpy_async(out_g + out_off,
+                       out_bf16,
+                       BV * sizeof(bfloat16_t),
+                       NRAM2GDRAM,
+                       heads * kDim * sizeof(bfloat16_t),
+                       BV * sizeof(bfloat16_t),
+                       length - 1);
+        out_io1_pending = true;
+
+        sync_pmv_csimd();
+        conv_partial_bf16_f32(state0, raw_q_or_t1, w_k_trans, state0, kBT, BV, kDim);
+        if (c + 1 < num_chunks) {
+          auto* state_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+          __bang_float2bfloat16_rn(state_bf16, state0, BV * kDim);
+          sync_psimd_cmv();
+          move_tiling_wram_bf16<BV, kDim>(w_state, state_bf16);
+          preloaded_w_state = true;
+        } else {
+          preloaded_w_state = false;
+        }
+      } else {
+        __bang_float2bfloat16_rn(tmp_bf16_0, buf_a, kBT * BV);
+        __sync_compute();
+        __bang_load_matrix_async(w_vnew, tmp_bf16_0, NRAM2WRAM, kBT, BV,
+                                 BV * sizeof(bfloat16_t), true);
+        __bang_transpose(raw_q_or_t1, tmp_bf16_0, kBT, BV);
+
+        __bang_mul_scalar(vec_tmp, g_cs, -1.f, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, g_last, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            vec_tmp[t] = 0.f;
+          }
+        }
+        __bang_bfloat162float(buf_a, raw_q_or_t1, BV * kBT);
+        mult_cycle_crn_f32_to_bf16(raw_q_or_t1, buf_a, vec_tmp, BV * kBT, kBT);
+        __sync_compute();
+        sync_pmv_csimd();
+
+        if (out_io1_pending) {
+          __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+          out_io1_pending = false;
+        }
+        conv_partial_bf16_cvt_dst(out_bf16, mat_aqk, w_vnew, buf_b, kBT, kBT, BV);
+        __bang_mul_scalar(state0, state0, decay, BV * kDim);
+        sync_psimd_cio();
+        const int64_t out_off = (static_cast<int64_t>(begin) * heads + head) * kDim + v_off;
+        __memcpy_async(out_g + out_off,
+                       out_bf16,
+                       BV * sizeof(bfloat16_t),
+                       NRAM2GDRAM,
+                       heads * kDim * sizeof(bfloat16_t),
+                       BV * sizeof(bfloat16_t),
+                       length - 1);
+        out_io1_pending = true;
+
+        conv_partial_bf16_f32(state0, raw_q_or_t1, w_k_trans, state0, kBT, BV, kDim);
+        if (c + 1 < num_chunks) {
+          auto* state_bf16 = reinterpret_cast<bfloat16_t*>(scratch64k + 8192);
+          __bang_float2bfloat16_rn(state_bf16, state0, BV * kDim);
+          __sync_compute();
+          __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim,
+                                   kDim * sizeof(bfloat16_t), false);
+          preloaded_w_state = true;
+        } else {
+          preloaded_w_state = false;
+        }
+      }
+      prefetched_chunk = next_chunk_ready;
+      prefetched_v = next_v_ready;
+    }
+
+    __sync_compute();
+    __sync_io();
+    __memcpy_async(cache + state_offset, state0, sizeof(state0), NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+// Pre-scaled 2-stage Prefill pair used exclusively when Stage 2 runs BV=128:
+// avoids 3x 32KB FP32 transposes inside Stage 2 (-32..-57us on large odd-wave batches like
+// TP1 B=5 c=2048, TP2 B=5/9 c=2048) while BV=32/64 keeps shared Q_ws/K_ws (-20% on small B).
+__mlu_global__ void gdn_prefill_stage1_wu_prescaled(
+    const bfloat16_t* packed,
+    const bfloat16_t* a_g,
+    const bfloat16_t* b_g,
+    const bfloat16_t* log_g,
+    const bfloat16_t* bias_g,
+    const int32_t* cu_g,
+    const int32_t* chunk_indices_g,
+    bfloat16_t* W_ws,
+    bfloat16_t* U_ws,
+    bfloat16_t* Qg_ws,
+    bfloat16_t* Kt_ws,
+    bfloat16_t* Aqk_ws,
+    float* chunk_decay_ws,
+    int32_t total_chunks,
+    int32_t n,
+    int32_t heads,
+    int32_t key_heads,
+    int32_t tokens) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_bf16 = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_f32 = reinterpret_cast<float*>(wram_pool);
+  auto* w_k_trans = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_incl = reinterpret_cast<float*>(wram_pool + 16384);
+  auto* w_ones_64 = reinterpret_cast<float*>(wram_pool + 20480);
+
+  __nram__ bfloat16_t raw_q[kBT * kDim];
+  __nram__ bfloat16_t raw_k[kBT * kDim];
+  __nram__ bfloat16_t raw_v_buf[2][kBT * kDim];
+  __nram__ bfloat16_t a_t[kBT * 16];
+  __nram__ bfloat16_t b_t[kBT * 16];
+  __nram__ bfloat16_t raw_a[kBT];
+  __nram__ bfloat16_t raw_b[kBT];
+
+  __nram__ bfloat16_t out_qg[kBT * kDim];
+  __nram__ bfloat16_t out_kt[kBT * kDim];
+  __nram__ bfloat16_t out_u[kBT * kDim];
+  __nram__ bfloat16_t out_w[kBT * kDim];
+  __nram__ bfloat16_t mat_aqk_pair[2][kBT * kBT];
+  bfloat16_t* mat_aqk = mat_aqk_pair[0];
+  __nram__ bfloat16_t mat_bf16[kBT * kBT];
+  __nram__ bfloat16_t tmp_bf16_t[kDim * kBT];
+
+  __nram__ float Q_norm_t[kDim * kBT];
+  __nram__ float K_norm_t[kDim * kBT];
+  __nram__ float buf_a[kBT * kDim];
+  __nram__ float buf_b[kBT * kDim];
+  float* decay_mat = buf_a;
+
+  __nram__ float gram_k[kBT * kBT];
+  __nram__ float gram_q[kBT * kBT];
+  __nram__ float inv_scratch[4 * kBT * kBT];
+  float* inverse = inv_scratch;
+  float* power = inv_scratch + kBT * kBT;
+  float* power_tmp = inv_scratch + 2 * kBT * kBT;
+  float* off_diag = inv_scratch + 3 * kBT * kBT;
+  float* inv_mat0 = inv_scratch;
+  float* inv_mat1 = inv_scratch + kBT * kBT;
+  float* inv_cb = inv_scratch + 2 * kBT * kBT;
+  auto* tmp_k_t = reinterpret_cast<bfloat16_t*>(inv_scratch);
+  __nram__ float strict_mask[kBT * kBT];
+  __nram__ float incl_mask[kBT * kBT];
+
+  constexpr int32_t kMaxCachedSeqs = 256;
+  constexpr int32_t kMaxCachedChunks = 1024;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];
+  __nram__ int32_t ci_local[2 * kMaxCachedChunks];
+
+  __nram__ float g_pair[8 * kBT];
+  __nram__ float g_cs_pair[8 * kBT];
+  __nram__ float beta_pair[8 * kBT];
+  __nram__ float exp_gcs_pair[8 * kBT];
+  __nram__ float vec_tmp[8 * kBT];
+  __nram__ float head_log_n[128];
+  __nram__ float head_bias_n[128];
+  __nram__ bfloat16_t head_raw[128];
+  __nram__ float eye4x16[1024];
+  __nram__ uint32_t inv_offsets[192];
+
+  const uint32_t u_kh = static_cast<uint32_t>(key_heads);
+  const int32_t heads_per_q = static_cast<int32_t>(static_cast<uint32_t>(heads) / u_kh);
+  const bool cache_cu = (n <= kMaxCachedSeqs);
+  const bool cache_ci = (chunk_indices_g != nullptr) && (total_chunks <= kMaxCachedChunks);
+  const bool cache_heads = (heads <= 128);
+  const bool bulk_ab = (heads <= 128) && (heads_per_q <= 16);
+
+  if (cache_cu) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+  }
+  if (cache_ci) {
+    __memcpy_async(ci_local, chunk_indices_g, 2 * total_chunks * sizeof(int32_t), GDRAM2NRAM);
+  }
+
+  init_tril_masks(strict_mask, incl_mask);
+  gdn_inverse::init_eye4x16(eye4x16);
+  gdn_inverse::init_4x4_pair_offsets(inv_offsets);
+  if (cache_heads) {
+    __bang_write_value(head_raw, 128, static_cast<bfloat16_t>(0.f));
+  }
+  __bang_write_value(vec_tmp, kBT, 1.f);
+  __sync_compute();
+  __bang_load_matrix_async(w_incl, incl_mask, NRAM2WRAM, kBT, kBT, kBT * sizeof(float), false);
+  __bang_load_matrix_async(w_ones_64, vec_tmp, NRAM2WRAM, kBT, 1, sizeof(float), false);
+  if (cache_heads) {
+    __memcpy(head_raw, log_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+    __bang_bfloat162float(head_log_n, head_raw, 128);
+    __bang_mul_scalar(head_log_n, head_log_n, kLog2E, 128);
+    __bang_pow2(head_log_n, head_log_n, 128);
+    __memcpy(head_raw, bias_g, heads * sizeof(bfloat16_t), GDRAM2NRAM);
+    __bang_bfloat162float(head_bias_n, head_raw, 128);
+    __sync_compute();
+  }
+  __sync_io();
+  __sync_move();
+  __bang_add_scalar(incl_mask, incl_mask, -1.f, kBT * kBT);
+  __bang_mul_scalar(incl_mask, incl_mask, 1.e10f, kBT * kBT);
+  __sync_compute();
+
+  int32_t eff_chunks = total_chunks;
+  bool has_prefix = false;
+  if (chunk_indices_g == nullptr) {
+    const int64_t cap64 = total_chunks > 0 ? static_cast<int64_t>(total_chunks) : 0;
+    int64_t eff_chunks64 = 0;
+    if (cache_cu) {
+      // Reuse unused ci_local (8 KB) as NRAM chunk prefix-sum table [0..n] (<= 1 KB)
+      // so Stage 1 gets O(1)/O(log n) lookup from authoritative cu_seqlens with 0 extra NRAM.
+      ci_local[0] = 0;
+      has_prefix = true;
+      int32_t bos_s = cu_local[0];
+      for (int32_t s = 0; s < n; ++s) {
+        const int32_t eos_s = cu_local[s + 1];
+        if (bos_s >= 0 && eos_s > bos_s && eos_s <= tokens) {
+          eff_chunks64 += (static_cast<int64_t>(eos_s) - static_cast<int64_t>(bos_s) + kBT - 1) >> 6;
+          if (eff_chunks64 > cap64) {
+            eff_chunks64 = cap64;
+          }
+        }
+        ci_local[s + 1] = static_cast<int32_t>(eff_chunks64);
+        bos_s = eos_s;
+      }
+    } else {
+      for (int32_t s = 0; s < n; ++s) {
+        const int32_t bos_s = __load_gdram(cu_g + s);
+        const int32_t eos_s = __load_gdram(cu_g + s + 1);
+        if (bos_s >= 0 && eos_s > bos_s && eos_s <= tokens) {
+          eff_chunks64 += (static_cast<int64_t>(eos_s) - static_cast<int64_t>(bos_s) + kBT - 1) >> 6;
+          if (eff_chunks64 > cap64) {
+            eff_chunks64 = cap64;
+            break;
+          }
+        }
+      }
+    }
+    eff_chunks = static_cast<int32_t>(eff_chunks64);
+  }
+  const int32_t total_qjobs = eff_chunks * key_heads;
+  const bool fast_pair_gates = bulk_ab && (heads_per_q <= 8);
+  const int64_t packed_stride = static_cast<int64_t>(2 * key_heads + heads) * kDim;
+  bool io1_pending = false;
+  int vslot = 0;
+  bool prefetched_qjob = false;
+  int32_t pf_begin = 0, pf_length = 0;
+  int32_t seq_hint = 0;
+
+  auto* a_chunk = reinterpret_cast<bfloat16_t*>(gram_k);  // 16 KB (supports bulk_ab up to hv=128!)
+  auto* b_chunk = reinterpret_cast<bfloat16_t*>(gram_q);  // 16 KB
+  auto* next_q_buf = reinterpret_cast<bfloat16_t*>(Q_norm_t);
+  auto* next_k_buf = reinterpret_cast<bfloat16_t*>(K_norm_t);
+  auto* next_a_buf = reinterpret_cast<bfloat16_t*>(gram_k);  // 16 KB (disjoint from next_b_buf)
+  auto* next_b_buf = reinterpret_cast<bfloat16_t*>(gram_q);  // 16 KB (disjoint up to hv=128)
+
+  auto get_chunk_span = [&](int32_t cid_arg, int32_t& out_begin, int32_t& out_len) -> bool {
+    int32_t seq, local_c;
+    if (chunk_indices_g != nullptr) {
+      seq = cache_ci ? ci_local[cid_arg * 2] : __load_gdram(chunk_indices_g + cid_arg * 2);
+      local_c = cache_ci ? ci_local[cid_arg * 2 + 1] : __load_gdram(chunk_indices_g + cid_arg * 2 + 1);
+    } else if (has_prefix) {
+      if (cid_arg < 0 || cid_arg >= eff_chunks) {
+        out_begin = 0;
+        out_len = 0;
+        return false;
+      }
+      // Monotonic O(1) fast path + O(log n) upper_bound fallback (handles empty/invalid seqs).
+      if (seq_hint < n && cid_arg >= ci_local[seq_hint] && cid_arg < ci_local[seq_hint + 1]) {
+        seq = seq_hint;
+      } else if (seq_hint + 1 < n && cid_arg >= ci_local[seq_hint + 1] && cid_arg < ci_local[seq_hint + 2]) {
+        seq = seq_hint + 1;
+        seq_hint = seq;
+      } else {
+        int32_t lo = 0;
+        int32_t hi = n;
+        while (lo < hi) {
+          const int32_t mid = (lo + hi + 1) >> 1;
+          if (ci_local[mid] <= cid_arg) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        seq = lo;
+        seq_hint = (seq < n) ? seq : 0;
+      }
+      local_c = cid_arg - ci_local[seq];
+    } else {
+      int32_t rem_c = cid_arg;
+      seq = 0;
+      for (; seq < n - 1; ++seq) {
+        const int32_t b_s = cache_cu ? cu_local[seq] : __load_gdram(cu_g + seq);
+        const int32_t e_s = cache_cu ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+        const int64_t l = (b_s >= 0 && e_s > b_s && e_s <= tokens)
+                              ? (static_cast<int64_t>(e_s) - static_cast<int64_t>(b_s))
+                              : 0;
+        const int32_t nc = (l > 0) ? static_cast<int32_t>((l + kBT - 1) >> 6) : 0;
+        if (rem_c < nc) break;
+        rem_c -= nc;
+      }
+      local_c = rem_c;
+    }
+    if (seq < 0 || seq >= n || local_c < 0) {
+      out_begin = 0;
+      out_len = 0;
+      return false;
+    }
+    const int32_t bos = cache_cu ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_cu ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos <= bos || eos > tokens) {
+      out_begin = 0;
+      out_len = 0;
+      return false;
+    }
+    const int64_t begin64 = static_cast<int64_t>(bos) + static_cast<int64_t>(local_c) * kBT;
+    if (begin64 >= eos) {
+      out_begin = 0;
+      out_len = 0;
+      return false;
+    }
+    out_begin = static_cast<int32_t>(begin64);
+    const int32_t rem = eos - out_begin;
+    out_len = rem < kBT ? rem : kBT;
+    return out_len > 0;
+  };
+
+  for (int32_t qjob = taskId; qjob < total_qjobs; qjob += taskDim) {
+    const uint32_t u_qjob = static_cast<uint32_t>(qjob);
+    const int32_t cid = static_cast<int32_t>(u_qjob / u_kh);
+    const int32_t qhead = static_cast<int32_t>(u_qjob % u_kh);
+    const int32_t h_base = qhead * heads_per_q;
+
+    int32_t begin, length;
+    const bfloat16_t* q_in_ptr;
+    const bfloat16_t* k_in_ptr;
+    const bfloat16_t* a_in_ptr;
+    const bfloat16_t* b_in_ptr;
+    if (prefetched_qjob) {
+      begin = pf_begin;
+      length = pf_length;
+      q_in_ptr = next_q_buf;
+      k_in_ptr = next_k_buf;
+      a_in_ptr = next_a_buf;
+      b_in_ptr = next_b_buf;
+      prefetched_qjob = false;
+    } else {
+      if (!get_chunk_span(cid, begin, length)) {
+        continue;
+      }
+      if (length < kBT) {
+        __bang_write_value(raw_q, kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __bang_write_value(raw_k, kBT * kDim, static_cast<bfloat16_t>(0.f));
+        if (bulk_ab) {
+          __bang_write_value(a_chunk, kBT * heads, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(b_chunk, kBT * heads, static_cast<bfloat16_t>(0.f));
+        }
+        __sync_compute();
+      }
+      const bfloat16_t* src0 = packed + static_cast<int64_t>(begin) * packed_stride;
+      __memcpy_async(raw_q, src0 + qhead * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+      __memcpy_async(raw_k, src0 + (key_heads + qhead) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+      if (bulk_ab) {
+        if (qjob != taskId && length == kBT) {
+          sync_psimd_cio();
+        }
+        __memcpy_async(a_chunk, a_g + static_cast<int64_t>(begin) * heads,
+                       length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+        __memcpy_async(b_chunk, b_g + static_cast<int64_t>(begin) * heads,
+                       length * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+      }
+      q_in_ptr = raw_q;
+      k_in_ptr = raw_k;
+      a_in_ptr = a_chunk;
+      b_in_ptr = b_chunk;
+    }
+    const bfloat16_t* src = packed + static_cast<int64_t>(begin) * packed_stride;
+    __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+
+    const bool use_batched_pair_inv = fast_pair_gates && (heads <= 32) && (heads_per_q == 2);
+    if (use_batched_pair_inv) {
+      if (length < kBT) {
+        __bang_write_value(raw_v_buf[0], kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __bang_write_value(raw_v_buf[1], kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+      }
+      __memcpy_async(raw_v_buf[0], src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+      __memcpy_async(raw_v_buf[1], src + (2 * key_heads + h_base + 1) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+    } else {
+      if (length < kBT) {
+        __bang_write_value(raw_v_buf[vslot], kBT * kDim, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+      }
+      __memcpy_async(raw_v_buf[vslot], src + (2 * key_heads + h_base) * kDim, kDim * 2, GDRAM2NRAM,
+                     kDim * 2, packed_stride * 2, length - 1);
+    }
+
+    // K L2-norm FIRST -> direct zero-CSIMD-transpose WRAM tiling + MV transpose overlapped with Q L2-norm!
+    __bang_transpose(tmp_k_t, k_in_ptr, kBT, kDim);
+    __bang_bfloat162float(K_norm_t, tmp_k_t, kDim * kBT);
+    __bang_mul(buf_b, K_norm_t, K_norm_t, kDim * kBT);
+    __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+    __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+    __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+    __bang_cycle_mul(K_norm_t, K_norm_t, vec_tmp, kDim * kBT, kBT);
+    __bang_float2bfloat16_rn(tmp_k_t, K_norm_t, kDim * kBT);
+    sync_psimd_cmv();
+    trans_tiling_wram_bf16<kDim, kBT>(w_bf16, tmp_k_t);
+    move_tiling_wram_bf16<kDim, kBT>(w_k_trans, tmp_k_t);
+    trans_nram_nram_async_b16_128x64(raw_k, tmp_k_t);
+
+    __bang_transpose(tmp_bf16_t, q_in_ptr, kBT, kDim);
+    __bang_bfloat162float(Q_norm_t, tmp_bf16_t, kDim * kBT);
+    __bang_mul(buf_b, Q_norm_t, Q_norm_t, kDim * kBT);
+    __bang_sumpool(vec_tmp, buf_b, kBT, 1, kDim, 1, kDim, 1, 1);
+    __bang_add_scalar(vec_tmp, vec_tmp, 1.e-6f, kBT);
+    __bang_rsqrt(vec_tmp, vec_tmp, kBT);
+    __bang_mul_scalar(vec_tmp, vec_tmp, kScale, kBT);
+    __bang_cycle_mul(Q_norm_t, Q_norm_t, vec_tmp, kDim * kBT, kBT);
+    __bang_float2bfloat16_rn(tmp_bf16_t, Q_norm_t, kDim * kBT);
+    sync_psimd_cmv();
+    trans_nram_nram_async_b16_128x64(raw_q, tmp_bf16_t);
+
+    if (fast_pair_gates) {
+      const int32_t gcnt = heads_per_q * kBT;
+      auto* a_t_tmp = reinterpret_cast<bfloat16_t*>(buf_a);
+      auto* b_t_tmp = reinterpret_cast<bfloat16_t*>(buf_b);
+      __bang_transpose(a_t_tmp, a_in_ptr, kBT, heads);
+      __bang_transpose(b_t_tmp, b_in_ptr, kBT, heads);
+      __bang_bfloat162float(beta_pair, b_t_tmp + h_base * kBT, gcnt);
+      __bang_mul_scalar(beta_pair, beta_pair, -kLog2E, gcnt);
+      __bang_pow2(beta_pair, beta_pair, gcnt);
+      __bang_add_scalar(beta_pair, beta_pair, 1.f, gcnt);
+      __bang_recip(beta_pair, beta_pair, gcnt);
+
+      __bang_bfloat162float(g_pair, a_t_tmp + h_base * kBT, gcnt);
+      for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+        __bang_add_scalar(g_pair + sub * kBT, g_pair + sub * kBT, head_bias_n[h_base + sub], kBT);
+      }
+      __bang_abs(vec_tmp, g_pair, gcnt);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, gcnt);
+      __bang_pow2(vec_tmp, vec_tmp, gcnt);
+      __bang_add_scalar(vec_tmp, vec_tmp, 1.f, gcnt);
+      __bang_log(vec_tmp, vec_tmp, gcnt);
+      __bang_relu(g_pair, g_pair, gcnt);
+      __bang_add(g_pair, g_pair, vec_tmp, gcnt);
+      for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+        __bang_mul_scalar(g_pair + sub * kBT, g_pair + sub * kBT, -head_log_n[h_base + sub], kBT);
+      }
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+          for (int32_t t = length; t < kBT; ++t) {
+            g_pair[sub * kBT + t] = 0.f;
+            beta_pair[sub * kBT + t] = 0.f;
+          }
+        }
+      }
+      __bang_conv(g_cs_pair, g_pair, w_incl, kBT, heads_per_q, 1, 1, 1, 1, 1, kBT);
+      __bang_mul_scalar(g_cs_pair, g_cs_pair, kLog2E, gcnt);
+      __bang_pow2(exp_gcs_pair, g_cs_pair, gcnt);
+    } else if (bulk_ab) {
+      auto* a_t_tmp = reinterpret_cast<bfloat16_t*>(buf_a);
+      auto* b_t_tmp = reinterpret_cast<bfloat16_t*>(buf_b);
+      __bang_transpose(a_t_tmp, a_in_ptr, kBT, heads);
+      __bang_transpose(b_t_tmp, b_in_ptr, kBT, heads);
+      sync_psimd_cmv();
+      __memcpy_async(a_t, a_t_tmp + h_base * kBT, heads_per_q * kBT * sizeof(bfloat16_t), NRAM2NRAM);
+      __memcpy_async(b_t, b_t_tmp + h_base * kBT, heads_per_q * kBT * sizeof(bfloat16_t), NRAM2NRAM);
+    }
+
+    sync_pmv_csimd();
+    conv_bf16_f32(gram_k, raw_k, w_bf16, kDim, kBT, kBT);
+    __bang_mul(gram_k, gram_k, strict_mask, kBT * kBT);
+    conv_bf16_f32(gram_q, raw_q, w_bf16, kDim, kBT, kBT);
+
+    if (use_batched_pair_inv) {
+      if (io1_pending) {
+        __sync_io0_io1_move_compute<false, true, false, false, false, false, true, true>();
+        io1_pending = false;
+      }
+      __sync_compute();
+      for (int32_t s = 0; s < 2; ++s) {
+        const int32_t job_s = cid * heads + (h_base + s);
+        const int64_t ws_off_s = static_cast<int64_t>(job_s) * kBT * kDim;
+        float* g_cs_s = g_cs_pair + s * kBT;
+        float* beta_s = beta_pair + s * kBT;
+        float* exp_gcs_s = exp_gcs_pair + s * kBT;
+        float* mat_s = (s == 0) ? inv_mat0 : inv_mat1;
+        const float g_last = g_cs_s[length - 1];
+        __store_gdram(chunk_decay_ws + job_s, exp_gcs_s[length - 1]);
+
+        if (s == 1) {
+          __sync_io0_io1_move_compute<true, true, false, false, false, false, true, false>();
+          sync_pmv_csimd();
+        }
+        mult_cycle_crn_f32_to_bf16(tmp_bf16_t, Q_norm_t, exp_gcs_s, kDim * kBT, kBT);
+        sync_psimd_cmv();
+        trans_nram_nram_async_b16_128x64(out_qg, tmp_bf16_t);
+        sync_pmv_cio();
+        __memcpy_async(Qg_ws + ws_off_s, out_qg, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+        gate_diff_outer_conv(decay_mat, g_cs_s, w_ones_64, kBT);
+        __bang_add(decay_mat, decay_mat, incl_mask, kBT * kBT);
+        __bang_pow2(decay_mat, decay_mat, kBT * kBT);
+
+        mult_crn_f32_to_bf16(mat_aqk_pair[s], gram_q, decay_mat, kBT * kBT);
+        sync_psimd_cio();
+        __memcpy_async(Aqk_ws + static_cast<int64_t>(job_s) * kBT * kBT,
+                       mat_aqk_pair[s], kBT * kBT * sizeof(bfloat16_t), NRAM2GDRAM);
+
+        __bang_mul_scalar(vec_tmp, g_cs_s, -1.f, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, g_last, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            vec_tmp[t] = 0.f;
+          }
+        }
+        sync_pmv_csimd();
+        mult_cycle_crn_f32_to_bf16(tmp_bf16_t, K_norm_t, vec_tmp, kDim * kBT, kBT);
+        sync_psimd_cmv();
+        trans_nram_nram_async_b16_128x64(out_kt, tmp_bf16_t);
+        sync_pmv_cio();
+        __memcpy_async(Kt_ws + ws_off_s, out_kt, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+        __bang_mul(mat_s, gram_k, decay_mat, kBT * kBT);
+        row_mul_vec_conv(mat_s, beta_s, w_ones_64, kBT, kBT);
+      }
+      io1_pending = true;
+
+      gdn_inverse::invert_two_unit_lower_64_batched(inv_mat0, inv_cb, w_f32, inv_offsets);
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, false>();
+
+      for (int32_t sub = 0; sub < 2; ++sub) {
+        const int32_t head = h_base + sub;
+        const int32_t job = cid * heads + head;
+        const int64_t ws_offset_128 = static_cast<int64_t>(job) * kBT * kDim;
+        float* inv_cur = (sub == 0) ? inv_mat0 : inv_mat1;
+        float* beta_vec = beta_pair + sub * kBT;
+        float* exp_gcs = exp_gcs_pair + sub * kBT;
+
+        if (sub == 1) {
+          sync_psimd_cmv();
+        }
+        trans_tiling_wram_bf16<kBT, kDim>(w_bf16, raw_v_buf[sub]);
+
+        __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+        __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, vec_tmp, kBT * kBT, kBT);
+        if (sub == 1 && io1_pending) {
+          __sync_io0_io1_move_compute<true, true, false, false, false, false, false, true>();
+          io1_pending = false;
+        }
+        if (sub == 1 && cache_heads && qjob + taskDim < total_qjobs) {
+          const uint32_t u_nqj = static_cast<uint32_t>(qjob + taskDim);
+          const int32_t ncid = static_cast<int32_t>(u_nqj / u_kh);
+          const int32_t nqh = static_cast<int32_t>(u_nqj % u_kh);
+          int32_t nbegin, nlen;
+          if (get_chunk_span(ncid, nbegin, nlen) && nlen == kBT) {
+            sync_psimd_cio();
+            const bfloat16_t* nsrc = packed + static_cast<int64_t>(nbegin) * packed_stride;
+            __memcpy_async(next_q_buf, nsrc + nqh * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            __memcpy_async(next_k_buf, nsrc + (key_heads + nqh) * kDim, kDim * 2, GDRAM2NRAM,
+                           kDim * 2, packed_stride * 2, kBT - 1);
+            __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            pf_begin = nbegin;
+            pf_length = kBT;
+            prefetched_qjob = true;
+          }
+        }
+        conv_bf16_cvt_dst(out_w, mat_bf16, w_k_trans, kBT, kBT, kDim);
+        sync_psimd_cio();
+        __memcpy_async(W_ws + ws_offset_128, out_w, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+        mult_cycle_crn_f32_to_bf16(mat_bf16, inv_cur, beta_vec, kBT * kBT, kBT);
+        if (sub == 1) {
+          sync_pmv_cio();
+        }
+        sync_pmv_csimd();
+        conv_bf16_cvt_dst(out_u, mat_bf16, w_bf16, kBT, kBT, kDim);
+        sync_psimd_cio();
+        __memcpy_async(U_ws + ws_offset_128, out_u, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+        io1_pending = true;
+      }
+      continue;
+    }
+
+    for (int32_t sub = 0; sub < heads_per_q; ++sub) {
+      const int32_t head = h_base + sub;
+      const int32_t job = cid * heads + head;
+      const int64_t ws_offset_128 = static_cast<int64_t>(job) * kBT * kDim;
+      bfloat16_t* cur_raw_v = raw_v_buf[vslot];
+
+      if (sub + 1 < heads_per_q) {
+        if (length < kBT) {
+          __bang_write_value(raw_v_buf[1 - vslot], kBT * kDim, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+        }
+        __memcpy_async(raw_v_buf[1 - vslot], src + (2 * key_heads + head + 1) * kDim, kDim * 2,
+                       GDRAM2NRAM, kDim * 2, packed_stride * 2, length - 1);
+      }
+
+      float* g_cs = g_cs_pair + (fast_pair_gates ? sub * kBT : 0);
+      float* beta_vec = beta_pair + (fast_pair_gates ? sub * kBT : 0);
+      float* exp_gcs = exp_gcs_pair + (fast_pair_gates ? sub * kBT : 0);
+
+      if (!fast_pair_gates) {
+        const float rate = cache_heads ? head_log_n[head] : expf(static_cast<float>(log_g[head]));
+        const float bias_val = cache_heads ? head_bias_n[head] : static_cast<float>(bias_g[head]);
+        const bfloat16_t* a_src_1 = raw_a;
+        const bfloat16_t* b_src_1 = raw_b;
+        if (bulk_ab) {
+          a_src_1 = a_t + sub * kBT;
+          b_src_1 = b_t + sub * kBT;
+        } else {
+          __bang_write_value(raw_a, kBT, static_cast<bfloat16_t>(0.f));
+          __bang_write_value(raw_b, kBT, static_cast<bfloat16_t>(0.f));
+          __sync_compute();
+          __memcpy_async(raw_a, a_g + static_cast<int64_t>(begin) * heads + head, 2, GDRAM2NRAM,
+                         2, heads * 2, length - 1);
+          __memcpy_async(raw_b, b_g + static_cast<int64_t>(begin) * heads + head, 2, GDRAM2NRAM,
+                         2, heads * 2, length - 1);
+          __sync_io0_io1_move_compute<true, false, false, false, false, false, false, true>();
+        }
+        __bang_bfloat162float(beta_vec, b_src_1, kBT);
+        __bang_mul_scalar(beta_vec, beta_vec, -kLog2E, kBT);
+        __bang_pow2(beta_vec, beta_vec, kBT);
+        __bang_add_scalar(beta_vec, beta_vec, 1.f, kBT);
+        __bang_recip(beta_vec, beta_vec, kBT);
+        __bang_bfloat162float(g_pair, a_src_1, kBT);
+        __bang_add_scalar(g_pair, g_pair, bias_val, kBT);
+        __bang_abs(vec_tmp, g_pair, kBT);
+        __bang_mul_scalar(vec_tmp, vec_tmp, -kLog2E, kBT);
+        __bang_pow2(vec_tmp, vec_tmp, kBT);
+        __bang_add_scalar(vec_tmp, vec_tmp, 1.f, kBT);
+        __bang_log(vec_tmp, vec_tmp, kBT);
+        __bang_relu(g_pair, g_pair, kBT);
+        __bang_add(g_pair, g_pair, vec_tmp, kBT);
+        __bang_mul_scalar(g_pair, g_pair, -rate, kBT);
+        if (length < kBT) {
+          __sync_compute();
+          for (int32_t t = length; t < kBT; ++t) {
+            g_pair[t] = 0.f;
+            beta_vec[t] = 0.f;
+          }
+        }
+        __bang_conv(g_cs, g_pair, w_incl, kBT, 1, 1, 1, 1, 1, 1, kBT);
+        __bang_mul_scalar(g_cs, g_cs, kLog2E, kBT);
+        __bang_pow2(exp_gcs, g_cs, kBT);
+      }
+
+      __sync_compute();
+      const float g_last = g_cs[length - 1];
+      __store_gdram(chunk_decay_ws + job, exp_gcs[length - 1]);
+
+      mult_cycle_crn_f32_to_bf16(tmp_bf16_t, Q_norm_t, exp_gcs, kDim * kBT, kBT);
+      __bang_transpose(out_qg, tmp_bf16_t, kDim, kBT);
+      __sync_compute();
+      __memcpy_async(Qg_ws + ws_offset_128, out_qg, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+      io1_pending = true;
+
+      gate_diff_outer_conv(decay_mat, g_cs, w_ones_64, kBT);
+      __bang_add(decay_mat, decay_mat, incl_mask, kBT * kBT);
+      __bang_pow2(decay_mat, decay_mat, kBT * kBT);
+
+      mult_crn_f32_to_bf16(mat_aqk, gram_q, decay_mat, kBT * kBT);
+      __sync_compute();
+      __memcpy_async(Aqk_ws + static_cast<int64_t>(job) * kBT * kBT,
+                     mat_aqk, kBT * kBT * sizeof(bfloat16_t), NRAM2GDRAM);
+
+      __bang_mul_scalar(vec_tmp, g_cs, -1.f, kBT);
+      __bang_add_scalar(vec_tmp, vec_tmp, g_last, kBT);
+      __bang_pow2(vec_tmp, vec_tmp, kBT);
+      if (length < kBT) {
+        __sync_compute();
+        for (int32_t t = length; t < kBT; ++t) {
+          vec_tmp[t] = 0.f;
+        }
+      }
+      mult_cycle_crn_f32_to_bf16(tmp_bf16_t, K_norm_t, vec_tmp, kDim * kBT, kBT);
+      __bang_transpose(out_kt, tmp_bf16_t, kDim, kBT);
+      __sync_compute();
+      __memcpy_async(Kt_ws + ws_offset_128, out_kt, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+      __bang_mul(power, gram_k, decay_mat, kBT * kBT);
+      __bang_mul_scalar(vec_tmp + kBT, beta_vec, -1.f, kBT);
+      row_mul_vec_conv(power, vec_tmp + kBT, w_ones_64, kBT, kBT);
+
+      gdn_inverse::invert_unit_lower_64_schur(inverse, power, power_tmp, off_diag, w_f32, eye4x16);
+
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+      trans_tiling_wram_bf16<kBT, kDim>(w_bf16, cur_raw_v);
+
+      if (sub == heads_per_q - 1 && qjob + taskDim < total_qjobs) {
+        const uint32_t u_nqj = static_cast<uint32_t>(qjob + taskDim);
+        const int32_t ncid = static_cast<int32_t>(u_nqj / u_kh);
+        const int32_t nqh = static_cast<int32_t>(u_nqj % u_kh);
+        int32_t nbegin, nlen;
+        if (get_chunk_span(ncid, nbegin, nlen) && nlen == kBT) {
+          sync_psimd_cio();
+          const bfloat16_t* nsrc = packed + static_cast<int64_t>(nbegin) * packed_stride;
+          __memcpy_async(next_q_buf, nsrc + nqh * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, kBT - 1);
+          __memcpy_async(next_k_buf, nsrc + (key_heads + nqh) * kDim, kDim * 2, GDRAM2NRAM,
+                         kDim * 2, packed_stride * 2, kBT - 1);
+          if (bulk_ab) {
+            __memcpy_async(next_a_buf, a_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+            __memcpy_async(next_b_buf, b_g + static_cast<int64_t>(nbegin) * heads,
+                           kBT * heads * sizeof(bfloat16_t), GDRAM2NRAM);
+          }
+          pf_begin = nbegin;
+          pf_length = kBT;
+          prefetched_qjob = true;
+        }
+      }
+
+      __bang_mul(vec_tmp, beta_vec, exp_gcs, kBT);
+      __bang_mul_scalar(vec_tmp, vec_tmp, -1.f, kBT);
+      mult_cycle_crn_f32_to_bf16(mat_bf16, inverse, vec_tmp, kBT * kBT, kBT);
+      if (io1_pending) {
+        __sync_io0_io1_move_compute<true, true, false, false, false, false, false, true>();
+        io1_pending = false;
+      }
+      conv_bf16_cvt_dst(out_w, mat_bf16, w_k_trans, kBT, kBT, kDim);
+      __sync_compute();
+      __memcpy_async(W_ws + ws_offset_128, out_w, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+
+      mult_cycle_crn_f32_to_bf16(mat_bf16, inverse, beta_vec, kBT * kBT, kBT);
+      __sync_compute();
+      __sync_move();
+      conv_bf16_cvt_dst(out_u, mat_bf16, w_bf16, kBT, kBT, kDim);
+      __sync_compute();
+      __memcpy_async(U_ws + ws_offset_128, out_u, kBT * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+      io1_pending = true;
+      vslot = 1 - vslot;
+    }
+  }
+  if (io1_pending) {
+    __sync_io();
+  }
+}
+
+__mlu_global__ void gdn_prefill_stage2_prescaled_128(
+    const bfloat16_t* W_ws,
+    const bfloat16_t* U_ws,
+    const bfloat16_t* Qg_ws,
+    const bfloat16_t* Kt_ws,
+    const bfloat16_t* Aqk_ws,
+    const float* chunk_decay_ws,
+    float* cache,
+    const int32_t* slots,
+    const bool* has_initial,
+    const int32_t* cu_g,
+    bfloat16_t* out_g,
+    int32_t n,
+    int32_t heads,
+    int32_t max_chunks,
+    int32_t tokens,
+    int32_t num_slots) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t BV = kDim;
+
+  __wram__ uint8_t wram_pool[524288];
+  auto* w_kt = reinterpret_cast<bfloat16_t*>(wram_pool);
+  auto* w_vnew = reinterpret_cast<bfloat16_t*>(wram_pool + 8192);
+  auto* w_state = reinterpret_cast<bfloat16_t*>(wram_pool + 16384);
+  auto* w_ones_bv = reinterpret_cast<float*>(wram_pool + 24576);
+
+  __nram__ float state[BV * kDim];
+  __nram__ bfloat16_t state_bf16[BV * kDim];
+
+  __nram__ bfloat16_t W_buf0[kBT * kDim];
+  __nram__ bfloat16_t W_buf1[kBT * kDim];
+  __nram__ bfloat16_t Qg_buf0[kBT * kDim];
+  __nram__ bfloat16_t Qg_buf1[kBT * kDim];
+  __nram__ bfloat16_t Kt_buf0[kBT * kDim];
+  __nram__ bfloat16_t Kt_buf1[kBT * kDim];
+  __nram__ bfloat16_t U_buf0[kBT * BV];
+  __nram__ bfloat16_t U_buf1[kBT * BV];
+  __nram__ bfloat16_t Aqk_buf0[kBT * kBT];
+  __nram__ bfloat16_t Aqk_buf1[kBT * kBT];
+
+  __nram__ float O_f32[kBT * BV];
+  __nram__ float dS_f32[BV * kDim];
+  float* P_f32 = dS_f32;
+  float* U_f32 = dS_f32 + kBT * BV;
+  __nram__ bfloat16_t vnew_bf16[kBT * BV];
+  __nram__ bfloat16_t vnew_t_bf16[BV * kBT];
+  __nram__ bfloat16_t out_bf16_0[kBT * BV];
+  __nram__ bfloat16_t out_bf16_1[kBT * BV];
+  constexpr int32_t kMaxCachedSeqs = 256;
+  constexpr int32_t kMaxCachedChunks = 64;
+  __nram__ int32_t cu_local[kMaxCachedSeqs + 1];
+  __nram__ int32_t slots_local[kMaxCachedSeqs];
+  __nram__ uint8_t has_init_local[kMaxCachedSeqs];
+  __nram__ float decays_local[kMaxCachedChunks];
+  const bool cache_meta = (n <= kMaxCachedSeqs);
+  if (cache_meta) {
+    __memcpy_async(cu_local, cu_g, (n + 1) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(slots_local, slots, n * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(has_init_local, reinterpret_cast<const uint8_t*>(has_initial),
+                   n * sizeof(uint8_t), GDRAM2NRAM);
+  }
+  __bang_write_value(O_f32, BV, 1.f);
+  __sync_compute();
+  __bang_load_matrix_async(w_ones_bv, O_f32, NRAM2WRAM, BV, 1, sizeof(float), false);
+  if (cache_meta) {
+    __sync_io();
+  }
+  __sync_move();
+
+  if (!gdn_cu_is_full_partition(cu_g, cu_local, cache_meta, n, tokens)) {
+    gdn_zero_output_all_cores(out_g, tokens, heads, out_bf16_0, kBT);
+    return;
+  }
+
+  const int32_t total_jobs = n * heads;
+  const uint32_t u_heads = static_cast<uint32_t>(heads);
+  for (int32_t job = taskId; job < total_jobs; job += taskDim) {
+    const uint32_t u_job = static_cast<uint32_t>(job);
+    const int32_t seq = static_cast<int32_t>(u_job / u_heads);
+    const int32_t head = static_cast<int32_t>(u_job % u_heads);
+
+    const int32_t bos = cache_meta ? cu_local[seq] : __load_gdram(cu_g + seq);
+    const int32_t eos = cache_meta ? cu_local[seq + 1] : __load_gdram(cu_g + seq + 1);
+    if (bos < 0 || eos < bos || eos > tokens) {
+      continue;
+    }
+    const int32_t seq_len = eos - bos;
+    const int32_t num_chunks = (seq_len + kBT - 1) >> 6;
+
+    int32_t chunk_base = 0;
+    for (int32_t s = 0; s < seq; ++s) {
+      const int32_t b_s = cache_meta ? cu_local[s] : __load_gdram(cu_g + s);
+      const int32_t e_s = cache_meta ? cu_local[s + 1] : __load_gdram(cu_g + s + 1);
+      if (b_s >= 0 && e_s > b_s && e_s <= tokens) {
+        chunk_base += (e_s - b_s + kBT - 1) >> 6;
+      }
+    }
+
+    const int32_t slot = cache_meta ? slots_local[seq] : __load_gdram(slots + seq);
+    if (slot <= 0 || slot >= num_slots) {
+      if (seq_len > 0) {
+        __bang_write_value(out_bf16_0, kBT * BV, static_cast<bfloat16_t>(0.f));
+        __sync_compute();
+        for (int32_t c = 0; c < num_chunks; ++c) {
+          const int32_t begin = bos + c * kBT;
+          const int32_t rem = eos - begin;
+          const int32_t length = rem < kBT ? rem : kBT;
+          const int64_t out_off =
+              (static_cast<int64_t>(begin) * heads + head) * kDim;
+          __memcpy(out_g + out_off,
+                   out_bf16_0,
+                   BV * sizeof(bfloat16_t),
+                   NRAM2GDRAM,
+                   heads * kDim * sizeof(bfloat16_t),
+                   BV * sizeof(bfloat16_t),
+                   length - 1);
+        }
+      }
+      continue;
+    }
+    const int64_t state_offset = (static_cast<int64_t>(slot) * heads + head) * kDim * kDim;
+    const bool has_init =
+        cache_meta ? (has_init_local[seq] != 0)
+                   : (__load_gdram(reinterpret_cast<const uint8_t*>(has_initial) + seq) != 0);
+    if (has_init) {
+      __memcpy_async(state, cache + state_offset, sizeof(state), GDRAM2NRAM);
+    } else {
+      __bang_write_value(state, BV * kDim, 0.f);
+    }
+
+    if (num_chunks <= 0) {
+      __sync_io();
+      __sync_compute();
+      __memcpy(cache + state_offset, state, sizeof(state), NRAM2GDRAM);
+      continue;
+    }
+    if (chunk_base < 0 || chunk_base + num_chunks > max_chunks) {
+      __sync_io();
+      __bang_write_value(out_bf16_0, kBT * BV, static_cast<bfloat16_t>(0.f));
+      __sync_compute();
+      for (int32_t c = 0; c < num_chunks; ++c) {
+        const int32_t begin = bos + c * kBT;
+        const int32_t rem = eos - begin;
+        const int32_t length = rem < kBT ? rem : kBT;
+        const int64_t out_off =
+            (static_cast<int64_t>(begin) * heads + head) * kDim;
+        __memcpy(out_g + out_off,
+                 out_bf16_0,
+                 BV * sizeof(bfloat16_t),
+                 NRAM2GDRAM,
+                 heads * kDim * sizeof(bfloat16_t),
+                 BV * sizeof(bfloat16_t),
+                 length - 1);
+      }
+      continue;
+    }
+
+    const bool cache_decays = (num_chunks <= kMaxCachedChunks);
+    if (cache_decays) {
+      __memcpy_async(decays_local,
+                     chunk_decay_ws + static_cast<int64_t>(chunk_base) * heads + head,
+                     sizeof(float), GDRAM2NRAM,
+                     sizeof(float), static_cast<int64_t>(heads) * sizeof(float), num_chunks - 1);
+    }
+
+    auto issue_chunk_load = [&](int32_t c_idx,
+                                bfloat16_t* W_dst,
+                                bfloat16_t* Qg_dst,
+                                bfloat16_t* Kt_dst,
+                                bfloat16_t* U_dst,
+                                bfloat16_t* Aqk_dst) {
+      const int64_t g_job = static_cast<int64_t>(chunk_base + c_idx) * heads + head;
+      const int64_t off128 = g_job * kBT * kDim;
+      __memcpy_async(W_dst, W_ws + off128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(Qg_dst, Qg_ws + off128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(Kt_dst, Kt_ws + off128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(U_dst, U_ws + off128, kBT * kDim * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(Aqk_dst, Aqk_ws + g_job * kBT * kBT,
+                     kBT * kBT * sizeof(bfloat16_t), GDRAM2NRAM);
+    };
+
+    auto run_one_chunk = [&](int32_t c,
+                             bfloat16_t* W_c,
+                             bfloat16_t* Qg_c,
+                             bfloat16_t* Kt_c,
+                             bfloat16_t* U_c,
+                             bfloat16_t* Aqk_c,
+                             bfloat16_t* out_c,
+                             bfloat16_t* W_n,
+                             bfloat16_t* Qg_n,
+                             bfloat16_t* Kt_n,
+                             bfloat16_t* U_n,
+                             bfloat16_t* Aqk_n) {
+      const int32_t begin = bos + c * kBT;
+      const int32_t rem = eos - begin;
+      const int32_t length = rem < kBT ? rem : kBT;
+      const float decay = cache_decays
+                              ? decays_local[c]
+                              : __load_gdram(chunk_decay_ws + static_cast<int64_t>(chunk_base + c) * heads + head);
+
+      if (c + 1 < num_chunks) {
+        if (c >= 1) {
+          sync_pmv_cio();
+        }
+        issue_chunk_load(c + 1, W_n, Qg_n, Kt_n, U_n, Aqk_n);
+      }
+
+      __bang_bfloat162float(U_f32, U_c, kBT * BV);
+
+      sync_pmv_csimd();
+      trans_tiling_wram_bf16<kBT, kDim>(w_kt, Kt_c);
+      conv_partial_bf16_f32(U_f32, W_c, w_state, U_f32, kDim, kBT, BV);
+      conv_bf16_f32(O_f32, Qg_c, w_state, kDim, kBT, BV);
+
+      sync_psimd_cmv();
+      trans_tiling_wram_b32_cvt_bf16<kBT, BV>(w_vnew, U_f32);
+      __bang_float2bfloat16_rn(vnew_bf16, U_f32, kBT * BV);
+      __bang_mul_scalar(state, state, decay, BV * kDim);
+
+      sync_pmv_csimd();
+      sync_psimd_cmv();
+      trans_nram_nram_async_b16_64x128(vnew_t_bf16, vnew_bf16);
+      if (c >= 2) {
+        __sync_io0_io1_move_compute<false, true, false, false, false, false, false, true>();
+      }
+      conv_partial_bf16_cvt_dst_stride(out_c, Aqk_c, w_vnew, O_f32, kBT, kBT, BV);
+      sync_psimd_cio();
+      const int64_t out_off = (static_cast<int64_t>(begin) * heads + head) * kDim;
+      __memcpy_async(out_g + out_off,
+                     out_c,
+                     BV * sizeof(bfloat16_t),
+                     NRAM2GDRAM,
+                     heads * kDim * sizeof(bfloat16_t),
+                     BV * sizeof(bfloat16_t),
+                     length - 1);
+
+      sync_pmv_csimd();
+      conv_partial_bf16_f32(state, vnew_t_bf16, w_kt, state, kBT, BV, kDim);
+      if (c + 1 < num_chunks) {
+        __bang_float2bfloat16_rn(state_bf16, state, BV * kDim);
+        sync_psimd_cmv();
+        move_tiling_wram_bf16<BV, kDim>(w_state, state_bf16);
+        __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+      } else {
+        __sync_compute();
+      }
+    };
+
+    issue_chunk_load(0, W_buf0, Qg_buf0, Kt_buf0, U_buf0, Aqk_buf0);
+    if (!has_init) {
+      __bang_write_value(state_bf16, BV * kDim, static_cast<bfloat16_t>(0.f));
+      __sync_compute();
+      __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim, kDim * sizeof(bfloat16_t), false);
+      __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
+    } else {
+      __sync_io();
+      __bang_float2bfloat16_rn(state_bf16, state, BV * kDim);
+      __sync_compute();
+      __bang_load_matrix_async(w_state, state_bf16, NRAM2WRAM, BV, kDim, kDim * sizeof(bfloat16_t), false);
+    }
+
+    for (int32_t c = 0; c < num_chunks; c += 2) {
+      run_one_chunk(c,
+                    W_buf0, Qg_buf0, Kt_buf0, U_buf0, Aqk_buf0, out_bf16_0,
+                    W_buf1, Qg_buf1, Kt_buf1, U_buf1, Aqk_buf1);
+      if (c + 1 < num_chunks) {
+        run_one_chunk(c + 1,
+                      W_buf1, Qg_buf1, Kt_buf1, U_buf1, Aqk_buf1, out_bf16_1,
+                      W_buf0, Qg_buf0, Kt_buf0, U_buf0, Aqk_buf0);
+      }
+    }
+
+    __sync_compute();
+    __memcpy_async(cache + state_offset, state, sizeof(state), NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+}  // namespace
+
+extern "C" int32_t bangc_gdn_prefill(void* queue,
+                                     const void* packed_raw,
+                                     const void* a_raw,
+                                     const void* b_raw,
+                                     const void* log_raw,
+                                     const void* bias_raw,
+                                     float* cache,
+                                     const int32_t* slots,
+                                     const bool* has_initial,
+                                     const int32_t* cu,
+                                     const int32_t* chunk_indices,
+                                     void* out_raw,
+                                     void* ws_ptr,
+                                     int32_t total_chunks,
+                                     int32_t n,
+                                     int32_t h,
+                                     int32_t hv,
+                                     int32_t tokens,
+                                     int32_t num_slots) {
+  const auto* packed = static_cast<const bfloat16_t*>(packed_raw);
+  const auto* a = static_cast<const bfloat16_t*>(a_raw);
+  const auto* b = static_cast<const bfloat16_t*>(b_raw);
+  const auto* log = static_cast<const bfloat16_t*>(log_raw);
+  const auto* bias = static_cast<const bfloat16_t*>(bias_raw);
+  auto* out = static_cast<bfloat16_t*>(out_raw);
+  if (n == 0 || tokens == 0 || total_chunks == 0) {
+    return 0;
+  }
+  if (n < 0 || h <= 0 || hv <= 0 || hv % h || tokens < 0 || num_slots < 0) {
+    return 1;
+  }
+  const int64_t min_ws_chunks = (static_cast<int64_t>(tokens) + 63) / 64 + n;
+  const int64_t ws_chunks =
+      (static_cast<int64_t>(total_chunks) > min_ws_chunks)
+          ? static_cast<int64_t>(total_chunks)
+          : min_ws_chunks;
+  auto q = static_cast<cnrtQueue_t>(queue);
+  auto make_grid = [](int64_t jobs) -> cnrtDim3_t {
+    const int64_t clusters = (jobs + 3) / 4;
+    const uint32_t y = static_cast<uint32_t>(clusters < 1 ? 1 : (clusters > 8 ? 8 : clusters));
+    return cnrtDim3_t{4, y, 1};
+  };
+  const int64_t nh = static_cast<int64_t>(n) * h;
+  const int64_t nhv = static_cast<int64_t>(n) * hv;
+  const int64_t npairs = nhv >> 1;
+  const bool is_even_pair_ratio = ((hv % (2 * h)) == 0) && (hv <= 128);
+  const bool short_ctx = (total_chunks <= 2 * n) && (hv <= 128);
+  const bool use_fused_paired = is_even_pair_ratio && (npairs >= 25 || (short_ctx && npairs >= 17));
+  const bool use_fused_3to1 = (hv == 3 * h && hv <= 128 && nh >= 22);
+  const bool use_fused_single = (!use_fused_paired && !use_fused_3to1) &&
+                                (hv <= 128 && (nhv == 32 || short_ctx));
+
+  if (use_fused_paired) {
+    const int32_t full_pairs = static_cast<int32_t>((npairs / 32) * 32);
+    const int32_t rem_pairs = static_cast<int32_t>(npairs - full_pairs);
+    if (rem_pairs == 0 || rem_pairs > 16) {
+      gdn_prefill_fused_paired<<<make_grid(npairs), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, static_cast<int32_t>(npairs), 2, tokens, num_slots);
+      return static_cast<int>(cnrtGetLastError());
+    }
+    gdn_prefill_fused_paired<<<make_grid(full_pairs), cnrtFuncTypeUnion1, q>>>(
+        packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+        n, hv, h, full_pairs, 2, tokens, num_slots);
+    const int32_t vh_start = full_pairs * 2;
+    const int32_t rem_vh = rem_pairs * 2;
+    const int32_t p_per_seq = hv >> 1;
+    if (rem_vh <= 16 && ws_ptr != nullptr && (32 % p_per_seq == 0) && total_chunks >= 4 * n) {
+      const int32_t full_seqs = full_pairs / p_per_seq;
+      const int32_t rem_n = n - full_seqs;
+      const int64_t n_ch = ws_chunks * hv;
+      const int64_t n_cq = ws_chunks * h;
+      const int64_t sz_v128 = n_ch * kBT * kDim;
+      const int64_t sz_q128 = n_cq * kBT * kDim;
+      const int64_t sz_v64 = n_ch * kBT * kBT;
+      auto* base_bf16 = static_cast<bfloat16_t*>(ws_ptr);
+      bfloat16_t* W_ws = base_bf16;
+      bfloat16_t* U_ws = W_ws + sz_v128;
+      bfloat16_t* Q_ws = U_ws + sz_v128;
+      bfloat16_t* K_ws = Q_ws + sz_q128;
+      bfloat16_t* Aqk_ws = K_ws + sz_q128;
+      auto* gate_ws = reinterpret_cast<float*>(Aqk_ws + sz_v64);
+      const int32_t tail_max_chunks = static_cast<int32_t>(ws_chunks);
+
+      gdn_prefill_stage1_wu<<<make_grid(n_cq), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cu + full_seqs, nullptr,
+          W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+          tail_max_chunks, rem_n, hv, h, tokens);
+      if (rem_vh <= 8) {
+        gdn_prefill_stage2_recurrence_o<32><<<make_grid(rem_vh * 4), cnrtFuncTypeUnion1, q>>>(
+            W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+            cache, slots + full_seqs, has_initial + full_seqs, cu + full_seqs, out,
+            rem_n, hv, h, tail_max_chunks, tokens, num_slots, full_seqs, n);
+      } else {
+        gdn_prefill_stage2_recurrence_o<64><<<make_grid(rem_vh * 2), cnrtFuncTypeUnion1, q>>>(
+            W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+            cache, slots + full_seqs, has_initial + full_seqs, cu + full_seqs, out,
+            rem_n, hv, h, tail_max_chunks, tokens, num_slots, full_seqs, n);
+      }
+      return static_cast<int>(cnrtGetLastError());
+    }
+    if (rem_vh <= 8) {
+      gdn_prefill_fused_tile<32><<<make_grid(rem_vh * 4), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, vh_start, 1);
+    } else if (rem_vh <= 16) {
+      gdn_prefill_fused_tile<64><<<make_grid(rem_vh * 2), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, vh_start, 1);
+    } else {
+      gdn_prefill_fused_tile<128><<<make_grid(rem_vh), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, vh_start, 1);
+    }
+    return static_cast<int>(cnrtGetLastError());
+  }
+  if (use_fused_3to1) {
+    // True-3:1 Single-Kernel Fused Prefill (gdn_prefill_fused_triple):
+    //   1) full 32-core waves (full_nh) via ONE launch of gdn_prefill_fused_triple (3 V-heads/core, shared Q/K/Gram!)
+    //   2) small odd-wave tail (rem_nh in 1..16 -> rem_vh = rem_nh * 3 in 3..48):
+    //      - rem_vh <= 8/16/32: single zero-workspace fused_tile<32/64/128> wave!
+    //      - rem_vh in 33..48 & seq-aligned & long ctx: fast 2-stage BV=64 on tail seqs only!
+    const int32_t full_nh = static_cast<int32_t>((nh / 32) * 32);
+    const int32_t rem_nh = static_cast<int32_t>(nh - full_nh);
+    if (rem_nh == 0 || rem_nh > 16) {
+      gdn_prefill_fused_triple<<<make_grid(nh), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, static_cast<int32_t>(nh), tokens, num_slots);
+      return static_cast<int>(cnrtGetLastError());
+    }
+    const int32_t vh_split = full_nh * 3;
+    const int32_t rem_vh = rem_nh * 3;
+    gdn_prefill_fused_triple<<<make_grid(full_nh), cnrtFuncTypeUnion1, q>>>(
+        packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+        n, hv, h, full_nh, tokens, num_slots);
+    if (rem_vh > 32 && ws_ptr != nullptr && (full_nh % h == 0) && total_chunks >= 4 * n) {
+      const int32_t full_seqs = full_nh / h;
+      const int32_t rem_n = n - full_seqs;
+      const int64_t n_ch = ws_chunks * hv;
+      const int64_t n_cq = ws_chunks * h;
+      const int64_t sz_v128 = n_ch * kBT * kDim;
+      const int64_t sz_q128 = n_cq * kBT * kDim;
+      const int64_t sz_v64 = n_ch * kBT * kBT;
+      auto* base_bf16 = static_cast<bfloat16_t*>(ws_ptr);
+      bfloat16_t* W_ws = base_bf16;
+      bfloat16_t* U_ws = W_ws + sz_v128;
+      bfloat16_t* Q_ws = U_ws + sz_v128;
+      bfloat16_t* K_ws = Q_ws + sz_q128;
+      bfloat16_t* Aqk_ws = K_ws + sz_q128;
+      auto* gate_ws = reinterpret_cast<float*>(Aqk_ws + sz_v64);
+      const int32_t tail_max_chunks = static_cast<int32_t>(ws_chunks);
+
+      gdn_prefill_stage1_wu<<<make_grid(n_cq), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cu + full_seqs, nullptr,
+          W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+          tail_max_chunks, rem_n, hv, h, tokens);
+      gdn_prefill_stage2_recurrence_o<64><<<make_grid(rem_vh * 2), cnrtFuncTypeUnion1, q>>>(
+          W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+          cache, slots + full_seqs, has_initial + full_seqs, cu + full_seqs, out,
+          rem_n, hv, h, tail_max_chunks, tokens, num_slots, full_seqs, n);
+      return static_cast<int>(cnrtGetLastError());
+    }
+    if (rem_vh <= 8) {
+      gdn_prefill_fused_tile<32><<<make_grid(rem_vh * 4), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, vh_split, 1, -1);
+    } else if (rem_vh <= 16) {
+      gdn_prefill_fused_tile<64><<<make_grid(rem_vh * 2), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, vh_split, 1, -1);
+    } else {
+      gdn_prefill_fused_tile<128><<<make_grid(rem_vh), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, vh_split, 1, -1);
+    }
+    return static_cast<int>(cnrtGetLastError());
+  }
+  if (use_fused_single) {
+    if (nhv <= 8) {
+      gdn_prefill_fused_tile<32><<<make_grid(nhv * 4), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, 0, 1);
+    } else if (nhv <= 16) {
+      gdn_prefill_fused_tile<64><<<make_grid(nhv * 2), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, 0, 1);
+    } else {
+      gdn_prefill_fused_tile<128><<<make_grid(nhv), cnrtFuncTypeUnion1, q>>>(
+          packed, a, b, log, bias, cache, slots, has_initial, cu, out,
+          n, hv, h, tokens, num_slots, 0, 1);
+    }
+    return static_cast<int>(cnrtGetLastError());
+  }
+
+  const int64_t seq_heads = nhv;
+  const int64_t w128 = ((seq_heads + 31) / 32) * 128;
+  const int64_t w64 = ((seq_heads * 2 + 31) / 32) * 64;
+  const bool use_bv32 = (seq_heads <= 8);
+  const bool use_bv64 = (!use_bv32) && (seq_heads <= 16 || (seq_heads <= 60 && w64 <= w128));
+
+  const int64_t n_ch = ws_chunks * hv;
+  const int64_t n_cq = ws_chunks * h;
+  const int32_t stage_chunks =
+      (chunk_indices != nullptr) ? total_chunks : static_cast<int32_t>(ws_chunks);
+  auto* base_bf16 = static_cast<bfloat16_t*>(ws_ptr);
+
+  if (use_bv32 || use_bv64) {
+    // Compact shared Q_ws/K_ws + 512B gate_ws (-21.5% workspace & Stage1 HBM writes;
+    // tiny BV=32/64 Stage2 transposes hide 100% behind w_vnew WRAM load!)
+    const int64_t sz_v128 = n_ch * kBT * kDim;
+    const int64_t sz_q128 = n_cq * kBT * kDim;
+    const int64_t sz_v64 = n_ch * kBT * kBT;
+
+    bfloat16_t* W_ws = base_bf16;
+    bfloat16_t* U_ws = W_ws + sz_v128;
+    bfloat16_t* Q_ws = U_ws + sz_v128;
+    bfloat16_t* K_ws = Q_ws + sz_q128;
+    bfloat16_t* Aqk_ws = K_ws + sz_q128;
+    auto* gate_ws = reinterpret_cast<float*>(Aqk_ws + sz_v64);
+
+    gdn_prefill_stage1_wu<<<make_grid(static_cast<int64_t>(stage_chunks) * h), cnrtFuncTypeUnion1, q>>>(
+        packed, a, b, log, bias, cu, chunk_indices,
+        W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+        stage_chunks, n, hv, h, tokens);
+
+    if (use_bv32) {
+      gdn_prefill_stage2_recurrence_o<32><<<make_grid(seq_heads * 4), cnrtFuncTypeUnion1, q>>>(
+          W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+          cache, slots, has_initial, cu, out, n, hv, h, stage_chunks, tokens, num_slots);
+    } else {
+      gdn_prefill_stage2_recurrence_o<64><<<make_grid(seq_heads * 2), cnrtFuncTypeUnion1, q>>>(
+          W_ws, U_ws, Q_ws, K_ws, Aqk_ws, gate_ws,
+          cache, slots, has_initial, cu, out, n, hv, h, stage_chunks, tokens, num_slots);
+    }
+  } else {
+    // Pre-scaled Qg_ws/Kt_ws + zero-transpose BV=128 Stage 2 (fastest on large odd-wave batches!)
+    const int64_t sz128 = n_ch * kBT * kDim;
+    const int64_t sz64 = n_ch * kBT * kBT;
+
+    bfloat16_t* W_ws = base_bf16;
+    bfloat16_t* U_ws = W_ws + sz128;
+    bfloat16_t* Qg_ws = U_ws + sz128;
+    bfloat16_t* Kt_ws = Qg_ws + sz128;
+    bfloat16_t* Aqk_ws = Kt_ws + sz128;
+    auto* decay_ws = reinterpret_cast<float*>(Aqk_ws + sz64);
+
+    gdn_prefill_stage1_wu_prescaled<<<make_grid(static_cast<int64_t>(stage_chunks) * h), cnrtFuncTypeUnion1, q>>>(
+        packed, a, b, log, bias, cu, chunk_indices,
+        W_ws, U_ws, Qg_ws, Kt_ws, Aqk_ws, decay_ws,
+        stage_chunks, n, hv, h, tokens);
+
+    gdn_prefill_stage2_prescaled_128<<<make_grid(seq_heads), cnrtFuncTypeUnion1, q>>>(
+        W_ws, U_ws, Qg_ws, Kt_ws, Aqk_ws, decay_ws,
+        cache, slots, has_initial, cu, out, n, hv, stage_chunks, tokens, num_slots);
+  }
+  return static_cast<int>(cnrtGetLastError());
+}
+
+}  // namespace xllm::kernel::mlu

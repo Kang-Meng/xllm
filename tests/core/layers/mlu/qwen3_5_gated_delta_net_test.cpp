@@ -15,10 +15,14 @@ limitations under the License.
 
 #include "layers/mlu/qwen3_5/qwen3_5_gated_delta_net.h"
 
+#include <framework/core/MLUStream.h>
+#include <framework/core/stream_guard.h>
+#include <framework/graphs/MLUGraph.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -100,7 +104,7 @@ TEST(Qwen3_5GatedDeltaNetSplitTest, SplitMixedQkvPreservesOffsets) {
 
 TEST(Qwen3_5GatedDeltaNetSplitTest, BuildRebasedSsmStateIndicesCreatesGroups) {
   torch::Tensor linear_state_indices =
-      torch::tensor({2, 5}, torch::dtype(torch::kInt32));
+      torch::tensor({2, 0, -1, 5}, torch::dtype(torch::kInt32));
 
   torch::Tensor indices =
       build_rebased_ssm_state_indices(linear_state_indices,
@@ -108,7 +112,8 @@ TEST(Qwen3_5GatedDeltaNetSplitTest, BuildRebasedSsmStateIndicesCreatesGroups) {
                                       /*q_max_seq_len=*/3);
 
   torch::Tensor expected =
-      torch::tensor({{6, 7, 8}, {15, 16, 17}}, torch::dtype(torch::kInt32));
+      torch::tensor({{6, 7, 8}, {0, 0, 0}, {0, 0, 0}, {15, 16, 17}},
+                    torch::dtype(torch::kInt32));
   EXPECT_TRUE(torch::equal(indices, expected));
   EXPECT_TRUE(indices.is_contiguous());
 }
@@ -389,8 +394,15 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
   KVCache kv_cache_;
 };
 
-// Prefill path exercises causal_conv1d_fn + fused_post_conv_prep +
-// ChunkGatedDeltaRule. MLU parallel reductions in these kernels can be mildly
+TEST_F(Qwen3_5GatedDeltaNetTest, RejectsInvalidHeadRatioAtConstruction) {
+  model_args_.linear_num_value_heads() = 5;
+  EXPECT_DEATH(
+      Qwen3_5GatedDeltaNet(model_args_, QuantArgs(), parallel_args_, options_),
+      "Unsupported BangC GDN head config");
+}
+
+// Prefill path exercises causal_conv1d_fn + bangc::gdn_prefill.
+// MLU parallel reductions in these kernels can be mildly
 // non-deterministic, so we validate shape, finiteness, and determinism rather
 // than exact golden values.
 TEST_F(Qwen3_5GatedDeltaNetTest, PrefillForward) {
@@ -459,8 +471,7 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillStoresSsmStateAtCheckpointGroupBase) {
   EXPECT_GT(base_row.abs().sum().item<float>(), 0.0f);
 }
 
-// Decode path exercises causal_conv1d_update_decode +
-// fused_recurrent_gated_delta_rule_packed_decode.
+// Decode path exercises causal_conv1d_update_decode + bangc::gdn_decode.
 TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
   auto layer = MakeLayer();
   const int64_t batch_size = 2;
@@ -481,6 +492,25 @@ TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
   auto out_cpu = output.flatten().to(torch::kFloat32).cpu();
   ASSERT_TRUE(torch::isfinite(out_cpu).all().item<bool>())
       << "Decode output must be finite";
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, DecodeSlotsRespectLayerCapacity) {
+  auto layer = MakeLayer();
+  auto hidden = MakeHidden(/*num_tokens=*/1);
+  auto metadata = MakeDecodeMetadata(/*batch_size=*/1);
+  ModelInputParams params;
+  constexpr int32_t kSlot = 5;
+  params.embedding.linear_state_ids = {kSlot};
+  auto small_cache = MakeSpecVerifyKvCache(/*q_max_seq_len=*/1);
+  layer->forward(hidden, metadata, small_cache, params);
+  EXPECT_EQ(small_cache.get_ssm_cache().count_nonzero().item<int64_t>(), 0);
+  layer->forward(hidden, metadata, kv_cache_, params);
+  EXPECT_GT(kv_cache_.get_ssm_cache()[kSlot].count_nonzero().item<int64_t>(),
+            0);
+  EXPECT_EQ(kv_cache_.get_ssm_cache()[kPaddingLinearStateId]
+                .count_nonzero()
+                .item<int64_t>(),
+            0);
 }
 
 TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyPrefersInputParamsOverPrefillFlag) {
@@ -508,6 +538,27 @@ TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyRejectsTokenExpandedDecode) {
 
   EXPECT_DEATH(layer->forward(hidden, metadata, kv_cache_, input_params),
                "Spec Verify requires chunked-prefill Dense Validate Span");
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, UnsupportedVerifyWidthPreservesCaches) {
+  constexpr int64_t kWidth = 5;
+  auto layer = MakeLayer();
+  auto hidden = MakeHidden(kWidth);
+  auto metadata = MakeSpecVerifyMetadata(/*batch_size=*/1, kWidth);
+  auto params = MakeSpecVerifyInputParams({1});
+  auto cache = MakeSpecVerifyKvCache(kWidth);
+  auto conv_before = cache.get_conv_cache().clone();
+  auto ssm_before = cache.get_ssm_cache().clone();
+  try {
+    layer->forward(hidden, metadata, cache, params);
+    FAIL() << "Expected width 5 to be rejected";
+  } catch (const c10::Error& error) {
+    EXPECT_NE(std::string(error.what()).find("width in [1, 4]"),
+              std::string::npos)
+        << error.what();
+  }
+  EXPECT_TRUE(torch::equal(cache.get_conv_cache(), conv_before));
+  EXPECT_TRUE(torch::equal(cache.get_ssm_cache(), ssm_before));
 }
 
 class Qwen3_5GatedDeltaNetSpecVerifyTest
@@ -581,6 +632,142 @@ TEST_F(Qwen3_5GatedDeltaNetTest, VirtualVerifyRequestsLeaveStateUnchanged) {
   EXPECT_TRUE(torch::equal(
       padded_cache.get_ssm_cache().narrow(0, kWidth, 2 * kWidth),
       compact_cache.get_ssm_cache().narrow(0, kWidth, 2 * kWidth)));
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, RejectsLowPrecisionSsmCache) {
+  auto layer = MakeLayer();
+  auto hidden = MakeHidden(/*num_tokens=*/1);
+  auto metadata = MakeDecodeMetadata(/*batch_size=*/1);
+  ModelInputParams params;
+  params.embedding.linear_state_ids = {1};
+  for (torch::ScalarType dtype : {torch::kBFloat16, torch::kFloat16}) {
+    KVCache cache(LinearAttentionKVCacheTensors{
+        kv_cache_.get_conv_cache(), kv_cache_.get_ssm_cache().to(dtype)});
+    EXPECT_DEATH(layer->forward(hidden, metadata, cache, params),
+                 "requires float32 ssm_cache");
+  }
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, RejectsNoncontiguousSsmSlots) {
+  auto layer = MakeLayer();
+  auto hidden = MakeHidden(/*num_tokens=*/1);
+  auto metadata = MakeDecodeMetadata(/*batch_size=*/1);
+  ModelInputParams params;
+  params.embedding.linear_state_ids = {1};
+  auto storage =
+      torch::zeros({2 * kNumStateSlots, kNumVHeads, kHeadVDim, kHeadKDim},
+                   kv_cache_.get_ssm_cache().options());
+  auto strided = storage.slice(/*dim=*/0,
+                               /*start=*/0,
+                               /*end=*/2 * kNumStateSlots,
+                               /*step=*/2);
+  KVCache cache(
+      LinearAttentionKVCacheTensors{kv_cache_.get_conv_cache(), strided});
+  EXPECT_DEATH(layer->forward(hidden, metadata, cache, params),
+               "requires contiguous ssm_cache");
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, PrefillPreservesNegativePaddingSlot) {
+  auto layer = MakeLayer();
+  auto hidden = MakeHidden(/*num_tokens=*/8);
+  auto metadata = MakePrefillMetadata(/*batch_size=*/2, /*seq_len=*/4);
+  ModelInputParams params;
+  params.embedding.linear_state_ids = {-1, 1};
+  auto conv_pad = kv_cache_.get_conv_cache()[kPaddingLinearStateId];
+  auto ssm_pad = kv_cache_.get_ssm_cache()[kPaddingLinearStateId];
+  conv_pad.fill_(3);
+  ssm_pad.fill_(7);
+
+  auto output = layer->forward(hidden, metadata, kv_cache_, params);
+  EXPECT_TRUE(torch::isfinite(output).all().item<bool>());
+  EXPECT_TRUE(conv_pad.eq(3).all().item<bool>());
+  EXPECT_TRUE(ssm_pad.eq(7).all().item<bool>());
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, PrefillAfterEmptyRequestUsesActiveSlot) {
+  auto layer = MakeLayer();
+  auto hidden = MakeHidden(/*num_tokens=*/4);
+  AttentionMetadata metadata{};
+  metadata.is_prefill = true;
+  metadata.q_cu_seq_lens = torch::tensor(
+      {0, 0, 4}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
+  auto conv_meta = MakeConvBatchMeta(metadata.q_cu_seq_lens);
+  metadata.batch = conv_meta.batch;
+  metadata.token_block_offset = conv_meta.token_block_offset;
+  metadata.tot = conv_meta.tot;
+  metadata.has_initial_states = torch::zeros({2}, options_.dtype(torch::kBool));
+  metadata.max_query_len = 4;
+  ModelInputParams params;
+  params.embedding.linear_state_ids = {static_cast<int32_t>(kNumStateSlots), 2};
+
+  auto output = layer->forward(hidden, metadata, kv_cache_, params);
+  auto reference = MakeSpecVerifyKvCache(/*q_max_seq_len=*/1);
+  auto active_meta = MakePrefillMetadata(/*batch_size=*/1, /*seq_len=*/4);
+  params.embedding.linear_state_ids = {2};
+  auto expected = layer->forward(hidden, active_meta, reference, params);
+  EXPECT_TRUE(torch::allclose(output, expected, /*rtol=*/1e-3, /*atol=*/1e-3));
+  auto state = kv_cache_.get_ssm_cache()[2];
+  EXPECT_GT(state.count_nonzero().item<int64_t>(), 0);
+  EXPECT_TRUE(torch::allclose(state,
+                              reference.get_ssm_cache()[2],
+                              /*rtol=*/1e-3,
+                              /*atol=*/1e-3));
+}
+
+TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyGraphReplayRespectsUpdatedPadding) {
+  constexpr int64_t kWidth = 2;
+  auto layer = MakeLayer();
+  Device xllm_device(device_);
+  auto graph_kv = MakeSpecVerifyKvCache(kWidth);
+  auto conv_cache = graph_kv.get_conv_cache();
+  auto ssm_cache = graph_kv.get_ssm_cache();
+  ssm_cache.select(0, 0).fill_(7.0f);
+  torch::Tensor ssm0_before = ssm_cache.select(0, 0).clone();
+  auto hidden = MakeHidden(/*num_tokens=*/2 * kWidth);
+  auto metadata = MakeSpecVerifyMetadata(/*batch_size=*/2, kWidth);
+  auto input_params = MakeSpecVerifyInputParams({1, kWidth});
+  input_params.embedding.linear_state_indices = torch::tensor(
+      {1, 2}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
+
+  // Warmup eager run before capture.
+  layer->forward(hidden, metadata, graph_kv, input_params);
+  xllm_device.synchronize_default_stream();
+
+  // Reset caches (keeping sentinel on row 0) and capture MLU Graph on a side
+  // stream so setup writes are strictly ordered with capture & replay.
+  torch_mlu::MLUStream capture_stream = torch_mlu::getStreamFromPool();
+  torch_mlu::MLUGraph graph;
+  torch::Tensor graph_out;
+  {
+    torch_mlu::mlu::MLUStreamGuard stream_guard(capture_stream);
+    conv_cache.zero_();
+    ssm_cache.zero_();
+    ssm_cache.select(0, 0).fill_(7.0f);
+    graph.capture_begin();
+    graph_out = layer->forward(hidden, metadata, graph_kv, input_params);
+    graph.capture_end();
+  }
+  capture_stream.synchronize();
+
+  // Replay with changed padding pattern: request 1 becomes padding (0)!
+  {
+    torch_mlu::mlu::MLUStreamGuard stream_guard(capture_stream);
+    conv_cache.zero_();
+    ssm_cache.zero_();
+    ssm_cache.select(0, 0).fill_(7.0f);
+    input_params.embedding.linear_state_indices.copy_(torch::tensor(
+        {1, 0}, torch::TensorOptions().dtype(torch::kInt32).device(device_)));
+    graph.replay();
+  }
+  capture_stream.synchronize();
+
+  EXPECT_TRUE(torch::equal(ssm_cache.select(0, 0).cpu(), ssm0_before.cpu()));
+  EXPECT_TRUE(
+      torch::isfinite(graph_out.to(torch::kFloat32).cpu()).all().item<bool>());
+  EXPECT_GT(ssm_cache.select(0, kWidth).abs().sum().item<float>(), 0.0f);
+  // Request 2 (slot 2) must remain zero on replay because it was switched to
+  // padding 0!
+  EXPECT_EQ(ssm_cache.select(0, 2 * kWidth).abs().max().item<float>(), 0.0f);
 }
 
 INSTANTIATE_TEST_SUITE_P(DenseValidateWidths,

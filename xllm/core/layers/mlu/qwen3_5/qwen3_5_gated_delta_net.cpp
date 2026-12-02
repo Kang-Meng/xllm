@@ -18,11 +18,13 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "framework/state_dict/utils.h"
+#include "kernels/mlu/bangc/include/bangc_gdn.h"
 #include "kernels/mlu/mlu_ops_api.h"
-#include "kernels/ops_api.h"
 
 namespace xllm {
 namespace layer {
+
+namespace bangc = xllm::kernel::mlu::bangc;
 
 torch::Tensor build_linear_state_base_indices(
     const torch::Tensor& logical_state_indices,
@@ -71,7 +73,10 @@ torch::Tensor build_rebased_ssm_state_indices(
   torch::Tensor base_indices =
       build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
   torch::Tensor offsets = torch::arange(q_max_seq_len, base_indices.options());
-  return (base_indices.unsqueeze(/*dim=*/1) + offsets).contiguous();
+  return torch::where(base_indices.unsqueeze(/*dim=*/1) > kPaddingLinearStateId,
+                      base_indices.unsqueeze(/*dim=*/1) + offsets,
+                      kPaddingLinearStateId)
+      .contiguous();
 }
 
 Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
@@ -85,6 +90,14 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
   num_v_heads_ = args.linear_num_value_heads();
   head_k_dim_ = args.linear_key_head_dim();
   head_v_dim_ = args.linear_value_head_dim();
+  const int64_t num_k_heads_per_shard = num_k_heads_ / tp_size_;
+  const int64_t num_v_heads_per_shard = num_v_heads_ / tp_size_;
+  CHECK(bangc::gdn_supports_heads(
+      num_k_heads_per_shard, num_v_heads_per_shard, head_k_dim_, head_v_dim_))
+      << "Unsupported BangC GDN head config (HK, HV, K, V): "
+      << num_k_heads_per_shard << ", " << num_v_heads_per_shard << ", "
+      << head_k_dim_ << ", " << head_v_dim_;
+
   k_size_ = num_k_heads_ * head_k_dim_;
   v_size_ = num_v_heads_ * head_v_dim_;
   conv_kernel_size_ = args.linear_conv_kernel_dim();
@@ -140,12 +153,15 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
 
   auto opts = options.dtype(torch::kBFloat16);
   dt_bias_ = register_parameter("dt_bias",
-                                torch::ones({num_v_heads_ / tp_size_}, opts),
+                                torch::ones({num_v_heads_per_shard}, opts),
                                 /*requires_grad=*/false);
 
   A_log_ = register_parameter("A_log",
-                              torch::empty({num_v_heads_ / tp_size_}, opts),
+                              torch::empty({num_v_heads_per_shard}, opts),
                               /*requires_grad=*/false);
+
+  CHECK(bangc::gdn_is_supported(A_log_.device()))
+      << "BangC GDN requires mtp_592 Union8 support";
 
   o_proj_ = register_module("out_proj",
                             RowParallelLinear(v_size_,
@@ -159,12 +175,6 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
 
   norm_ = register_module(
       "norm", RmsNormGated(head_v_dim_, args.rms_norm_eps(), options));
-  int64_t num_k_heads_per_shard = num_k_heads_ / tp_size_;
-  int64_t num_v_heads_per_shard = num_v_heads_ / tp_size_;
-  chunk_gated_delta_rule_ =
-      register_module("chunk_gated_delta_rule",
-                      xllm::kernel::mlu::ChunkGatedDeltaRule(
-                          num_k_heads_per_shard, num_v_heads_per_shard));
 }
 
 void Qwen3_5GatedDeltaNetImpl::load_state_dict(const StateDict& state_dict) {
@@ -244,25 +254,24 @@ void Qwen3_5GatedDeltaNetImpl::verify_loaded_weights(
 
 torch::Tensor Qwen3_5GatedDeltaNetImpl::get_linear_state_indices(
     const ModelInputParams& input_params,
-    const torch::Device& device) const {
+    const torch::Device& device,
+    int64_t max_logical_slots) const {
   CHECK(!input_params.embedding.linear_state_ids.empty())
       << "linear_state_ids must be populated for gated delta net";
   if (input_params.embedding.linear_state_indices.defined()) {
     return input_params.embedding.linear_state_indices;
   }
+  std::vector<int32_t> sanitized_ids;
+  sanitized_ids.reserve(input_params.embedding.linear_state_ids.size());
+  for (int32_t id : input_params.embedding.linear_state_ids) {
+    sanitized_ids.push_back(
+        (id > kPaddingLinearStateId && id < max_logical_slots)
+            ? id
+            : kPaddingLinearStateId);
+  }
   return torch::tensor(
-      input_params.embedding.linear_state_ids,
-      torch::TensorOptions().dtype(torch::kInt).device(device));
-}
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-Qwen3_5GatedDeltaNetImpl::split_mixed_qkv(
-    const torch::Tensor& mixed_qkv) const {
-  return layer::split_mixed_qkv(mixed_qkv,
-                                num_k_heads_ / tp_size_,
-                                num_v_heads_ / tp_size_,
-                                head_k_dim_,
-                                head_v_dim_);
+      sanitized_ids,
+      torch::TensorOptions().dtype(torch::kInt32).device(device));
 }
 
 int64_t Qwen3_5GatedDeltaNetImpl::get_checkpoint_stride(
@@ -271,10 +280,10 @@ int64_t Qwen3_5GatedDeltaNetImpl::get_checkpoint_stride(
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   CHECK_GT(conv_cache.size(0), 0)
       << "Qwen3.5 MLU GDN conv cache must have rows";
-  CHECK_EQ(ssm_cache.size(0) % conv_cache.size(0), 0)
+  CHECK(ssm_cache.size(0) >= conv_cache.size(0) &&
+        ssm_cache.size(0) % conv_cache.size(0) == 0)
       << "Qwen3.5 MLU GDN SSM checkpoint layout mismatch";
-  const int64_t checkpoint_stride = ssm_cache.size(0) / conv_cache.size(0);
-  return checkpoint_stride;
+  return ssm_cache.size(0) / conv_cache.size(0);
 }
 
 torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
@@ -282,7 +291,6 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const ModelInputParams& input_params) {
-  int64_t num_tokens = hidden_states.size(0);
   if (input_params.is_spec_verify) {
     CHECK(attn_metadata.is_chunked_prefill)
         << "Qwen3.5 MLU GDN Spec Verify requires chunked-prefill Dense "
@@ -292,9 +300,11 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   // ============================================================
   // Part 1: Input Projection
   // ============================================================
+  const int64_t num_k_heads_per_shard = num_k_heads_ / tp_size_;
+  const int64_t num_v_heads_per_shard = num_v_heads_ / tp_size_;
   auto mixed_qkv = in_proj_qkv_->forward(hidden_states);
   auto z = in_proj_z_->forward(hidden_states);
-  z = z.view({z.size(0), -1, head_v_dim_});
+  z = z.view({z.size(0), num_v_heads_per_shard, head_v_dim_});
 
   auto b = in_proj_b_->forward(hidden_states).contiguous();
   auto a = in_proj_a_->forward(hidden_states).contiguous();
@@ -302,12 +312,11 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   // ============================================================
   // Part 2: Core Attention
   // ============================================================
-  torch::Tensor core_attn_out =
-      torch::zeros({num_tokens, num_v_heads_ / tp_size_, head_v_dim_},
-                   hidden_states.options());
+  torch::Tensor core_attn_out;
 
   torch::Tensor conv_cache = kv_cache.get_conv_cache().transpose(-1, -2);
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
+  bangc::check_gdn_cache(ssm_cache, mixed_qkv.device(), num_v_heads_per_shard);
   const int64_t checkpoint_stride = get_checkpoint_stride(kv_cache);
   if (input_params.is_spec_verify) {
     CHECK_EQ(checkpoint_stride, attn_metadata.max_query_len)
@@ -318,16 +327,35 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     CHECK_EQ(conv_cache.size(2), expected_conv_state_len)
         << "Qwen3.5 MLU GDN Spec Verify conv_state_len mismatch";
   }
-  torch::Tensor last_recurrent_state;
   auto conv_weight = conv1d_->weight();
   auto device = mixed_qkv.device();
+  const int64_t max_logical_slots = conv_cache.size(0);
   torch::Tensor logical_state_indices =
-      get_linear_state_indices(input_params, device);
-  torch::Tensor linear_state_base_indices =
-      build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
+      get_linear_state_indices(input_params, device, max_logical_slots);
 
   if (input_params.is_spec_verify) {
     const int64_t q_max_seq_len = attn_metadata.max_query_len;
+    const int64_t num_requests = logical_state_indices.size(0);
+    torch::Tensor accepted_tokens = input_params.num_accepted_tokens;
+    if (!accepted_tokens.defined()) {
+      CHECK_EQ(q_max_seq_len, 1)
+          << "Multi-token verification requires num_accepted_tokens";
+      accepted_tokens = torch::ones(
+          {num_requests}, logical_state_indices.options().dtype(torch::kInt32));
+    }
+    bangc::check_gdn_spec_metadata(mixed_qkv,
+                                   num_requests,
+                                   q_max_seq_len,
+                                   attn_metadata.q_cu_seq_lens,
+                                   accepted_tokens);
+    torch::Tensor q_cu_seq_lens = attn_metadata.q_cu_seq_lens.contiguous();
+    accepted_tokens = accepted_tokens.contiguous();
+    std::optional<torch::Tensor> accepted_tokens_opt;
+    if (input_params.num_accepted_tokens.defined()) {
+      accepted_tokens_opt = accepted_tokens;
+    }
+    torch::Tensor ssm_state_indices = build_rebased_ssm_state_indices(
+        logical_state_indices, checkpoint_stride, q_max_seq_len);
     mixed_qkv = xllm::kernel::mlu::causal_conv1d_update_decode(
         mixed_qkv,
         conv_cache,
@@ -336,37 +364,37 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         logical_state_indices,
         /*activation=*/true,
         /*pad_slot_id=*/kPaddingLinearStateId,
-        attn_metadata.q_cu_seq_lens,
+        q_cu_seq_lens,
         static_cast<int32_t>(q_max_seq_len),
-        input_params.num_accepted_tokens);
+        accepted_tokens_opt);
 
-    auto [q, k, v] = split_mixed_qkv(mixed_qkv);
-    torch::Tensor ssm_state_indices = build_rebased_ssm_state_indices(
-        logical_state_indices, checkpoint_stride, q_max_seq_len);
-
-    xllm::kernel::FusedSigmoidGatingDeltaRuleUpdateParams params;
-    params.A_log = A_log_;
-    params.a = a;
-    params.dt_bias = dt_bias_;
-    params.q = q;
-    params.k = k;
-    params.v = v;
-    params.b = b;
-    params.initial_state_source = ssm_cache;
-    params.initial_state_indices = ssm_state_indices;
-    params.cu_seqlens = attn_metadata.q_cu_seq_lens;
-    params.scale =
-        static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_k_dim_)));
-    params.num_accepted_tokens = input_params.num_accepted_tokens;
-    params.use_qk_l2norm_in_kernel = true;
-
-    core_attn_out = xllm::kernel::fused_sigmoid_gating_delta_rule_update(params)
-                        .squeeze(/*dim=*/0)
-                        .contiguous();
+    const double scale = 1.0 / std::sqrt(static_cast<double>(head_k_dim_));
+    core_attn_out = bangc::gdn_spec_verify(mixed_qkv,
+                                           a,
+                                           b,
+                                           A_log_,
+                                           dt_bias_,
+                                           ssm_cache,
+                                           ssm_state_indices,
+                                           q_cu_seq_lens,
+                                           accepted_tokens,
+                                           num_k_heads_per_shard,
+                                           scale,
+                                           /*normalize=*/true);
   } else if (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) {
+    const int64_t num_requests = logical_state_indices.size(0);
+    bangc::check_gdn_prefill_metadata(mixed_qkv,
+                                      num_requests,
+                                      attn_metadata.has_initial_states,
+                                      attn_metadata.q_cu_seq_lens,
+                                      attn_metadata.chunk_indices);
+    torch::Tensor has_initial_states =
+        attn_metadata.has_initial_states.contiguous();
+    torch::Tensor q_cu_seq_lens = attn_metadata.q_cu_seq_lens.contiguous();
+    torch::Tensor linear_state_base_indices = build_linear_state_base_indices(
+        logical_state_indices, checkpoint_stride);
     // [num_tokens, channels] -> [channels, num_tokens]
     mixed_qkv = mixed_qkv.transpose(0, 1);
-    int64_t seq_len = mixed_qkv.size(-1);
     std::optional<torch::Tensor> bias = std::nullopt;
     std::optional<torch::Tensor> initial_state_idx = std::nullopt;
     std::optional<torch::Tensor> num_accepted_tokens = std::nullopt;
@@ -374,53 +402,33 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         xllm::kernel::mlu::causal_conv1d_fn(mixed_qkv,
                                             conv_weight,
                                             conv_cache,
-                                            attn_metadata.q_cu_seq_lens,
+                                            q_cu_seq_lens,
                                             attn_metadata.batch,
                                             attn_metadata.token_block_offset,
                                             attn_metadata.tot,
                                             bias,
                                             logical_state_indices,
-                                            attn_metadata.has_initial_states,
+                                            has_initial_states,
                                             initial_state_idx,
                                             num_accepted_tokens,
                                             /*inplace_final_state=*/true);
     mixed_qkv = mixed_qkv.transpose(0, 1);
-    auto [q_conv, k_conv, v_conv, g, beta] =
-        xllm::kernel::mlu::fused_post_conv_prep(mixed_qkv,
-                                                a,
-                                                b,
-                                                A_log_,
-                                                dt_bias_,
-                                                num_k_heads_ / tp_size_,
-                                                head_k_dim_,
-                                                head_v_dim_,
-                                                /*apply_l2norm=*/true,
-                                                /*output_g_exp=*/false);
-    q_conv = q_conv.unsqueeze(0);
-    k_conv = k_conv.unsqueeze(0);
-    v_conv = v_conv.unsqueeze(0);
-    g = g.unsqueeze(0);
-    beta = beta.unsqueeze(0);
-
-    auto cu_seqlens = attn_metadata.q_cu_seq_lens.contiguous();
-    auto chunk_indices = attn_metadata.chunk_indices.contiguous();
-    auto initial_state = ssm_cache.index({linear_state_base_indices});
-    initial_state.index_put_(
-        {~attn_metadata.has_initial_states, torch::indexing::Ellipsis}, 0.0f);
-    std::tie(core_attn_out, last_recurrent_state) =
-        chunk_gated_delta_rule_->forward(q_conv,
-                                         k_conv,
-                                         v_conv,
-                                         g,
-                                         beta,
-                                         initial_state,
-                                         cu_seqlens,
-                                         chunk_indices,
-                                         /*output_final_state=*/true,
-                                         /*use_qk_l2norm_in_kernel=*/false);
-    ssm_cache.index_put_({linear_state_base_indices},
-                         last_recurrent_state.to(ssm_cache.dtype()));
+    core_attn_out = bangc::gdn_prefill(mixed_qkv,
+                                       a,
+                                       b,
+                                       A_log_,
+                                       dt_bias_,
+                                       ssm_cache,
+                                       linear_state_base_indices,
+                                       has_initial_states,
+                                       q_cu_seq_lens,
+                                       attn_metadata.chunk_indices,
+                                       num_k_heads_per_shard);
   } else {
+    CHECK_EQ(logical_state_indices.size(0), mixed_qkv.size(0))
+        << "Qwen3.5 MLU GDN decode requires one state slot per token";
+    torch::Tensor linear_state_base_indices = build_linear_state_base_indices(
+        logical_state_indices, checkpoint_stride);
     mixed_qkv =
         xllm::kernel::mlu::causal_conv1d_update_decode(mixed_qkv,
                                                        conv_cache,
@@ -431,23 +439,25 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
                                                        /*pad_slot_id=*/
                                                        kPaddingLinearStateId);
 
-    double scale = 1.0 / std::sqrt(static_cast<double>(head_k_dim_));
-    std::tie(core_attn_out, last_recurrent_state) =
-        xllm::kernel::mlu::fused_recurrent_gated_delta_rule_packed_decode(
-            mixed_qkv,
-            a,
-            b,
-            A_log_,
-            dt_bias_,
-            scale,
-            ssm_cache,
-            linear_state_base_indices,
-            /*use_qk_l2norm_in_kernel=*/true);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(head_k_dim_));
+    core_attn_out = bangc::gdn_decode(mixed_qkv,
+                                      a,
+                                      b,
+                                      A_log_,
+                                      dt_bias_,
+                                      ssm_cache,
+                                      linear_state_base_indices,
+                                      num_k_heads_per_shard,
+                                      scale,
+                                      /*normalize=*/true);
   }
 
   // ============================================================
   // Part 3: Output Projection
   // ============================================================
+  if (core_attn_out.scalar_type() != z.scalar_type()) {
+    core_attn_out = core_attn_out.to(z.scalar_type());
+  }
   auto z_shape_og = z.sizes().vec();
   core_attn_out = core_attn_out.view({-1, core_attn_out.size(-1)});
   z = z.view({-1, z.size(-1)});
