@@ -23,13 +23,18 @@ limitations under the License.
 
 namespace xllm {
 
-SampleOutput run_rejection_sampling(const SamplingParameters& sampling_params,
-                                    const torch::Tensor& draft_token_ids,
-                                    const torch::Tensor& draft_logits,
-                                    const torch::Tensor& target_logits,
-                                    const torch::Tensor& target_hidden_states) {
-  SampleOutput sample_output = rejection_sample(
-      sampling_params, draft_token_ids, draft_logits, target_logits);
+SampleOutput run_rejection_sampling(
+    const SamplingParameters& sampling_params,
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& draft_logits,
+    const torch::Tensor& target_logits,
+    const torch::Tensor& target_hidden_states,
+    const std::vector<double>& synthetic_acceptance_rates) {
+  SampleOutput sample_output = rejection_sample(sampling_params,
+                                                draft_token_ids,
+                                                draft_logits,
+                                                target_logits,
+                                                synthetic_acceptance_rates);
 
   if (target_hidden_states.defined()) {
     const torch::Tensor& next_tokens = sample_output.next_tokens;

@@ -241,6 +241,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .speculative_algorithm(speculative_config.speculative_algorithm())
       .enable_probabilistic_draft(
           speculative_config.enable_probabilistic_draft())
+      .synthetic_acceptance_rates(speculative_config.acceptance_rate_per_pos())
       .speculative_suffix_cache_max_depth(
           speculative_config.speculative_suffix_cache_max_depth())
       .speculative_suffix_max_cached_requests(

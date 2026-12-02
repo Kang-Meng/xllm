@@ -36,10 +36,12 @@ void expand_verify_sampling_params(SamplingParameters& sampling_params,
 }  // namespace spec_verify
 
 // Verifies request-major target rows and samples accepted tokens from logits.
-SampleOutput run_rejection_sampling(const SamplingParameters& sampling_params,
-                                    const torch::Tensor& draft_token_ids,
-                                    const torch::Tensor& draft_logits,
-                                    const torch::Tensor& target_logits,
-                                    const torch::Tensor& target_hidden_states);
+SampleOutput run_rejection_sampling(
+    const SamplingParameters& sampling_params,
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& draft_logits,
+    const torch::Tensor& target_logits,
+    const torch::Tensor& target_hidden_states,
+    const std::vector<double>& synthetic_acceptance_rates = {});
 
 }  // namespace xllm

@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
@@ -105,6 +106,8 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
   const int32_t effective_cfg_size = is_dit_backend ? cfg_size : 1;
   const int32_t effective_text_encoder_tp_size =
       is_dit_backend ? text_encoder_tp_size : 1;
+  const SpeculativeConfig& speculative_config =
+      SpeculativeConfig::get_instance();
   runner_options.block_size(block_size)
       .comm_buffer_offset(comm_buffer_offset)
       .backend(backend)
@@ -116,6 +119,7 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .num_speculative_tokens(num_speculative_tokens)
       .speculative_algorithm(speculative_algorithm)
       .enable_probabilistic_draft(enable_probabilistic_draft)
+      .synthetic_acceptance_rates(speculative_config.acceptance_rate_per_pos())
       .enable_schedule_overlap(/*enable_schedule_overlap=*/false)
       .enable_offline_inference(/*enable_offline_inference=*/true)
       .master_node_addr(master_node_addr)

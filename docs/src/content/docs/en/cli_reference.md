@@ -190,6 +190,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `speculative_suffix_cache_max_depth` | `int32` | `64` | Maximum suffix-tree depth for suffix speculative decoding. |
 | `speculative_suffix_max_cached_requests` | `int32` | `-1` | Maximum number of globally cached requests for suffix speculation. `-1` means unlimited; `0` disables it. |
 | `enable_probabilistic_draft` | `bool` | `false` | Sample draft tokens from their distribution for MTP, DSpark, DFlash2, and Eagle3. |
+| `acceptance_rate_per_pos` | `string` | `""` | Comma-separated unconditional acceptance rates for draft positions, for example `0.9,0.6,0.3`. The count must equal `num_speculative_tokens`; values must be in `[0, 1]` and non-increasing. JSON configuration uses a numeric array. Mutually exclusive with `acceptance_length`. Setting either option enables synthetic rejection sampling. |
+| `acceptance_length` | `double` | `-1.0` | Target mean committed-token length in `[1, num_speculative_tokens + 1]`. Mutually exclusive with `acceptance_rate_per_pos`; `-1` means unset. Setting either option enables synthetic rejection sampling, which is for benchmark and validation only and does not produce semantically reliable output. |
 
 ## ProfileConfig
 

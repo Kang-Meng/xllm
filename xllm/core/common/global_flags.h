@@ -98,6 +98,10 @@ DECLARE_string(speculative_algorithm);
 
 DECLARE_bool(enable_probabilistic_draft);
 
+DECLARE_string(acceptance_rate_per_pos);
+
+DECLARE_double(acceptance_length);
+
 DECLARE_bool(enable_mtp_draft_body_tp1);
 
 DECLARE_int32(speculative_suffix_cache_max_depth);

@@ -490,7 +490,8 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_decode(
                              verify_draft_token_ids,
                              /*draft_logits=*/torch::Tensor(),
                              target_output.logits,
-                             target_output.sample_output.embeddings);
+                             target_output.sample_output.embeddings,
+                             options_.synthetic_acceptance_rates());
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
               timer.elapsed_seconds());
 

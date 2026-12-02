@@ -3139,7 +3139,8 @@ SampleOutput MTPWorkerImpl::validate(
                                 verify_draft_token_ids,
                                 draft_logits,
                                 target_output.logits,
-                                target_output.sample_output.embeddings);
+                                target_output.sample_output.embeddings,
+                                options_.synthetic_acceptance_rates());
 }
 
 }  // namespace xllm

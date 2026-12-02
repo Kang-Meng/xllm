@@ -386,6 +386,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   LoadConfig::get_instance().append_config_json(worker_config);
   MultimodalConfig::get_instance().append_config_json(worker_config);
   ModelConfig::get_instance().append_config_json(worker_config);
+  SpeculativeConfig::get_instance().append_config_json(worker_config);
   const std::string worker_config_str = worker_config.dump();
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),

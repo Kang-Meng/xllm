@@ -171,6 +171,47 @@ TEST(SpeculativeConfigValidationTest,
   }
 }
 
+TEST(SpeculativeConfigSyntheticTest, ParsesRatesAndResolvesAcceptanceLength) {
+  {
+    google::FlagSaver flag_saver;
+    SpeculativeConfig config;
+    config.from_json(config::parse_json_string(R"json({
+      "num_speculative_tokens": 3,
+      "acceptance_rate_per_pos": [0.9, 0.5, 0.2]
+    })json"));
+    EXPECT_EQ(config.acceptance_rate_per_pos(),
+              (std::vector<double>{0.9, 0.5, 0.2}));
+    EXPECT_NO_FATAL_FAILURE(config.validate());
+    nlohmann::ordered_json output;
+    config.append_config_json(output);
+    EXPECT_EQ(output.at("acceptance_rate_per_pos"),
+              nlohmann::json({0.9, 0.5, 0.2}));
+    EXPECT_EQ(FLAGS_acceptance_rate_per_pos, "0.9,0.5,0.2");
+  }
+  {
+    google::FlagSaver flag_saver;
+    google::SetCommandLineOption("num_speculative_tokens", "3");
+    google::SetCommandLineOption("acceptance_length", "2.5");
+    SpeculativeConfig config;
+    EXPECT_NO_FATAL_FAILURE(config.initialize());
+    EXPECT_EQ(config.acceptance_rate_per_pos(),
+              (std::vector<double>{1.0, 0.5, 0.0}));
+    EXPECT_EQ(config.acceptance_length(), -1.0);
+  }
+}
+
+TEST(SpeculativeConfigSyntheticDeathTest, RejectsInvalidCombinations) {
+  SpeculativeConfig config;
+  config.num_speculative_tokens(3).acceptance_rate_per_pos({0.5, 0.6, 0.1});
+  EXPECT_DEATH(config.validate(), "must be non-increasing");
+  config.acceptance_rate_per_pos({0.5, 0.4});
+  EXPECT_DEATH(config.validate(), "length must equal");
+  config.acceptance_rate_per_pos({0.5, 0.4, 0.1}).acceptance_length(2.0);
+  EXPECT_DEATH(config.validate(), "mutually exclusive");
+  config.acceptance_rate_per_pos({}).acceptance_length(-1.0);
+  EXPECT_NO_FATAL_FAILURE(config.validate());
+}
+
 inline constexpr std::string_view kInlineConfig = R"json({
   "block_size": 16,
   "max_memory_utilization": 0.5,

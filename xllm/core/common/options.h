@@ -92,6 +92,8 @@ class Options {
 
   PROPERTY(bool, enable_probabilistic_draft) = false;
 
+  PROPERTY(std::vector<double>, synthetic_acceptance_rates);
+
   PROPERTY(int32_t, speculative_suffix_cache_max_depth) = 64;
 
   PROPERTY(int32_t, speculative_suffix_max_cached_requests) = -1;

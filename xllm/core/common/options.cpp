@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "options.h"
 
+#include <absl/strings/str_join.h>
+
 #include <sstream>
 
 namespace {
@@ -29,6 +31,10 @@ std::string optional_to_string(const std::optional<T>& value) {
   std::ostringstream oss;
   oss << value.value();
   return oss.str();
+}
+
+std::string vector_to_string(const std::vector<double>& values) {
+  return "[" + absl::StrJoin(values, ",") + "]";
 }
 
 }  // namespace
@@ -56,6 +62,8 @@ std::string Options::to_string() const {
      << ", num_speculative_tokens: " << num_speculative_tokens()
      << ", speculative_algorithm: " << speculative_algorithm()
      << ", enable_probabilistic_draft: " << enable_probabilistic_draft()
+     << ", synthetic_acceptance_rates: "
+     << vector_to_string(synthetic_acceptance_rates())
      << ", speculative_suffix_cache_max_depth: "
      << speculative_suffix_cache_max_depth()
      << ", speculative_suffix_max_cached_requests: "

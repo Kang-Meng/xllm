@@ -17,15 +17,22 @@ limitations under the License.
 #pragma once
 #include <torch/types.h>
 
+#include <vector>
+
 #include "core/framework/sampling/sampling_params.h"
 
 namespace xllm {
 
+std::vector<double> unconditional_to_conditional_rates(
+    const std::vector<double>& rates);
+
 // The single sampling owner for speculative verification; the
 // general-purpose sample() never runs for verify steps.
-SampleOutput rejection_sample(const SamplingParameters& params,
-                              const torch::Tensor& draft_token_ids,
-                              const torch::Tensor& draft_logits,
-                              torch::Tensor target_logits);
+SampleOutput rejection_sample(
+    const SamplingParameters& params,
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& draft_logits,
+    torch::Tensor target_logits,
+    const std::vector<double>& synthetic_acceptance_rates = {});
 
 }  // namespace xllm

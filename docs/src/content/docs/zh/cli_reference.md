@@ -190,6 +190,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `speculative_suffix_cache_max_depth` | `int32` | `64` | Suffix speculative decoding 的后缀树最大深度。 |
 | `speculative_suffix_max_cached_requests` | `int32` | `-1` | Suffix speculation 全局最大缓存请求数；`-1` 表示不限，`0` 表示禁用。 |
 | `enable_probabilistic_draft` | `bool` | `false` | MTP、DSpark、DFlash2 和 Eagle3 的 draft 按概率分布采样。 |
+| `acceptance_rate_per_pos` | `string` | `""` | 各 draft 位置的无条件接收率，命令行使用逗号分隔，例如 `0.9,0.6,0.3`。数量必须等于 `num_speculative_tokens`，数值必须位于 `[0, 1]` 且单调不增。JSON 配置使用数值数组。与 `acceptance_length` 互斥；设置任意一项即启用 synthetic 拒绝采样。 |
+| `acceptance_length` | `double` | `-1.0` | 目标平均提交 token 数，取值范围为 `[1, num_speculative_tokens + 1]`。与 `acceptance_rate_per_pos` 互斥；`-1` 表示未设置。设置任意一项即启用 synthetic 拒绝采样，该模式仅用于基准测试和功能验证，生成结果不保证语义正确。 |
 
 ## ProfileConfig
 

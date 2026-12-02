@@ -27,6 +27,59 @@ limitations under the License.
 
 namespace xllm {
 
+TEST(RejectionSamplerTest, SyntheticAcceptanceUsesConfiguredRates) {
+  const std::vector<double> conditional =
+      unconditional_to_conditional_rates({0.8, 0.4, 0.0, 0.0});
+  ASSERT_EQ(conditional.size(), 4);
+  EXPECT_DOUBLE_EQ(conditional[0], 0.8);
+  EXPECT_DOUBLE_EQ(conditional[1], 0.5);
+  EXPECT_DOUBLE_EQ(conditional[2], 0.0);
+  EXPECT_DOUBLE_EQ(conditional[3], 0.0);
+
+  {
+    SamplingParameters params;
+    params.sampling_mode = SamplingMode::GREEDY;
+    params.selected_token_idxes = torch::arange(/*end=*/3);
+    params.sample_idxes = params.selected_token_idxes;
+    const auto draft_token_ids =
+        torch::tensor({{1, 2}}, /*options=*/torch::kInt64);
+    const auto target_logits = torch::tensor({{9.0f, 0.0f, 0.0f, 0.0f},
+                                              {0.0f, 0.0f, 0.0f, 9.0f},
+                                              {0.0f, 0.0f, 9.0f, 0.0f}});
+    const SampleOutput output = rejection_sample(params,
+                                                 draft_token_ids,
+                                                 /*draft_logits=*/{},
+                                                 target_logits,
+                                                 /*synthetic_acceptance_rates=*/
+                                                 {1.0, 0.0});
+    EXPECT_TRUE(
+        torch::equal(output.next_tokens,
+                     torch::tensor({{1, 3, -1}}, /*options=*/torch::kInt64)));
+  }
+
+  {
+    SamplingParameters params;
+    params.sampling_mode = SamplingMode::RANDOM;
+    params.selected_token_idxes = torch::arange(/*end=*/2);
+    params.sample_idxes = params.selected_token_idxes;
+    const auto draft_token_ids =
+        torch::zeros(/*size=*/{1, 1}, /*options=*/torch::kInt64);
+    const auto draft_probs = torch::tensor({{{0.6f, 0.1f, 0.3f}}});
+    const auto target_probs = torch::tensor({0.2f, 0.1f, 0.7f});
+    const auto target_logits =
+        torch::stack({target_probs.log(), target_probs.log()});
+    const SampleOutput output = rejection_sample(params,
+                                                 draft_token_ids,
+                                                 draft_probs.log(),
+                                                 target_logits,
+                                                 /*synthetic_acceptance_rates=*/
+                                                 {0.0});
+    EXPECT_TRUE(
+        torch::equal(output.next_tokens,
+                     torch::tensor({{2, -1}}, /*options=*/torch::kInt64)));
+  }
+}
+
 TEST(RejectionSamplerTest, LogitsOnlyVerifyMasksEachDraftAndBonusPosition) {
   SamplingParameters sampling_params;
   sampling_params.do_sample =

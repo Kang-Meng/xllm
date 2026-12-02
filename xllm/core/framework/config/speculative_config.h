@@ -20,6 +20,7 @@ limitations under the License.
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/common/macros.h"
 #include "core/framework/config/model_config.h"
@@ -33,7 +34,6 @@ class JsonReader;
 class SpeculativeConfig final {
  public:
   inline static constexpr std::string_view kDFlash2Algorithm = "DFlash2";
-
   SpeculativeConfig() = default;
   ~SpeculativeConfig() = default;
 
@@ -240,6 +240,14 @@ class SpeculativeConfig final {
   PROPERTY(int32_t, speculative_suffix_max_cached_requests) = -1;
 
   PROPERTY(bool, enable_probabilistic_draft) = false;
+
+  // Marginal probability that draft positions [0, i] are all accepted.
+  PROPERTY(std::vector<double>, acceptance_rate_per_pos);
+
+  // Mean committed-token length, including the recovered/bonus target token.
+  // -1 means unset. Synthetic mode accepts exactly one of this field and
+  // acceptance_rate_per_pos.
+  PROPERTY(double, acceptance_length) = -1.0;
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 };
