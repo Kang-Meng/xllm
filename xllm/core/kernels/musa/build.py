@@ -329,6 +329,8 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
             h0_dtype=torch.float32,
             ht_dtype=torch.float32,
             o_dtype=torch.bfloat16,
+            use_state_indices=False,
+            use_initial_state_mask=False,
         )
     else:
         kernel = tilelang_kkt_solve(**options)
@@ -371,7 +373,7 @@ def _metadata_spec(recipe: dict[str, Any]) -> Any:
     helper = f"{name}_warps{warps[0]}"
     config = {**recipe["config"], "head_ratio": 1, "num_warps": warps[0], "func_name": helper}
     original = gen_fmha_metadata_spec(config)
-    source = next(iter(original.generated_sources.values()))
+    source = next(iter(original.generated_sources.values())).render()
     # MATE passes HeadRatio as a kernel argument, not a template parameter.
     # Keep its scheduling algorithm while sharing the device code across GQA.
     replacements = {
@@ -471,7 +473,11 @@ def _build_bundle(output: Path, build: Path, header: Path, jobs: int, check_only
         raise RuntimeError("The supported MUSA operator profile targets MP31; use MATE_MUSA_ARCH_LIST=3.1")
     os.environ["MATE_MUSA_ARCH_LIST"] = "3.1"
     os.environ["MATE_WORKSPACE_BASE"] = str(build.resolve())
-    os.environ["TILELANG_DEFAULT_TARGET"] = "musa"
+    # The compiler profile is MP31 even when no device is visible during AOT.
+    # Bare "musa" otherwise defaults to MP22 and disables TMA on this SDK.
+    os.environ["TILELANG_DEFAULT_TARGET"] = json.dumps(
+        {"kind": "musa", "arch": "mp_31", "thread_warp_size": 32, "max_num_threads": 1024}
+    )
     dist = importlib.metadata.distribution("mate")
     mate_root = Path(dist.locate_file("mate"))
     identity = _source_identity(mate_root)

@@ -1410,6 +1410,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       }
 
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
+      // State metadata is disabled in the pinned MATE recipe. Its fixed
+      // signature still requires two rank-one tensors, as in the vendor
+      // wrapper.
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
           to_ffi_tensor(value),
@@ -1419,7 +1422,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(h0),
           to_ffi_tensor(cu_seqlens),
           to_ffi_tensor(output),
-          to_ffi_tensor(final_state));
+          to_ffi_tensor(final_state),
+          /*state_indices=*/to_ffi_tensor(cu_seqlens),
+          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
     }
 
     if (pad_size > 0) {
@@ -1547,7 +1552,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           to_ffi_tensor(h0),
           to_ffi_tensor(cu_seqlens),
           to_ffi_tensor(output),
-          to_ffi_tensor(final_state));
+          to_ffi_tensor(final_state),
+          /*state_indices=*/to_ffi_tensor(cu_seqlens),
+          /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
     }
 
     if (pad_size > 0) {
@@ -1696,7 +1703,9 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
         to_ffi_tensor(h0),
         to_ffi_tensor(cu_seqlens),
         to_ffi_tensor(output),
-        to_ffi_tensor(final_state));
+        to_ffi_tensor(final_state),
+        /*state_indices=*/to_ffi_tensor(cu_seqlens),
+        /*has_initial_state=*/to_ffi_tensor(cu_seqlens));
   }
 
   if (pad_size > 0) {

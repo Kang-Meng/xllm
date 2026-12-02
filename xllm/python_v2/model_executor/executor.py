@@ -93,7 +93,7 @@ class ModelExecutor:
         }
         pipeline_builders = build_metadata_builders(registration.metadata_builder_classes, config)
         runner_config = RunnerConfig(
-            torch.device(str(config.get("device", "npu"))),
+            torch.device(str(config.get("device", platform))),
             config,
             bool(config.get("enable_graph", False)),
             int(config.get("max_seqs_per_batch", 1)),
@@ -124,7 +124,7 @@ class ModelExecutor:
             )
         pipeline_builders = build_metadata_builders(registration.metadata_builder_classes, config)
         runner_config = RunnerConfig(
-            torch.device(str(config.get("device", "npu"))),
+            torch.device(str(config.get("device", platform))),
             config,
             bool(config.get("enable_graph", False)),
             int(config.get("max_seqs_per_batch", 1)),

@@ -25,6 +25,10 @@ from xllm.python_v2 import python_v2_executor
 from xllm.python_v2.model_executor.model_output import DraftProposal
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
 from xllm.python_v2.model_executor.runtime_input import RuntimeInput
+from xllm.python_v2.platforms.musa import executor as musa_executor
+from xllm.python_v2.platforms.musa.ops.cache import LayerCache as MusaLayerCache
+from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
+from xllm.python_v2.platforms.musa.ops.rotary import RotaryEmbedding, gather_half_rope_cos_sin
 from xllm.python_v2.platforms.npu import executor as npu_executor
 from xllm.python_v2.platforms.npu.ops.cache import LayerCache
 
@@ -370,3 +374,55 @@ def test_npu_executor_rejects_active_adapter_routing(monkeypatch: pytest.MonkeyP
     )
     with pytest.raises(NotImplementedError, match="LoRA routing"):
         executor.execute(request)
+
+
+def test_musa_cache_normalization_matches_native_binding_and_rejects_unsupported_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key, value, conv, ssm = (torch.ones(1) for _ in range(4))
+    named = MusaLayerCache(key=key, value=value, conv=conv, ssm=ssm)
+    canonical = (key, value, conv, ssm)
+    native = (key, value, None, conv, ssm)
+    caches = (named, canonical, native, native + (None,) * 7)
+    normalized = normalize_layer_caches(caches)
+    for cache in normalized:
+        assert cache.key is key and cache.value is value
+        assert cache.conv is conv and cache.ssm is ssm
+    assert normalized[0] is named
+
+    fake = _FakeModelExecutor()
+    monkeypatch.setattr(musa_executor.ModelExecutor, "from_model", lambda *args, **kwargs: fake)
+    executor = musa_executor.MusaExecutor(nn.Identity(), {"device": "cpu", "model_type": "qwen3_5_text"}, 4)
+    executor.bind_kv_caches(caches)
+    assert fake.caches == normalized
+    bound = fake.caches
+    for slot in (2, 5, 11):
+        invalid = list(native + (None,) * 7)
+        invalid[slot] = torch.ones(1)
+        with pytest.raises(NotImplementedError, match="MLA or compressed cache slots"):
+            executor.bind_kv_caches((canonical, tuple(invalid)))
+        assert fake.caches is bound
+    empty = normalize_layer_caches(((torch.empty(0),) * 4,))[0]
+    assert empty == MusaLayerCache()
+
+
+def test_musa_dp_context_rejects_unpaired_counts_and_decode_flags() -> None:
+    assert musa_executor._dp_execution_context(SimpleNamespace()) is None
+    for counts, decode in (((8,), ()), ((), (True,)), ((8, 4), (True,))):
+        with pytest.raises(ValueError, match=f"{len(counts)} != {len(decode)}"):
+            musa_executor._dp_execution_context(SimpleNamespace(dp_execution_token_counts=counts, dp_is_decode=decode))
+    context = musa_executor._dp_execution_context(
+        SimpleNamespace(dp_execution_token_counts=(8, 4), dp_is_decode=(True, False))
+    )
+    assert context.token_counts == (8, 4) and context.is_decode == (True, False)
+
+
+def test_musa_rotary_accepts_int32_positions_with_int64_results() -> None:
+    rotary = RotaryEmbedding(4, 8, 10000, dtype=torch.float32, device="cpu")
+    positions = torch.tensor([0, 2, 7], dtype=torch.int32)
+    for actual, expected in zip(rotary(positions), rotary(positions.long()), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual = gather_half_rope_cos_sin(rotary.cos_sin_cache, positions)
+    expected = gather_half_rope_cos_sin(rotary.cos_sin_cache, positions.long())
+    for value, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)

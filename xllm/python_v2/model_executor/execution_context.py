@@ -15,9 +15,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Protocol, Self, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import torch.nn as nn
+from typing_extensions import Self
 
 from .input_batch import InputBatch
 from .model_input import ModelInput

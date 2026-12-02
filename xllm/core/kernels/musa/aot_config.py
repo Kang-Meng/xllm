@@ -20,16 +20,16 @@ from typing import Any
 
 PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_aot"
 SCHEMA_VERSION = 6
-# MATE 0.2.7: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
+# MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
 # reserves the boundary lane; metadata_kern.j2 launches another CTA per 992 rows.
 FA3_METADATA_BATCH_PER_WARP = 31
 FA3_METADATA_MAX_WARPS = 32
 PINNED_VERSIONS = {
-    "mate": "0.2.7",
-    "mate-mubin": "0.2.7",
+    "mate": "0.2.8.post2",
+    "mate-mubin": "0.2.8.post2",
     "apache-tvm-ffi": "0.1.11.post1+musa.1",
-    "tilelang-musa": "0.1.12+musa.2",
+    "tilelang-musa": "0.1.12+musa.5",
     "torch": "2.9.1",
     "torch_musa": "2.9.1",
     "triton": "3.2.0",
@@ -63,7 +63,7 @@ FFI_SIGNATURES = {
             *[_OPTIONAL_TENSOR] * 2,
             *[_TENSOR] * 2,
             *[_INT] * 2,
-            _OPTIONAL_TENSOR,
+            *[_OPTIONAL_TENSOR] * 2,
             _BOOL,
         ],
     },
@@ -92,7 +92,7 @@ FFI_SIGNATURES = {
             _INT,
         ],
     },
-    "gdn_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 10]},
+    "gdn_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 12]},
     "gdn_kkt_fixed": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3, _INT]},
     "gdn_kkt_varlen": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 4]},
     "bmm": {
@@ -181,7 +181,7 @@ def _operator_recipes() -> list[dict[str, Any]]:
                     "constant": f"kFa3{label}UriGqa{ratio}",
                     "kind": "forward",
                     "config": _forward_config(ratio, mode),
-                    "arity": 38,
+                    "arity": 39,
                 }
             )
     recipes.append(

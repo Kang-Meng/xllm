@@ -76,8 +76,8 @@ void combine_fa3_split_k(const ffi::Any& fwd_result,
   CHECK_EQ(result_values.size(), 2)
       << "FA3 forward must return [accumulators, num_splits]";
   auto accumulators = result_values[0].cast<ffi::Array<ffi::Tensor>>();
-  CHECK_EQ(accumulators.size(), 2)
-      << "FA3 forward must return output and LSE accumulators";
+  CHECK_EQ(accumulators.size(), 3)
+      << "FA3 forward must return output, LSE and max-logit accumulators";
   const int64_t num_splits = result_values[1].cast<int64_t>();
   CHECK_GT(num_splits, 0) << "FA3 forward returned invalid split count";
   // The pinned MATE heuristic caps the split count at 128.
@@ -194,7 +194,7 @@ void fa3_decode(const torch::Tensor& query,
   const std::string uri = fa3_fwd_uri(gqa_ratio);
   TvmffiStreamGuard stream_guard(query.device());
 
-  // All supported ratios use the freshly generated MATE 0.2.7 ABI.
+  // All supported ratios use the freshly generated MATE 0.2.8.post2 ABI.
   auto fwd_result =
       get_function(uri, uri)(to_ffi_tensor(query),
                              to_ffi_tensor(k_cache),
@@ -233,6 +233,7 @@ void fa3_decode(const torch::Tensor& query,
                              /*cp_world_size=*/static_cast<int64_t>(1),
                              /*cp_rank=*/static_cast<int64_t>(0),
                              none_tensor(),
+                             /*max_logits=*/none_tensor(),
                              /*dry_run=*/false);
 
   // Metadata-enabled FA3 writes split-K partials. Keep the returned tensors
@@ -344,6 +345,7 @@ void fa3_prefill(const torch::Tensor& query,
                          /*cp_world_size=*/static_cast<int64_t>(1),
                          /*cp_rank=*/static_cast<int64_t>(0),
                          none_tensor(),
+                         /*max_logits=*/none_tensor(),
                          /*dry_run=*/false);
 }
 
@@ -507,6 +509,7 @@ void fa3_prefill_paged(const torch::Tensor& query,
       /*cp_world_size=*/static_cast<int64_t>(1),
       /*cp_rank=*/static_cast<int64_t>(0),
       none_tensor(),
+      /*max_logits=*/none_tensor(),
       /*dry_run=*/false);
   combine_fa3_split_k(fwd_result,
                       cu_seqlens_q,
