@@ -35,6 +35,21 @@ namespace xllm {
 
 namespace {
 
+bool refresh_remote_segment(TransferEngine& engine,
+                            const std::string& remote_addr) {
+#if defined(USE_NPU)
+  // closeSegment() leaves cached metadata behind, and a restarted peer can
+  // reuse its data address with a different ADXL endpoint.
+  const auto metadata = engine.getMetadata();
+  if (!metadata ||
+      !metadata->getSegmentDescByName(remote_addr, /*force_update=*/true)) {
+    LOG(ERROR) << "Failed to refresh Mooncake PD segment for " << remote_addr;
+    return false;
+  }
+#endif
+  return true;
+}
+
 std::vector<const mooncake::TransferMetadata::BufferDesc*> kv_memory_buffers(
     const std::vector<mooncake::TransferMetadata::BufferDesc>& registered) {
   std::vector<const mooncake::TransferMetadata::BufferDesc*> buffers;
@@ -452,14 +467,17 @@ bool MooncakeTransferEngineCore::open_session(const uint64_t cluster_id,
 
 bool MooncakeTransferEngineCore::acquire_session_locked(
     const std::string& remote_addr) {
+  if (engine_ == nullptr) {
+    LOG(ERROR) << "Mooncake engine is not initialized.";
+    return false;
+  }
+  if (!refresh_remote_segment(*engine_, remote_addr)) {
+    return false;
+  }
   auto it = handles_.find(remote_addr);
   if (it != handles_.end()) {
     ++it->second.ref_count;
     return true;
-  }
-  if (engine_ == nullptr) {
-    LOG(ERROR) << "Mooncake engine is not initialized.";
-    return false;
   }
   const Transport::SegmentHandle handle = engine_->openSegment(remote_addr);
   if (handle == static_cast<Transport::SegmentHandle>(-1)) {
