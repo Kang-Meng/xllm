@@ -81,6 +81,8 @@ class XServiceClient {
       const proto::KVCacheSnapshotRequest& request);
 
  private:
+  friend class XServiceClientTestPeer;
+
   // lifecycle_mutex_ must be held; output channels remain alive for callbacks.
   void stop_background_workers_locked();
   bool register_instance_with_retry(const std::string& key,
@@ -109,7 +111,7 @@ class XServiceClient {
                            uint64_t commit_version,
                            const std::string& error);
 
-  // call rpc with current master stub atomically.
+  // Keep the selected channel alive, without holding the routing lock in RPC.
   bool with_master_stub(
       const std::function<void(xllm_service::proto::XllmRpcService_Stub*)>& fn,
       std::string* master_addr,
@@ -137,7 +139,7 @@ class XServiceClient {
   std::string master_xservice_addr_;
   std::string master_service_key_ = etcd_schema::kDefaultMasterServiceKey;
   std::string xservices_key_prefix_ = etcd_schema::kDefaultRouterMemberPrefix;
-  std::unordered_map<std::string, std::unique_ptr<brpc::Channel>>
+  std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
       xservice_channels_;
   std::unordered_map<std::string,
                      std::unique_ptr<xllm_service::proto::XllmRpcService_Stub>>

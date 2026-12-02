@@ -48,6 +48,7 @@ namespace {
 
 inline constexpr uint32_t kKVEventContractVersion = 1;
 constexpr int32_t kGenerationsRpcTimeoutMs = 1000;
+constexpr int32_t kHeartbeatRpcTimeoutMs = 1000;
 
 proto::KVEventKind prefix_cache_kind_to_proto(PrefixCacheEventKind kind) {
   switch (kind) {
@@ -1016,6 +1017,10 @@ void XServiceClient::heartbeat() {
     }
 
     brpc::Controller cntl;
+    // A stuck old Coordinator must not stall subsequent heartbeats.
+    const int timeout = chan_options_.timeout_ms;
+    cntl.set_timeout_ms(timeout < 0 ? kHeartbeatRpcTimeoutMs
+                                    : std::min(timeout, kHeartbeatRpcTimeoutMs));
     xllm_service::proto::HeartbeatRequest req;
     req.set_name(instance_name_);
     req.set_incarnation_id(incarnation_id_);
@@ -1321,7 +1326,7 @@ bool XServiceClient::connect_to_xservice(const std::string& xservice_addr,
     return true;
   }
 
-  auto channel = std::make_unique<brpc::Channel>();
+  auto channel = std::make_shared<brpc::Channel>();
   if (channel->Init(xservice_addr.c_str(), "", &chan_options_) != 0) {
     if (quiet) {
       VLOG(1) << "Fail to initialize xservice channel to server "
@@ -1350,10 +1355,16 @@ bool XServiceClient::with_master_stub(
     return false;
   }
 
-  // wrapper in a whole lambda function
   auto run_with_current_master_stub = [&](bool* has_master_addr) -> bool {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    *master_addr = master_xservice_addr_;
+    std::shared_ptr<brpc::Channel> channel;
+    {
+      std::shared_lock<std::shared_mutex> lock(mutex_);
+      *master_addr = master_xservice_addr_;
+      const auto it = xservice_channels_.find(*master_addr);
+      if (it != xservice_channels_.end()) {
+        channel = it->second;
+      }
+    }
     *has_master_addr = !master_addr->empty();
     if (!*has_master_addr) {
       if (quiet) {
@@ -1364,12 +1375,13 @@ bool XServiceClient::with_master_stub(
       return false;
     }
 
-    auto* master_stub = find_stub_locked(*master_addr);
-    if (master_stub == nullptr) {
+    if (channel == nullptr) {
       return false;
     }
 
-    fn(master_stub);
+    // Let the route change while an RPC to the previous master is in flight.
+    xllm_service::proto::XllmRpcService_Stub stub(channel.get());
+    fn(&stub);
     return true;
   };
 
