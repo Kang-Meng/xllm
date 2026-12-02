@@ -41,6 +41,7 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -306,7 +307,30 @@ void resolve_npu_kernel_backend_for_options(Options* options) {
 Master::Master(const Options& options, EngineType type)
     : options_(options),
       engine_type_(type),
-      master_status_(options.master_status()) {
+      master_status_(options_.master_status()) {
+  if (type == EngineType::VLM || type == EngineType::VLMSSM) {
+    MultimodalConfig::validate_embedding_pool_sizes(
+        options_.embedding_send_pool_size(), options_.max_encoder_cache_size());
+  }
+  if (options_.instance_role() == InstanceRole::ENCODER) {
+    CHECK_EQ(options_.task_type(), "mm_embed")
+        << "ENCODER requires task=mm_embed";
+    CHECK(options_.dp_size() == 1 && options_.cp_size() == 1 &&
+          options_.ep_size() == 1)
+        << "EPD encoder requires one parallel group (DP=CP=EP=1)";
+    CHECK(options_.draft_model_path().value_or("").empty() &&
+          options_.num_speculative_tokens() == 0)
+        << "ENCODER does not support speculative decoding";
+  }
+  if (options_.task_type() == "mm_embed") {
+    CHECK(!options_.enable_disagg_pd())
+        << "task=mm_embed requires enable_disagg_pd=false; use "
+           "enable_service_routing=true for encoder discovery.";
+    CHECK(options_.instance_role() == InstanceRole::DEFAULT ||
+          options_.instance_role() == InstanceRole::ENCODER)
+        << "task=mm_embed requires instance_role=DEFAULT or ENCODER, got "
+        << options_.instance_role().to_string();
+  }
   // Offline inference enters through pybind and never parses flags, so the
   // option is the authoritative source here; the serving binary already filled
   // it from --model_impl.
@@ -503,6 +527,7 @@ Master::Master(const Options& options, EngineType type)
   }
 
   if (options_.task_type() == "mm_embed") {
+    options_.enable_schedule_overlap(false);
     options_.enable_chunked_prefill(false);
     options_.enable_prefix_cache(false);
     SchedulerConfig::get_instance().enable_chunked_prefill(false);
@@ -521,8 +546,9 @@ Master::Master(const Options& options, EngineType type)
         .max_cache_size(options.max_cache_size())
         .max_memory_utilization(options.max_memory_utilization())
         .enable_prefix_cache(options_.enable_prefix_cache())
-        .max_encoder_cache_size(options.max_encoder_cache_size())
-        .max_processor_cache_items(options.max_processor_cache_items())
+        .embedding_send_pool_size(options_.embedding_send_pool_size())
+        .max_encoder_cache_size(options_.max_encoder_cache_size())
+        .max_processor_cache_items(options_.max_processor_cache_items())
         .max_linear_state_cache_slots(options.max_linear_state_cache_slots())
         .task_type(options.task_type())
         .enable_mla(options_.enable_mla())

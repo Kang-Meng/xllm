@@ -20,6 +20,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "forward_params.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/model/causal_lm.h"
@@ -148,6 +149,13 @@ class Worker {
   int64_t get_active_activation_memory();
 
   folly::SemiFuture<int64_t> get_active_activation_memory_async();
+
+  // Creates or releases the embedding send resources of an encoder worker.
+  bool init_embedding_resources();
+  bool shutdown_embedding_resources();
+  // Resolves once the encoder has accepted or rejected the delivery plan.
+  folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
 
  private:
   WorkerImpl* impl_ = nullptr;

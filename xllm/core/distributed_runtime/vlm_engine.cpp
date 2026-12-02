@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
+#include <folly/executors/InlineExecutor.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
@@ -32,6 +33,7 @@ limitations under the License.
 #include "common/device_monitor.h"
 #include "common/interruption_bus.h"
 #include "common/metrics.h"
+#include "core/common/constants.h"
 #include "core/common/global_flags.h"
 #include "core/common/health_check_manager.h"
 #include "core/distributed_runtime/engine_utils.h"
@@ -42,9 +44,11 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/runtime/forward_shared_memory_manager.h"
+#include "core/runtime/worker.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -171,6 +175,37 @@ bool VLMEngine::init(MasterStatus master_status) {
     return false;
   }
 
+  // Allocate transfer pools before measuring memory available for KV cache.
+  const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
+  if (is_encoder && !init_embedding_resources()) {
+    LOG(ERROR) << "Failed to initialize embedding resources";
+    return false;
+  }
+
+  if (is_encoder) {
+    // Encoder batches use logical block IDs for admission and packing.
+    // Encoding never reads language-model KV tensors.
+    // TODO: Remove these logical blocks once the encoder runs on a stateless
+    // engine. See MMEmbedVLMWorkerImpl.
+    const int64_t block_size = options_.block_size();
+    const int64_t max_context_tokens = args_.max_position_embeddings();
+    const int64_t max_seqs = options_.max_seqs_per_batch();
+    CHECK_GT(max_context_tokens, 0);
+    CHECK_LE(max_context_tokens, std::numeric_limits<int32_t>::max());
+    CHECK_GT(max_seqs, 0);
+    const int64_t num_blocks =
+        util::ceil_div(max_context_tokens, block_size) * max_seqs + 1;
+    CHECK_LE(num_blocks, std::numeric_limits<int32_t>::max())
+        << "Encoder logical block count exceeds the block ID range";
+    BlockManagerPool::Options block_options;
+    block_options.num_blocks(static_cast<uint32_t>(num_blocks))
+        .block_size(options_.block_size())
+        .enable_prefix_cache(false);
+    kv_cache_manager_ =
+        std::make_unique<BlockManagerPool>(block_options, dp_size_);
+    return true;
+  }
+
   auto kv_cache_cap = estimate_kv_cache_capacity();
 
   if (!allocate_kv_cache(kv_cache_cap)) {
@@ -284,7 +319,7 @@ KVCacheCapacity VLMEngine::estimate_kv_cache_capacity() {
   const int64_t max_cache_size = options_.max_cache_size();
   const double max_memory_utilization = options_.max_memory_utilization();
   const int64_t encoder_cache_reserved_bytes =
-      options_.max_encoder_cache_size() * 1024 * 1024;
+      options_.max_encoder_cache_size() * kBytesPerMiB;
 
   std::vector<folly::SemiFuture<std::tuple<int64_t, int64_t>>> futures;
   futures.reserve(worker_clients_num_);
@@ -881,6 +916,47 @@ std::vector<PreparedForwardInput> VLMEngine::prepare_inputs(
   }
 
   return batched_inputs;
+}
+
+void VLMEngine::accept_embedding_delivery_async(
+    EmbeddingDeliveryPlan plan,
+    std::function<void(EmbeddingDeliveryAcceptance)> done) {
+  worker_clients_.front()
+      ->accept_embedding_delivery_async(plan)
+      .via(&folly::InlineExecutor::instance())
+      .thenValue(std::move(done));
+}
+
+void VLMEngine::shutdown_embedding_resources() {
+  if (options_.instance_role() == InstanceRole::ENCODER &&
+      !worker_clients_.front()->shutdown_embedding_resources()) {
+    LOG(ERROR) << "Could not confirm embedding send shutdown for "
+                  "worker rank 0; continuing shutdown";
+  }
+}
+
+bool VLMEngine::init_embedding_resources() {
+  CHECK(!worker_clients_.empty());
+  const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
+  // Only the encoder driver owns an embedding send pool.
+  const size_t worker_count = is_encoder ? 1 : worker_clients_.size();
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_count);
+  for (size_t rank = 0; rank < worker_count; ++rank) {
+    futures.emplace_back(
+        worker_clients_[rank]->init_embedding_resources_async());
+  }
+  const auto results = folly::collectAll(futures).get();
+  bool initialized = true;
+  for (size_t rank = 0; rank < results.size(); ++rank) {
+    const auto& result = results[rank];
+    if (!result.hasValue() || !result.value()) {
+      LOG(ERROR) << "Failed to initialize embedding resources on worker rank "
+                 << rank;
+      initialized = false;
+    }
+  }
+  return initialized;
 }
 
 bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,

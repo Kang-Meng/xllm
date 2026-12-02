@@ -204,4 +204,16 @@ folly::SemiFuture<int64_t> WorkerClient::get_active_activation_memory_async() {
   return worker_->get_active_activation_memory_async();
 }
 
+folly::SemiFuture<bool> WorkerClient::init_embedding_resources_async() {
+  NOT_IMPLEMENTED();
+}
+
+bool WorkerClient::shutdown_embedding_resources() { NOT_IMPLEMENTED(); }
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+WorkerClient::accept_embedding_delivery_async(
+    const EmbeddingDeliveryPlan& /*plan*/) {
+  NOT_IMPLEMENTED();
+}
+
 }  // namespace xllm

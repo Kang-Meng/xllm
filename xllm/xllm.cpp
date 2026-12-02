@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/common/options.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/master.h"
+#include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/beam_search_config.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/disagg_pd_config.h"
@@ -236,6 +237,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .lora_drain_wait_thresh(lora_config.lora_drain_wait_thresh)
       .model_impl(model_config.model_impl())
       .limit_image_per_prompt(mm_config.limit_image_per_prompt())
+      .embedding_send_pool_size(mm_config.embedding_send_pool_size())
       .max_encoder_cache_size(mm_config.max_encoder_cache_size())
       .max_processor_cache_items(mm_config.max_processor_cache_items())
       .block_size(kv_cache_config.block_size())
@@ -735,9 +737,13 @@ int run() {
     auto xllm_server =
         ServerRegistry::get_instance().register_server("HttpServer");
 
-    // Prepare terminal signals and the deadline before Stop()/Join().
-    if (!xllm_server->start(std::move(api_service),
-                            &prepare_terminal_shutdown)) {
+    const auto on_quit = [&master] {
+      prepare_terminal_shutdown();
+      if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
+        vlm_master->prepare_embedding_shutdown();
+      }
+    };
+    if (!xllm_server->start(std::move(api_service), on_quit)) {
       LOG(ERROR) << "Failed to start brpc server on port "
                  << service_config.port();
       shutdown_serving_process(master, /*exit_code=*/1);

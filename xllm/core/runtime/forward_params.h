@@ -31,6 +31,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/framework/constraint/output_rows.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "framework/config/execution_config.h"
@@ -659,6 +660,7 @@ struct ForwardOutput {
   SampleOutput sample_output;
   // Local DFlash2 prefill metadata consumed before RPC or SHM serialization.
   torch::Tensor aux_hidden_restore_index;
+  std::vector<std::optional<EncoderResult>> encoder_results;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
   // Requests whose PUSH transfer ended without proof that the destination
@@ -752,6 +754,7 @@ struct RawSampleOutput {
   std::vector<RawToken> tokens;  // num tokens
   // multimodal embedding output for this sequence
   std::vector<torch::Tensor> mm_embeddings;
+  std::optional<EncoderResult> encoder_result;
   SpeculativeTokenStats speculative_token_stats;
 };
 

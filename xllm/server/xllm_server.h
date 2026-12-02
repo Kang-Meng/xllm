@@ -16,6 +16,8 @@ limitations under the License.
 #pragma once
 
 #include <functional>
+#include <memory>
+#include <string_view>
 
 #include "api_service/api_service.h"
 #include "core/distributed_runtime/collective_service.h"
@@ -23,6 +25,8 @@ limitations under the License.
 #include "core/distributed_runtime/worker_service.h"
 
 namespace xllm {
+
+class EmbeddingControlService;
 
 class XllmServer final {
  public:
@@ -35,6 +39,8 @@ class XllmServer final {
   bool start(std::unique_ptr<APIService> api_service,
              const std::function<void()>& on_quit = {});
   bool start(std::unique_ptr<DisaggPDService> disagg_pd_service);
+  // Returns once the embedding control server is listening.
+  bool start(std::unique_ptr<EmbeddingControlService> service);
   bool start(std::shared_ptr<CollectiveService> service,
              const std::string& addr,
              const std::string& server_name);
@@ -48,10 +54,12 @@ class XllmServer final {
 
  private:
   DISALLOW_COPY_AND_ASSIGN(XllmServer);
-  bool create_server(google::protobuf::Service* service,
-                     const std::string& addr,
-                     int port,
-                     const std::string& server_name);
+  bool create_server(
+      google::protobuf::Service* service,
+      const std::string& addr,
+      int port,
+      std::string_view server_name,
+      brpc::ServiceOwnership ownership = brpc::SERVER_DOESNT_OWN_SERVICE);
 
  private:
   bool has_initialized_ = false;

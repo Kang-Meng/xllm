@@ -19,6 +19,7 @@ limitations under the License.
 #include <gflags/gflags.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -43,7 +44,12 @@ class VLMEngine : public Engine {
   VLMEngine(const runtime::Options& options,
             std::shared_ptr<DistManager> dist_manager = nullptr);
 
-  virtual ~VLMEngine() = default;
+  ~VLMEngine() override = default;
+
+  void accept_embedding_delivery_async(
+      EmbeddingDeliveryPlan plan,
+      std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  void shutdown_embedding_resources() override;
 
   ForwardOutput step(std::vector<Batch>& batch) override;
 
@@ -117,6 +123,7 @@ class VLMEngine : public Engine {
   template <typename TargetEngine>
   friend class SpeculativeEngineBase;
   bool init_model(MasterStatus master_status);
+  bool init_embedding_resources();
   KVCacheCapacity estimate_kv_cache_capacity();
   bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
   std::vector<PreparedForwardInput> prepare_inputs(std::vector<Batch>& batch);

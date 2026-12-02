@@ -22,6 +22,7 @@ limitations under the License.
 #include "comm_channel.h"
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
@@ -155,6 +156,11 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<bool> start_profile_async() override;
 
   folly::SemiFuture<bool> stop_profile_async() override;
+
+  folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan) override;
+  folly::SemiFuture<bool> init_embedding_resources_async() override;
+  bool shutdown_embedding_resources() override;
 
  private:
   DISALLOW_COPY_AND_ASSIGN(RemoteWorker);

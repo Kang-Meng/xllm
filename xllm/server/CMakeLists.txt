@@ -11,6 +11,7 @@ cc_library(
     xllm_server_registry.cpp
   DEPS
     :api_service
+    :distributed_runtime
     :request
     absl::strings
     glog::glog

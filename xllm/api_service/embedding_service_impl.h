@@ -14,13 +14,15 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-#include <absl/container/flat_hash_set.h>
+#include <memory>
 
 #include "api_service/api_service_impl.h"
 #include "api_service/call.h"
 #include "api_service/non_stream_call.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/encoder_result.h"
 #include "embedding.pb.h"
+#include "encoder.pb.h"
 
 namespace xllm {
 
@@ -34,21 +36,25 @@ class EmbeddingServiceImpl final : public APIServiceImpl<EmbeddingCall> {
                        const std::vector<std::string>& models);
 
   // brpc call_data needs to use shared_ptr
-  void process_async_impl(std::shared_ptr<EmbeddingCall> call);
+  void process_async_impl(std::shared_ptr<EmbeddingCall> call) override;
 
  private:
   DISALLOW_COPY_AND_ASSIGN(EmbeddingServiceImpl);
   LLMMaster* master_ = nullptr;
 };
 
+using EncoderCall =
+    NonStreamCall<proto::EncoderRequest, proto::EncoderResponse>;
+
 using MMEmbeddingCall =
     NonStreamCall<proto::MMEmbeddingRequest, proto::EmbeddingResponse>;
-class MMEmbeddingServiceImpl : public APIServiceImpl<MMEmbeddingCall> {
+class MMEmbeddingServiceImpl final : public APIServiceImpl<MMEmbeddingCall> {
  public:
   MMEmbeddingServiceImpl(VLMMaster* master,
                          const std::vector<std::string>& models);
   // brpc call_data needs to use shared_ptr
-  void process_async_impl(std::shared_ptr<MMEmbeddingCall> call);
+  void process_async_impl(std::shared_ptr<MMEmbeddingCall> call) override;
+  void process_async_impl(std::shared_ptr<EncoderCall> call);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(MMEmbeddingServiceImpl);

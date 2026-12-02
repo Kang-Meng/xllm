@@ -178,6 +178,19 @@ class FakeProcessor final : public MultimodalProcessorBase {
     return process_multimodal_succeed_;
   }
 
+  bool lookup_processed(const XXH3Key& key, MMData& data) const override {
+    if (!cached_key_.has_value() || !(cached_key_.value() == key)) {
+      return false;
+    }
+    MMItemVec items;
+    items.reserve(1);
+    items.emplace_back(MMType::IMAGE);
+    data.set(MMType::IMAGE, std::move(items));
+    return true;
+  }
+
+  void set_cached_key(XXH3Key key) { cached_key_ = key; }
+
   void set_process_prompt_succeed(bool succeed) {
     process_prompt_succeed_ = succeed;
   }
@@ -194,6 +207,7 @@ class FakeProcessor final : public MultimodalProcessorBase {
   bool process_prompt_succeed_ = true;
   bool process_multimodal_succeed_ = true;
   std::vector<int32_t> prompt_tokens_{1, 2, 3};
+  std::optional<XXH3Key> cached_key_;
 };
 
 // Jinja chat template stub. The base constructor parses a trivial literal
@@ -296,6 +310,67 @@ class VLMRequestFactoryTest : public ::testing::Test {
   RateLimiter rate_limiter_;
   std::string previous_backend_;
 };
+
+TEST_F(VLMRequestFactoryTest, EncoderAdmissionAndPreprocessedMediaHash) {
+  auto factory = make_factory();
+  options_.instance_role(InstanceRole::ENCODER);
+  XXH3Key cached_key;
+  cached_key.data[0] = 1;
+  processor_->set_cached_key(cached_key);
+  RequestParams params;
+  params.max_tokens = 1;
+  params.is_embeddings = true;
+  CallbackCapture rejected;
+  EXPECT_EQ(
+      factory->create_request(
+          "image", {}, params, std::nullopt, make_capture_callback(&rejected)),
+      nullptr);
+  ASSERT_TRUE(rejected.status.has_value());
+  EXPECT_EQ(rejected.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rejected.status->message(), "Encoder request admission rejected");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  const auto make_messages = [](const std::string& url) {
+    return std::vector<Message>{
+        Message("user", MMContentVec{MMContent("image_url", ImageURL{url})})};
+  };
+  CallbackCapture hit;
+  auto request = factory->create_encoder_request(
+      make_messages("data:image/png;base64,bm90LWFuLWltYWdl"),
+      /*mm_item_index=*/0,
+      cached_key,
+      params,
+      std::nullopt,
+      make_capture_callback(&hit));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(hit.called);
+  ASSERT_TRUE(request->state().mm_data.hold<MMItemVec>());
+  EXPECT_EQ(request->state()
+                .mm_data.items<MMItemVec>()
+                .front()
+                .state()
+                .mm_item_index(),
+            0);
+  request.reset();
+
+  ASSERT_FALSE(rate_limiter_.is_limited());
+  XXH3Key different_key;
+  different_key.data[0] = 2;
+  CallbackCapture mismatch;
+  EXPECT_EQ(factory->create_encoder_request(make_messages(kTinyPngDataUrl),
+                                            /*mm_item_index=*/0,
+                                            different_key,
+                                            params,
+                                            std::nullopt,
+                                            make_capture_callback(&mismatch)),
+            nullptr);
+  ASSERT_TRUE(mismatch.status.has_value());
+  EXPECT_EQ(mismatch.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(mismatch.status->message(),
+            "Encoder media hash does not match the preprocessed media");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
 
 // Pretokenized Service text must keep token identity and Decode routing even
 // when local prompt processing would fail. Media still uses typed validation.

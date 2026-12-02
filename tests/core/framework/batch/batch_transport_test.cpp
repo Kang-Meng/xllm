@@ -38,6 +38,7 @@ ForwardInput make_media_transport_input() {
   input.token_ids = torch::arange(18, torch::kInt32);
   input.positions = torch::arange(9, torch::kInt32).repeat({2});
   input.input_params.meta.num_sequences = 2;
+  input.input_params.embedding.request_ids = {"req-a", "req-b"};
   std::vector<MMData> requests;
   requests.reserve(2);
   for (int32_t request = 0; request < 2; ++request) {
@@ -52,6 +53,9 @@ ForwardInput make_media_transport_input() {
                                      torch::tensor({4}, torch::kInt32)};
       auto& state = item.mutable_state();
       state.mutable_seq_index() = request;
+      if (request == 0) {
+        state.mutable_mm_item_index() = static_cast<uint32_t>(occurrence);
+      }
       state.mutable_token_pos() = {occurrence * 3, 3};
       state.mutable_mm_token_num() = 2;
       state.mutable_mm_token_mask() =
@@ -70,6 +74,8 @@ ForwardInput make_media_transport_input() {
 }
 
 void expect_media_transport(const ForwardInput& restored) {
+  EXPECT_EQ(restored.input_params.embedding.request_ids,
+            (std::vector<std::string>{"req-a", "req-b"}));
   const auto& requests = restored.input_params.multimodal.mm_data.mm_data_vec();
   ASSERT_EQ(requests.size(), 2u);
   for (int32_t request = 0; request < 2; ++request) {
@@ -81,6 +87,11 @@ void expect_media_transport(const ForwardInput& restored) {
       const auto& state = item.state();
       EXPECT_EQ(item.type(), MMType::IMAGE);
       EXPECT_EQ(state.seq_index(), request);
+      if (request == 0) {
+        EXPECT_EQ(state.mm_item_index(), static_cast<uint32_t>(occurrence));
+      } else {
+        EXPECT_FALSE(state.mm_item_index().has_value());
+      }
       EXPECT_EQ(state.token_pos().offset, occurrence * 3);
       EXPECT_EQ(state.token_pos().length, 3);
       EXPECT_EQ(state.mm_token_num(), 2);
@@ -110,7 +121,7 @@ TEST(BatchTransportTest, PackedMediaIdentity) {
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D0000000EULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000010ULL);
   proto::ForwardInput envelope;
   *envelope.mutable_packed_input() = packed;
   proto::ForwardInput received;
@@ -399,6 +410,52 @@ TEST(BatchTransportTest, HostRestoreBatchRemainsAtomicAfterPreview) {
             (std::vector<Sequence*>{&first, &second}));
   const auto input = parts[0].prepare_forward_input(args, nullptr);
   EXPECT_TRUE(input.input_params.meta.requires_host_restore);
+}
+
+TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
+  BlockManager::Options options;
+  options.num_blocks(4).block_size(4);
+  BlockManagerImpl manager(options);
+  RequestSamplingParam sampling;
+  sampling.is_embeddings = true;
+  StoppingChecker stopping;
+  stopping.set_max_generated_tokens(1);
+  SequenceParams params;
+  params.seq_capacity = 8;
+  params.sampling_param = &sampling;
+  params.stopping_checker = &stopping;
+  params.request_id = "text";
+  Sequence text(
+      0, {1, 2}, {}, {}, IncrementalDecoder("", 1, false, false), params);
+  params.request_id = "image";
+  MMDataItem item(MMType::IMAGE, MMDict{{"pixel_values", torch::ones({2, 3})}});
+  item.mutable_state().mutable_token_pos() = {1, 2};
+  item.mutable_state().mutable_mm_item_index() = 7;
+  Sequence image(0,
+                 {3, 4, 5, 6},
+                 {},
+                 MMData(MMType::IMAGE, MMItemVec{std::move(item)}),
+                 IncrementalDecoder("", 1, false, false),
+                 params);
+  text.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  image.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  Batch batch;
+  batch.add(&text, 2);
+  batch.add(&image, 4);
+  ModelArgs args;
+  auto candidate = batch.prepare_forward_input_candidate(args, nullptr);
+  const auto input = batch.commit_forward_input(std::move(candidate));
+  EXPECT_EQ(input.input_params.embedding.request_ids,
+            (std::vector<std::string>{"text", "image"}));
+  const auto& entries = input.input_params.multimodal.mm_data.mm_data_vec();
+  ASSERT_EQ(entries.size(), 1u);
+  const auto& items = entries.front().items<MMItemVec>();
+  ASSERT_EQ(items.size(), 1u);
+  const auto& state = items.front().state();
+  EXPECT_EQ(state.seq_index(), 1);
+  EXPECT_EQ(state.mm_item_index(), 7u);
+  EXPECT_EQ(state.schedule_data().start_pos, 0);
+  EXPECT_EQ(state.schedule_data().end_pos, 2);
 }
 
 TEST(BatchTransportTest,

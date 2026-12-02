@@ -41,6 +41,10 @@ class ModelConfig final {
   void initialize();
   void normalize_cpp_chat_template(const std::string& model_type);
 
+  const std::string& model_revision() const {
+    return model_id().empty() ? model() : model_id();
+  }
+
   [[nodiscard]] static bool is_python_model_impl(std::string_view model_impl);
   [[nodiscard]] static bool is_python_v2_model_impl(
       std::string_view model_impl);

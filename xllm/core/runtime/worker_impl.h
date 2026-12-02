@@ -58,6 +58,8 @@ limitations under the License.
 
 namespace xllm {
 
+struct EmbeddingDeliveryAcceptance;
+struct EmbeddingDeliveryPlan;
 class WorkerRendezvous;
 
 class WorkerImpl {
@@ -73,6 +75,12 @@ class WorkerImpl {
              const runtime::Options& options);
 
   virtual ~WorkerImpl();
+
+  // Encoders create their embedding send resources on demand.
+  virtual bool init_embedding_resources() { return false; }
+  virtual bool shutdown_embedding_resources() { return false; }
+  virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(ModelContext& context) = 0;

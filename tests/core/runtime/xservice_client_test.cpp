@@ -207,6 +207,18 @@ TEST(XServiceClientLifecycleDeathTest, CancelsRegistrationThroughPublicEntry) {
             std::future_status::ready) {
           _exit(2);
         }
+        // Snapshot readers must complete while registration is retrying.
+        auto read = std::async(std::launch::async, [&] {
+          return !client->registered_provider_snapshot().has_value();
+        });
+        if (read.wait_for(std::chrono::seconds(1)) !=
+            std::future_status::ready) {
+          _exit(5);
+        }
+        if (!read.get()) {
+          _exit(6);
+        }
+
         const auto start = std::chrono::steady_clock::now();
         client->shutdown();
         registration.join();

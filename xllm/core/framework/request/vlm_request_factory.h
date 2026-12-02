@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/structured_output_compiler.h"
 #include "core/util/binary_payload.h"
+#include "core/util/hash_util.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
@@ -69,6 +70,14 @@ class VLMRequestFactory final {
 
   ~VLMRequestFactory() = default;
 
+  std::shared_ptr<Request> create_encoder_request(
+      std::vector<Message> messages,
+      uint32_t mm_item_index,
+      std::optional<XXH3Key> media_key,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback);
+
   Status validate_multimodal_request(const RequestParams& sp) const;
   Status preprocess(PreparedMultimodalInput& input) const;
 
@@ -96,6 +105,32 @@ class VLMRequestFactory final {
   Status process_media(const std::vector<Message>& messages,
                        BinaryPayload payload,
                        MMData& mm_data) const;
+
+  // Like process_media, but an encoder request carrying a media hash first
+  // reuses the cached preprocessing result and verifies a fresh result.
+  Status prepare_media(const std::vector<Message>& messages,
+                       BinaryPayload payload,
+                       const std::optional<XXH3Key>& media_key,
+                       MMData& mm_data) const;
+
+  std::shared_ptr<Request> create_request_from_messages(
+      std::vector<Message> messages,
+      const RequestParams& sp,
+      BinaryPayload payload,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      bool use_prompt_as_is,
+      std::optional<uint32_t> mm_item_index,
+      const std::optional<XXH3Key>& media_key);
+
+  std::shared_ptr<Request> create_request_from_prompt(
+      std::string prompt,
+      MMData mm_data,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      std::optional<uint32_t> mm_item_index,
+      std::optional<ChatTemplateGenerationMode> generation_mode);
 
   std::shared_ptr<Request> build_request(
       std::string prompt,

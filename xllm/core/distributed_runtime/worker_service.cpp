@@ -18,6 +18,7 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <brpc/errno.pb.h>
 #include <brpc/stream.h>
+#include <folly/executors/InlineExecutor.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
@@ -29,6 +30,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,15 +42,17 @@ limitations under the License.
 #include "core/distributed_runtime/comm_channel.h"
 #include "core/distributed_runtime/worker_prefetch_session.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/speculative/speculative_token_stats.h"
+#include "core/runtime/forward_params.h"
+#include "core/runtime/params_utils.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
-#include "runtime/forward_params.h"
-#include "runtime/params_utils.h"
 #include "util/env_var.h"
 #include "util/timer.h"
+#include "worker.pb.h"
 
 namespace xllm {
 namespace {
@@ -211,7 +215,8 @@ void WorkerService::step(
     std::vector<JsonObjectOutputError>& json_object_errors,
     std::vector<std::string>& failed_request_ids,
     std::vector<std::string>& unsafe_request_ids,
-    std::vector<MMDict>& mm_dict_vec) {
+    std::vector<MMDict>& mm_dict_vec,
+    std::vector<std::optional<EncoderResult>>& encoder_results) {
   speculative_token_stats.clear();
   mm_dict_vec.clear();
   const bool use_default_stream =
@@ -239,6 +244,11 @@ void WorkerService::step(
       failed_request_ids = forward_outputs.value().failed_request_ids;
       unsafe_request_ids = forward_outputs.value().unsafe_request_ids;
       mm_dict_vec = std::move(sample_output.mm_dict_vec);
+      encoder_results = std::move(forward_outputs.value().encoder_results);
+      // Encoder workers return host metadata for both success and failure.
+      if (!encoder_results.empty()) {
+        return;
+      }
 
       {
         auto copy_output_to_host = [&]() {
@@ -390,6 +400,7 @@ void WorkerService::create_polling_shm_thread(
           std::vector<std::string> failed_request_ids;
           std::vector<std::string> unsafe_request_ids;
           std::vector<MMDict> mm_dict_vec;
+          std::vector<std::optional<EncoderResult>> encoder_results;
 
           step(fwd_input,
                next_tokens,
@@ -410,7 +421,8 @@ void WorkerService::create_polling_shm_thread(
                json_object_errors,
                failed_request_ids,
                unsafe_request_ids,
-               mm_dict_vec);
+               mm_dict_vec,
+               encoder_results);
 
           const bool shm_write_ok =
               output_shm_manager->raw_output_write(next_tokens,
@@ -431,7 +443,8 @@ void WorkerService::create_polling_shm_thread(
                                                    json_object_errors,
                                                    failed_request_ids,
                                                    unsafe_request_ids,
-                                                   mm_dict_vec);
+                                                   mm_dict_vec,
+                                                   std::move(encoder_results));
           CHECK(shm_write_ok) << "Worker output shared memory write failed.";
           COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
         }
@@ -804,7 +817,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                  proto::ForwardOutput* pb_forward_output,
                                  ::google::protobuf::Closure* done) {
   threadpool_->schedule(
-      [this, controller, pb_forward_input, pb_forward_output, done]() mutable {
+      [this, controller, pb_forward_input, pb_forward_output, done]() {
         brpc::ClosureGuard done_guard(done);
         // convert proto::ForwardInput to ForwardInput
 
@@ -838,6 +851,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         std::vector<std::string> failed_request_ids;
         std::vector<std::string> unsafe_request_ids;
         std::vector<MMDict> mm_dict_vec;
+        std::vector<std::optional<EncoderResult>> encoder_results;
 
         try {
           step(forward_input,
@@ -859,7 +873,8 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                json_object_errors,
                failed_request_ids,
                unsafe_request_ids,
-               mm_dict_vec);
+               mm_dict_vec,
+               encoder_results);
         } catch (const std::exception& error) {
           static_cast<brpc::Controller*>(controller)
               ->SetFailed(brpc::EINTERNAL,
@@ -887,7 +902,8 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                 failed_request_ids,
                                 unsafe_request_ids,
                                 pb_forward_output,
-                                mm_dict_vec);
+                                mm_dict_vec,
+                                encoder_results);
         COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
       });
 }
@@ -924,7 +940,8 @@ void WorkerService::GetLastStepResult(
           std::vector<std::string> dit_text_output;
           std::vector<torch::Tensor> dit_audio;
           auto copy_output_to_host = [&]() {
-            if (options_.enable_schedule_overlap()) {
+            if (options_.enable_schedule_overlap() &&
+                forward_output.ready_event) {
               CHECK(stream_->wait_event(forward_output.ready_event))
                   << "failed to wait forward output ready event";
             }
@@ -991,10 +1008,8 @@ void WorkerService::GetLastStepResult(
             copy_output_to_host();
           } else {
             c10::StreamGuard stream_guard = stream_->set_stream_guard();
-            if (forward_outputs.value().ready_event != nullptr) {
-              CHECK(stream_->wait_event(forward_outputs.value().ready_event))
-                  << "wait forward output ready event failed.";
-            }
+            CHECK(stream_->wait_event(forward_outputs.value().ready_event))
+                << "wait forward output ready event failed.";
             copy_output_to_host();
           }
           if (use_default_stream) {
@@ -1056,4 +1071,44 @@ void WorkerService::GetActiveActivationMemory(
   });
   return;
 }
+
+void WorkerService::AcceptEmbeddingDelivery(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::AcceptEmbeddingDeliveryRequest* request,
+    proto::AcceptEmbeddingDeliveryResponse* response,
+    google::protobuf::Closure* done) {
+  auto plan = proto_to_embedding_delivery_plan(request->plan());
+  if (!plan) {
+    brpc::ClosureGuard guard(done);
+    embedding_delivery_acceptance_to_proto(
+        {EmbeddingAcceptCode::REJECTED, "invalid embedding delivery plan"},
+        response);
+    return;
+  }
+  worker_->accept_embedding_delivery_async(std::move(*plan))
+      .via(&folly::InlineExecutor::instance())
+      .thenValue([response, done](EmbeddingDeliveryAcceptance result) {
+        brpc::ClosureGuard guard(done);
+        embedding_delivery_acceptance_to_proto(result, response);
+      });
+}
+
+void WorkerService::InitEmbeddingResources(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::Empty* /*request*/,
+    proto::Status* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  response->set_ok(worker_->init_embedding_resources());
+}
+
+void WorkerService::ShutdownEmbeddingResources(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::Empty* /*request*/,
+    proto::Status* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  response->set_ok(worker_->shutdown_embedding_resources());
+}
+
 }  // namespace xllm

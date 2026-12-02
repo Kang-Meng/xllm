@@ -640,6 +640,32 @@ void APIService::ChatCompletionsHttp(
   chat_completions_handler_(done_guard, ctrl, request, response);
 }
 
+void APIService::Encode(google::protobuf::RpcController* controller,
+                        const proto::EncoderRequest* request,
+                        proto::EncoderResponse* response,
+                        google::protobuf::Closure* done) {
+  ClosureGuard done_guard(
+      done,
+      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [controller](void* /*unused*/) { request_out_metric(controller); });
+  if (!mm_embedding_service_impl_) {
+    controller->SetFailed("Encoder service is not available on this server");
+    return;
+  }
+
+  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  // brpc owns both messages until done runs; NonStreamCall must not delete
+  // them.
+  auto call =
+      std::make_shared<EncoderCall>(ctrl,
+                                    done,
+                                    const_cast<proto::EncoderRequest*>(request),
+                                    response,
+                                    /*use_arena=*/true);
+  done_guard.release();
+  mm_embedding_service_impl_->process_async_impl(std::move(call));
+}
+
 void APIService::Embeddings(::google::protobuf::RpcController* controller,
                             const proto::EmbeddingRequest* request,
                             proto::EmbeddingResponse* response,

@@ -115,6 +115,13 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
       options.enable_profile_kv_blocks(), true /*is_prefill*/);
   decode_time_predictor_ = std::make_unique<TimePredictor>(
       options.enable_profile_kv_blocks(), false /*is_prefill*/);
+  // Profiling and warmup below synthesize text-generation requests. Encoder
+  // workers require multimodal embedding inputs and cannot execute them.
+  if (options_.instance_role() == InstanceRole::ENCODER) {
+    profile_token_budget_ = options_.max_tokens_per_batch();
+    LOG(INFO) << "Skipping text profiling and warmup for encoder instance";
+    return;
+  }
   if (options.enable_profile_step_time()) {
     LOG(INFO) << "Starting profiliing step time.";
     profile_step_time(false);

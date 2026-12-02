@@ -86,6 +86,11 @@ class APIService : public proto::XllmAPIService {
                            proto::HttpResponse* response,
                            ::google::protobuf::Closure* done) override;
 
+  void Encode(google::protobuf::RpcController* controller,
+              const proto::EncoderRequest* request,
+              proto::EncoderResponse* response,
+              google::protobuf::Closure* done) override;
+
   void Embeddings(::google::protobuf::RpcController* controller,
                   const proto::EmbeddingRequest* request,
                   proto::EmbeddingResponse* response,

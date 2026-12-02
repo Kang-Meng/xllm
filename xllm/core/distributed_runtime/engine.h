@@ -17,8 +17,11 @@ limitations under the License.
 
 #include <folly/futures/Future.h>
 
+#include <functional>
 #include <unordered_map>
+#include <vector>
 
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/batch/batch.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/config/kv_cache_config.h"
@@ -73,6 +76,15 @@ class Engine {
 
   // return the active activation memory
   virtual std::vector<int64_t> get_active_activation_memory() const = 0;
+
+  // Accepts an encoder delivery plan and answers once the sender may write.
+  virtual void accept_embedding_delivery_async(
+      EmbeddingDeliveryPlan /*plan*/,
+      std::function<void(EmbeddingDeliveryAcceptance)> /*done*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  virtual void shutdown_embedding_resources() { NOT_IMPLEMENTED(); }
 
   // P/D
   virtual bool pull_kv_blocks(const int32_t src_dp_size,

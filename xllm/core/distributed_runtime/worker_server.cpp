@@ -392,6 +392,9 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
     LoRAConfig::from_options(options).append_config_json(worker_config);
     worker_config["model_id"] = options.model_id();
   }
+  worker_config["embedding_send_pool_size"] =
+      options.embedding_send_pool_size();
+  worker_config["max_memory_utilization"] = options.max_memory_utilization();
   const std::string worker_config_str = worker_config.dump();
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),

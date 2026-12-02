@@ -30,6 +30,7 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/util/binary_payload.h"
+#include "encoder.pb.h"
 #include "engine.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/request_output.h"
@@ -51,6 +52,8 @@ class VLMMaster : public Master {
   // not be used afterwards; repeated shutdown and destruction are harmless.
   void shutdown();
 
+  void prepare_embedding_shutdown();
+
   // completion
   void handle_request(std::string prompt,
                       MMData mm_data,
@@ -65,6 +68,13 @@ class VLMMaster : public Master {
                       std::optional<Call*> call,
                       OutputCallback callback,
                       bool use_prompt_as_is = false);
+
+  void handle_encoder_request(std::vector<Message> messages,
+                              uint32_t mm_item_index,
+                              std::optional<XXH3Key> media_key,
+                              RequestParams sp,
+                              std::optional<Call*> call,
+                              OutputCallback callback);
 
   // batch completion
   void handle_batch_request(std::vector<std::string> prompts,
@@ -107,6 +117,12 @@ class VLMMaster : public Master {
 
  private:
   using Task = folly::Function<void()>;
+
+  // Separate listener for encoder Accept RPCs.
+  std::string start_embedding_control_server();
+  void stop_embedding_control_server();
+
+  std::string embedding_control_server_name_;
 
   std::unique_ptr<Scheduler> scheduler_;
 

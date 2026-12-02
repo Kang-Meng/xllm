@@ -25,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
+#include <utility>
 #include <variant>
 
 #include "core/common/global_flags.h"
@@ -57,6 +58,9 @@ static inline bool(unlikely)(bool x) { return __builtin_expect((x), false); }
 static inline bool(likely)(bool x) { return x; }
 static inline bool(unlikely)(bool x) { return x; }
 #endif
+
+#include "core/runtime/params_utils.h"
+#include "worker.pb.h"
 
 namespace xllm {
 
@@ -140,7 +144,10 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v12: DiT forward inputs store a length-prefixed list of LoRA adapter IDs.
 // v13: sampling mode replaces the two boolean sampling flags.
 // v14: descriptor always includes the length-prefixed sequence instance IDs.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000EULL;
+// v15: added a transfer kind and request ID per entry and an optional index
+// per multimodal item.
+// v16: removes the per-entry transfer fields and retains the item index.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000010ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -149,7 +156,8 @@ constexpr uint64_t kRawInputFormatTag = 0x584C4C4D0000000EULL;
 // append-only.
 // v1: tagged output payload (format tag + payload length).
 // v2: unsafe_request_ids follows failed_request_ids.
-constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000002ULL;
+// v3: each sample carries an optional encoder result.
+constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000003ULL;
 
 struct RawOutputLayoutHeader final {
   uint64_t format_tag = kRawOutputFormatTag;
@@ -330,8 +338,8 @@ inline size_t get_mm_item_size(const MMDataItem& mm_item) {
   // mm_token_mask
   total += get_tensor_size(mm_item.state().mm_token_mask());
 
-  // seq_index
-  total += type_size<int32_t>;
+  // seq_index and fixed-width optional item identity (presence + value).
+  total += type_size<int32_t> + type_size<uint8_t> + type_size<uint32_t>;
 
   // schedule_data
   total += XXH3_128BITS_HASH_VALUE_LEN;
@@ -362,33 +370,6 @@ size_t get_sampling_params_size(const SamplingParameters& params) {
            type_size<bool> * 3    // logprobs, is_embeddings, use_beam_search
            + type_size<int64_t>   // max_top_logprobs
            + type_size<int32_t>;  // num_return_sequences
-  return total;
-}
-
-inline size_t get_mm_data_size(const MMData& mm_data) {
-  size_t total = 0;
-  total += type_size<uint32_t>;  //  mm_type
-  if (mm_data.hold<MMItemVec>()) {
-    total += type_size<size_t>;  // num of mm_items
-    const auto& mm_items = mm_data.items<MMItemVec>();
-    for (const auto& mm_item : mm_items) {
-      total += get_mm_item_size(mm_item);
-    }
-  } else if (mm_data.hold<MMDict>()) {
-    total += get_mm_dict_size(mm_data.items<MMDict>());
-  }
-  return total;
-}
-
-inline size_t get_mm_batch_data_size(const MMBatchData& mm_data) {
-  const auto& vec = mm_data.mm_data_vec();
-
-  size_t total = 0;
-  total += type_size<size_t>;   // num of vec
-  total += type_size<uint8_t>;  // is_mm_item
-  for (const auto& mm_data : vec) {
-    total += get_mm_data_size(mm_data);
-  }
   return total;
 }
 
@@ -1058,6 +1039,8 @@ inline void write_mm_item(char*& buffer, const MMDataItem& item) {
 
   const auto& state = item.state();
   write_data(buffer, state.seq_index());
+  write_data(buffer, static_cast<uint8_t>(state.mm_item_index().has_value()));
+  write_data(buffer, state.mm_item_index().value_or(0));
   // write token_pos
   write_data(buffer, state.token_pos().offset);
   write_data(buffer, state.token_pos().length);
@@ -1080,6 +1063,9 @@ inline void write_mm_item(RawInputSerializeContext& context,
 
   const auto& state = item.state();
   write_data(context.descriptor, state.seq_index());
+  write_data(context.descriptor,
+             static_cast<uint8_t>(state.mm_item_index().has_value()));
+  write_data(context.descriptor, state.mm_item_index().value_or(0));
   write_data(context.descriptor, state.token_pos().offset);
   write_data(context.descriptor, state.token_pos().length);
   write_data(context.descriptor, state.mm_token_num());
@@ -1089,15 +1075,6 @@ inline void write_mm_item(RawInputSerializeContext& context,
               XXH3_128BITS_HASH_VALUE_LEN);
   write_data(context.descriptor, state.schedule_data().start_pos);
   write_data(context.descriptor, state.schedule_data().end_pos);
-}
-
-inline void write_mm_data_items(char*& buffer, const MMData& mm_data) {
-  const auto& mm_items = mm_data.items<MMItemVec>();
-  write_data(buffer, mm_data.type());
-  write_data(buffer, mm_items.size());
-  for (const auto& mm_item : mm_items) {
-    write_mm_item(buffer, mm_item);
-  }
 }
 
 inline void write_mm_data_items(RawInputSerializeContext& context,
@@ -1110,32 +1087,10 @@ inline void write_mm_data_items(RawInputSerializeContext& context,
   }
 }
 
-inline void write_mm_data_dict(char*& buffer, const MMData& mm_data) {
-  const auto& mm_dict = mm_data.items<MMDict>();
-  write_data(buffer, mm_data.type());
-  write_mm_dict(buffer, mm_dict);
-}
-
 inline void write_mm_data_dict(RawInputSerializeContext& context,
                                const MMData& mm_data) {
   write_data(context.descriptor, mm_data.type());
   write_mm_dict(context, mm_data.items<MMDict>());
-}
-
-inline void write_mm_batch_data(char*& buffer, const MMBatchData& mm_data) {
-  const auto& vec = mm_data.mm_data_vec();
-  write_data(buffer, vec.size());
-
-  uint8_t is_mm_item =
-      vec.size() ? static_cast<uint8_t>(vec[0].hold<MMItemVec>()) : 1;
-  write_data(buffer, is_mm_item);
-  std::function<void(char*&, const MMData&)> write_mm_data =
-      is_mm_item
-          ? static_cast<void (*)(char*&, const MMData&)>(&write_mm_data_items)
-          : static_cast<void (*)(char*&, const MMData&)>(&write_mm_data_dict);
-  for (const auto& mm_data : vec) {
-    write_mm_data(buffer, mm_data);
-  }
 }
 
 inline void write_mm_batch_data(RawInputSerializeContext& context,
@@ -1146,14 +1101,14 @@ inline void write_mm_batch_data(RawInputSerializeContext& context,
   uint8_t is_mm_item =
       vec.empty() ? 1 : static_cast<uint8_t>(vec[0].hold<MMItemVec>());
   write_data(context.descriptor, is_mm_item);
-  std::function<void(RawInputSerializeContext&, const MMData&)> write_mm_data =
-      is_mm_item
-          ? static_cast<void (*)(RawInputSerializeContext&, const MMData&)>(
-                &write_mm_data_items)
-          : static_cast<void (*)(RawInputSerializeContext&, const MMData&)>(
-                &write_mm_data_dict);
-  for (const auto& current_mm_data : vec) {
-    write_mm_data(context, current_mm_data);
+  if (is_mm_item) {
+    for (const auto& entry : vec) {
+      write_mm_data_items(context, entry);
+    }
+  } else {
+    for (const auto& entry : vec) {
+      write_mm_data_dict(context, entry);
+    }
   }
 }
 
@@ -1352,35 +1307,12 @@ inline void read_data(ReadContext& context, T& data) {
   advance_descriptor_cursor(context, type_size<T>);
 }
 
-template <typename T>
-inline void read_data(const char*& buffer,
-                      T& data,
-                      const char*& device_buffer) {
-  data = *reinterpret_cast<const T*>(buffer);
-  buffer += type_size<T>;
-  safe_advance_buffer(device_buffer, type_size<T>);
-}
-
 inline void read_string(const char*& buffer, std::string& str) {
   uint64_t len;
   read_data(buffer, len);
   if (len > 0) {
     str.assign(buffer, len);
     buffer += len;
-  } else {
-    str.clear();
-  }
-}
-
-inline void read_string(const char*& buffer,
-                        std::string& str,
-                        const char*& device_buffer) {
-  uint64_t len;
-  read_data(buffer, len, device_buffer);
-  if (len > 0) {
-    str.assign(buffer, len);
-    buffer += len;
-    safe_advance_buffer(device_buffer, len);
   } else {
     str.clear();
   }
@@ -1404,17 +1336,6 @@ inline void read_string_vector(const char*& buffer,
   vec.resize(size);
   for (uint64_t i = 0; i < size; ++i) {
     read_string(buffer, vec[i]);
-  }
-}
-
-inline void read_string_vector(const char*& buffer,
-                               std::vector<std::string>& vec,
-                               const char*& device_buffer) {
-  uint64_t size;
-  read_data(buffer, size, device_buffer);
-  vec.resize(size);
-  for (uint64_t i = 0; i < size; ++i) {
-    read_string(buffer, vec[i], device_buffer);
   }
 }
 
@@ -1606,48 +1527,6 @@ inline void read_tensor_and_host(ReadContext& context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
 }
 
-inline void read_tensor(const char*& buffer,
-                        torch::Tensor& tensor,
-                        const char*& device_buffer,
-                        Stream* stream = nullptr) {
-  TensorMeta meta;
-  uint64_t ndim;
-  read_data(buffer, ndim, device_buffer);
-  if (ndim == 0) {
-    return;
-  }
-
-  meta.shape.resize(ndim);
-  for (size_t i = 0; i < ndim; ++i) {
-    int64_t dim_size;
-    read_data(buffer, dim_size, device_buffer);
-    meta.shape[i] = static_cast<int64_t>(dim_size);
-  }
-
-  int8_t tensor_dtype;
-  read_data(buffer, tensor_dtype, device_buffer);
-  meta.dtype = static_cast<torch::ScalarType>(tensor_dtype);
-  read_data(buffer, meta.data_bytes, device_buffer);
-
-  if (device_buffer != nullptr) {
-    DeviceBufferSession device_session;
-    device_session.device_cursor = device_buffer;
-    device_session.active = true;
-    tensor =
-        materialize_tensor_from_current_cursor(meta, device_session, stream);
-    safe_advance_buffer(device_buffer, meta.data_bytes);
-  } else {
-    tensor =
-        torch::from_blob(const_cast<void*>(static_cast<const void*>(buffer)),
-                         meta.shape,
-                         torch::TensorOptions()
-                             .dtype(meta.dtype)
-                             .device(torch::kCPU)
-                             .pinned_memory(true));
-  }
-  buffer += meta.data_bytes;
-}
-
 template <typename T>
 inline void read_vector(const char*& buffer, std::vector<T>& vec) {
   uint64_t size;
@@ -1657,21 +1536,6 @@ inline void read_vector(const char*& buffer, std::vector<T>& vec) {
     const size_t bytes = size * type_size<T>;
     std::memcpy(vec.data(), buffer, bytes);
     buffer += bytes;
-  }
-}
-
-template <typename T>
-inline void read_vector(const char*& buffer,
-                        std::vector<T>& vec,
-                        const char*& device_buffer) {
-  uint64_t size;
-  read_data(buffer, size, device_buffer);
-  vec.resize(size);
-  if (size > 0) {
-    const size_t bytes = size * type_size<T>;
-    std::memcpy(vec.data(), buffer, bytes);
-    buffer += bytes;
-    safe_advance_buffer(device_buffer, bytes);
   }
 }
 
@@ -1940,22 +1804,6 @@ inline void read_eplb_info(ReadContext& context, EplbInfo& info) {
   read_data(context, info.activation_token);
 }
 
-inline void read_swap_blocks(const char*& buffer,
-                             std::vector<BlockTransferInfo>& blocks,
-                             const char*& device_buffer) {
-  uint64_t size;
-  read_data(buffer, size, device_buffer);
-  blocks.reserve(size);
-
-  int32_t src_block_id;
-  int32_t dst_block_id;
-  for (int i = 0; i < size; i++) {
-    read_data(buffer, src_block_id, device_buffer);
-    read_data(buffer, dst_block_id, device_buffer);
-    blocks.emplace_back(src_block_id, dst_block_id);
-  }
-}
-
 inline void read_swap_blocks(ReadContext& context,
                              std::vector<BlockTransferInfo>& blocks) {
   uint64_t size;
@@ -1993,26 +1841,24 @@ inline void read_vector_tensor(ReadContext& context,
   }
 }
 
-inline void read_mm_dict(const char*& buffer,
-                         MMDict& mm_dict,
-                         const char*& device_buffer) {
+inline void read_mm_dict(const char*& buffer, MMDict& mm_dict) {
   size_t size;
-  read_data(buffer, size, device_buffer);
+  read_data(buffer, size);
   int32_t tensor_num;
   while (size--) {
     std::string mm_key;
-    read_string(buffer, mm_key, device_buffer);
-    read_data(buffer, tensor_num, device_buffer);
+    read_string(buffer, mm_key);
+    read_data(buffer, tensor_num);
     if (tensor_num == 1) {
       torch::Tensor tensor;
-      read_tensor(buffer, tensor, device_buffer);
-      mm_dict[mm_key] = tensor;
+      read_tensor(buffer, tensor);
+      mm_dict.insert_or_assign(std::move(mm_key), std::move(tensor));
     } else {
       std::vector<torch::Tensor> tensor_vec(tensor_num);
       for (size_t i = 0; i < tensor_num; ++i) {
-        read_tensor(buffer, tensor_vec[i], device_buffer);
+        read_tensor(buffer, tensor_vec[i]);
       }
-      mm_dict[mm_key] = tensor_vec;
+      mm_dict.insert_or_assign(std::move(mm_key), std::move(tensor_vec));
     }
   }
 }
@@ -2028,45 +1874,47 @@ inline void read_mm_dict(ReadContext& context, MMDict& mm_dict) {
     if (tensor_num == 1) {
       torch::Tensor tensor;
       read_tensor(context, tensor);
-      mm_dict[mm_key] = tensor;
+      mm_dict.insert_or_assign(std::move(mm_key), std::move(tensor));
     } else {
       std::vector<torch::Tensor> tensor_vec(tensor_num);
       for (int32_t i = 0; i < tensor_num; ++i) {
         read_tensor(context, tensor_vec[i]);
       }
-      mm_dict[mm_key] = tensor_vec;
+      mm_dict.insert_or_assign(std::move(mm_key), std::move(tensor_vec));
     }
   }
 }
 
-inline void read_mm_item(const char*& buffer,
-                         MMDataItem& item,
-                         const char*& device_buffer) {
+inline void read_mm_item(const char*& buffer, MMDataItem& item) {
   uint32_t type;
-  read_data(buffer, type, device_buffer);
+  read_data(buffer, type);
   MMDict dict;
-  read_mm_dict(buffer, dict, device_buffer);
-  auto mm_type_value = static_cast<MMType::Value>(type);
-  item = std::move(MMDataItem(mm_type_value, dict));
+  read_mm_dict(buffer, dict);
+  item = MMDataItem(static_cast<MMType::Value>(type), std::move(dict));
   auto& state = item.mutable_state();
-  read_data(buffer, state.mutable_seq_index(), device_buffer);
+  read_data(buffer, state.mutable_seq_index());
+  uint8_t has_item_index;
+  uint32_t item_index;
+  read_data(buffer, has_item_index);
+  read_data(buffer, item_index);
+  state.mutable_mm_item_index() =
+      has_item_index ? std::optional<uint32_t>(item_index) : std::nullopt;
 
   // read token_pos
-  read_data(buffer, state.mutable_token_pos().offset, device_buffer);
-  read_data(buffer, state.mutable_token_pos().length, device_buffer);
-  read_data(buffer, state.mutable_mm_token_num(), device_buffer);
+  read_data(buffer, state.mutable_token_pos().offset);
+  read_data(buffer, state.mutable_token_pos().length);
+  read_data(buffer, state.mutable_mm_token_num());
 
   // read mm_token_mask
-  read_tensor(buffer, state.mutable_mm_token_mask(), device_buffer);
+  read_tensor(buffer, state.mutable_mm_token_mask());
 
   // read schedule_data
   std::memcpy(state.mutable_schedule_data().key.data,
               buffer,
               XXH3_128BITS_HASH_VALUE_LEN);
   buffer += XXH3_128BITS_HASH_VALUE_LEN;
-  safe_advance_buffer(device_buffer, XXH3_128BITS_HASH_VALUE_LEN);
-  read_data(buffer, state.mutable_schedule_data().start_pos, device_buffer);
-  read_data(buffer, state.mutable_schedule_data().end_pos, device_buffer);
+  read_data(buffer, state.mutable_schedule_data().start_pos);
+  read_data(buffer, state.mutable_schedule_data().end_pos);
 }
 
 inline void read_mm_item(ReadContext& context, MMDataItem& item) {
@@ -2074,10 +1922,15 @@ inline void read_mm_item(ReadContext& context, MMDataItem& item) {
   read_data(context, type);
   MMDict dict;
   read_mm_dict(context, dict);
-  auto mm_type_value = static_cast<MMType::Value>(type);
-  item = std::move(MMDataItem(mm_type_value, dict));
+  item = MMDataItem(static_cast<MMType::Value>(type), std::move(dict));
   auto& state = item.mutable_state();
   read_data(context, state.mutable_seq_index());
+  uint8_t has_item_index;
+  uint32_t item_index;
+  read_data(context, has_item_index);
+  read_data(context, item_index);
+  state.mutable_mm_item_index() =
+      has_item_index ? std::optional<uint32_t>(item_index) : std::nullopt;
 
   read_data(context, state.mutable_token_pos().offset);
   read_data(context, state.mutable_token_pos().length);
@@ -2093,85 +1946,31 @@ inline void read_mm_item(ReadContext& context, MMDataItem& item) {
   read_data(context, state.mutable_schedule_data().end_pos);
 }
 
-inline void read_mm_data_dict(const char*& buffer,
-                              MMData& mm_data,
-                              const char*& device_buffer) {
-  uint32_t mm_type;
-  read_data(buffer, mm_type, device_buffer);
-  MMDict mm_dict;
-  read_mm_dict(buffer, mm_dict, device_buffer);
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, mm_dict);
-}
-
 inline void read_mm_data_dict(ReadContext& context, MMData& mm_data) {
   uint32_t mm_type;
   read_data(context, mm_type);
   MMDict mm_dict;
   read_mm_dict(context, mm_dict);
   MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, mm_dict);
-}
-
-inline void read_mm_data_items(const char*& buffer,
-                               MMData& mm_data,
-                               const char*& device_buffer) {
-  uint32_t mm_type;
-  read_data(buffer, mm_type, device_buffer);
-  size_t mm_items_num;
-  read_data(buffer, mm_items_num, device_buffer);
-  MMItemVec mm_items;
-  mm_items.reserve(mm_items_num);
-  for (size_t idx = 0; idx < mm_items_num; ++idx) {
-    mm_items.emplace_back(MMType::NONE);
-    read_mm_item(buffer, mm_items.back(), device_buffer);
-  }
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, std::move(mm_items));
+  mm_data = MMData(ty, std::move(mm_dict));
 }
 
 inline void read_mm_data_items(ReadContext& context, MMData& mm_data) {
   uint32_t mm_type;
   read_data(context, mm_type);
+  mm_data.set(mm_type, MMItemVec{});
   size_t mm_items_num;
   read_data(context, mm_items_num);
-  MMItemVec mm_items;
+  auto& mm_items = mm_data.items<MMItemVec>();
   mm_items.reserve(mm_items_num);
   for (size_t idx = 0; idx < mm_items_num; ++idx) {
     mm_items.emplace_back(MMType::NONE);
     read_mm_item(context, mm_items.back());
   }
-  MMType ty{static_cast<MMType::Value>(mm_type)};
-  mm_data = MMData(ty, std::move(mm_items));
-}
-
-inline void read_mm_batch_data(const char*& buffer,
-                               MMBatchData& batch_mm_data,
-                               const char*& device_buffer) {
-  using ReadMmDataFn = void (*)(const char*&, MMData&, const char*&);
-
-  std::vector<MMData> vec;
-
-  size_t mm_data_num;
-  read_data(buffer, mm_data_num, device_buffer);
-  uint8_t is_mm_item;
-  read_data(buffer, is_mm_item, device_buffer);
-  vec.reserve(mm_data_num);
-  ReadMmDataFn read_mm_data =
-      is_mm_item ? static_cast<ReadMmDataFn>(&read_mm_data_items)
-                 : static_cast<ReadMmDataFn>(&read_mm_data_dict);
-  for (size_t i = 0; i < mm_data_num; ++i) {
-    vec.emplace_back();
-    read_mm_data(buffer, vec.back(), device_buffer);
-  }
-
-  batch_mm_data.batch(std::move(vec));
 }
 
 inline void read_mm_batch_data(ReadContext& context,
                                MMBatchData& batch_mm_data) {
-  using ReadMmDataFn = void (*)(ReadContext&, MMData&);
-
   std::vector<MMData> vec;
 
   size_t mm_data_num;
@@ -2179,12 +1978,13 @@ inline void read_mm_batch_data(ReadContext& context,
   uint8_t is_mm_item;
   read_data(context, is_mm_item);
   vec.reserve(mm_data_num);
-  ReadMmDataFn read_mm_data =
-      is_mm_item ? static_cast<ReadMmDataFn>(&read_mm_data_items)
-                 : static_cast<ReadMmDataFn>(&read_mm_data_dict);
-  for (size_t i = 0; i < mm_data_num; ++i) {
-    vec.emplace_back();
-    read_mm_data(context, vec.back());
+  for (size_t index = 0; index < mm_data_num; ++index) {
+    auto& entry = vec.emplace_back();
+    if (is_mm_item) {
+      read_mm_data_items(context, entry);
+    } else {
+      read_mm_data_dict(context, entry);
+    }
   }
 
   batch_mm_data.batch(std::move(vec));
@@ -2753,11 +2553,12 @@ inline void deserialize_forward_input_payload(
     read_tensor(context, sampling_params.do_sample, stream);
     read_data(context, sampling_params.sampling_mode);
     read_data(context, sampling_params.logprobs);
-    read_data(context, sampling_params.is_embeddings);
     read_data(context, sampling_params.max_top_logprobs);
     read_data(context, sampling_params.num_return_sequences);
     read_data(context, sampling_params.use_beam_search);
   }
+  // Encoder chunks need their mode even when no token is selected for sampling.
+  read_data(context, forward_input.sampling_params.is_embeddings);
   // acc_logprob
   read_tensor(context, forward_input.sampling_params.acc_logprob, stream);
   read_string_vector(context, forward_input.sample_sequence_ids);
@@ -2865,6 +2666,21 @@ size_t calculate_raw_token_size(const RawToken& token) {
   return size;
 }
 
+size_t calculate_raw_encoder_result_size(
+    const std::optional<EncoderResult>& result) {
+  size_t size = type_size<bool>;
+  if (!result) {
+    return size;
+  }
+  size += type_size<int32_t> + get_string_size(result->status.message()) +
+          get_vector_size(result->tensor.shape) + type_size<int8_t> +
+          type_size<bool>;
+  if (result->mm_item) {
+    size += get_mm_item_size(*result->mm_item);
+  }
+  return size;
+}
+
 size_t calculate_raw_sample_output_size(const RawSampleOutput& sample) {
   size_t size = type_size<uint64_t>;
   for (const auto& token : sample.tokens) {
@@ -2873,6 +2689,7 @@ size_t calculate_raw_sample_output_size(const RawSampleOutput& sample) {
   size += get_vector_tensor_size(sample.mm_embeddings);
   size += type_size<int64_t>;  // accepted speculative tokens
   size += type_size<int64_t>;  // proposed speculative tokens
+  size += calculate_raw_encoder_result_size(sample.encoder_result);
   return size;
 }
 
@@ -2931,6 +2748,23 @@ void write_raw_token(char*& buffer, const RawToken& token) {
   write_vector(buffer, token.embeddings);
 }
 
+void write_raw_encoder_result(char*& buffer,
+                              const std::optional<EncoderResult>& result) {
+  write_data(buffer, result.has_value());
+  if (!result) {
+    return;
+  }
+  write_data(buffer,
+             static_cast<int32_t>(encoder_status_to_proto(result->status)));
+  write_string(buffer, result->status.message());
+  write_vector(buffer, result->tensor.shape);
+  write_data(buffer, static_cast<int8_t>(result->tensor.dtype));
+  write_data(buffer, result->mm_item.has_value());
+  if (result->mm_item) {
+    write_mm_item(buffer, *result->mm_item);
+  }
+}
+
 void write_raw_sample_output(char*& buffer, const RawSampleOutput& sample) {
   write_data(buffer, static_cast<uint64_t>(sample.tokens.size()));
   for (const auto& token : sample.tokens) {
@@ -2939,6 +2773,7 @@ void write_raw_sample_output(char*& buffer, const RawSampleOutput& sample) {
   write_vector_tensor(buffer, sample.mm_embeddings);
   write_data(buffer, sample.speculative_token_stats.accepted_tokens);
   write_data(buffer, sample.speculative_token_stats.proposed_tokens);
+  write_raw_encoder_result(buffer, sample.encoder_result);
 }
 
 void read_raw_token(const char*& buffer, RawToken& token) {
@@ -2959,6 +2794,51 @@ void read_raw_token(const char*& buffer, RawToken& token) {
   read_vector(buffer, token.embeddings);
 }
 
+void read_raw_encoder_result(const char*& buffer,
+                             std::optional<EncoderResult>& result) {
+  bool present = false;
+  read_data(buffer, present);
+  if (!present) {
+    result.reset();
+    return;
+  }
+
+  auto& decoded = result.emplace();
+  int32_t code = 0;
+  read_data(buffer, code);
+  std::string message;
+  read_string(buffer, message);
+  decoded.status = proto_to_encoder_status(
+      static_cast<proto::EncoderStatusCode>(code), std::move(message));
+
+  std::vector<int64_t> shape;
+  read_vector(buffer, shape);
+  int8_t dtype;
+  read_data(buffer, dtype);
+  if (decoded.status.ok()) {
+    decoded.tensor.shape = std::move(shape);
+    decoded.tensor.dtype = static_cast<torch::ScalarType>(dtype);
+  }
+
+  bool has_mm_item = false;
+  read_data(buffer, has_mm_item);
+  if (has_mm_item) {
+    auto& item = decoded.mm_item.emplace(MMType::NONE);
+    read_mm_item(buffer, item);
+    // Encoder metadata can outlive the next write to the shared output slot.
+    for (auto& [key, value] : item.mutable_data()) {
+      if (auto* tensor = std::get_if<torch::Tensor>(&value)) {
+        clone_tensor_if_defined(*tensor);
+      } else {
+        for (auto& tensor : std::get<std::vector<torch::Tensor>>(value)) {
+          clone_tensor_if_defined(tensor);
+        }
+      }
+    }
+    clone_tensor_if_defined(item.mutable_state().mutable_mm_token_mask());
+  }
+}
+
 void read_raw_sample_output(const char*& buffer, RawSampleOutput& sample) {
   uint64_t token_count;
   read_data(buffer, token_count);
@@ -2969,6 +2849,7 @@ void read_raw_sample_output(const char*& buffer, RawSampleOutput& sample) {
   read_vector_tensor(buffer, sample.mm_embeddings);
   read_data(buffer, sample.speculative_token_stats.accepted_tokens);
   read_data(buffer, sample.speculative_token_stats.proposed_tokens);
+  read_raw_encoder_result(buffer, sample.encoder_result);
 }
 
 void write_json_object_errors(
@@ -3022,8 +2903,7 @@ void deserialize_raw_forward_output(const char*& buffer,
   read_data(buffer, mm_dict_count);
   output.mm_dict_vec.resize(mm_dict_count);
   for (auto& dict : output.mm_dict_vec) {
-    const char* no_device_buffer = nullptr;
-    read_mm_dict(buffer, dict, no_device_buffer);
+    read_mm_dict(buffer, dict);
   }
 }
 
@@ -3070,15 +2950,6 @@ std::vector<T> tensor_to_vector(const torch::Tensor& tensor) {
   const T* data_ptr = cpu_tensor.data_ptr<T>();
   const size_t size = static_cast<size_t>(cpu_tensor.numel());
   return std::vector<T>(data_ptr, data_ptr + size);
-}
-
-template <typename T>
-std::vector<T> host_vector_or_tensor(const std::vector<T>& host_values,
-                                     const torch::Tensor& tensor) {
-  if (!host_values.empty()) {
-    return host_values;
-  }
-  return tensor_to_vector<T>(tensor);
 }
 
 torch::Tensor cpu_tensor_or_self(const torch::Tensor& tensor) {
@@ -3257,12 +3128,12 @@ inline void serialize_forward_input_sections(
     write_tensor(context, sampling_params.do_sample);
     write_data(context.descriptor, sampling_params.sampling_mode);
     write_data(context.descriptor, sampling_params.logprobs);
-    write_data(context.descriptor, sampling_params.is_embeddings);
     write_data(context.descriptor, sampling_params.max_top_logprobs);
     write_data(context.descriptor, sampling_params.num_return_sequences);
     write_data(context.descriptor, sampling_params.use_beam_search);
   }
 
+  write_data(context.descriptor, sampling_params.is_embeddings);
   write_tensor(context, sampling_params.acc_logprob);
   write_string_vector(context.descriptor, input.sample_sequence_ids);
   write_vector(context.descriptor, input.sample_prior_output_rows);
@@ -3742,7 +3613,8 @@ bool ForwardSharedMemoryManager::raw_output_write(
     const std::vector<JsonObjectOutputError>& json_object_errors,
     const std::vector<std::string>& failed_request_ids,
     const std::vector<std::string>& unsafe_request_ids,
-    const std::vector<MMDict>& mm_dict_vec) {
+    const std::vector<MMDict>& mm_dict_vec,
+    std::vector<std::optional<EncoderResult>> encoder_results) {
   RawForwardOutput output;
   convert_tensor_to_raw_output(next_tokens,
                                logprobs,
@@ -3759,6 +3631,11 @@ bool ForwardSharedMemoryManager::raw_output_write(
                                out_tokens,
                                out_logprobs,
                                output);
+  output.outputs.resize(
+      std::max(output.outputs.size(), encoder_results.size()));
+  for (size_t row = 0; row < encoder_results.size(); ++row) {
+    output.outputs[row].encoder_result = std::move(encoder_results[row]);
+  }
   if (!speculative_token_stats.empty()) {
     CHECK_EQ(output.outputs.size(), speculative_token_stats.size())
         << "speculative token stats must match raw output rows.";

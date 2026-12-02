@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "runtime/forward_params.h"
@@ -126,6 +127,11 @@ class CommChannel {
   virtual bool start_profile();
 
   virtual bool stop_profile();
+
+  folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
+  folly::SemiFuture<bool> init_embedding_resources_async();
+  bool shutdown_embedding_resources();
 
  protected:
   bool execute_model_with_brpc(

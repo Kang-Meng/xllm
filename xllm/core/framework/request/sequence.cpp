@@ -717,7 +717,9 @@ void Sequence::generate_sample_outputs(std::vector<SequenceOutput>& outputs,
 }
 
 SequenceOutputType Sequence::output_type() {
-  // EMBEDDINGS or MM_EMBEDDINGS
+  if (encoder_result_) {
+    return SequenceOutputType::ENCODER_RESULT;
+  }
   if (sequence_params_.sampling_param->is_embeddings) {
     if (output_mm_embeddings_.size() > 0) {
       return SequenceOutputType::MM_EMBEDDINGS;
@@ -728,7 +730,6 @@ SequenceOutputType Sequence::output_type() {
 }
 
 void Sequence::generate_embeddings_output(SequenceOutput& output) {
-  output.index = index_;
   Slice<float> embedding_slice = {
       output_embedding_.data_ptr<float>(),
       static_cast<size_t>(output_embedding_.size(0))};
@@ -736,7 +737,6 @@ void Sequence::generate_embeddings_output(SequenceOutput& output) {
 }
 
 void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
-  output.index = index_;
   // task=embed can use this container for a full-sequence embedding. Only
   // task=mm_embed maps output tensors one-to-one to multimodal input items.
   const bool is_mm_embed = ModelConfig::get_instance().task() == "mm_embed";
@@ -772,34 +772,28 @@ void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
 }
 
 SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
-  SequenceOutputType seq_output_type = output_type();
-
   SequenceOutput output;
-  // 1. return mm embeddings for output
-  if (seq_output_type == SequenceOutputType::MM_EMBEDDINGS) {
-    generate_mm_embeddings_output(output);
-    return output;
-  }
-
-  // 2. return embeddings for output
-  if (seq_output_type == SequenceOutputType::EMBEDDINGS) {
-    generate_embeddings_output(output);
-    return output;
+  output.index = index_;
+  switch (output_type()) {
+    case SequenceOutputType::ENCODER_RESULT:
+      output.encoder_result = encoder_result_;
+      return output;
+    case SequenceOutputType::MM_EMBEDDINGS:
+      generate_mm_embeddings_output(output);
+      return output;
+    case SequenceOutputType::EMBEDDINGS:
+      generate_embeddings_output(output);
+      return output;
+    case SequenceOutputType::TOKENS:
+      break;
   }
 
   AUTO_COUNTER(detokenization_latency_seconds_non_stream);
-
-  // NOTE: enable_schedule_overlap will generate an extra '-1' token.
-  // we need to ignore these '-1' tokens.
   const auto ids = tokens();
   const size_t size = num_valid_tokens();
-
+  const size_t decodable_token_count = get_decodable_token_count(size);
   output.generated_token_count = num_committed_generated_tokens();
 
-  const size_t decodable_token_count = get_decodable_token_count(size);
-
-  // 4. generate tokens output
-  output.index = index_;
   if (output_embedding_.defined()) {
     output.embedding = output_embedding_;
   }
@@ -1174,6 +1168,16 @@ void Sequence::reset_finish_state_for_beam_search() {
   matched_stop_token_count_ = 0;
   finish_status_invalidated_ = true;
   finished();
+}
+
+void Sequence::update_encoder_result(const EncoderResult& result) {
+  if (finished_ || cancelled()) {
+    return;
+  }
+  encoder_result_ = result;
+  finished_ = true;
+  finish_status_invalidated_ = false;
+  finish_reason_ = FinishReason::STOP;
 }
 
 }  // namespace xllm

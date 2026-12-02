@@ -473,7 +473,10 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "mtp_prepare_next_draft_test",
             "fused_gdn_gating_wrapper_test",
         )
-        cpu_targets += ("embedding_receive_pool_test",)
+        cpu_targets += (
+            "embedding_receive_pool_test",
+            "embedding_delivery_manager_test",
+        )
         self.assertTrue(set(cpu_targets).isdisjoint(device_targets))
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir)
@@ -491,6 +494,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 test_source.touch()
             for relative_source in (
                 "encoder_executor.cpp",
+                "embedding_send_pool.cpp",
                 "dit_executor.cpp",
                 "draft_model_config.cpp",
                 "decode_graph_bucket.cpp",
@@ -504,6 +508,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 scheduler_source.touch()
             for relative_source in (
                 "core/framework/kv_cache_transfer/kv_cache_store.cpp",
+                "core/distributed_runtime/spawn_worker_server/spawn_worker_server_signal.cpp",
                 "models/dit/utils/lanczos_resample.cpp",
                 "core/layers/common/attention_mask.cpp",
             ):

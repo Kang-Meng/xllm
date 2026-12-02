@@ -269,4 +269,18 @@ folly::SemiFuture<bool> Worker::stop_profile_async() {
   });
   return future;
 }
+
+bool Worker::shutdown_embedding_resources() {
+  return impl_->shutdown_embedding_resources();
+}
+
+bool Worker::init_embedding_resources() {
+  return impl_->init_embedding_resources();
+}
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+Worker::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
+  return impl_->accept_embedding_delivery_async(std::move(plan));
+}
+
 }  // namespace xllm

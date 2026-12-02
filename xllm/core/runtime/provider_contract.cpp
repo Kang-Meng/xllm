@@ -135,6 +135,24 @@ std::optional<std::string> required_digest(std::string_view domain,
   return digest;
 }
 
+std::optional<proto::ProviderDescriptor> finalize_provider_descriptor(
+    proto::ProviderDescriptor descriptor,
+    std::string* error) {
+  proto::ProviderDescriptor profile = descriptor;
+  // Equal execution configurations share a profile across exclusive pools.
+  profile.clear_instance_pool_id();
+  profile.mutable_identity()->clear_engine_uid();
+  profile.mutable_endpoint()->clear_address();
+  const std::optional<std::string> profile_digest =
+      sha256_hex(kDescriptorDigestDomain, profile.SerializeAsString());
+  if (!profile_digest.has_value()) {
+    set_error("Failed to compute Native Provider profile digest", error);
+    return std::nullopt;
+  }
+  descriptor.set_profile_digest(*profile_digest);
+  return descriptor;
+}
+
 void append_namespace_value(std::string_view name,
                             std::string_view value,
                             std::string* contract) {
@@ -232,44 +250,61 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
   if (error != nullptr) {
     error->clear();
   }
-  if (has_empty_required_string(config)) {
-    set_error("Native Provider Descriptor has an empty required field", error);
-    return std::nullopt;
-  }
-  if (config.role != proto::ENGINE_ROLE_PREFILL &&
-      config.role != proto::ENGINE_ROLE_DECODE &&
-      config.role != proto::ENGINE_ROLE_AGGREGATED) {
-    set_error("Native V2 role is unsupported", error);
-    return std::nullopt;
-  }
-  if (config.device_count == 0 || config.tp == 0 || config.dp == 0 ||
-      config.pp == 0 || config.ep == 0 || config.cp == 0 ||
-      config.block_size == 0 || config.max_num_seqs == 0 ||
-      config.max_num_batched_tokens == 0 ||
-      (!config.task_only &&
-       (config.hash_version == 0 || config.hash_seed == 0 ||
-        config.cache_isolation_domain.empty()))) {
-    set_error("Native Provider Descriptor has an invalid zero capacity", error);
-    return std::nullopt;
-  }
-  // A task-only Engine is discoverable through the common provider contract,
-  // but it must not claim token execution or KV-transfer semantics.
-  if (config.task_only &&
-      (config.role != proto::ENGINE_ROLE_AGGREGATED || config.dp != 1 ||
-       config.supports_local_prefill_decode || config.supports_prefill_only ||
-       config.kv_cache_dtype != "none" || config.block_size != 1 ||
-       config.connector != "none" || !config.cache_groups.empty() ||
-       config.hash_version != 0 || config.hash_seed != 0 ||
-       !config.kv_transfer_layout_contract.empty())) {
-    set_error("Native task descriptor has an invalid token/KV contract", error);
-    return std::nullopt;
-  }
-  if ((!config.task_only && config.cache_groups.empty()) ||
-      config.api_features.empty() ||
-      !has_unique_nonempty_strings(config.cache_groups) ||
-      !has_unique_nonempty_strings(config.api_features)) {
-    set_error("Native Provider Descriptor has invalid repeated fields", error);
-    return std::nullopt;
+  const bool encoder = config.role == proto::ENGINE_ROLE_ENCODER;
+  if (encoder) {
+    if (config.engine_uid.empty() || config.api_address.empty() ||
+        config.runtime_version.empty() ||
+        config.hardware_runtime_version.empty() ||
+        config.model_revision.empty() || config.tokenizer_revision.empty() ||
+        config.tp == 0 || config.device_count != config.tp || config.dp != 1 ||
+        config.pp != 1 || config.ep != 1 || config.cp != 1) {
+      set_error("Encoder descriptor identity or topology is invalid", error);
+      return std::nullopt;
+    }
+  } else {
+    if (has_empty_required_string(config)) {
+      set_error("Native Provider Descriptor has an empty required field",
+                error);
+      return std::nullopt;
+    }
+    if (config.role != proto::ENGINE_ROLE_PREFILL &&
+        config.role != proto::ENGINE_ROLE_DECODE &&
+        config.role != proto::ENGINE_ROLE_AGGREGATED) {
+      set_error("Native V2 role is unsupported", error);
+      return std::nullopt;
+    }
+    if (config.device_count == 0 || config.tp == 0 || config.dp == 0 ||
+        config.pp == 0 || config.ep == 0 || config.cp == 0 ||
+        config.block_size == 0 || config.max_num_seqs == 0 ||
+        config.max_num_batched_tokens == 0 ||
+        (!config.task_only &&
+         (config.hash_version == 0 || config.hash_seed == 0 ||
+          config.cache_isolation_domain.empty()))) {
+      set_error("Native Provider Descriptor has an invalid zero capacity",
+                error);
+      return std::nullopt;
+    }
+    // A task-only Engine is discoverable through the common provider contract,
+    // but it must not claim token execution or KV-transfer semantics.
+    if (config.task_only &&
+        (config.role != proto::ENGINE_ROLE_AGGREGATED || config.dp != 1 ||
+         config.supports_local_prefill_decode || config.supports_prefill_only ||
+         config.kv_cache_dtype != "none" || config.block_size != 1 ||
+         config.connector != "none" || !config.cache_groups.empty() ||
+         config.hash_version != 0 || config.hash_seed != 0 ||
+         !config.kv_transfer_layout_contract.empty())) {
+      set_error("Native task descriptor has an invalid token/KV contract",
+                error);
+      return std::nullopt;
+    }
+    if ((!config.task_only && config.cache_groups.empty()) ||
+        config.api_features.empty() ||
+        !has_unique_nonempty_strings(config.cache_groups) ||
+        !has_unique_nonempty_strings(config.api_features)) {
+      set_error("Native Provider Descriptor has invalid repeated fields",
+                error);
+      return std::nullopt;
+    }
   }
 
   const std::optional<std::string> chat_template_digest =
@@ -279,6 +314,53 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
                       error);
   const std::optional<std::string> renderer_digest = required_digest(
       kRendererDigestDomain, config.renderer_contract, "renderer", error);
+  if (!chat_template_digest.has_value() || !renderer_digest.has_value()) {
+    return std::nullopt;
+  }
+
+  proto::ProviderDescriptor descriptor;
+  descriptor.set_instance_pool_id(config.instance_pool_id);
+  descriptor.set_contract_version(kNativeProviderContractVersion);
+  descriptor.set_task_only(!encoder && config.task_only);
+  proto::ProviderIdentity* identity = descriptor.mutable_identity();
+  identity->set_engine_uid(config.engine_uid);
+  identity->set_provider_id(proto::PROVIDER_ID_XLLM_NATIVE);
+  identity->set_runtime_family("xllm");
+  identity->set_runtime_version(config.runtime_version);
+  identity->set_plugin_version("builtin-" + config.runtime_version);
+  identity->set_hardware_runtime_version(config.hardware_runtime_version);
+  identity->set_protocol_version(kNativeProviderContractVersion);
+
+  proto::ProviderEndpoint* endpoint = descriptor.mutable_endpoint();
+  endpoint->set_control_transport("brpc");
+  endpoint->set_data_transport(encoder || config.task_only ? "brpc"
+                                                           : config.connector);
+  endpoint->set_address(config.api_address);
+
+  proto::ServingDescriptor* serving = descriptor.mutable_serving();
+  serving->set_role(config.role);
+
+  proto::ModelDescriptor* model = descriptor.mutable_model();
+  model->set_model_revision(config.model_revision);
+  model->set_tokenizer_revision(config.tokenizer_revision);
+  model->set_chat_template_digest(*chat_template_digest);
+  model->set_quantization(config.quantization);
+  model->set_renderer_digest(*renderer_digest);
+
+  proto::TopologyDescriptor* topology = descriptor.mutable_topology();
+  topology->set_soc(config.soc);
+  topology->set_device_count(config.device_count);
+  topology->set_tp(config.tp);
+  topology->set_dp(config.dp);
+  topology->set_pp(config.pp);
+  topology->set_ep(config.ep);
+  topology->set_cp(config.cp);
+  topology->set_super_node_id(config.super_node_id);
+
+  if (encoder) {
+    return finalize_provider_descriptor(std::move(descriptor), error);
+  }
+
   // Always publish the layout digest. Deployed Service rejects a Native
   // descriptor when kv.kv_layout_digest is empty, even though it does not
   // compare that digest across Prefill and Decode.
@@ -294,32 +376,11 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
                       config.scheduler_policy_contract,
                       "scheduler policy",
                       error);
-  if (!chat_template_digest.has_value() || !renderer_digest.has_value() ||
-      !kv_layout_digest.has_value() || !head_shard_digest.has_value() ||
+  if (!kv_layout_digest.has_value() || !head_shard_digest.has_value() ||
       !scheduler_digest.has_value()) {
     return std::nullopt;
   }
 
-  proto::ProviderDescriptor descriptor;
-  descriptor.set_instance_pool_id(config.instance_pool_id);
-  descriptor.set_contract_version(kNativeProviderContractVersion);
-  descriptor.set_task_only(config.task_only);
-  proto::ProviderIdentity* identity = descriptor.mutable_identity();
-  identity->set_engine_uid(config.engine_uid);
-  identity->set_provider_id(proto::PROVIDER_ID_XLLM_NATIVE);
-  identity->set_runtime_family("xllm");
-  identity->set_runtime_version(config.runtime_version);
-  identity->set_plugin_version("builtin-" + config.runtime_version);
-  identity->set_hardware_runtime_version(config.hardware_runtime_version);
-  identity->set_protocol_version(kNativeProviderContractVersion);
-
-  proto::ProviderEndpoint* endpoint = descriptor.mutable_endpoint();
-  endpoint->set_control_transport("brpc");
-  endpoint->set_data_transport(config.task_only ? "brpc" : config.connector);
-  endpoint->set_address(config.api_address);
-
-  proto::ServingDescriptor* serving = descriptor.mutable_serving();
-  serving->set_role(config.role);
   proto::ExecutionModeSpec* mode = serving->add_execution_modes();
   if (config.role == proto::ENGINE_ROLE_AGGREGATED) {
     mode->set_mode(proto::EXECUTION_MODE_AGGREGATED);
@@ -360,23 +421,6 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
   for (const std::string& feature : config.api_features) {
     serving->add_api_features(feature);
   }
-
-  proto::ModelDescriptor* model = descriptor.mutable_model();
-  model->set_model_revision(config.model_revision);
-  model->set_tokenizer_revision(config.tokenizer_revision);
-  model->set_chat_template_digest(*chat_template_digest);
-  model->set_quantization(config.quantization);
-  model->set_renderer_digest(*renderer_digest);
-
-  proto::TopologyDescriptor* topology = descriptor.mutable_topology();
-  topology->set_soc(config.soc);
-  topology->set_device_count(config.device_count);
-  topology->set_tp(config.tp);
-  topology->set_dp(config.dp);
-  topology->set_pp(config.pp);
-  topology->set_ep(config.ep);
-  topology->set_cp(config.cp);
-  topology->set_super_node_id(config.super_node_id);
 
   proto::KVDescriptor* kv = descriptor.mutable_kv();
   kv->set_kv_layout_digest(*kv_layout_digest);
@@ -451,19 +495,7 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
         proto::PROVIDER_CAPABILITY_STRUCTURED_ADMISSION);
   }
 
-  proto::ProviderDescriptor profile = descriptor;
-  // Equal execution configurations share a profile across exclusive pools.
-  profile.clear_instance_pool_id();
-  profile.mutable_identity()->clear_engine_uid();
-  profile.mutable_endpoint()->clear_address();
-  const std::optional<std::string> profile_digest =
-      sha256_hex(kDescriptorDigestDomain, profile.SerializeAsString());
-  if (!profile_digest.has_value()) {
-    set_error("Failed to compute Native Provider profile digest", error);
-    return std::nullopt;
-  }
-  descriptor.set_profile_digest(*profile_digest);
-  return descriptor;
+  return finalize_provider_descriptor(std::move(descriptor), error);
 }
 
 EngineStateBuilder::EngineStateBuilder(proto::ProviderDescriptor descriptor)
@@ -476,6 +508,7 @@ EngineStateBuilder::EngineStateBuilder(proto::ProviderDescriptor descriptor)
       !descriptor_.model().model_revision().empty() &&
       descriptor_.topology().dp() > 0 &&
       (descriptor_.task_only() ||
+       descriptor_.serving().role() == proto::ENGINE_ROLE_ENCODER ||
        has_capability(descriptor_, proto::PROVIDER_CAPABILITY_PER_DP_STATE));
 }
 
@@ -489,7 +522,11 @@ std::optional<proto::EngineState> EngineStateBuilder::build(
     set_error("Native EngineState builder has an invalid descriptor", error);
     return std::nullopt;
   }
-  const size_t expected_dp = static_cast<size_t>(descriptor_.topology().dp());
+  // Encoder Engines hold no KV cache and publish no per-DP capacity.
+  const size_t expected_dp =
+      descriptor_.serving().role() == proto::ENGINE_ROLE_ENCODER
+          ? 0
+          : static_cast<size_t>(descriptor_.topology().dp());
   const bool task_only = descriptor_.task_only();
   if (task_only) {
     if (snapshot.lifecycle != proto::ENGINE_LIFECYCLE_READY ||
@@ -573,6 +610,9 @@ std::string lowercase_ascii(std::string value) {
 std::optional<proto::EngineRole> native_engine_role(
     const InstanceInfo& instance_info) {
   const InstanceRole role(instance_info.type);
+  if (role == InstanceRole::ENCODER) {
+    return proto::ENGINE_ROLE_ENCODER;
+  }
   if (role == InstanceRole::PREFILL) {
     return proto::ENGINE_ROLE_PREFILL;
   }
@@ -715,7 +755,12 @@ collect_native_provider_descriptor_config(
   }
   const DisaggPDConfig& disagg = DisaggPDConfig::get_instance();
   const bool aggregated = *role == proto::ENGINE_ROLE_AGGREGATED;
-  if (aggregated) {
+  const bool encoder = *role == proto::ENGINE_ROLE_ENCODER;
+  if (encoder) {
+    if (ModelConfig::get_instance().task() != "mm_embed") {
+      return std::nullopt;
+    }
+  } else if (aggregated) {
     if (disagg.enable_disagg_pd()) {
       return std::nullopt;
     }
@@ -744,7 +789,9 @@ collect_native_provider_descriptor_config(
                               static_cast<uint64_t>(parallel.cp_size());
   const uint64_t configured_device_count =
       static_cast<uint64_t>(parallel.tp_size()) * dp_cp_size;
-  const size_t device_count = *role == proto::ENGINE_ROLE_AGGREGATED
+  const size_t device_count = encoder
+                                  ? engine.get_active_activation_memory().size()
+                              : *role == proto::ENGINE_ROLE_AGGREGATED
                                   ? static_cast<size_t>(configured_device_count)
                                   : instance_info.cluster_ids.size();
   if (device_count == 0 ||
@@ -769,14 +816,12 @@ collect_native_provider_descriptor_config(
   }
 
   const ModelConfig& model_config = ModelConfig::get_instance();
-  const std::string model_revision = model_config.model_id().empty()
-                                         ? model_config.model()
-                                         : model_config.model_id();
+  const std::string& model_revision = model_config.model_revision();
   const ModelArgs& model_args = engine.model_args();
   const TokenizerArgs& tokenizer_args = engine.tokenizer_args();
   const SchedulerConfig& scheduler = SchedulerConfig::get_instance();
   const KVCacheConfig& kv_cache = KVCacheConfig::get_instance();
-  if (block_manager_pool.block_size() <= 0 ||
+  if ((!encoder && block_manager_pool.block_size() <= 0) ||
       scheduler.max_seqs_per_batch() <= 0 ||
       scheduler.max_tokens_per_batch() <= 0) {
     if (error != nullptr) {
@@ -869,9 +914,7 @@ collect_native_task_provider_descriptor_config(
     set_error("Native task identity or topology is invalid", error);
     return std::nullopt;
   }
-  const std::string model_revision = model_config.model_id().empty()
-                                         ? model_config.model()
-                                         : model_config.model_id();
+  const std::string& model_revision = model_config.model_revision();
   if (model_revision.empty()) {
     set_error("Native task model revision is empty", error);
     return std::nullopt;

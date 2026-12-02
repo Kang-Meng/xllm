@@ -21,6 +21,8 @@ option cc_enable_arenas = true;
 option cc_generic_services = true;
 
 import "common.proto";
+import "encoder.proto";
+import "embedding_transfer.proto";
 import "tensor.proto";
 import public "multimodal.proto";
 import "disagg_pd.proto";
@@ -373,6 +375,7 @@ message SquenceOutput {
   repeated Token tokens = 1;
   TensorList mm_embeddings = 2;
   SpeculativeTokenStats speculative_token_stats = 3;
+  EncoderResponse encoder_result = 4;
 }
 
 message JsonObjectOutputError {
@@ -439,4 +442,9 @@ service DistributeWorker {
   rpc UnloadLoraAdapter (UnloadLoraAdapterRequest) returns (Status);
   rpc StartProfile (Empty) returns (Status);
   rpc StopProfile (Empty) returns (Status);
+
+  rpc InitEmbeddingResources(Empty) returns (Status);
+  rpc AcceptEmbeddingDelivery(AcceptEmbeddingDeliveryRequest)
+      returns (AcceptEmbeddingDeliveryResponse);
+  rpc ShutdownEmbeddingResources(Empty) returns (Status);
 }

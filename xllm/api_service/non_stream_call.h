@@ -124,6 +124,15 @@ class NonStreamCall : public Call {
     return true;
   }
 
+  bool finish_proto(const Status& status) {
+    if (!status.ok()) {
+      record_error(status);
+    } else {
+      response_complete_ = true;
+    }
+    return true;
+  }
+
   bool is_disconnected() const override { return controller_->IsCanceled(); }
 
   const Request& request() const { return *request_; }

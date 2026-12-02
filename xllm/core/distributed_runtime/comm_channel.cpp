@@ -22,17 +22,65 @@ limitations under the License.
 #include <google/protobuf/wire_format_lite.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <utility>
 
 #include "common/global_flags.h"
 #include "core/common/constants.h"
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 
 namespace xllm {
 namespace {
+
+constexpr int32_t kEncoderWorkerRpcTimeoutMs = 10'000;
+constexpr int32_t kInitEmbeddingResourcesTimeoutMs = 600'000;
+// The worker finalizes its transfer within the shutdown bound, then joins its
+// staging thread. The margin keeps the RPC from expiring first.
+constexpr int32_t kShutdownEmbeddingResourcesTimeoutMs = static_cast<int32_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+        kEmbeddingShutdownTimeout + std::chrono::seconds(5))
+        .count());
+
+template <typename Response>
+class EmbeddingRpcClosure final : public google::protobuf::Closure {
+ public:
+  void Run() override {
+    std::unique_ptr<EmbeddingRpcClosure> owner(this);
+    if (controller_.Failed()) {
+      response_.Clear();
+    }
+    promise_.setValue(std::move(response_));
+  }
+  Response response_;
+  brpc::Controller controller_;
+  folly::Promise<Response> promise_;
+};
+
+template <typename Request, typename Response>
+folly::SemiFuture<Response> send_embedding_rpc(
+    proto::DistributeWorker_Stub& stub,
+    const Request& request,
+    int32_t timeout_ms,
+    void (proto::DistributeWorker_Stub::*method)(
+        google::protobuf::RpcController*,
+        const Request*,
+        Response*,
+        google::protobuf::Closure*),
+    int32_t max_retry = 0) {
+  auto call = std::make_unique<EmbeddingRpcClosure<Response>>();
+  call->controller_.set_timeout_ms(timeout_ms);
+  call->controller_.set_max_retry(max_retry);
+  auto future = call->promise_.getSemiFuture();
+  auto* pending = call.release();
+  (stub.*method)(&pending->controller_, &request, &pending->response_, pending);
+  return future;
+}
 
 uint64_t forward_rpc_envelope_size(uint64_t max_body_size) {
   // ExecuteModel uses baidu_std without authentication, attachments, streams,
@@ -710,6 +758,41 @@ void TransferBlocksClosure::Run() {
     promise.setValue(response.success_cnt());
   }
   return;
+}
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+CommChannel::accept_embedding_delivery_async(
+    const EmbeddingDeliveryPlan& plan) {
+  proto::AcceptEmbeddingDeliveryRequest request;
+  embedding_delivery_plan_to_proto(plan, request.mutable_plan());
+  return send_embedding_rpc(
+             *stub_,
+             request,
+             kEncoderWorkerRpcTimeoutMs,
+             &proto::DistributeWorker_Stub::AcceptEmbeddingDelivery)
+      .deferValue([](proto::AcceptEmbeddingDeliveryResponse response) {
+        return proto_to_embedding_delivery_acceptance(std::move(response));
+      });
+}
+
+folly::SemiFuture<bool> CommChannel::init_embedding_resources_async() {
+  return send_embedding_rpc(
+             *stub_,
+             proto::Empty{},
+             kInitEmbeddingResourcesTimeoutMs,
+             &proto::DistributeWorker_Stub::InitEmbeddingResources,
+             options_.max_retry)
+      .deferValue([](const proto::Status& response) { return response.ok(); });
+}
+
+bool CommChannel::shutdown_embedding_resources() {
+  proto::Empty request;
+  proto::Status response;
+  brpc::Controller controller;
+  controller.set_timeout_ms(kShutdownEmbeddingResourcesTimeoutMs);
+  controller.set_max_retry(0);
+  stub_->ShutdownEmbeddingResources(&controller, &request, &response, nullptr);
+  return !controller.Failed() && response.ok();
 }
 
 }  // namespace xllm

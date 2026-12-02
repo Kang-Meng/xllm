@@ -22,9 +22,11 @@ limitations under the License.
 #include <csignal>
 
 #include "core/common/global_flags.h"
+#include "core/distributed_runtime/embedding_control_service.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/service_config.h"
 #include "health_reporter.h"
 
@@ -77,16 +79,6 @@ void wait_for_quit_signal() {
   while (!g_quit_flag) {
     sleep(1);
   }
-}
-
-bool configure_generic_server(brpc::Server* server,
-                              google::protobuf::Service* service,
-                              const std::string& server_name) {
-  if (server->AddService(service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
-    LOG(ERROR) << "Fail to add " << server_name << " service";
-    return false;
-  }
-  return true;
 }
 }  // namespace
 
@@ -187,6 +179,25 @@ bool XllmServer::start(std::unique_ptr<DisaggPDService> service) {
   return true;
 }
 
+bool XllmServer::start(std::unique_ptr<EmbeddingControlService> service) {
+  const int32_t port =
+      ::xllm::MultimodalConfig::get_instance().embedding_control_port();
+  std::string addr("");
+  if (!::xllm::ServiceConfig::get_instance().host().empty()) {
+    addr = ::xllm::ServiceConfig::get_instance().host() + ":" +
+           std::to_string(port);
+  }
+  if (!create_server(service.release(),
+                     addr,
+                     port,
+                     "Embedding control",
+                     brpc::SERVER_OWNS_SERVICE)) {
+    return false;
+  }
+  has_initialized_ = true;
+  return true;
+}
+
 bool XllmServer::start(std::shared_ptr<CollectiveService> service,
                        const std::string& addr,
                        const std::string& server_name) {
@@ -215,11 +226,16 @@ bool XllmServer::start(std::shared_ptr<WorkerService> service,
 bool XllmServer::create_server(google::protobuf::Service* service,
                                const std::string& addr,
                                int port,
-                               const std::string& server_name) {
+                               std::string_view server_name,
+                               brpc::ServiceOwnership ownership) {
+  std::unique_ptr<google::protobuf::Service> owned_service(
+      ownership == brpc::SERVER_OWNS_SERVICE ? service : nullptr);
   server_ = std::make_unique<brpc::Server>();
-  if (!configure_generic_server(server_.get(), service, server_name)) {
+  if (server_->AddService(service, ownership) != 0) {
+    LOG(ERROR) << "Fail to add " << server_name << " service";
     return false;
   }
+  owned_service.release();
 
   brpc::ServerOptions options;
   options.idle_timeout_sec =

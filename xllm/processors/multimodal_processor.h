@@ -62,6 +62,13 @@ class MultimodalProcessorBase {
     return !mm_data.valid();
   }
 
+  // Looks up an already processed item so callers can skip loading and
+  // preprocessing the media again. Returns false when nothing is cached.
+  virtual bool lookup_processed(const XXH3Key& /*key*/,
+                                MMData& /*data*/) const {
+    return false;
+  }
+
  protected:
   MultimodalProcessorBase(
       std::shared_ptr<Tokenizer> tokenizer,

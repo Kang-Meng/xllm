@@ -90,13 +90,17 @@ cc_test(
 cc_test(
   NAME
     encoder_executor_test
+  TIMEOUT 60
   CPU_ONLY
   SRCS
     encoder_executor_test.cpp
     ${PROJECT_SOURCE_DIR}/xllm/core/runtime/encoder_executor.cpp
   DEPS
+    :request
     :multimodal
     :encoder_cache
+    :platform
+    :util
     glog::glog
     GTest::gtest_main
 )
@@ -495,4 +499,12 @@ cc_test(
   CPU_ONLY
   SRCS provider_contract_test.cpp
   DEPS :provider_contract :block :config :runtime GTest::gtest_main
+)
+
+cc_test(
+  NAME embedding_delivery_manager_test
+  TIMEOUT 60
+  CPU_ONLY
+  SRCS embedding_delivery_manager_test.cpp
+  DEPS :embedding_delivery_manager :platform :util brpc torch GTest::gtest_main
 )

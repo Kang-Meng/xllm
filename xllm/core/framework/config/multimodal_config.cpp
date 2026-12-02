@@ -17,6 +17,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <limits>
+
+#include "core/common/constants.h"
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
@@ -118,6 +121,17 @@ DEFINE_int32(video_decode_total_mib,
              2560,
              "Maximum retained sampled RGB storage per server process in MiB.");
 
+DEFINE_int64(embedding_send_pool_size,
+             4096,
+             "Encoder rank 0 send pool capacity in MiB. "
+             "Zero sizes the pool from the encoder device memory budget. "
+             "Default is 4096 MiB.");
+
+DEFINE_int32(embedding_control_port,
+             7778,
+             "Port of the embedding control brpc server. Encoders receive "
+             "Accept calls.");
+
 DEFINE_bool(enable_mm_encoder_dp,
             false,
             "Enable encoder data parallelism for multi-modal models.");
@@ -143,6 +157,8 @@ void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_max_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_send_pool_size);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_control_port);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mm_encoder_dp);
 }
 
@@ -165,12 +181,18 @@ void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
   XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_max_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_send_pool_size);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_control_port);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mm_encoder_dp);
 }
 
 void MultimodalConfig::append_config_json(
     nlohmann::ordered_json& config_json) const {
   const MultimodalConfig default_config;
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, embedding_send_pool_size);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, embedding_control_port);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, use_ctc);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_embedding_modality_tags);
@@ -207,6 +229,19 @@ void MultimodalConfig::append_config_json(
       config_json, default_config, video_decode_total_mib);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_mm_encoder_dp);
+}
+
+void MultimodalConfig::validate_embedding_pool_sizes(
+    int64_t send_mib,
+    int64_t encoder_cache_mib) {
+  const auto validate_capacity = [](int64_t mib, const char* name) {
+    constexpr int64_t kMaxCapacityMiB =
+        std::numeric_limits<int64_t>::max() / kBytesPerMiB;
+    CHECK_GE(mib, 0) << name << " must be >= 0";
+    CHECK_LE(mib, kMaxCapacityMiB) << name << " exceeds int64 bytes";
+  };
+  validate_capacity(send_mib, "embedding_send_pool_size");
+  validate_capacity(encoder_cache_mib, "max_encoder_cache_size");
 }
 
 MultimodalConfig& MultimodalConfig::get_instance() {

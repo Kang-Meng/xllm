@@ -149,7 +149,8 @@ class ForwardSharedMemoryManager : public SharedMemoryManager {
       const std::vector<JsonObjectOutputError>& json_object_errors,
       const std::vector<std::string>& failed_request_ids,
       const std::vector<std::string>& unsafe_request_ids,
-      const std::vector<MMDict>& mm_dict_vec = {});
+      const std::vector<MMDict>& mm_dict_vec = {},
+      std::vector<std::optional<EncoderResult>> encoder_results = {});
   bool raw_output_read(
       RawForwardOutput& outputs,
       std::chrono::milliseconds timeout,

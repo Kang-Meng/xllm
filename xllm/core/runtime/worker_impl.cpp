@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/deny_machine.h"
 #include "core/framework/constraint/output_rows.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #if defined(USE_NPU)
 #include "acl/acl.h"
@@ -450,6 +451,13 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
 CausalLM* WorkerImpl::get_causal_lm() const { return model_.get(); }
 
 WorkerImpl::~WorkerImpl() = default;
+
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
+  return folly::makeSemiFuture(EmbeddingDeliveryAcceptance{
+      EmbeddingAcceptCode::REJECTED,
+      "embedding transfer backend is not configured"});
+}
 
 bool WorkerImpl::has_request_state_cache() const {
   return std::any_of(
@@ -2612,7 +2620,16 @@ bool WorkerImpl::init_model_from_path(
               << torch::get_num_threads();
   }
 
-  status_ = Status::LOADED;
+  if (options_.instance_role() == InstanceRole::ENCODER) {
+    // Encoder workers do not run the KV allocation step that marks workers
+    // ready.
+    // TODO: Move this role branch into the stateless encoder worker. See
+    // MMEmbedVLMWorkerImpl.
+    DeviceMonitor::get_instance().initialize({device_.unwrap()});
+    status_ = Status::READY;
+  } else {
+    status_ = Status::LOADED;
+  }
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
     int32_t num_layers = args.n_layers() - args.first_k_dense_replace();
     const int32_t eplb_device_num =

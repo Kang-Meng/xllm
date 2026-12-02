@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/request/usage.h"
 
@@ -54,6 +55,7 @@ struct SequenceOutput {
   std::string text;
 
   torch::Tensor embedding;
+  std::optional<EncoderResult> encoder_result;
 
   // the token ids of the generated text.
   std::vector<int32_t> token_ids;

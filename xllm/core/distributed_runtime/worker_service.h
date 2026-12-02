@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -166,6 +167,22 @@ class WorkerService : public proto::DistributeWorker {
                    proto::Status* resp,
                    ::google::protobuf::Closure* done) override;
 
+  void AcceptEmbeddingDelivery(
+      google::protobuf::RpcController* controller,
+      const proto::AcceptEmbeddingDeliveryRequest* request,
+      proto::AcceptEmbeddingDeliveryResponse* response,
+      google::protobuf::Closure* done) override;
+
+  void InitEmbeddingResources(google::protobuf::RpcController* controller,
+                              const proto::Empty* request,
+                              proto::Status* response,
+                              google::protobuf::Closure* done) override;
+
+  void ShutdownEmbeddingResources(google::protobuf::RpcController* controller,
+                                  const proto::Empty* request,
+                                  proto::Status* response,
+                                  google::protobuf::Closure* done) override;
+
  private:
   friend class WorkerServiceTestPeer;
 
@@ -188,7 +205,8 @@ class WorkerService : public proto::DistributeWorker {
             std::vector<JsonObjectOutputError>& json_object_errors,
             std::vector<std::string>& failed_request_ids,
             std::vector<std::string>& unsafe_request_ids,
-            std::vector<MMDict>& mm_dict_vec);
+            std::vector<MMDict>& mm_dict_vec,
+            std::vector<std::optional<EncoderResult>>& encoder_results);
   std::vector<SpeculativeTokenStats> record_speculative_metrics_from_output(
       const ForwardOutput& output,
       const torch::Tensor& next_tokens);

@@ -10,6 +10,7 @@ cc_library(
   NAME 
     distributed_runtime
   HDRS
+    embedding_control_service.h
     engine.h
     engine_utils.h
     master.h
@@ -30,6 +31,7 @@ cc_library(
     comm_channel.h
     shm_channel.h
   SRCS
+    embedding_control_service.cpp
     master.cpp
     engine_utils.cpp
     dit_engine.cpp
@@ -49,9 +51,12 @@ cc_library(
     shm_channel.cpp
   DEPS
     :api_service
+    :request
+    :embedding_transfer
     :runtime
     :util
     glog::glog
+    brpc
     proto::xllm_proto
     absl::flat_hash_set
     :parallel_state

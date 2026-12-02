@@ -26,6 +26,7 @@ limitations under the License.
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/etcd_client.h"
@@ -126,8 +127,8 @@ class XServiceClient {
 
   std::atomic_bool exited_{false};
   std::atomic_bool register_done_{false};
-  // Serialize initialization/registration with teardown; reader threads are
-  // joined before resources can be initialized for another master.
+  // Serialize initialization, membership changes and teardown. Join
+  // background workers before initializing resources for another master.
   std::mutex lifecycle_mutex_;
   std::atomic_bool initialize_done_{false};
   std::string instance_name_;

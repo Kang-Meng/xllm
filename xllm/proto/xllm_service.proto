@@ -24,6 +24,7 @@ import "completion.proto";
 import "sample.proto";
 import "chat.proto";
 import "embedding.proto";
+import "encoder.proto";
 import "image_generation.proto";
 import "audio_generation.proto";
 import "audio_transcription.proto";
@@ -83,6 +84,8 @@ service XllmAPIService {
 
   rpc ChatCompletions (ChatRequest) returns (ChatResponse);
   rpc ChatCompletionsHttp (HttpRequest) returns (HttpResponse);
+
+  rpc Encode (EncoderRequest) returns (EncoderResponse);
 
   rpc Embeddings (EmbeddingRequest) returns (EmbeddingResponse);
   rpc EmbeddingsHttp (HttpRequest) returns (HttpResponse);

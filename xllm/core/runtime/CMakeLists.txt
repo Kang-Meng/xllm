@@ -131,6 +131,11 @@ cc_library(
     :decode_input_builder
     :constraint
     :encoder_cache
+    :encoder_result
+    :embedding_delivery_manager
+    :embedding_transfer
+    $<$<BOOL:${USE_NPU}>:mooncake_embedding_transfer>
+    brpc
     :multimodal
     :state_dict
     :dit_cache
@@ -166,4 +171,13 @@ cc_library(
     $<$<BOOL:${USE_MLU}>::triton_jit>
     $<$<BOOL:${USE_MUSA}>:torch_musa>
     $<$<BOOL:${USE_DCU}>:hip::host>
+)
+
+cc_library(
+  NAME embedding_delivery_manager
+  HDRS embedding_delivery_manager.h
+  SRCS embedding_delivery_manager.cpp
+  DEPS :embedding_send_pool :embedding_transfer :encoder_result :platform
+       :multimodal :util :config Folly::folly torch brpc glog::glog
+       $<$<BOOL:${USE_NPU}>:mooncake_embedding_transfer>
 )

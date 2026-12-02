@@ -46,6 +46,20 @@ bool CacheableMultimodalProcessor::bind_prompt_tokens(
   return inner_->bind_prompt_tokens(token_ids, mm_data);
 }
 
+bool CacheableMultimodalProcessor::lookup_processed(const XXH3Key& key,
+                                                    MMData& data) const {
+  std::optional<MMDataItem> cached = cache_->lookup(key);
+  if (!cached.has_value()) {
+    return false;
+  }
+  const uint32_t type = cached->type();
+  MMItemVec items;
+  items.reserve(1);
+  items.emplace_back(std::move(cached.value()));
+  data.set(type, std::move(items));
+  return true;
+}
+
 bool CacheableMultimodalProcessor::process_multimodal(const MMInput& inputs,
                                                       MMData& data) const {
   ProcessorCacheLookupVisitor cache_lookup_visitor(*cache_, inputs.size());

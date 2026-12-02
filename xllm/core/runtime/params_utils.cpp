@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "runtime/params_utils.h"
+#include "core/runtime/params_utils.h"
 
 #include <torch/torch.h>
 
@@ -29,6 +29,7 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
 torch::Tensor choose_lm_head_selected_token_idxes(
     const torch::Tensor& selected_token_idxes,
     const ModelInputParams& input_params,
@@ -163,6 +164,9 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
         pb_seq_out.speculative_token_stats().accepted_tokens();
     s.speculative_token_stats.proposed_tokens =
         pb_seq_out.speculative_token_stats().proposed_tokens();
+    if (pb_seq_out.has_encoder_result()) {
+      s.encoder_result = proto_to_encoder_result(pb_seq_out.encoder_result());
+    }
     raw_forward_output.outputs.emplace_back(s);
   }
   raw_forward_output.mm_dict_vec.resize(pb_output.mm_dict_vec_size());
@@ -203,7 +207,8 @@ void forward_output_to_proto(
     const std::vector<std::string>& failed_request_ids,
     const std::vector<std::string>& unsafe_request_ids,
     proto::ForwardOutput* pb_forward_output,
-    const std::vector<MMDict>& mm_dict_vec) {
+    const std::vector<MMDict>& mm_dict_vec,
+    const std::vector<std::optional<EncoderResult>>& encoder_results) {
   Timer timer;
   // LLM decode fills next_tokens; DiT text diffusion (e.g. Cola-DLM) may leave
   // it undefined and only populate dit_text_output. Guard before
@@ -216,6 +221,7 @@ void forward_output_to_proto(
   if (!mm_embeddings.empty()) {
     num_seqs = std::max(num_seqs, static_cast<int32_t>(mm_embeddings.size()));
   }
+  num_seqs = std::max(num_seqs, static_cast<int32_t>(encoder_results.size()));
   CHECK(speculative_token_stats.empty() ||
         speculative_token_stats.size() == static_cast<size_t>(num_seqs))
       << "speculative token stats must match forward output rows.";
@@ -331,6 +337,12 @@ void forward_output_to_proto(
         }
       }
       *pb_forward_output->mutable_outputs()->Add() = pb_seq_out;
+    }
+    if (output_idx < static_cast<int32_t>(encoder_results.size()) &&
+        encoder_results[output_idx].has_value()) {
+      auto* output = pb_forward_output->mutable_outputs(output_idx);
+      const auto& result = *encoder_results[output_idx];
+      encoder_result_to_proto(result, output->mutable_encoder_result());
     }
     if (!speculative_token_stats.empty()) {
       const SpeculativeTokenStats& stats =

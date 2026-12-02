@@ -950,8 +950,7 @@ size_t CompositeBlockManager::num_available_blocks() const {
     CHECK_GT(options_.block_size(), 0);
     CHECK_EQ(entry.leaf->block_size() % options_.block_size(), 0u);
     const size_t scale = entry.leaf->block_size() / options_.block_size();
-    const size_t leaf_available =
-        entry.leaf->num_free_blocks() + entry.leaf->num_evictable_blocks();
+    const size_t leaf_available = entry.leaf->num_available_blocks();
     available = std::min(available, leaf_available * scale);
   }
   return any_leaf ? available : 0;

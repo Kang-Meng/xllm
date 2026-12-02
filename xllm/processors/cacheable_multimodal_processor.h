@@ -44,6 +44,8 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
   bool bind_prompt_tokens(const std::vector<int32_t>& token_ids,
                           MMData& mm_data) const override;
 
+  bool lookup_processed(const XXH3Key& key, MMData& data) const override;
+
  private:
   bool process_misses(const std::vector<MMInputItem>& miss_inputs,
                       MMItemVec& miss_items) const;

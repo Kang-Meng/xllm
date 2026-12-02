@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_server.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/dit_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
@@ -175,7 +176,7 @@ int main(int argc, char* argv[]) {
       cp_size < 1 || ep_size < 1 || text_encoder_tp_size < 1 ||
       kv_split_size < 0 || comm_buffer_offset < 0 || vae_size < 1 ||
       (instance_role_str != "DEFAULT" && instance_role_str != "PREFILL" &&
-       instance_role_str != "DECODE")) {
+       instance_role_str != "DECODE" && instance_role_str != "ENCODER")) {
     LOG(ERROR) << "Invalid spawn worker topology: global_rank=" << global_rank
                << ", world_size=" << world_size << ", cp_size=" << cp_size
                << ", ep_size=" << ep_size << ", kv_split_size=" << kv_split_size
@@ -187,6 +188,7 @@ int main(int argc, char* argv[]) {
     const xllm::JsonReader worker_config = xllm::config::parse_json_string(
         argv[xllm::spawn_worker_protocol::kWorkerConfigArgumentIndex]);
     xllm::DiTConfig::get_instance().from_json(worker_config);
+    xllm::KVCacheConfig::get_instance().from_json(worker_config);
     xllm::LoadConfig::get_instance().from_json(worker_config);
     xllm::MultimodalConfig::get_instance().from_json(worker_config);
     xllm::ModelConfig::get_instance().from_json(worker_config);

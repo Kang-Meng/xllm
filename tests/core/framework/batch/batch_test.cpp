@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "core/framework/batch/batch.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
 
@@ -37,10 +38,12 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/batch/batch_input_builder.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/encoder_result.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #include "framework/block/block.h"
 #include "framework/block/block_manager_impl.h"
@@ -63,6 +66,7 @@ limitations under the License.
 #include "runtime/forward_shared_memory_manager.h"
 #include "util/tensor_helper.h"
 #include "util/threadpool.h"
+#include "worker.pb.h"
 
 namespace xllm {
 namespace {
@@ -2326,6 +2330,13 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
 }
 
 TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
+  // Raw output transport is host-only and needs no device stream.
+  auto& execution = ExecutionConfig::get_instance();
+  const bool contiguous_input = execution.use_contiguous_input_buffer();
+  absl::Cleanup restore = [&execution, contiguous_input] {
+    execution.use_contiguous_input_buffer(contiguous_input);
+  };
+  execution.use_contiguous_input_buffer(false);
   bool is_creator = false;
   const std::string shm_name = ForwardSharedMemoryManager::create_unique_name(
       "batch_test_forward_output",
@@ -2339,38 +2350,88 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
       shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_OUTPUT);
   const torch::Tensor undefined;
   const torch::Tensor next_tokens =
-      torch::tensor({{30, 31, -1}, {40, 41, 42}}, torch::kInt64);
-  const std::vector<SpeculativeTokenStats> speculative_token_stats = {{1, 3},
-                                                                      {4, 4}};
+      torch::tensor({{30, 31, -1}, {40, 41, 42}, {50, -1, -1}}, torch::kInt64);
+  const std::vector<SpeculativeTokenStats> speculative_token_stats = {
+      {1, 3}, {4, 4}, {0, 0}};
   const std::vector<JsonObjectOutputError> errors = {
       {"req-error#0", "prior token violates json_object grammar"}};
 
-  ASSERT_TRUE(writer_manager.raw_output_write(next_tokens,
-                                              undefined,
-                                              undefined,
-                                              undefined,
-                                              undefined,
-                                              /*mm_embeddings=*/{},
-                                              speculative_token_stats,
-                                              /*dit_images=*/{},
-                                              /*dit_text_output=*/{},
-                                              /*dit_audio=*/{},
-                                              undefined,
-                                              /*prepared_layer_id=*/-1,
-                                              undefined,
-                                              undefined,
-                                              undefined,
-                                              errors,
-                                              /*failed_request_ids=*/
-                                              {"request-a", "request-b"},
-                                              /*unsafe_request_ids=*/
-                                              {"request-a"}));
+  const torch::Tensor grid = torch::tensor({{1, 4, 8}}, torch::kInt64);
+  MMDataItem image(MMType::IMAGE);
+  image.mutable_data().emplace("image_grid_thw", grid);
+  image.mutable_state().mutable_mm_item_index() = 3;
+  const std::vector<std::optional<EncoderResult>> encoder_results = {
+      EncoderResult{.status = {StatusCode::OK, "encoded"},
+                    .tensor = {{4, 8}, torch::kFloat64},
+                    .mm_item = std::move(image)},
+      std::nullopt,
+      EncoderResult{.status = {StatusCode::UNKNOWN, "stale incarnation"},
+                    .tensor = {{4, 8}, torch::kFloat32}}};
+  for (const auto& result : encoder_results) {
+    if (!result) {
+      continue;
+    }
+    proto::EncoderResponse encoded;
+    encoder_result_to_proto(*result, &encoded);
+    const auto decoded = proto_to_encoder_result(encoded);
+    EXPECT_EQ(decoded.status.code(), result->status.code());
+    EXPECT_EQ(decoded.status.message(), result->status.message());
+    EXPECT_EQ(decoded.tensor,
+              result->status.ok() ? result->tensor : EmbeddingTensorSpec{});
+  }
+  const auto write_output = [&] {
+    return writer_manager.raw_output_write(next_tokens,
+                                           undefined,
+                                           undefined,
+                                           undefined,
+                                           undefined,
+                                           /*mm_embeddings=*/{},
+                                           speculative_token_stats,
+                                           /*dit_images=*/{},
+                                           /*dit_text_output=*/{},
+                                           /*dit_audio=*/{},
+                                           undefined,
+                                           /*prepared_layer_id=*/-1,
+                                           undefined,
+                                           undefined,
+                                           undefined,
+                                           errors,
+                                           /*failed_request_ids=*/
+                                           {"request-a", "request-b"},
+                                           /*unsafe_request_ids=*/
+                                           {"request-a"},
+                                           /*mm_dict_vec=*/{},
+                                           encoder_results);
+  };
+  ASSERT_TRUE(write_output());
 
   RawForwardOutput round_trip;
   ASSERT_TRUE(
       reader_manager.raw_output_read(round_trip, std::chrono::seconds(30)));
 
-  ASSERT_EQ(round_trip.outputs.size(), 2u);
+  ASSERT_EQ(round_trip.outputs.size(), 3u);
+  ASSERT_TRUE(round_trip.outputs[0].encoder_result);
+  const auto& encoded = *round_trip.outputs[0].encoder_result;
+  EXPECT_TRUE(encoded.status.ok());
+  EXPECT_EQ(encoded.tensor.shape, (std::vector<int64_t>{4, 8}));
+  EXPECT_EQ(encoded.tensor.dtype, torch::kFloat64);
+  ASSERT_TRUE(encoded.mm_item);
+  EXPECT_EQ(encoded.mm_item->state().mm_item_index(), 3u);
+  const auto decoded_grid =
+      encoded.mm_item->get<torch::Tensor>("image_grid_thw");
+  ASSERT_TRUE(decoded_grid);
+  grid.fill_(0);
+  ASSERT_TRUE(write_output());
+  EXPECT_TRUE(
+      torch::equal(*decoded_grid, torch::tensor({{1, 4, 8}}, torch::kInt64)));
+  EXPECT_FALSE(round_trip.outputs[1].encoder_result);
+  ASSERT_TRUE(round_trip.outputs[2].encoder_result);
+  EXPECT_EQ(round_trip.outputs[2].encoder_result->status.code(),
+            StatusCode::UNKNOWN);
+  EXPECT_EQ(round_trip.outputs[2].encoder_result->status.message(),
+            "stale incarnation");
+  EXPECT_EQ(round_trip.outputs[2].encoder_result->tensor,
+            EmbeddingTensorSpec{});
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 1);
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.proposed_tokens, 3);
   EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.accepted_tokens, 4);

@@ -39,6 +39,7 @@ limitations under the License.
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
+#include "core/framework/config/multimodal_config.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
@@ -155,7 +156,16 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .max_tokens_for_graph_mode(max_tokens_for_graph_mode)
       .task_type(task_type)
       .instance_role(instance_role)
+      .embedding_send_pool_size(
+          MultimodalConfig::get_instance().embedding_send_pool_size())
+      .max_memory_utilization(
+          KVCacheConfig::get_instance().max_memory_utilization())
       .max_encoder_cache_size(max_encoder_cache_size);
+  if (backend == "vlm") {
+    MultimodalConfig::validate_embedding_pool_sizes(
+        runner_options.embedding_send_pool_size(),
+        runner_options.max_encoder_cache_size());
+  }
   SchedulerConfig::get_instance()
       .max_tokens_per_batch(max_tokens_per_batch)
       .max_seqs_per_batch(max_seqs_per_batch)

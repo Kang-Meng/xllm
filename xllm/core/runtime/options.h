@@ -61,6 +61,9 @@ class Options {
   // enable prefix cache
   PROPERTY(bool, enable_prefix_cache) = true;
 
+  // Embedding send pool capacity in MiB.
+  PROPERTY(int64_t, embedding_send_pool_size) = 4096;
+
   // maximum encoder cache size in MB (0 disables encoder cache)
   PROPERTY(int64_t, max_encoder_cache_size) = 0;
 

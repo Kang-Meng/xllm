@@ -21,6 +21,7 @@ limitations under the License.
 #include <limits>
 
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "forward_params.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
@@ -43,6 +44,11 @@ class WorkerClient {
     return std::numeric_limits<uint64_t>::max();
   }
   virtual void cancel_execution() {}
+  // Encoder workers create and release their embedding send resources.
+  virtual folly::SemiFuture<bool> init_embedding_resources_async();
+  virtual bool shutdown_embedding_resources();
+  virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
+  accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
   WorkerClient() = default;
   explicit WorkerClient(Worker* w) : worker_(w) {}
   virtual ~WorkerClient() = default;

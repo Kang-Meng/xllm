@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -28,9 +29,11 @@ limitations under the License.
 #include "core/common/instance_name.h"
 #include "core/common/message.h"
 #include "core/common/metrics.h"
+#include "core/distributed_runtime/embedding_control_service.h"
 #include "core/distributed_runtime/speculative_engine.h"
 #include "core/distributed_runtime/vlm_engine.h"
 #include "core/framework/chat_template/chat_template.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -131,6 +134,7 @@ VLMMaster::VLMMaster(const Options& options)
     return;
   }
 
+  const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
   CHECK(engine_->init(master_status_));
 
   model_args_ = engine_->model_args();
@@ -146,12 +150,17 @@ VLMMaster::VLMMaster(const Options& options)
     }
   }
 
+  std::string encoder_control_address;
+  if (is_encoder) {
+    encoder_control_address = start_embedding_control_server();
+  }
   ContinuousScheduler::Options scheduler_options;
   scheduler_options.max_tokens_per_batch(options.max_tokens_per_batch())
       .max_seqs_per_batch(options.max_seqs_per_batch())
       .max_tokens_per_chunk_for_prefill(
           options.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
+      .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
       .enable_disagg_pd(options_.enable_disagg_pd())
@@ -179,8 +188,11 @@ VLMMaster::VLMMaster(const Options& options)
   if (options_.enable_service_routing()) {
     // P/D descriptors must use the loaded VLM runtime independently of the
     XServiceClient::get_instance()->set_engine(engine_.get());
-    XServiceClient::get_instance()->register_instance(
-        scheduler_->get_instance_info());
+    InstanceInfo instance_info = scheduler_->get_instance_info();
+    if (is_encoder) {
+      instance_info.rpc_address = std::move(encoder_control_address);
+    }
+    XServiceClient::get_instance()->register_instance(instance_info);
   }
 
   // Match LLMMaster: honour the native C++ template for supported models
@@ -219,7 +231,7 @@ VLMMaster::VLMMaster(const Options& options)
       /*cpu_binding=*/false,
       /*pool_name=*/"VLMMaster.request");
   if (options_.enable_service_routing() &&
-      InstanceRole(options_.instance_role()) == InstanceRole::PREFILL) {
+      (is_encoder || options_.instance_role() == InstanceRole::PREFILL)) {
     preprocess_threadpool_ = std::make_unique<ThreadPool>(
         /*num_threads=*/16,
         /*cpu_binding=*/false,
@@ -265,6 +277,7 @@ void VLMMaster::shutdown() {
   processor_.reset();
   chat_template_.reset();
   scheduler_.reset();
+  stop_embedding_control_server();
   engine_.reset();
 }
 
@@ -421,6 +434,69 @@ void VLMMaster::handle_request(std::vector<Message> messages,
   });
 }
 
+void VLMMaster::handle_encoder_request(std::vector<Message> messages,
+                                       uint32_t mm_item_index,
+                                       std::optional<XXH3Key> media_key,
+                                       RequestParams sp,
+                                       std::optional<Call*> call,
+                                       OutputCallback callback) {
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
+  scheduler_->incr_pending_requests(1);
+  threadpool_->schedule([this,
+                         messages = std::move(messages),
+                         mm_item_index,
+                         media_key = std::move(media_key),
+                         sp = std::move(sp),
+                         call,
+                         response = std::move(callback)]() mutable {
+    OutputCallback callback =
+        [response = std::move(response)](const RequestOutput& output) {
+          output.log_request_status();
+          return response(output);
+        };
+    ScopeGuard timing_guard([timing = sp.timing] {
+      timing->update_from_finished_request(/*generation_complete=*/false);
+    });
+
+    // remove the pending request after scheduling
+    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+
+    // Guard the rate-limit slot acquired at the service entry.
+    xllm::ScopeGuard rate_limit_guard(
+        [this] { get_rate_limiter()->decrease_one_request(); });
+
+    if (!sp.verify_params(callback)) {
+      return;
+    }
+
+    rate_limit_guard.dismiss();
+    // Retain a callback for rejection if the scheduler queue is full.
+    auto request =
+        request_factory_->create_encoder_request(std::move(messages),
+                                                 mm_item_index,
+                                                 std::move(media_key),
+                                                 sp,
+                                                 call,
+                                                 callback);
+    if (!request) {
+      return;
+    }
+
+    if (!scheduler_->add_request(request)) {
+      // Set the terminal outcome before the callback. The scope guard repeats
+      // this idempotent update on exit intentionally.
+      Status status(StatusCode::RESOURCE_EXHAUSTED,
+                    "No available resources to schedule request",
+                    FailureReason::TEMPORARY_OVERLOAD);
+      request->record_timing_failure(status);
+      callback(
+          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
+    } else {
+      timing_guard.dismiss();
+    }
+  });
+}
+
 void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<MMData> mm_datas,
                                      std::vector<RequestParams> sps,
@@ -539,4 +615,35 @@ void VLMMaster::generate() {
   running_.store(false, std::memory_order_relaxed);
 }
 
+void VLMMaster::prepare_embedding_shutdown() {
+  if (embedding_control_server_name_.empty()) {
+    return;
+  }
+  engine_->shutdown_embedding_resources();
+  // Withdrawing registration can cause the worker processes to stop.
+  if (options_.enable_service_routing()) {
+    XServiceClient::get_instance()->withdraw_instance_registration();
+  }
+}
+
+std::string VLMMaster::start_embedding_control_server() {
+  embedding_control_server_name_ =
+      "EmbeddingControlServer" + std::to_string(options_.server_idx());
+  auto* server = ServerRegistry::get_instance().register_server(
+      embedding_control_server_name_);
+  CHECK(server->start(std::make_unique<EmbeddingControlService>(*engine_)))
+      << "Failed to start the embedding control server on port "
+      << MultimodalConfig::get_instance().embedding_control_port();
+  return server->listen_address();
+}
+
+void VLMMaster::stop_embedding_control_server() {
+  if (embedding_control_server_name_.empty()) {
+    return;
+  }
+  // The service borrows engine_; drain its RPCs before the engine is released.
+  ServerRegistry::get_instance().unregister_server(
+      embedding_control_server_name_);
+  embedding_control_server_name_.clear();
+}
 }  // namespace xllm

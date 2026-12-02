@@ -61,6 +61,7 @@ enum class SequenceOutputType : int8_t {
   TOKENS = 0,
   EMBEDDINGS = 1,
   MM_EMBEDDINGS = 2,
+  ENCODER_RESULT = 3,
 };
 
 enum class SequenceStage : int8_t {
@@ -284,6 +285,7 @@ class Sequence final {
                             OptionalModelArgsRef model_args = std::nullopt);
   void set_mm_dict(MMDict mm_dict) { mm_dict_ = std::move(mm_dict); }
   // update embeddings to the sequence
+  void update_encoder_result(const EncoderResult& result);
   void update_embeddings(const torch::Tensor& embedding);
   void update_mtp_bootstrap_embedding(const torch::Tensor& embedding);
   void record_speculative_token_stats(const SpeculativeTokenStats& stats);
@@ -669,6 +671,7 @@ class Sequence final {
   torch::Tensor input_embedding_;
 
   MMData mm_data_;
+  std::optional<EncoderResult> encoder_result_;
   int mrope_position_delta_ = 0;
 
   // Full-prompt mRoPE positions [3, num_tokens], generated once on the first

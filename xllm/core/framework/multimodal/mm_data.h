@@ -21,7 +21,6 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <utility>
 #include <variant>
 #include <vector>
 
@@ -44,15 +43,6 @@ class IVisitor {
 }  // namespace MMDictItem
 
 using MMItemVec = std::vector<MMDataItem>;
-
-struct EmbeddingTransferRole {
-  enum class Kind : uint8_t { NONE, ENCODE, RECEIVE };
-
-  Kind kind = Kind::NONE;
-  // ENCODE carries the local encoder request ID. RECEIVE carries the
-  // Service-assigned ID used to look up the Prefill receive.
-  std::string request_id;
-};
 
 class MMData {
  public:
@@ -84,13 +74,6 @@ class MMData {
   bool has(const MMKey& key) const;
   bool valid() const { return type_ != MMType::NONE; }
   bool empty() const { return size() == 0; }
-
-  const EmbeddingTransferRole& embedding_transfer_role() const {
-    return embedding_transfer_role_;
-  }
-  void set_embedding_transfer_role(EmbeddingTransferRole role) {
-    embedding_transfer_role_ = std::move(role);
-  }
 
   uint32_t type() const { return type_; }
   size_t size() const;
@@ -211,7 +194,6 @@ class MMData {
  private:
   uint32_t type_ = MMType::NONE;
   MMItems items_;
-  EmbeddingTransferRole embedding_transfer_role_;
 };
 
 struct PreparedMultimodalInput {

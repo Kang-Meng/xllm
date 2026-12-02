@@ -424,4 +424,18 @@ folly::SemiFuture<bool> RemoteWorker::stop_profile_async() {
   return future;
 }
 
+folly::SemiFuture<EmbeddingDeliveryAcceptance>
+RemoteWorker::accept_embedding_delivery_async(
+    const EmbeddingDeliveryPlan& plan) {
+  return channel_->accept_embedding_delivery_async(plan);
+}
+
+folly::SemiFuture<bool> RemoteWorker::init_embedding_resources_async() {
+  return channel_->init_embedding_resources_async();
+}
+
+bool RemoteWorker::shutdown_embedding_resources() {
+  return channel_->shutdown_embedding_resources();
+}
+
 }  // namespace xllm
