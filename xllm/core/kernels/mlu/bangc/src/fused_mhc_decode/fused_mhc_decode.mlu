@@ -25,7 +25,7 @@ limitations under the License.
 // Round (up to R tokens per group):
 //   phase A (per core, per token tile): y = post*x + comb^T residual (fp32), residual_out = bf16(y),
 //            partial mixes = bf16(y) . hc_fn slice (conv), partial sum(y^2), z slice = sum_h pre_in[h]
-//            * bf16(y)_h (kept on chip), partial sum(z^2). Partials go to a GDRAM workspace
+//            * bf16(y)_h rounded to BF16 before the partial sum(z^2). Partials go to a GDRAM workspace
 //            (P >= 8, groups span clusters) or to cluster SRAM (P = 4, a group is one cluster).
 //   barrier (all IPUs of the launch for P >= 8, the IPUs of the cluster for P = 4)
 //   phase B: every core reduces sum(z^2) of its tokens and writes its norm_out slice (needs pre_in
@@ -40,12 +40,12 @@ limitations under the License.
 #include "kernels/mlu/bangc/src/fused_mhc_common/device_helpers.h"
 #include "kernels/mlu/bangc/src/fused_mhc_common/launch_helpers.h"
 #include "kernels/mlu/bangc/src/fused_mhc_decode/launcher.h"
-#include "kernels/mlu/bangc/src/fused_mhc_prefill/launcher.h"
 
 namespace {
 
 using xllm::kernel::mlu::bangc::fused_mhc_detail::apply_sigmoid;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::compute_sinkhorn_pairwise;
+using xllm::kernel::mlu::bangc::fused_mhc_detail::fma_scalar_to_bf16;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::fuse_mul_scalar_mul_vec_cast;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::make_plan;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::move_cvt_bf16_to_f32;
@@ -59,9 +59,8 @@ using xllm::kernel::mlu::bangc::fused_mhc_detail::union_type;
 constexpr int32_t kDim = 5120;
 constexpr int32_t kHc = 4;
 constexpr int32_t kMix = 24;
-// partial row: mixes 0..23, 24..31 unused (the conv is 32 wide; the sums of
-// squares travel separately)
-constexpr int32_t kRow = 32;
+constexpr int32_t kRow =
+    32;  // partial row: mixes 0..23, sum(y^2) at 24, 25..31 unused
 constexpr int32_t kLtStride = 32768;  // WRAM LT group stride
 constexpr int32_t kCoef = 24;         // post 4, comb 16, pre 4 per token
 
@@ -72,10 +71,12 @@ __wram__ __attribute__((aligned(128))) int8_t wram_pool[512 * 1024];
 // buffered by round parity, per round mix [4][32][32] | sums [4][64] floats
 constexpr int32_t kSramRound = 4 * (32 * 32 + 64);
 __mlu_shared__ __attribute__((aligned(128))) float sram_part[2 * kSramRound];
-// norm offload: z slices of the (at most two) Sinkhorn lanes of a cluster,
-// [parity][slot][R * DS] (R * DS <= 40960 floats for every P)
+// norm offload: zb (BF16) slices of the Sinkhorn lanes of a cluster,
+// [parity][slot][R * DS] (half the bytes of FP32; converted SRAM BF16 -> NRAM
+// FP32 on Move engine in phase B)
 constexpr int32_t kSramZSlot = 32 * 1280;
-__mlu_shared__ __attribute__((aligned(128))) float sram_z[2 * 2 * kSramZSlot];
+__mlu_shared__
+    __attribute__((aligned(128))) bfloat16_t sram_z[2 * 2 * kSramZSlot];
 
 struct Params {
   const bfloat16_t* x;
@@ -102,18 +103,41 @@ struct Params {
   float norm_eps;
 };
 
-// ---------------------------------------------------------------- layout
-// round size cap: z [R][DS] f32 (and the norm staging [R][DS] bf16) stay on
-// chip; one round covers up to 64 tokens per group (a second round costs a
-// barrier and a serial phase B, ~6-9 us)
+// ---------------------------------------------------------------- helpers
+// bf16 -> f32 on the move engine (SRAM -> NRAM), contiguous rows (elems * 2 %
+// 64 == 0).
+__mlu_func__ void move_cvt_sram_bf16_to_f32(float* dst,
+                                            const bfloat16_t* src,
+                                            int32_t elems,
+                                            int32_t rows) {
+  const int32_t sn0 = 64, sn3 = elems * 2 / 64, ss3 = 64, sn4 = rows,
+                ss4 = elems * 2;
+  const int32_t dn0 = 64, dn3 = sn3, ds3 = 128, dn4 = rows, ds4 = elems * 4;
+  __asm__ volatile(
+      "move.tiling.async.nram.sram.b16 [%[dst]], [%[src]], %[sn0], 1, 0, 1, 0, "
+      "%[sn3], %[ss3], "
+      "%[sn4], %[ss4], 1, 0, %[dn0], 1, 0, 1, 0, %[dn3], %[ds3], %[dn4], "
+      "%[ds4], 1, 0,"
+      ".cvt.rn.f32.bf16();" ::[dst] "r"(dst),
+      [src] "r"(src),
+      [sn0] "r"(sn0),
+      [sn3] "r"(sn3),
+      [ss3] "r"(ss3),
+      [sn4] "r"(sn4),
+      [ss4] "r"(ss4),
+      [dn0] "r"(dn0),
+      [dn3] "r"(dn3),
+      [ds3] "r"(ds3),
+      [dn4] "r"(dn4),
+      [ds4] "r"(ds4));
+}
+
 constexpr int32_t align128(int32_t x) { return (x + 127) / 128 * 128; }
 template <int32_t P>
 struct Layout {
   static constexpr int32_t kDs = kDim / P;  // hidden slice per core
   static constexpr int32_t kK = kHc * kDs;  // conv K per core
-  // tokens per tile: 8 / 4 / 4 / 2 for P = 32 / 16 / 8 / 4 (a conv with M < 4
-  // costs as M = 4; at P = 4 a token feeds the conv as two K-half pixels)
-  static constexpr int32_t kTile = kDs <= 160 ? 8 : (kDs <= 640 ? 4 : 2);
+  static constexpr int32_t kTile = P == 4 ? 3 : 4;
   // K > 4096 (P = 4): one LT group holds 4 rows of at most 4096 bf16, so the K
   // slice is split into two halves, weight rows 0..23 = half 0, rows 24..47 =
   // half 1
@@ -136,15 +160,20 @@ struct Layout {
       kClusterLocal ? SRAM2NRAM : GDRAM2NRAM;
   static constexpr int32_t kYbRing = kConvDefer + 1 > 2 ? kConvDefer + 1 : 2;
   // f32(bf16(y)) for z on the move engine (overlapping y^2 and its row sums on
-  // the vector unit): faster at P = 4 (2-token tiles, vector bound), slower at
-  // P >= 8 where the extra move/vector sync pair costs more than the conversion
-  // (measured -0.55 us at T = 128, +0.3 us at T = 32 / 64)
+  // the vector unit): faster at P = 4 (vector bound), slower at P >= 8 where
+  // the extra move/vector sync pair costs more than the conversion (measured
+  // -0.55 us at T = 128, +0.3 us at T = 32 / 64)
   static constexpr bool kMoveYCvt = kSplitK;
   // residual_out stores on io1 so that they do not serialise with the tile
   // loads on io0; at P >= 8 (1..3 tiles per round) the stores would queue
   // behind the hc_fn stream on io1 instead (measured P = 4: -0.3..-0.6 us at T
   // = 89..255; P = 16: +0.3 us)
   static constexpr bool kStoreIo1 = kSplitK;
+  // At P=4, store z in compact BF16 (zbr) to free 80KB NRAM and unlock kTile=3;
+  // at P>=8, FP32 zr already fits alongside kTile=4 and avoids Phase B Move
+  // conversion.
+  static constexpr bool kZBf16 = kSplitK;
+  static constexpr int32_t kZElemB = kZBf16 ? 2 : 4;
   static constexpr int32_t kMaxRound = round_cap(P);
   // NRAM carve-up (bytes)
   // double-buffered (tile pipeline): raw inputs, coefficients, bf16 y, conv
@@ -178,7 +207,7 @@ struct Layout {
   static constexpr int32_t kOffGamma2 =
       align128(kOffGamma + kDs * 4);  // partner [DS] f32
   static constexpr int32_t kOffZ =
-      align128(kOffGamma2 + kDs * 4);  // [R][DS] f32
+      align128(kOffGamma2 + kDs * 4);  // [R][DS] bf16 (u=f32(bf16(z)))
   // norm staging [R][DS] bf16 and the phase B scratch alias the phase-A tile
   // buffers (phase A of the round is complete and its stores are drained before
   // phase B starts) when they fit there
@@ -188,7 +217,8 @@ struct Layout {
   static constexpr int32_t kPhaseA = kOffCoef - kOffRaw;
   static constexpr bool kBAlias = kPhaseA >= kBBytes;
   static constexpr bool kNbAlias = kPhaseA >= kBBytes + kNbBytes;
-  static constexpr int32_t kOffNbSep = align128(kOffZ + kMaxRound * kDs * 4);
+  static constexpr int32_t kOffNbSep =
+      align128(kOffZ + kMaxRound * kDs * kZElemB);
   static constexpr int32_t kOffNb = kNbAlias ? kOffRaw + kBBytes : kOffNbSep;
   static constexpr int32_t kOffBSep =
       align128(kOffNbSep + (kNbAlias ? 0 : kNbBytes));
@@ -258,9 +288,8 @@ __mlu_func__ void load_weights(const Params& p, int32_t lane) {
                      16 * kDim * 2,
                      5);
   // Weight rows 24..31 are never written: the 32-wide conv leaves don't-care
-  // values in columns 24..31, which are never read. (They are not zeroed
-  // with an NRAM2WRAM copy: such copies starting at a WRAM offset >= 32 KB
-  // fault on this toolchain.)
+  // values in columns 24..31, which are never read. (NRAM2WRAM copies that
+  // start at a WRAM offset >= 32 KB fault on this toolchain.)
 }
 
 template <int32_t P>
@@ -290,7 +319,7 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
   const int64_t ws_mix_round = static_cast<int64_t>(groups) * P * R * kRow;
   const int64_t ws_s_round = static_cast<int64_t>(groups) * P * Rs;
   float* ws_mix = p.ws;
-  float* ws_s = p.ws + 2 * ws_mix_round;
+  float* ws_s = L::kClusterLocal ? nullptr : p.ws + 2 * ws_mix_round;
 
   bfloat16_t* raw0 = NRAM_AT(bfloat16_t, L::kOffRaw);
   float* f320 = NRAM_AT(float, L::kOffF32);
@@ -305,6 +334,7 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
   float* gamma = NRAM_AT(float, L::kOffGamma);
   float* gamma2 =
       NRAM_AT(float, L::kOffGamma2);  // P = 4: gamma slice of the partner lane
+  bfloat16_t* zbr = NRAM_AT(bfloat16_t, L::kOffZ);
   float* zr = NRAM_AT(float, L::kOffZ);
   bfloat16_t* nb = NRAM_AT(bfloat16_t, L::kOffNb);
   float* bscr = NRAM_AT(float, L::kOffB);
@@ -379,12 +409,19 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
       reinterpret_cast<bfloat16_t*>(y);  // staging, y is free until phase A
   __memcpy_async(
       gamma_bf, const_cast<bfloat16_t*>(p.gamma) + d0, kDs * 2, GDRAM2NRAM);
-  // lanes 2, 3 (same cluster as lanes 0, 1 for every P >= 4) normalise the
-  // slice of lane - 2 when it runs a Sinkhorn chunk
-  const bool helper_lane = lane == 2 || lane == 3;
+  // Adaptive Phase B Sinkhorn / norm offload split:
+  // When R >= 21 (P <= 8), 2x helper norm dominates Phase B, so lane 0 handles
+  // all rn tokens in one vv Sinkhorn pass and cluster peers lanes 1, 2, 3 split
+  // lane 0's norm 3-ways (1.33x/lane). When R < 21, Sinkhorn dominates Phase B,
+  // so up to 2 lanes (0, 1) split Sinkhorn and lanes 2, 3 normalize their
+  // partner's slice.
+  const bool single_sk = (P <= 8) && (R >= 21);
+  const bool helper_lane =
+      single_sk ? (lane >= 1 && lane <= 3) : (lane == 2 || lane == 3);
+  const int32_t partner_d0 = single_sk ? 0 : (d0 - 2 * kDs);
   if (helper_lane) {
     __memcpy_async(gamma_bf + kDs,
-                   const_cast<bfloat16_t*>(p.gamma) + d0 - 2 * kDs,
+                   const_cast<bfloat16_t*>(p.gamma) + partner_d0,
                    kDs * 2,
                    GDRAM2NRAM);
   }
@@ -403,7 +440,6 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
   // hc_fn slice -> WRAM on io1, left in flight: only the convolutions wait for
   // it (sync.pio1.csimd), the tile loads (io0) and the vector work of the first
   // tile overlap with the 30..240 KB stream
-  // cores whose group has no tokens never convolve: skip their hc_fn stream
   if (tok_begin < tok_end) {
     load_weights<P>(p, lane);
   }
@@ -435,35 +471,40 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
         mix_g + static_cast<int64_t>(lane) * R * kRow;  // this core's rows
     float* s_l = s_g + static_cast<int64_t>(lane) * Rs;
 
-    // Sinkhorn chunks of >= 8 consecutive tokens per lane (the 16 B / 64 B
-    // per-token outputs of different lanes never share a 128 B line; the vv
-    // Sinkhorn costs the same for 1..64 tokens). At most two Sinkhorn lanes (0,
-    // 1); their norm slices are normalised by lanes 2, 3 (same cluster) from z
-    // rows streamed into cluster SRAM during phase A, so a Sinkhorn lane runs
-    // no norm in phase B.
     int32_t chunk = (rn + 1) / 2;
     chunk = chunk < 8 ? 8 : (chunk + 7) / 8 * 8;
-    const int32_t nsk = (rn + chunk - 1) / chunk;  // <= 2 (rn <= 64)
+    const int32_t nsk =
+        single_sk ? (rn > 0 ? 1 : 0) : ((rn + chunk - 1) / chunk);
     const bool offload_z = lane < nsk;
-    const bool help_norm = (lane == 2 || lane == 3) && lane - 2 < nsk;
-    float* zs_slot = sram_z + ((r & 1) * 2 + lane % 2) * kSramZSlot;
+    int32_t h_start = 0;
+    int32_t h_cnt = 0;
+    if (single_sk) {
+      if (helper_lane && rn > 0) {
+        const int32_t h_idx = lane - 1;
+        const int32_t h_base = rn / 3;
+        const int32_t h_rem = rn % 3;
+        h_start = h_idx * h_base + (h_idx < h_rem ? h_idx : h_rem);
+        h_cnt = h_base + (h_idx < h_rem ? 1 : 0);
+      }
+    } else if (helper_lane && (lane - 2 < nsk) && rn > 0) {
+      h_start = 0;
+      h_cnt = rn;
+    }
+    const bool help_norm = h_cnt > 0;
+    bfloat16_t* zs_slot =
+        sram_z + ((r & 1) * 2 + (single_sk ? 0 : (lane % 2))) * kSramZSlot;
 
     // ---------------- phase A: tile pipeline (load -> move-engine bf16->f32 ->
     // compute -> store)
     const int32_t ntile = (rn + L::kTile - 1) / L::kTile;
     auto load_tile = [&](int32_t it) { load_tile_of(rb, rn, it); };
     auto store_tile = [&](int32_t it) {
-      const int32_t b = it & 1;
       const int32_t i0 = it * L::kTile;
       const int32_t tt = rn - i0 < L::kTile ? rn - i0 : L::kTile;
       const int64_t t0 = rb + i0;
-      bfloat16_t* raw = raw0 + b * (L::kRawB / 2);
       bfloat16_t* yb = yb0 + (it % L::kYbRing) * (L::kYbB / 2);
-      float* part = part0 + b * (L::kPartB / 4);
       bfloat16_t* dst = p.residual_out + t0 * kHc * kDim + d0;
       if (L::kStoreIo1) {
-        // yb was written by the compute queue (f2bf of tile it); the tile-end
-        // sync does not order io1, so io1 waits for compute explicitly
         __asm__ volatile("sync.psimd.cio1;\n\t");
         __memcpy_io1_async(dst,
                            yb,
@@ -490,9 +531,6 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
                        kHc - 1,
                        kHc * kDs * 2,
                        tt - 1);
-      }
-      if (L::kConvDefer == 0) {
-        __memcpy_async(mix_l + i0 * kRow, part, tt * kRow * 4, L::kPartSt);
       }
     };
     auto conv_tile =
@@ -584,8 +622,6 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
       }
       if (it + 2 < ntile) {
         if (it == 0) {
-          // tile 2 reuses raw[0], which the prologue conversion above reads on
-          // the compute queue: io0 waits for it
           __asm__ volatile("sync.psimd.cio0;\n\t");
         }
         load_tile(it + 2);
@@ -600,20 +636,16 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
       if (it >= 1) {
         store_tile(it - 1);
       }
-      if (L::kConvDefer > 0 && it >= L::kConvDefer + 1) {
+      if (it >= L::kConvDefer + 1) {
         store_mix(it - L::kConvDefer - 1);
       }
       const int32_t b = it & 1;
       const int32_t i0 = it * L::kTile;
       const int32_t tt = rn - i0 < L::kTile ? rn - i0 : L::kTile;
-      const int64_t t0 = rb + i0;
-      bfloat16_t* raw = raw0 + b * (L::kRawB / 2);
       bfloat16_t* yb = yb0 + (it % L::kYbRing) * (L::kYbB / 2);
-      float* part = part0 + b * (L::kPartB / 4);
-      float* f32 =
-          f320 + b * (L::kF32B /
-                      4);  // converted inputs (move engine), reused for bf16(y)
-      (void)raw;
+      // Converted inputs are reused for bf16(y) after the convolution input is
+      // ready.
+      float* f32 = f320 + b * (L::kF32B / 4);
       for (int32_t t = 0; t < tt; t++) {
         const float* xs = f32 + t * 5 * kDs;
         float* yt = y + t * kHc * kDs;
@@ -657,27 +689,38 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
         __asm__ volatile("sync.psimd.cmv;\n\t");
         move_cvt_bf16_to_f32(f32, yb, kDs, tt * kHc);
       }
-      __bang_mul(
-          y, y, y, tt * kHc * kDs);  // y^2 in place (yb already holds bf16(y))
+      // Fold y^2 across the 4 streams via 1 mul + 3 FMA into contiguous
+      // y[0..tt-1][kDs], cutting row_sums(y^2) work by 4x (kK -> kDs) with the
+      // same 4*tt*kDs vector passes. Safe in-place for kTile <= 4: at h==3,
+      // t=1..3 write y[0,1..3] after t=0..2 consumed them.
+      static_assert(L::kTile <= 4, "in-place y^2 fold assumes kTile <= 4");
+      for (int32_t t = 0; t < tt; t++) {
+        float* yt = y + t * kK;
+        __bang_mul(yt, yt, yt, kDs);
+      }
       if (!L::kMoveYCvt) {
         __bang_bfloat162float(f32, yb, tt * kHc * kDs);
       }
-      if (L::kConvDefer == 0) {
-        __asm__ volatile(
-            "sync.pio1.csimd;\n\t");  // hc_fn slice (io1) resident in WRAM
-        __bang_conv(part,
-                    yb,
-                    reinterpret_cast<bfloat16_t*>(wram_pool),
-                    kK,
-                    1,
-                    tt,
-                    1,
-                    1,
-                    1,
-                    1,
-                    kRow);
+#pragma unroll
+      for (int32_t h = 1; h < kHc - 1; h++) {
+        for (int32_t t = 0; t < tt; t++) {
+          float* yt = y + t * kK;
+          __bang_fusion(
+              FUSION_FMA, yt, yt + h * kDs, yt + h * kDs, yt, kDs, kDs);
+        }
       }
-      row_sums(ss + i0, y, tt, kK, scr);
+      for (int32_t t = 0; t < tt; t++) {
+        float* yt = y + t * kK;
+        __bang_fusion(
+            FUSION_FMA, y + t * kDs, yt + 3 * kDs, yt + 3 * kDs, yt, kDs, kDs);
+      }
+      row_sums(ss + i0, y, tt, kDs, scr);
+      // Run deferred conv_tile BEFORE sync.pmv.csimd so tensor/SIMD conv
+      // overlaps with the Move-engine move_cvt_bf16_to_f32(f32, yb) transfer
+      // (0.55 us at P=4 kTile=3).
+      if (it >= L::kConvDefer) {
+        conv_tile(it - L::kConvDefer);
+      }
       if (L::kMoveYCvt) {
         __asm__ volatile("sync.pmv.csimd;\n\t");  // f32(bf16(y)) landed
       }
@@ -694,41 +737,62 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
             pr[t][h] = coef[R * 20 + (i0 + (t < tt ? t : 0)) * 4 + h];
           }
         }
+        // Accumulate FP32 z (in upper y for kZBf16, or directly in zr for
+        // P>=8), fuse h==3 FMA+BF16 rounding, offload BF16 to SRAM, then
+        // convert back to FP32 u for u^2.
+        float* z_acc = L::kZBf16 ? (y + L::kTile * kDs) : (zr + i0 * kDs);
+        bfloat16_t* zb_dst =
+            L::kZBf16 ? (zbr + i0 * kDs)
+                      : reinterpret_cast<bfloat16_t*>(y + L::kTile * kDs);
 #pragma unroll
         for (int32_t t = 0; t < L::kTile; t++) {
           if (t < tt) {
-            __bang_mul_scalar(zr + (i0 + t) * kDs, f32 + t * kK, pr[t][0], kDs);
+            __bang_mul_scalar(z_acc + t * kDs, f32 + t * kK, pr[t][0], kDs);
           }
         }
 #pragma unroll
-        for (int32_t h = 1; h < kHc; h++) {
+        for (int32_t h = 1; h < kHc - 1; h++) {
 #pragma unroll
           for (int32_t t = 0; t < L::kTile; t++) {
             if (t < tt) {
-              float* z = zr + (i0 + t) * kDs;
+              float* z = z_acc + t * kDs;
               __bang_fusion(
                   FUSION_FMA, z, f32 + t * kK + h * kDs, pr[t][h], z, kDs, kDs);
             }
           }
         }
-        // z^2 into the y rows (y^2 was consumed by row_sums above, same queue,
-        // in order)
+#pragma unroll
+        for (int32_t t = 0; t < L::kTile; t++) {
+          if (t < tt) {
+            fma_scalar_to_bf16(zb_dst + t * kDs,
+                               f32 + t * kK + 3 * kDs,
+                               pr[t][3],
+                               z_acc + t * kDs,
+                               kDs);
+          }
+        }
+        if (offload_z) {  // zb (BF16) -> cluster SRAM overlapped with SIMD
+                          // u^2/row_sums/conv below
+          __asm__ volatile("sync.psimd.cmv;\n\t");
+          __memcpy_async(zs_slot + i0 * kDs, zb_dst, tt * kDs * 2, NRAM2SRAM);
+        }
+        __bang_bfloat162float(z_acc, zb_dst, tt * kDs);
+        // u^2 into lower y rows [0..tt*kDs)
         for (int32_t t = 0; t < tt; t++) {
-          float* z = zr + (i0 + t) * kDs;
-          __bang_mul(y + t * kDs, z, z, kDs);
+          float* u = z_acc + t * kDs;
+          __bang_mul(y + t * kDs, u, u, kDs);
         }
       }
       row_sums(ss + R + i0, y, tt, kDs, scr);
-      if (offload_z) {  // z rows of this tile -> cluster SRAM for the helper
-                        // lane (move queue)
+      if (L::kClusterLocal && L::kStoreIo1 && L::kMoveYCvt && L::kZBf16) {
+        // The earlier move-to-compute fence completed the next conversion.
+        // Order only the buffer reuses across compute, move and io0.
         __asm__ volatile("sync.psimd.cmv;\n\t");
-        __memcpy_async(
-            zs_slot + i0 * kDs, zr + i0 * kDs, tt * kDs * 4, NRAM2SRAM);
+        __asm__ volatile("sync.pio0.cmv;\n\t");
+        __asm__ volatile("sync.pmv.cio0;\n\t");
+      } else {
+        __asm__ volatile("sync.pio0.pmv.psimd.cio0.cmv.csimd;\n\t");
       }
-      if (L::kConvDefer > 0 && it >= L::kConvDefer) {
-        conv_tile(it - L::kConvDefer);
-      }
-      __asm__ volatile("sync.pio0.pmv.psimd.cio0.cmv.csimd;\n\t");
     }
     if (ntile > 0) {
       store_tile(ntile - 1);
@@ -744,13 +808,13 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
         }
         // the deferred convs write alternate part buffers: convolve them back
         // to back, then one compute wait and their stores (covered by the final
-        // io wait below). The store of tile `pending` may still be reading
-        // part[pending & 1] when a deferred conv of the same parity overwrites
-        // it (P = 4: tile ntile - 1). It runs on the move queue (NRAM2SRAM) or
-        // io0 (NRAM2GDRAM), neither ordered with compute, so that conv waits
-        // for both first.
+        // io wait below)
         const int32_t j0 =
             ntile - L::kConvDefer > 0 ? ntile - L::kConvDefer : 0;
+        // the store of tile `pending` (move queue at P = 4, io0 otherwise) may
+        // still read part[pending & 1] when a deferred conv of the same parity
+        // (P = 4: ntile - 1) overwrites it; nothing orders those queues with
+        // compute, so that conv waits first
         for (int32_t j = j0; j < ntile; j++) {
           if (pending >= 0 && ((j - pending) & 1) == 0) {
             __asm__ volatile("sync.pio0.pmv.csimd;\n\t");
@@ -776,13 +840,10 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
       __sync_all_ipu();
     }
 
-    // ---------------- phase B: Sinkhorn chunks of >= 8 consecutive tokens per
-    // lane (the 16 B / 64 B per-token outputs of different lanes never share a
-    // 128 B line; the vv Sinkhorn costs the same for 1..64 tokens). The partial
-    // loads of the norm and of the Sinkhorn are issued together.
-    const int32_t c0 = lane * chunk;
-    int32_t cn = rn - c0;
-    if (cn > chunk) {
+    // ---------------- phase B
+    const int32_t c0 = single_sk ? 0 : (lane * chunk);
+    int32_t cn = single_sk ? (lane == 0 ? rn : 0) : (rn - c0);
+    if (!single_sk && cn > chunk) {
       cn = chunk;
     }
     float* mp = bscr;              // [P][cn][32], P * cn <= 256
@@ -816,75 +877,62 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
     if (L::kClusterLocal) {
       __sync_move();
     }
-    // norm_out slice(s) for all round tokens: z rows (src), gamma slice, bf16
-    // staging, hidden offset
-    auto norm_slice =
-        [&](const float* src, const float* g, bfloat16_t* stage, int32_t dd0) {
-          // per-token scales read 8 at a time before the 8 ops that use them (a
-          // scalar read between vector ops waits for the vector pipe)
-          for (int32_t i0 = 0; i0 < rn; i0 += 8) {
-            const int32_t n8 = rn - i0 < 8 ? rn - i0 : 8;
-            float sc[8];
-#pragma unroll
-            for (int32_t j = 0; j < 8; j++) {
-              sc[j] = zsum[i0 + (j < n8 ? j : 0)];
-            }
-            for (int32_t j = 0; j < n8; j++) {
-              fuse_mul_scalar_mul_vec_cast(
-                  stage + (i0 + j) * kDs, src + (i0 + j) * kDs, sc[j], g, kDs);
-            }
-          }
-          __sync_compute();
-          __memcpy_async(p.norm_out + rb * kDim + dd0,
-                         stage,
-                         kDs * 2,
-                         NRAM2GDRAM,
-                         kDim * 2,
-                         kDs * 2,
-                         rn - 1);
-        };
-    // helper chunk buffers: the Sinkhorn scratch below zp is unused on helper
-    // lanes
+    // chunk buffers in the unused Sinkhorn scratch below zp: double-buffered
+    // FP32 rows converted from BF16 zbr (NRAM) or BF16 sram_z (SRAM) on the
+    // Move engine overlapped with SIMD norm
     constexpr int32_t kChunkRows =
         (16960 / 2) / kDs;  // rows of DS floats per chunk buffer
     float* zbuf[2] = {bscr, bscr + kChunkRows * kDs};
-    const int32_t nch = (rn + kChunkRows - 1) / kChunkRows;
-    if (help_norm &&
-        rn > 0) {  // first partner chunk in flight during the own norm
-      __memcpy_async(zbuf[0],
-                     sram_z + ((r & 1) * 2 + (lane - 2) % 2) * kSramZSlot,
-                     (rn < kChunkRows ? rn : kChunkRows) * kDs * 4,
-                     SRAM2NRAM);
-    }
+    const int32_t nch_own =
+        (rn > 0 && !offload_z) ? ((rn + kChunkRows - 1) / kChunkRows) : 0;
+    const int32_t nch = help_norm ? ((h_cnt + kChunkRows - 1) / kChunkRows) : 0;
+    const int32_t partner_slot = single_sk ? 0 : ((lane - 2) % 2);
+    const bfloat16_t* zsrc =
+        sram_z + ((r & 1) * 2 + partner_slot) * kSramZSlot + h_start * kDs;
     if (rn > 0 && !offload_z) {
+      if (L::kZBf16) {
+        // Prefetch own chunk 0 BF16->FP32 on Move engine while SIMD computes
+        // zsum rsqrt
+        move_cvt_bf16_to_f32(
+            zbuf[0], zbr, kDs, rn < kChunkRows ? rn : kChunkRows);
+      } else if (help_norm) {
+        // P>=8: zr is already FP32; prefetch partner chunk 0 from SRAM during
+        // zsum + own norm
+        move_cvt_sram_bf16_to_f32(
+            zbuf[0], zsrc, kDs, h_cnt < kChunkRows ? h_cnt : kChunkRows);
+      }
       __bang_sumpool(
           zsum, zp, rn, P, 1, P, 1, 1, P);  // sum over the P lanes (H axis)
       __bang_mul_scalar(zsum, zsum, 1.0f / kDim, rn);
       __bang_add_scalar(zsum, zsum, p.norm_eps, rn);
       __bang_rsqrt(zsum, zsum, rn);
       __sync_compute();
-      norm_slice(zr, gamma, nb, d0);
-      if (help_norm) {
-        // slice of Sinkhorn lane lane - 2: streamed from cluster SRAM in chunks
-        // into two buffers in the (here unused) Sinkhorn scratch, overlapping
-        // each load with the previous chunk
-        bfloat16_t* nb2 = NRAM_AT(bfloat16_t, L::kOffNb2);
-        const float* zsrc =
-            sram_z + ((r & 1) * 2 + (lane - 2) % 2) * kSramZSlot;
-        for (int32_t c = 0; c < nch; c++) {
+      int32_t base_b = 0;
+      if (L::kZBf16) {
+        // Own norm slice: double-buffered Move cvt + SIMD
+        // fuse_mul_scalar_mul_vec_cast
+        for (int32_t c = 0; c < nch_own; c++) {
           const int32_t row0 = c * kChunkRows;
           const int32_t cnt = rn - row0 < kChunkRows ? rn - row0 : kChunkRows;
-          __sync_move();  // chunk c landed
-          if (c + 1 < nch) {
+          __asm__ volatile("sync.pmv.csimd;\n\t");  // chunk c landed for SIMD
+                                                    // (no scalar stall)
+          if (c + 1 < nch_own) {
             const int32_t row1 = row0 + kChunkRows;
             const int32_t cnt1 =
                 rn - row1 < kChunkRows ? rn - row1 : kChunkRows;
-            __asm__ volatile(
-                "sync.psimd.cmv;\n\t");  // chunk c - 1 consumed its buffer
-            __memcpy_async(zbuf[(c + 1) & 1],
-                           const_cast<float*>(zsrc) + row1 * kDs,
-                           cnt1 * kDs * 4,
-                           SRAM2NRAM);
+            if (c > 0) {
+              __asm__ volatile("sync.psimd.cmv;\n\t");
+            }
+            move_cvt_bf16_to_f32(
+                zbuf[(c + 1) & 1], zbr + row1 * kDs, kDs, cnt1);
+          } else if (help_norm) {
+            if (c > 0) {
+              __asm__ volatile("sync.psimd.cmv;\n\t");
+            }
+            move_cvt_sram_bf16_to_f32(zbuf[(c + 1) & 1],
+                                      zsrc,
+                                      kDs,
+                                      h_cnt < kChunkRows ? h_cnt : kChunkRows);
           }
           for (int32_t i0 = 0; i0 < cnt; i0 += 8) {
             const int32_t n8 = cnt - i0 < 8 ? cnt - i0 : 8;
@@ -894,22 +942,92 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
               sc[j] = zsum[row0 + i0 + (j < n8 ? j : 0)];
             }
             for (int32_t j = 0; j < n8; j++) {
-              fuse_mul_scalar_mul_vec_cast(nb2 + (row0 + i0 + j) * kDs,
+              fuse_mul_scalar_mul_vec_cast(nb + (row0 + i0 + j) * kDs,
                                            zbuf[c & 1] + (i0 + j) * kDs,
                                            sc[j],
-                                           gamma2,
+                                           gamma,
                                            kDs);
             }
           }
+          // Stream each completed own-norm chunk to GDRAM immediately,
+          // overlapped with next chunk
+          __asm__ volatile("sync.psimd.cio0;\n\t");
+          __memcpy_async(p.norm_out + (rb + row0) * kDim + d0,
+                         nb + row0 * kDs,
+                         kDs * 2,
+                         NRAM2GDRAM,
+                         kDim * 2,
+                         kDs * 2,
+                         cnt - 1);
         }
-        __sync_compute();
-        __memcpy_async(p.norm_out + rb * kDim + d0 - 2 * kDs,
-                       nb2,
+        base_b = nch_own & 1;
+      } else {
+        for (int32_t i0 = 0; i0 < rn; i0 += 8) {
+          const int32_t n8 = rn - i0 < 8 ? rn - i0 : 8;
+          float sc[8];
+#pragma unroll
+          for (int32_t j = 0; j < 8; j++) {
+            sc[j] = zsum[i0 + (j < n8 ? j : 0)];
+          }
+          for (int32_t j = 0; j < n8; j++) {
+            fuse_mul_scalar_mul_vec_cast(
+                nb + (i0 + j) * kDs, zr + (i0 + j) * kDs, sc[j], gamma, kDs);
+          }
+        }
+        __asm__ volatile("sync.psimd.cio0;\n\t");
+        __memcpy_async(p.norm_out + rb * kDim + d0,
+                       nb,
                        kDs * 2,
                        NRAM2GDRAM,
                        kDim * 2,
                        kDs * 2,
                        rn - 1);
+      }
+      if (help_norm) {
+        // partner slice streamed from cluster SRAM (BF16->FP32 on Move)
+        bfloat16_t* nb2 = NRAM_AT(bfloat16_t, L::kOffNb2);
+        for (int32_t c = 0; c < nch; c++) {
+          const int32_t row0 = c * kChunkRows;
+          const int32_t cnt =
+              h_cnt - row0 < kChunkRows ? h_cnt - row0 : kChunkRows;
+          __asm__ volatile("sync.pmv.csimd;\n\t");  // chunk c landed for SIMD
+                                                    // (no scalar stall)
+          if (c + 1 < nch) {
+            const int32_t row1 = row0 + kChunkRows;
+            const int32_t cnt1 =
+                h_cnt - row1 < kChunkRows ? h_cnt - row1 : kChunkRows;
+            if (c > 0 || L::kZBf16) {
+              __asm__ volatile("sync.psimd.cmv;\n\t");
+            }
+            move_cvt_sram_bf16_to_f32(
+                zbuf[(base_b + c + 1) & 1], zsrc + row1 * kDs, kDs, cnt1);
+          }
+          for (int32_t i0 = 0; i0 < cnt; i0 += 8) {
+            const int32_t n8 = cnt - i0 < 8 ? cnt - i0 : 8;
+            float sc[8];
+#pragma unroll
+            for (int32_t j = 0; j < 8; j++) {
+              sc[j] = zsum[h_start + row0 + i0 + (j < n8 ? j : 0)];
+            }
+            for (int32_t j = 0; j < n8; j++) {
+              fuse_mul_scalar_mul_vec_cast(
+                  nb2 + (row0 + i0 + j) * kDs,
+                  zbuf[(base_b + c) & 1] + (i0 + j) * kDs,
+                  sc[j],
+                  gamma2,
+                  kDs);
+            }
+          }
+          // Stream each completed partner-norm chunk to GDRAM immediately
+          __asm__ volatile("sync.psimd.cio0;\n\t");
+          __memcpy_async(p.norm_out + (rb + h_start + row0) * kDim + partner_d0,
+                         nb2 + row0 * kDs,
+                         kDs * 2,
+                         NRAM2GDRAM,
+                         kDim * 2,
+                         kDs * 2,
+                         cnt - 1);
+        }
       }
     }
     if (cn > 0) {
@@ -940,12 +1058,14 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
       __bang_add_scalar(pre, pre, p.hc_eps, cn * kHc);
       __bang_transpose(combt, comb, cn, kHc * kHc);
       __sync_compute();
-      compute_sinkhorn_pairwise(combt, cn, p.sinkhorn_iter, p.hc_eps);
-      __bang_transpose(comb, combt, kHc * kHc, cn);
-      __sync_compute();
+      // pre and post are complete: overlap their GDRAM stores with the 19-iter
+      // Sinkhorn loop
       const int64_t g0 = rb + c0;
       __memcpy_async(p.next_pre + g0 * kHc, pre, cn * kHc * 4, NRAM2GDRAM);
       __memcpy_async(p.post_out + g0 * kHc, post, cn * kHc * 4, NRAM2GDRAM);
+      compute_sinkhorn_pairwise(combt, cn, p.sinkhorn_iter, p.hc_eps);
+      __bang_transpose(comb, combt, kHc * kHc, cn);
+      __sync_compute();
       __memcpy_async(
           p.comb_out + g0 * kHc * kHc, comb, cn * kHc * kHc * 4, NRAM2GDRAM);
     }
@@ -958,42 +1078,37 @@ __mlu_global__ void fused_mhc_decode_kernel(Params p) {
 // ---------------------------------------------------------------- host
 namespace {
 
-// Every tensor of the call is 64-byte aligned (required by the prefill
+// Every tensor of the call is 64-byte aligned (required by the token-split
 // kernel).
 bool all_aligned(const void* const* in, void* const* out) {
   for (int32_t i = 0; i < 9; ++i) {
-    if (reinterpret_cast<uintptr_t>(in[i]) % kFusedMhcPrefillAlignBytes != 0) {
+    if (reinterpret_cast<uintptr_t>(in[i]) % 64 != 0) {
       return false;
     }
   }
   for (int32_t i = 0; i < 5; ++i) {
-    if (reinterpret_cast<uintptr_t>(out[i]) % kFusedMhcPrefillAlignBytes != 0) {
+    if (reinterpret_cast<uintptr_t>(out[i]) % 64 != 0) {
       return false;
     }
   }
   return true;
 }
 
-// Large T hands the call to the prefill (token-split) kernel when a cost model
-// of both paths, fitted on mtp_592 (8 clusters, T = 256..640), says it is
-// faster:
-//   d-split ~ 7.4 us per round + 1.26 us per token of a group
-//   prefill ~ 23.1 us + 6.33 us per 8-token tile of a cluster + 0.032 us/token
-// The prefill time steps every 8 * clusters tokens while the d-split grows
-// linearly, so a single threshold would pick the prefill kernel in steps where
-// the d-split is up to 5 us faster. Below 256 tokens the d-split always wins.
-constexpr int64_t kPrefillMinTokens = 256;
+// Token-split cost increases in steps of eight tokens per cluster.
+constexpr int32_t kClusterLocalMinTokens = 49;
+constexpr int64_t kTokenSplitMinTokens = 256;
 
-bool use_prefill_kernel(int64_t tokens, const Topology& topo) {
-  if (tokens < kPrefillMinTokens) {
+bool use_token_split(int64_t tokens, const Topology& topo) {
+  if (tokens < kTokenSplitMinTokens) {
     return false;
   }
-  const Plan pl = make_plan(tokens, topo);
-  const double dsplit_us = 7.4 * pl.rounds + 1.26 * pl.group_tokens;
+  const Plan pl = make_plan(tokens, topo, kClusterLocalMinTokens);
+  const double dsplit_us = 6.5 * pl.rounds + 1.15 * pl.group_tokens;
   const int64_t tiles_per_cluster =
       ((tokens + 7) / 8 + topo.clusters - 1) / topo.clusters;
-  const double prefill_us = 23.1 + 6.33 * tiles_per_cluster + 0.032 * tokens;
-  return prefill_us < dsplit_us;
+  const double token_split_us =
+      23.1 + 6.33 * tiles_per_cluster + 0.032 * tokens;
+  return token_split_us < dsplit_us;
 }
 
 // 4 IPUs per cluster and a cluster count with a UnionN launch type.
@@ -1013,7 +1128,7 @@ extern "C" int64_t fused_mhc_decode_workspace_bytes(int64_t tokens) {
   if (!supported_topology(topo)) {
     return -1;
   }
-  const Plan pl = make_plan(tokens, topo);
+  const Plan pl = make_plan(tokens, topo, kClusterLocalMinTokens);
   if (pl.p == 4) {
     return 0;  // cluster-local groups exchange their partials in SRAM
   }
@@ -1046,15 +1161,15 @@ extern "C" int32_t fused_mhc_decode_launch(void* queue,
   if (!supported_topology(topo)) {
     return 3;
   }
-  // Large T with every tensor 64-byte aligned: prefill kernel (whole-row
+  // Large T with every tensor 64-byte aligned: token-split kernel (whole-row
   // vector work per core, cluster-shared hc_fn) when the cost model prefers
   // it. The d-split below is the general path for any token count and
   // alignment.
-  if (use_prefill_kernel(tokens, topo) && all_aligned(in, out)) {
-    return fused_mhc_prefill_launch(
-        queue, in, out, tokens, dim, sinkhorn_iter, hc_eps, norm_eps);
+  if (use_token_split(tokens, topo) && all_aligned(in, out)) {
+    return fused_mhc_token_split_launch(
+        queue, in, out, tokens, sinkhorn_iter, hc_eps, norm_eps, topo.clusters);
   }
-  const Plan pl = make_plan(tokens, topo);
+  const Plan pl = make_plan(tokens, topo, kClusterLocalMinTokens);
   Params p;
   p.x = static_cast<const bfloat16_t*>(in[0]);
   p.residual_in = static_cast<const bfloat16_t*>(in[1]);

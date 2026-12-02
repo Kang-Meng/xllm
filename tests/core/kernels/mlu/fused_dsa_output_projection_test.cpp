@@ -139,14 +139,16 @@ void check(const Output& output, const Inputs& cpu, const Inputs& device) {
 }
 
 void check_eager(int64_t rows, int64_t groups) {
+  SCOPED_TRACE(::testing::Message()
+               << "rows=" << rows << ", groups=" << groups);
   auto cpu = make_inputs(rows, groups);
   auto in =
       cpu.to(torch::Device(torch::kPrivateUse1, torch_mlu::current_device()));
   check(run(in), cpu, in);
 }
 
-TEST(FusedDSAOutputProjectionTest, ReplaysUpdatedActivationAndPositions) {
-  auto cpu = make_inputs(6, 1);
+void check_replay(int64_t rows, int64_t groups) {
+  auto cpu = make_inputs(rows, groups);
   auto in =
       cpu.to(torch::Device(torch::kPrivateUse1, torch_mlu::current_device()));
   torch_mlu::synchronize();
@@ -158,17 +160,31 @@ TEST(FusedDSAOutputProjectionTest, ReplaysUpdatedActivationAndPositions) {
   auto output = run(in);
   graph.capture_end();
   cpu.x.neg_();
-  cpu.positions = torch::tensor({0, -1, 39, 40, 41, 42}, torch::kInt32);
+  auto positions = torch::tensor({0, -1, 39, 40, 41, 42}, torch::kInt32);
+  cpu.positions =
+      positions.repeat({(rows + positions.numel() - 1) / positions.numel()})
+          .slice(0, 0, rows);
   in.x.copy_(cpu.x);
   in.positions.copy_(cpu.positions);
   graph.replay();
   check(output, cpu, in);
 }
 
+TEST(FusedDSAOutputProjectionTest, ReplaysUpdatedActivationAndPositions) {
+  check_replay(6, 1);
+}
+
+TEST(FusedDSAOutputProjectionTest, ReplaysEightGroupProjectionWithTailRows) {
+  check_replay(145, 8);
+}
+
 TEST(FusedDSAOutputProjectionTest, ClampsPositionsAcrossDispatchPaths) {
   const torch::Device device(torch::kPrivateUse1, torch_mlu::current_device());
-  for (const auto& [rows, groups] :
-       {std::pair{48, 1}, std::pair{48, 2}, std::pair{769, 1}}) {
+  for (const auto& [rows, groups] : {std::pair{48, 1},
+                                     std::pair{48, 2},
+                                     std::pair{769, 1},
+                                     std::pair{32, 8},
+                                     std::pair{33, 8}}) {
     SCOPED_TRACE(::testing::Message()
                  << "rows=" << rows << ", groups=" << groups);
     auto in = make_inputs(rows, groups).to(device);
@@ -204,12 +220,14 @@ TEST(FusedDSAOutputProjectionTest, ProjectsPrefillTail) {
   check_eager(1025, 1);
 }
 
-TEST(FusedDSAOutputProjectionTest, ProjectsLastSmallMultiGroupBatch) {
-  check_eager(96, 8);
+TEST(FusedDSAOutputProjectionTest, ProjectsAcrossSmallUnion8Boundary) {
+  check_eager(32, 8);
+  check_eager(33, 8);
 }
 
-TEST(FusedDSAOutputProjectionTest, ProjectsFirstLargeMultiGroupBatch) {
-  check_eager(97, 8);
+TEST(FusedDSAOutputProjectionTest, ProjectsAcrossUpperUnion8Boundary) {
+  check_eager(192, 8);
+  check_eager(193, 8);
 }
 }  // namespace
 }  // namespace xllm::kernel::mlu::bangc

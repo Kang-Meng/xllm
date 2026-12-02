@@ -47,6 +47,24 @@ constexpr std::chrono::seconds kChildTimeout{120};
 
 enum class ChildOutcome : int8_t { PASSED, SKIPPED, FAILED };
 
+void check_cache(const KVCache& actual, const KVCache& expected) {
+  CHECK(torch::equal(actual.get_swa_cache(), expected.get_swa_cache()));
+  CHECK(torch::equal(actual.get_k_cache(), expected.get_k_cache()));
+  CHECK(torch::equal(actual.get_index_cache(), expected.get_index_cache()));
+  CHECK(torch::equal(actual.get_compress_kv_state(),
+                     expected.get_compress_kv_state()));
+  CHECK(torch::equal(actual.get_compress_score_state(),
+                     expected.get_compress_score_state()));
+}
+
+struct PendingChunk {
+  torch::Tensor hidden;
+  mlu_v4_cp::DeepseekV4CpContext cp;
+  ModelInputParams input;
+  Csa2Context shared;
+  torch::Tensor expected;
+};
+
 void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
   torch::InferenceMode inference;
   const auto options =
@@ -110,11 +128,12 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
     std::vector<DeepseekV41Attention> layers;
     layers.reserve(2);
     std::vector<KVCache> cp_caches, reference_caches;
+    std::vector<KVCache> replay_caches;
+    std::vector<PendingChunk> pending;
+    pending.reserve(2);
     cp_caches.reserve(2);
     reference_caches.reserve(2);
-    for (int32_t id = 0; id < 2; ++id) {
-      layers.emplace_back(context, id);
-      layers.back()->load_state_dict(weights);
+    const auto initial_cache = [&] {
       DeepSeekV4KVCacheTensors tensors;
       tensors.swa_cache = torch::full({2, 128, 1, 512}, 0.25, options);
       const int32_t page_rows = 128 / std::max(1, ratio);
@@ -124,13 +143,16 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
           torch::full({2, 32, 512}, 0.25, options.dtype(torch::kFloat32));
       tensors.compress_score_state =
           torch::zeros_like(tensors.compress_kv_state);
-      cp_caches.emplace_back(tensors);
-      tensors.swa_cache = tensors.swa_cache.clone();
-      tensors.key_cache = tensors.key_cache.clone();
-      tensors.index_cache = tensors.index_cache.clone();
-      tensors.compress_kv_state = tensors.compress_kv_state.clone();
-      tensors.compress_score_state = tensors.compress_score_state.clone();
-      reference_caches.emplace_back(tensors);
+      return KVCache(tensors);
+    };
+    if (ratio == 2) {
+      replay_caches.emplace_back(initial_cache());
+    }
+    for (int32_t id = 0; id < 2; ++id) {
+      layers.emplace_back(context, id);
+      layers.back()->load_state_dict(weights);
+      cp_caches.emplace_back(initial_cache());
+      reference_caches.emplace_back(initial_cache());
     }
     std::vector<int32_t> begins = {125, 3};
     for (const std::vector<int32_t>& lengths :
@@ -140,7 +162,7 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
           torch::cat({torch::arange(begins[0], begins[0] + lengths[0], ints),
                       torch::arange(begins[1], begins[1] + lengths[1], ints)})
               .to(torch::kInt64);
-      const auto cp = mlu_v4_cp::build_cp_context(
+      auto cp = mlu_v4_cp::build_cp_context(
           kWorldSize, group.rank(), &group, lengths, positions);
       CHECK(cp.has_value());
       auto hidden = torch::arange(total * 5120, options.dtype(torch::kFloat32))
@@ -167,9 +189,13 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
       cp_shared.query_requests =
           cp_shared.query_requests.index_select(0, cp->local_row_indices);
       cp_shared.num_valid_input_rows.fill_(local_hidden.size(0));
+      torch::Tensor expected_source;
       for (int32_t id = 0; id < 2; ++id) {
         const auto expected = layers[id]->forward(
             hidden, positions, rope, reference_caches, input, reference_shared);
+        if (ratio == 2 && id == 0) {
+          expected_source = mlu_v4_cp::shard_rows(expected, *cp);
+        }
         const auto actual = layers[id]->forward(local_hidden,
                                                 cp->local_positions,
                                                 rope,
@@ -188,19 +214,35 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
             << " ratio=" << ratio << " layer=" << id << " rows=" << total;
         CHECK(torch::allclose(
             mlu_v4_cp::gather_restore(actual, *cp), expected, 0.01, 0.01));
-        CHECK(torch::equal(cp_caches[id].get_swa_cache(),
-                           reference_caches[id].get_swa_cache()));
-        CHECK(torch::equal(cp_caches[id].get_k_cache(),
-                           reference_caches[id].get_k_cache()));
-        CHECK(torch::equal(cp_caches[id].get_index_cache(),
-                           reference_caches[id].get_index_cache()));
-        CHECK(torch::equal(cp_caches[id].get_compress_kv_state(),
-                           reference_caches[id].get_compress_kv_state()));
-        CHECK(torch::equal(cp_caches[id].get_compress_score_state(),
-                           reference_caches[id].get_compress_score_state()));
+        check_cache(cp_caches[id], reference_caches[id]);
+      }
+      if (expected_source.defined()) {
+        pending.emplace_back(PendingChunk{local_hidden,
+                                          std::move(*cp),
+                                          std::move(input),
+                                          std::move(cp_shared),
+                                          std::move(expected_source)});
       }
       begins[0] += lengths[0];
       begins[1] += lengths[1];
+    }
+    if (!pending.empty()) {
+      std::vector<torch::Tensor> outputs;
+      outputs.reserve(pending.size());
+      for (auto& chunk : pending) {
+        outputs.emplace_back(layers[0]->forward(chunk.hidden,
+                                                chunk.cp.local_positions,
+                                                rope,
+                                                replay_caches,
+                                                chunk.input,
+                                                chunk.shared,
+                                                &chunk.cp));
+        chunk.cp = {};
+      }
+      for (size_t i = 0; i < outputs.size(); ++i) {
+        CHECK(torch::allclose(outputs[i], pending[i].expected, 0.01, 0.01));
+      }
+      check_cache(replay_caches.front(), reference_caches.front());
     }
   }
 }

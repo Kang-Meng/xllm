@@ -139,7 +139,6 @@ struct MapWindow {
 // Per-core positions/slots for output rows [base, base + used).
 struct Accum {
   int32_t* positions;
-  // Points past a prefix retaining the previous window's pending slots.
   int32_t* slots;
   // [0, 1, ..., 127] and an aligned staging row for the vector fills.
   int32_t* iota;
@@ -182,14 +181,10 @@ struct Layout {
                 "NRAM arena too small");
 };
 
-// Preparing the next tile can retire the window while both the previous
-// and current tiles still need its slots. Keep their rows immediately before
-// accum.slots so store_tile's relative indexing also addresses the old window.
-constexpr int32_t kPendingSlotRows =
-    2 * std::max(Layout<1>::kTile, Layout<2>::kTile);
-static_assert(kAccumRows >= kPendingSlotRows +
-                                std::max(Layout<1>::kTile, Layout<2>::kTile),
-              "A rollover must have enough rows to retain both pending tiles");
+// At rollover at most one tile of space is free and at most two tiles are
+// pending. The flushed prefix must fit both pending tiles without overlap
+// when their metadata is copied to the front of the accumulator.
+static_assert(kAccumRows >= 5 * std::max(Layout<1>::kTile, Layout<2>::kTile));
 
 // Gathers `count` logical rows `logical0 + i * step` into consecutive NRAM
 // rows. A physical dim that stays consecutive under the optional map is merged
@@ -489,45 +484,49 @@ __mlu_func__ bool next_tile(const FusedCompressKvCacheParams& p,
   return true;
 }
 
-// Stores the accumulated positions/slots (their vector fills must have been
-// drained). Asynchronous: the kernel's final __sync covers it; in-loop
-// flushes are followed by a drain before the buffers are refilled.
+// Stores the first rows of the accumulator. Callers drain the fills before
+// issuing the stores and drain the stores before reusing these buffers.
 __mlu_func__ void flush_accum(const FusedCompressKvCacheParams& p,
-                              Accum& accum) {
-  if (accum.used > 0) {
+                              const Accum& accum,
+                              int32_t rows) {
+  if (rows > 0) {
     __memcpy_io0_async(p.positions_out + accum.base,
                        accum.positions,
-                       accum.used * sizeof(int32_t),
+                       rows * sizeof(int32_t),
                        NRAM2GDRAM);
     __memcpy_io0_async(p.slots_out + accum.base,
                        accum.slots,
-                       accum.used * sizeof(int32_t),
+                       rows * sizeof(int32_t),
                        NRAM2GDRAM);
   }
-  accum.base += accum.used;
-  accum.used = 0;
 }
 
 // Positions and physical slots of a tile (vector fills from an iota row);
 // the page table is read here, once per page segment.
 __mlu_func__ void tile_slots(const FusedCompressKvCacheParams& p,
                              const Tile& tile,
-                             Accum& accum) {
+                             Accum& accum,
+                             int32_t keep_from) {
   if (accum.complete) {
     return;
   }
   if (accum.used + tile.count > kAccumRows) {
+    // The previous and current tiles still need their slots in store_tile.
+    const int32_t flush_rows = keep_from - accum.base;
+    const int32_t keep_rows = tile.out_row - keep_from;
     __sync();
-    // The old window ends at the new base. Its final two tiles are the only
-    // stores not yet issued; earlier stores have drained above. This prefix
-    // cannot be reused until another window fills, long after both are stored.
-    __memcpy(accum.slots - kPendingSlotRows,
-             accum.slots + accum.used - kPendingSlotRows,
-             kPendingSlotRows * sizeof(int32_t),
+    flush_accum(p, accum, flush_rows);
+    __sync();
+    __memcpy(accum.positions,
+             accum.positions + flush_rows,
+             keep_rows * sizeof(int32_t),
              NRAM2NRAM);
-    flush_accum(p, accum);
-    // Drain both the prefix copy and metadata flush before refilling.
-    __sync();
+    __memcpy(accum.slots,
+             accum.slots + flush_rows,
+             keep_rows * sizeof(int32_t),
+             NRAM2NRAM);
+    accum.base = keep_from;
+    accum.used = keep_rows;
   }
   const int32_t count = tile.count;
   // positions = (group0 + i) * ratio
@@ -739,7 +738,8 @@ __mlu_func__ void store_tile(const FusedCompressKvCacheParams& p,
   int32_t i = 0;
   const int32_t physical_dim = kBlockSize / p.ratio;
   while (i < tile.count) {
-    const int32_t in_page = static_cast<int32_t>((tile.group0 + i) % physical_dim);
+    const int32_t in_page =
+        static_cast<int32_t>((tile.group0 + i) % physical_dim);
     const int32_t j = min_of(tile.count, i + physical_dim - in_page);
     bfloat16_t* latent_row = latent_out + i * kHeadDim;
     bfloat16_t* main_row = main + static_cast<int64_t>(slots[i]) * kHeadDim;
@@ -786,10 +786,12 @@ __mlu_func__ void store_tile(const FusedCompressKvCacheParams& p,
 // and none of the span state (that instruction-fetch-bound kernel pays even
 // for reordered code).
 template <int32_t Ratio, bool Spans>
-__mlu_func__ void prepare_tile(IoPlan<Ratio>& io, RunSpan& run) {
+__mlu_func__ void prepare_tile(IoPlan<Ratio>& io,
+                               RunSpan& run,
+                               int32_t keep_from) {
   const FusedCompressKvCacheParams& p = *io.p;
   const Tile& tile = io.load_tile;
-  tile_slots(p, tile, *io.accum);
+  tile_slots(p, tile, *io.accum, keep_from);
   // Member A of group i is logical row base + 2i, member B base + 2i + 1
   // (r=2). With history, member A of the first group lives in the state ring.
   const int32_t skip = tile.history ? 1 : 0;
@@ -1131,7 +1133,7 @@ __mlu_func__ void run_tiles(const FusedCompressKvCacheParams& p,
     io.load = true;
     io.load_tile = current;
     io.load_base = arena;
-    prepare_tile<Ratio, !OneTask>(io, run);
+    prepare_tile<Ratio, !OneTask>(io, run, current.out_row);
     io.step = 1;
     io_finish(io);
   }
@@ -1148,7 +1150,8 @@ __mlu_func__ void run_tiles(const FusedCompressKvCacheParams& p,
     io.load_tile = next;
     io.load_base = io.store_base;
     if (have_next) {
-      prepare_tile<Ratio, !OneTask>(io, run);
+      prepare_tile<Ratio, !OneTask>(
+          io, run, have_previous ? previous.out_row : current.out_row);
     }
     // __sync_io() only covers IO0; drain every queue (loads of tile k,
     // stores of tile k-2, compute of tile k-1).
@@ -1256,8 +1259,7 @@ __mlu_global__ void fused_compress_kv_cache_kernel(
   __nram__ int32_t nram_map_rows[OneTask ? 4 * Layout<1>::kTile : 2 * kRunSpan];
   __nram__ float nram_map_breaks[OneTask ? 2 * Layout<1>::kTile : kRunSpan];
   __nram__ int32_t nram_positions[kAccumRows];
-  __nram__ int32_t nram_slot_storage[kPendingSlotRows + kAccumRows];
-  int32_t* nram_slots = nram_slot_storage + kPendingSlotRows;
+  __nram__ int32_t nram_slots[kAccumRows];
   __nram__ int32_t nram_iota[kBlockSize];
   __nram__ int32_t nram_slot_scratch[kBlockSize];
   __nram__ int32_t nram_pages[kPageCache];
@@ -1455,7 +1457,7 @@ __mlu_global__ void fused_compress_kv_cache_kernel(
         k_capacity;
   }
   if (!one_writer) {
-    flush_accum(p, accum);
+    flush_accum(p, accum, accum.used);
   }
 
   // Padding rows: latent 0, position 0, slot -1; num_valid_compressed_rows from
@@ -1529,7 +1531,7 @@ __mlu_global__ void fused_compress_kv_cache_kernel(
     accum.used = k_capacity;
     // Scalar and vector fills land before the flush reads them.
     __sync();
-    flush_accum(p, accum);
+    flush_accum(p, accum, accum.used);
   }
   __sync();
 }

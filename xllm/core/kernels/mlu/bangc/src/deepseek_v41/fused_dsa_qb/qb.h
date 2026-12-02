@@ -42,6 +42,20 @@ cnrtRet_t launch_small_int8(cnrtQueue_t queue,
                             int32_t m,
                             int32_t n);
 
+cnrtRet_t launch_verify_int8(cnrtQueue_t queue,
+                             const void* qr,
+                             const float* smooth,
+                             const int8_t* weight,
+                             const float* scale,
+                             const int32_t* positions,
+                             const float* rope,
+                             int32_t rope_rows,
+                             void* out,
+                             int32_t rows,
+                             int8_t* values,
+                             float* tokens,
+                             float* cos_sin);
+
 cnrtRet_t launch_large_int8(cnrtQueue_t queue,
                             const void* q_int8,
                             const void* weight,

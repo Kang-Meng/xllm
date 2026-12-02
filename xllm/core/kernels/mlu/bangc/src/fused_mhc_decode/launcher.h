@@ -28,7 +28,7 @@ limitations under the License.
 //            the cross-core partial sums (0 bytes when the plan keeps them in
 //            cluster SRAM); no state is carried across calls.
 // All tensors are contiguous; only natural element alignment is assumed.
-// Large 64-byte aligned calls may be handed to fused_mhc_prefill_launch.
+// Large 64-byte aligned calls may use the token-split kernel.
 
 // Workspace bytes for T tokens on the current device, -1 if the device query
 // fails or the topology is unsupported.
@@ -46,3 +46,13 @@ extern "C" int32_t fused_mhc_decode_launch(void* queue,
                                            int32_t sinkhorn_iter,
                                            float hc_eps,
                                            float norm_eps);
+
+// Called after topology and alignment have been checked by the decode launcher.
+int32_t fused_mhc_token_split_launch(void* queue,
+                                     const void* const* in,
+                                     void* const* out,
+                                     int64_t tokens,
+                                     int32_t sinkhorn_iter,
+                                     float hc_eps,
+                                     float norm_eps,
+                                     int32_t clusters);

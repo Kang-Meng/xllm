@@ -813,7 +813,7 @@ extern "C" int64_t fused_mhc_pre_workspace_bytes(int64_t tokens) {
   if (topo.clusters <= 0) {
     return -1;
   }
-  const Plan pl = make_plan(tokens, topo);
+  const Plan pl = make_plan(tokens, topo, /*cluster_local_min_tokens=*/89);
   if (pl.p == 4) {
     return 0;  // cluster-local groups exchange their partials in SRAM
   }
@@ -863,7 +863,7 @@ extern "C" int32_t fused_mhc_pre_launch(void* queue,
     return fused_mhc_pre_prefill_launch(
         queue, in, out, tokens, dim, sinkhorn_iter, hc_eps, norm_eps);
   }
-  const Plan pl = make_plan(tokens, topo);
+  const Plan pl = make_plan(tokens, topo, /*cluster_local_min_tokens=*/89);
   Params p;
   p.residual_in = static_cast<const bfloat16_t*>(in[0]);
   p.pre_in = static_cast<const float*>(in[1]);

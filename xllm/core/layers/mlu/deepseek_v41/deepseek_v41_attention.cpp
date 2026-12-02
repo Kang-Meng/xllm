@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/platform/stream.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "kernels/mlu/bangc/include/deepseek_v41.h"
 #include "kernels/mlu/bangc/include/deepseek_v41_constants.h"
@@ -63,6 +64,10 @@ DeepseekV41AttentionImpl::DeepseekV41AttentionImpl(
     if (source <= layer_id) {
       source_ = std::max(source_, source);
     }
+  }
+  if (source_ == layer_id_ && ratio_ > 0) {
+    restore_stream_ =
+        context.stream_registry()->get(ExecutionStreamRole::AUXILIARY_COMPUTE);
   }
   index_source_ = contains(args_.index_source_layer_ids(), layer_id);
   indexer_ = register_module("indexer", DeepseekV41Indexer(context, layer_id));
@@ -123,7 +128,22 @@ void DeepseekV41AttentionImpl::load_output_weights(const StateDict& state) {
 
 void DeepseekV41AttentionImpl::load_state_dict(const StateDict& state) {
   indexer_->load_state_dict(state.get_dict_with_prefix("indexer."));
-  wq_b_->load_state_dict(state.get_dict_with_prefix("wq_b."));
+  const auto qb_state = state.get_dict_with_prefix("wq_b.");
+  wq_b_->load_state_dict(qb_state);
+  if (qb_state.size() > 0 && wq_b_->is_weight_loaded() &&
+      wq_b_->weight().scalar_type() == torch::kInt8) {
+    qb_scale_ = wq_b_->uses_w8a8_dynamic_quant()
+                    ? wq_b_->w8a8_dynamic_weight_scale()
+                    : wq_b_->per_channel_scale();
+    CHECK(qb_scale_.defined()) << "Wq_b requires per-channel INT8 scales";
+    const auto smooth = wq_b_->smooth();
+    if (smooth.has_value()) {
+      qb_smooth_ = *smooth;
+    } else {
+      CHECK(wq_b_->uses_w8a8_dynamic_quant());
+      qb_smooth_ = torch::ones({args_.q_lora_rank()}, qb_scale_.options());
+    }
+  }
   load_output_weights(state);
   for (const std::string name : {"wq_a.weight",
                                  "wkv.weight",
@@ -201,27 +221,8 @@ torch::Tensor DeepseekV41AttentionImpl::project_query(
     const torch::Tensor& qr,
     const torch::Tensor& positions,
     const torch::Tensor& rope) {
-  const auto weight = wq_b_->weight();
-  if (kernel::mlu::bangc::supports_dsa_qb_width(weight.size(0))) {
-    if (weight.scalar_type() == torch::kBFloat16) {
-      return kernel::mlu::bangc::fused_dsa_qb(qr, weight, positions, rope);
-    }
-    const auto smooth = wq_b_->smooth();
-    if (wq_b_->uses_w8a8_dynamic_quant() && smooth.has_value()) {
-      return kernel::mlu::bangc::fused_dsa_qb(
-          qr,
-          weight,
-          positions,
-          rope,
-          wq_b_->w8a8_dynamic_weight_scale(),
-          *smooth);
-    }
-  }
-  const int64_t heads = args_.n_heads() / tp_size_;
-  return rotate(wq_b_->forward(qr).view({qr.size(0), heads, args_.head_dim()}),
-                positions,
-                rope,
-                args_.qk_rope_head_dim());
+  return kernel::mlu::bangc::fused_dsa_qb(
+      qr, wq_b_->weight(), positions, rope, qb_scale_, qb_smooth_);
 }
 
 torch::Tensor DeepseekV41AttentionImpl::forward(
@@ -238,7 +239,7 @@ torch::Tensor DeepseekV41AttentionImpl::forward(
   CHECK(positions.scalar_type() == torch::kInt32 ||
         positions.scalar_type() == torch::kInt64);
   const auto pos = positions.to(torch::kInt32).contiguous();
-  auto [kv, qr, packed] = kernel::mlu::bangc::fused_dsa_projection(
+  auto [kv, qr, packed] = kernel::mlu::bangc::fused_dsa_attention_projection(
       x,
       weights_.at("wkv.weight"),
       weights_.at("wq_a.weight"),
@@ -261,13 +262,29 @@ torch::Tensor DeepseekV41AttentionImpl::forward(
   if (index_source_) {
     iq = indexer_->project_query(qr, pos, rope);
   }
-  if (kv_gather) {
-    kv = mlu_v4_cp::finish_gather_restore(std::move(*kv_gather), *cp_context);
-  }
   std::optional<torch::Tensor> row_map;
-  if (compressor_gather) {
+  if (kv_gather && compressor_gather) {
+    const auto main =
+        torch_mlu::getCurrentMLUStream(x.device().index()).unwrap();
+    const auto guard = restore_stream_->set_stream_guard();
+    const auto auxiliary = guard.current_stream();
+    kv_gather->stacked.record_stream(auxiliary);
+    compressor_gather->stacked.record_stream(auxiliary);
+    cp_context->restore_indices.record_stream(auxiliary);
+
+    // Each finish waits for its own collective on the current stream.
+    kv = mlu_v4_cp::finish_gather_restore(std::move(*kv_gather), *cp_context);
     packed = parallel_state::finish_gather(std::move(*compressor_gather));
     row_map = cp_context->restore_indices.to(torch::kInt32);
+
+    c10::Event ready(main.device_type());
+    ready.record(auxiliary);
+    ready.block(main);
+    kv.record_stream(main);
+    packed.record_stream(main);
+    row_map->record_stream(main);
+  } else if (kv_gather) {
+    kv = mlu_v4_cp::finish_gather_restore(std::move(*kv_gather), *cp_context);
   }
   torch::Tensor iw;
   if (ratio_ > 0 && (source_ == layer_id_ || index_source_)) {

@@ -1,23 +1,4 @@
 /* Copyright 2026 The xLLM Authors. Licensed under Apache-2.0; see LICENSE. */
-// DeepSeek V4.1 Packed VERIFY paged sparse attention, raw BF16 512-ch output
-// + [V, Nq) padding zeros + race-free prefix SWA commit (mtp_592).
-//
-// Single-path prefix-driven packed Verify architecture:
-//  1) verify_unified_kernel (Union8, 8 clusters x 4 IPUs + 8 MPUs):
-//     Uses query_prefix[0..B] + num_valid_rows[0] (V) exclusively for every
-//     workload (1..6 variable counts, all-six, trailing zero-count slots, V=0).
-//     - ratio == 0 / kcap == 0 / compressed_columns == 0:
-//       Request-joint MPU-SRAM union causal window [max(0, begin-127),
-//       begin+cnt) with head-group escalation G in {8,4,2,1}, R==3 / rem==3 4+4
-//       sub-cluster split, cnt-bounded on-chip tile, direct full-512 BF16
-//       output store, and race-free __sync_all_ipu() + IO SWA commit for B
-//       <= 64.
-//     - ratio > 0:
-//       Per-IPU QC=1 128-tile double-buffered online softmax (V >= 17) with
-//       hybrid split-KV tail escalation and cluster split-KV (QC in {2,4}) for
-//       small V, plus race-free __sync_all_ipu() SWA commit for B <= 256.
-//  2) verify_swa_commit_kernel (Block, stream-ordered fallback only for B >
-//  64/256).
 #include <bang.h>
 #include <stdint.h>
 
@@ -66,8 +47,13 @@ constexpr int32_t kR0ObfOff = kR0SOff;
 constexpr int32_t kR0ObfEnd = kR0ObfOff + kR0MaxM * kDim * 2;
 constexpr int32_t kR0PtEnd = kR0PtOff + kR0MaxM * kChunk * 2;
 constexpr int32_t kR0PoolBytes = kR0ObfEnd > kR0PtEnd ? kR0ObfEnd : kR0PtEnd;
-constexpr int32_t kPoolBytes =
+constexpr int32_t kQc1PoolBytes =
+    458752 +
+    32768;  // 480 KB: leaves qc1_pt (32KB) & qc1_ctab_wide (32KB) disjoint
+constexpr int32_t kPoolBytesBase =
     kR0PoolBytes > kSplitPoolBytes ? kR0PoolBytes : kSplitPoolBytes;
+constexpr int32_t kPoolBytes =
+    kPoolBytesBase > kQc1PoolBytes ? kPoolBytesBase : kQc1PoolBytes;
 
 __nram__ __attribute__((aligned(128))) int8_t pool_n[kPoolBytes];
 __nram__ __attribute__((aligned(128))) float m_n[kHeads];
@@ -89,16 +75,18 @@ constexpr int32_t kOnesLaneBytes = (32 * 1024) / 16;
 constexpr int32_t kR0QLaneBytes = (128 * 1024) / 16;
 constexpr int32_t kR0KvLaneBytes = (192 * 1024) / 16;
 constexpr int32_t kR0OnesLaneBytes = (32 * 1024) / 16;
-constexpr int32_t kQc1Tile = 128;
+constexpr int32_t kQc1Tile = 256;
 constexpr int32_t kQc1KvLaneBytes = kQc1Tile * kDim * 2 / 16;
 static_assert(kQLaneBytes + kKvLaneBytes + kOnesLaneBytes <= kWramLaneBytes,
               "WRAM lane budget");
 static_assert(kR0QLaneBytes + kR0KvLaneBytes + kR0OnesLaneBytes <=
                   kWramLaneBytes,
               "R0 WRAM lane budget");
-static_assert(2 * kQLaneBytes + 2 * kQc1KvLaneBytes + kR0OnesLaneBytes <=
+static_assert(2 * kQLaneBytes + kQc1KvLaneBytes + kR0OnesLaneBytes <=
                   kWramLaneBytes,
               "QC1 WRAM lane budget");
+static_assert(2 * kQLaneBytes + kQc1KvLaneBytes == kQLaneBytes + kKvLaneBytes,
+              "qc1_ones_w aliases split_ones_w");
 __wram__ __attribute__((aligned(128))) int8_t wram_buf[512 * 1024];
 #define q_w (reinterpret_cast<bfloat16_t*>(wram_buf))
 #define kv_w (reinterpret_cast<bfloat16_t*>(wram_buf + kQLaneBytes))
@@ -109,11 +97,9 @@ __wram__ __attribute__((aligned(128))) int8_t wram_buf[512 * 1024];
 #define r0_ones_w \
   (reinterpret_cast<float*>(wram_buf + kR0QLaneBytes + kR0KvLaneBytes))
 #define qc1_q_w(s) (reinterpret_cast<bfloat16_t*>(wram_buf + (s) * kQLaneBytes))
-#define qc1_kv_w(b)                                           \
-  (reinterpret_cast<bfloat16_t*>(wram_buf + 2 * kQLaneBytes + \
-                                 (b) * kQc1KvLaneBytes))
+#define qc1_kv_w_buf (reinterpret_cast<bfloat16_t*>(wram_buf + 2 * kQLaneBytes))
 #define qc1_ones_w \
-  (reinterpret_cast<float*>(wram_buf + 2 * kQLaneBytes + 2 * kQc1KvLaneBytes))
+  (reinterpret_cast<float*>(wram_buf + 2 * kQLaneBytes + kQc1KvLaneBytes))
 
 constexpr int32_t kQc1SwaCacheRows = 136;
 constexpr int32_t kSmPoolFloats =
@@ -126,6 +112,109 @@ __mlu_shared__ __attribute__((aligned(128))) float sm_o[kSmPoolFloats];
 __mlu_shared__ __attribute__((aligned(128))) int32_t sm_r0_ctrl[8];
 
 __mlu_func__ void cluster_barrier() { __sync_all_ipu_within_cluster(); }
+
+// Direct 2D GDRAM -> WRAM Q filter load into mtp_592's striped LT lanes (32 KB
+// lane stride, 4 output channels = 4096 B per LT lane; GH=16 uses lanes 0..3,
+// GH=32 lanes 0..7, GH=64 lanes 0..15).
+template <int32_t GH>
+__mlu_func__ void load_q_w_direct(bfloat16_t* dst_w,
+                                  const bfloat16_t* src_q,
+                                  bool split_io) {
+  static_assert(GH == 16 || GH == 32 || GH == 64,
+                "WRAM lane striping requires GH in {16,32,64}");
+  constexpr int32_t kLanes = GH / 4;
+  constexpr int32_t kHalfLanes = kLanes / 2;
+  constexpr int32_t kLaneChunkBytes = 4 * kRowBytes;  // 4096 B (4 heads/lane)
+  if (split_io) {
+    __memcpy_io0_async(dst_w,
+                       src_q,
+                       kLaneChunkBytes,
+                       GDRAM2WRAM,
+                       kWramLaneBytes,
+                       kLaneChunkBytes,
+                       kHalfLanes - 1);
+    bfloat16_t* const dst_w_hi = reinterpret_cast<bfloat16_t*>(
+        reinterpret_cast<int8_t*>(dst_w) + kHalfLanes * kWramLaneBytes);
+    __memcpy_io1_async(dst_w_hi,
+                       src_q + (GH / 2) * kDim,
+                       kLaneChunkBytes,
+                       GDRAM2WRAM,
+                       kWramLaneBytes,
+                       kLaneChunkBytes,
+                       kHalfLanes - 1);
+  } else {
+    __memcpy_io0_async(dst_w,
+                       src_q,
+                       kLaneChunkBytes,
+                       GDRAM2WRAM,
+                       kWramLaneBytes,
+                       kLaneChunkBytes,
+                       kLanes - 1);
+  }
+}
+
+template <int32_t GH>
+__mlu_func__ void load_q_w_direct_ch(bfloat16_t* dst_w,
+                                     const bfloat16_t* src_q,
+                                     bool use_io1) {
+  static_assert(GH == 16 || GH == 32 || GH == 64,
+                "WRAM lane striping requires GH in {16,32,64}");
+  constexpr int32_t kLanes = GH / 4;
+  constexpr int32_t kLaneChunkBytes = 4 * kRowBytes;
+  if (use_io1) {
+    __memcpy_io1_async(dst_w,
+                       src_q,
+                       kLaneChunkBytes,
+                       GDRAM2WRAM,
+                       kWramLaneBytes,
+                       kLaneChunkBytes,
+                       kLanes - 1);
+  } else {
+    __memcpy_io0_async(dst_w,
+                       src_q,
+                       kLaneChunkBytes,
+                       GDRAM2WRAM,
+                       kWramLaneBytes,
+                       kLaneChunkBytes,
+                       kLanes - 1);
+  }
+}
+
+// Single-instruction transpose-load of tp (32-aligned: 32/64/96/128) x 512 BF16
+// rows NRAM -> WRAM.
+__mlu_func__ void load_kv_w_tp_async(bfloat16_t* dst,
+                                     const bfloat16_t* src,
+                                     int32_t tp) {
+  const uint32_t n32 = static_cast<uint32_t>(tp) >> 5;
+  mlu2DTileRule_t h_desc(32, kRowBytes);
+  mlu2DTileRule_t w_desc(4, tp * 2, 8, kWramLaneBytes);
+  mlu3DTileRule_t dst_tile_desc(2, 8 * kWramLaneBytes, 8, 8 * tp, n32, 64);
+  mlu3DTileRule_t src_tile_desc(2, 64, 8, 128, n32, 32 * kRowBytes);
+  __bang_tiled_transpose_async(
+      dst, src, NRAM2WRAM, h_desc, w_desc, dst_tile_desc, src_tile_desc);
+}
+
+// Transpose-load `sub_rows` (32-aligned) x 512 BF16 rows into [512, total_cp]
+// WRAM filter at `col_off`.
+__mlu_func__ void load_kv_w_slice_async(bfloat16_t* dst_base,
+                                        const bfloat16_t* src,
+                                        int32_t sub_rows,
+                                        int32_t total_cp,
+                                        int32_t col_off) {
+  const uint32_t n32 = static_cast<uint32_t>(sub_rows) >> 5;
+  mlu2DTileRule_t h_desc(32, kRowBytes);
+  mlu2DTileRule_t w_desc(4, total_cp * 2, 8, kWramLaneBytes);
+  mlu3DTileRule_t dst_tile_desc(
+      2, 8 * kWramLaneBytes, 8, 8 * total_cp, n32, 64);
+  mlu3DTileRule_t src_tile_desc(2, 64, 8, 128, n32, 32 * kRowBytes);
+  __bang_tiled_transpose_async(dst_base + col_off,
+                               src,
+                               NRAM2WRAM,
+                               h_desc,
+                               w_desc,
+                               dst_tile_desc,
+                               src_tile_desc);
+}
 
 __mlu_func__ int32_t find_reqs_from_cached_sram(int32_t requests_cap,
                                                 int32_t valid,
@@ -384,8 +473,9 @@ __mlu_func__ void load_swa_slice(const Params& prm,
       if constexpr (kWideSwa) {
         idx = static_cast<uint32_t>((t >> 7) - req_lo_p0);
       } else {
-        idx = static_cast<uint32_t>(t >> 7) %
-              static_cast<uint32_t>(prm.swa_columns);
+        const uint32_t swa_cols = static_cast<uint32_t>(prm.swa_columns);
+        idx =
+            (swa_cols == 1U) ? 0U : (static_cast<uint32_t>(t >> 7) % swa_cols);
       }
       const int64_t slot =
           static_cast<int64_t>(__load_nram(stab_n + idx)) * kPage +
@@ -404,42 +494,44 @@ __mlu_func__ void load_swa_slice(const Params& prm,
   }
 }
 
-__mlu_func__ int32_t compact_topk(const Params& prm,
-                                  int32_t r,
-                                  int32_t k,
-                                  const int32_t* ctab_wide,
-                                  float* s_n) {
+template <int32_t PageShift>
+__mlu_func__ int32_t compact_indices(const Params& prm,
+                                     int32_t r,
+                                     int32_t k,
+                                     const int32_t* ctab_wide,
+                                     float* s_n) {
   const int32_t* table_row =
       prm.compressed_table +
       static_cast<int64_t>(r) * prm.compressed_row_stride;
-  float* jf = s_n;
-  float* mk = s_n + kMaxTopk;
-  float* jc = s_n + 2 * kMaxTopk;
-  float* tf = s_n + 3 * kMaxTopk;
-  __bang_int322float(jf, topk_n, k, 0);
-  __bang_ge_scalar(mk, jf, 0.0f, k);
-  __bang_lt_scalar(
-      tf,
-      jf,
-      static_cast<float>(prm.compressed_columns << prm.compressed_page_shift),
-      k);
-  __bang_mul(mk, mk, tf, k);
+  float* const jf = s_n;
+  float* const mk = s_n + kMaxTopk;
+  float* const jc = s_n + 2 * kMaxTopk;
+  const uint32_t* const topk_u = reinterpret_cast<const uint32_t*>(topk_n);
+  const float max_comp_f =
+      static_cast<float>(prm.compressed_columns << PageShift);
+  __bang_uint322float(jf, topk_u, k, 0);
+  __bang_lt_scalar(mk, jf, max_comp_f, k);
   const int32_t nc = static_cast<int32_t>(__bang_filter(jc, jf, mk, k));
   if (nc > 0) {
-    uint32_t* ju = reinterpret_cast<uint32_t*>(s_n + 3 * kMaxTopk);
-    uint32_t* po = reinterpret_cast<uint32_t*>(s_n + 4 * kMaxTopk);
-    uint32_t* wi = reinterpret_cast<uint32_t*>(s_n + 5 * kMaxTopk);
-    uint32_t* tb = reinterpret_cast<uint32_t*>(s_n + 6 * kMaxTopk);
-    uint64_t* wi64 = reinterpret_cast<uint64_t*>(s_n);
-    __bang_float2uint32(ju, jc, nc, 0);
-    __bang_srl(po, ju, prm.compressed_page_shift, nc);
-    __bang_sll(po, po, 2, nc);
-    __bang_band_scalar(
-        wi,
-        ju,
-        static_cast<uint32_t>((1 << prm.compressed_page_shift) - 1),
-        nc);
-    __bang_sll(wi, wi, 10, nc);
+    const int32_t nc_pad =
+        static_cast<int32_t>((static_cast<uint32_t>(nc) + 31U) & ~31U);
+    uint32_t* const ju = reinterpret_cast<uint32_t*>(s_n + 3 * kMaxTopk);
+    uint32_t* const po = reinterpret_cast<uint32_t*>(s_n + 4 * kMaxTopk);
+    uint32_t* const wi = reinterpret_cast<uint32_t*>(s_n + 5 * kMaxTopk);
+    uint32_t* const tb = reinterpret_cast<uint32_t*>(s_n + 6 * kMaxTopk);
+    uint32_t* const lo_hi = reinterpret_cast<uint32_t*>(s_n);
+    uint32_t* const lo32 = lo_hi;
+    uint32_t* const hi32 = lo_hi + nc_pad;
+    const uint32_t* ju_src = topk_u;
+    if (nc < k) {
+      __bang_float2uint32(ju, jc, nc, 0);
+      ju_src = ju;
+    }
+    asm volatile(
+        "fuse.nram.u32 [%[dst]], %[n], [%[src]], .srl(%[shift]), .sll(2);\n\t"
+        :
+        :
+        [dst] "r"(po), [n] "r"(nc), [src] "r"(ju_src), [shift] "i"(PageShift));
     if (prm.compressed_columns <= kCtabNram) {
       __sync_io0_io1_move_compute<false,
                                   false,
@@ -456,6 +548,13 @@ __mlu_func__ int32_t compact_topk(const Params& prm,
                      NRAM2NRAM,
                      sizeof(uint32_t),
                      nc);
+      asm volatile(
+          "fuse.nram.u32 [%[dst]], %[n], [%[src]], .and(%[mask]), .sll(10);\n\t"
+          :
+          : [dst] "r"(wi),
+            [n] "r"(nc),
+            [src] "r"(ju_src),
+            [mask] "i"((1 << PageShift) - 1));
       __sync_io0_io1_move_compute<false,
                                   false,
                                   true,
@@ -480,6 +579,13 @@ __mlu_func__ int32_t compact_topk(const Params& prm,
                      NRAM2NRAM,
                      sizeof(uint32_t),
                      nc);
+      asm volatile(
+          "fuse.nram.u32 [%[dst]], %[n], [%[src]], .and(%[mask]), .sll(10);\n\t"
+          :
+          : [dst] "r"(wi),
+            [n] "r"(nc),
+            [src] "r"(ju_src),
+            [mask] "i"((1 << PageShift) - 1));
       __sync_io0_io1_move_compute<false,
                                   false,
                                   true,
@@ -504,6 +610,13 @@ __mlu_func__ int32_t compact_topk(const Params& prm,
                          GDRAM2NRAM,
                          sizeof(uint32_t),
                          nc);
+      asm volatile(
+          "fuse.nram.u32 [%[dst]], %[n], [%[src]], .and(%[mask]), .sll(10);\n\t"
+          :
+          : [dst] "r"(wi),
+            [n] "r"(nc),
+            [src] "r"(ju_src),
+            [mask] "i"((1 << PageShift) - 1));
       __sync_io0_io1_move_compute<false,
                                   true,
                                   false,
@@ -513,20 +626,38 @@ __mlu_func__ int32_t compact_topk(const Params& prm,
                                   false,
                                   true>();
     }
-    __bang_uint322uint64(off_n, tb, nc, 0, 0);
-    __bang_sll(off_n, off_n, prm.compressed_page_shift + 10, nc);
-    __bang_uint322uint64(wi64, wi, nc, 0, 0);
-    __bang_bor(off_n, off_n, wi64, nc);
-    __sync_io0_io1_move_compute<false,
-                                false,
-                                false,
-                                true,
-                                true,
-                                true,
-                                false,
-                                false>();
+    asm volatile(
+        "fuse.nram.u32 [%[dst]], %[n], [%[tb]], .sll(%[shift]), "
+        ".or([%[wi]]);\n\t"
+        :
+        : [dst] "r"(lo32),
+          [n] "r"(nc),
+          [tb] "r"(tb),
+          [wi] "r"(wi),
+          [shift] "i"(PageShift + 10));
+    __bang_srl(hi32, tb, 32 - PageShift - 10, nc);
+    __bang_transpose(reinterpret_cast<uint32_t*>(off_n), lo_hi, 2, nc_pad);
   }
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              true,
+                              true,
+                              false,
+                              false>();
   return nc;
+}
+
+__mlu_func__ int32_t compact_topk(const Params& prm,
+                                  int32_t r,
+                                  int32_t k,
+                                  const int32_t* ctab_wide,
+                                  float* s_n) {
+  if (prm.compressed_page_shift == 6) {
+    return compact_indices<6>(prm, r, k, ctab_wide, s_n);
+  }
+  return compact_indices<7>(prm, r, k, ctab_wide, s_n);
 }
 
 template <bool kWideSwa>
@@ -553,7 +684,7 @@ __mlu_func__ void commit_req_from_nram_io1(const Params& prm,
     if constexpr (kWideSwa) {
       idx = static_cast<uint32_t>((t >> 7) - req_lo_p0);
     } else {
-      idx = static_cast<uint32_t>(t >> 7) % swa_cols;
+      idx = (swa_cols == 1U) ? 0U : (static_cast<uint32_t>(t >> 7) % swa_cols);
     }
     const int64_t slot = static_cast<int64_t>(__load_nram(stab + idx)) * kPage +
                          (t & (kPage - 1));
@@ -562,6 +693,95 @@ __mlu_func__ void commit_req_from_nram_io1(const Params& prm,
                        (seg_end - t) * kRowBytes,
                        NRAM2GDRAM);
     t = seg_end;
+  }
+}
+
+template <int32_t GH>
+__mlu_func__ void move_transpose_p_bf16(bfloat16_t* dst,
+                                        const bfloat16_t* src,
+                                        int32_t rows_m) {
+  static_assert(GH == 16 || GH == 32 || GH == 64,
+                "move_transpose_p_bf16 requires GH in {16,32,64}");
+  const uint32_t n32 = static_cast<uint32_t>(rows_m) >> 5;
+  constexpr uint32_t kColTiles =
+      GH >= 32 ? (static_cast<uint32_t>(GH) >> 5) : 1U;
+  mlu2DTileRule_t h_desc(32, GH * static_cast<int32_t>(sizeof(bfloat16_t)));
+  mlu2DTileRule_t w_desc(32, rows_m * static_cast<int32_t>(sizeof(bfloat16_t)));
+  mlu3DTileRule_t dst_tile_desc(
+      1,
+      0,
+      kColTiles,
+      32 * rows_m * static_cast<int32_t>(sizeof(bfloat16_t)),
+      n32,
+      32 * static_cast<int32_t>(sizeof(bfloat16_t)));
+  mlu3DTileRule_t src_tile_desc(
+      1,
+      0,
+      kColTiles,
+      32 * static_cast<int32_t>(sizeof(bfloat16_t)),
+      n32,
+      32 * GH * static_cast<int32_t>(sizeof(bfloat16_t)));
+  __bang_tiled_transpose_async(
+      dst, src, NRAM2NRAM, h_desc, w_desc, dst_tile_desc, src_tile_desc);
+}
+
+__mlu_func__ void move_transpose_p_bf16_dyn(bfloat16_t* dst,
+                                            const bfloat16_t* src,
+                                            int32_t rows_m,
+                                            int32_t cols_n) {
+  const uint32_t n32 = static_cast<uint32_t>(rows_m) >> 5;
+  const uint32_t col_tiles = static_cast<uint32_t>(cols_n) >> 5;
+  mlu2DTileRule_t h_desc(32, cols_n * static_cast<int32_t>(sizeof(bfloat16_t)));
+  mlu2DTileRule_t w_desc(32, rows_m * static_cast<int32_t>(sizeof(bfloat16_t)));
+  mlu3DTileRule_t dst_tile_desc(
+      1,
+      0,
+      col_tiles,
+      32 * rows_m * static_cast<int32_t>(sizeof(bfloat16_t)),
+      n32,
+      32 * static_cast<int32_t>(sizeof(bfloat16_t)));
+  mlu3DTileRule_t src_tile_desc(
+      1,
+      0,
+      col_tiles,
+      32 * static_cast<int32_t>(sizeof(bfloat16_t)),
+      n32,
+      32 * cols_n * static_cast<int32_t>(sizeof(bfloat16_t)));
+  __bang_tiled_transpose_async(
+      dst, src, NRAM2NRAM, h_desc, w_desc, dst_tile_desc, src_tile_desc);
+}
+
+template <int32_t GH>
+__mlu_func__ void split_qk_rows(bfloat16_t* dst_p,
+                                float* dst_s,
+                                const bfloat16_t* src_kv,
+                                int32_t rows,
+                                float c2) {
+  if constexpr (GH >= 32) {
+    asm volatile(
+        "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
+        "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]), "
+        ".cvt.dst.rn.bf16();\n\t"
+        :
+        : [dst] "r"(dst_p),
+          [src] "r"(src_kv),
+          [flt] "r"(q_w),
+          [ci] "i"(kDim),
+          [h] "r"(rows),
+          [co] "i"(GH),
+          [opnd] "r"(c2));
+  } else {
+    asm volatile(
+        "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
+        "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]);\n\t"
+        :
+        : [dst] "r"(dst_s),
+          [src] "r"(src_kv),
+          [flt] "r"(q_w),
+          [ci] "i"(kDim),
+          [h] "r"(rows),
+          [co] "i"(GH),
+          [opnd] "r"(c2));
   }
 }
 
@@ -601,14 +821,17 @@ __mlu_func__ void move_transpose_split_p_f32_to_bf16(bfloat16_t* dst,
         [ds4] "i"(n1 * static_cast<int32_t>(sizeof(bfloat16_t))));
 }
 
-template <int32_t QC, int32_t GH, bool kWideSwa>
+template <int32_t QC, int32_t GH, bool kWideSwa, bool kCanPreload = false>
 __mlu_func__ void verify_split_body(const Params& prm,
                                     int32_t valid,
                                     int32_t reqs,
                                     bool pref_cached,
                                     int32_t q_base,
                                     int32_t q_cnt,
-                                    bool do_pad) {
+                                    bool do_pad,
+                                    bool preloaded = false,
+                                    int32_t preloaded_r = -1,
+                                    bool sink_ones_ready = false) {
   using L = SplitLayout<QC>;
   constexpr int32_t G = kHeads / GH;
   constexpr int32_t S = kCores / QC;
@@ -621,6 +844,8 @@ __mlu_func__ void verify_split_body(const Params& prm,
   float* const kvf_n = reinterpret_cast<float*>(pool_n);
   float* const o_n = reinterpret_cast<float*>(pool_n + L::kOOff);
   float* const s_n = reinterpret_cast<float*>(pool_n + L::kSOff);
+  bfloat16_t* const p_n = reinterpret_cast<bfloat16_t*>(s_n);
+  bfloat16_t* const m_bf_n = reinterpret_cast<bfloat16_t*>(all_n);
   bfloat16_t* const q_n = reinterpret_cast<bfloat16_t*>(o_n);
   bfloat16_t* const pt_n = kv_n;
 
@@ -655,7 +880,8 @@ __mlu_func__ void verify_split_body(const Params& prm,
   const int32_t hb = static_cast<int32_t>(static_cast<uint32_t>(slot) %
                                           static_cast<uint32_t>(G)) *
                      GH;
-  if (iters > 0) {
+  const bool is_preloaded = kCanPreload && preloaded;
+  if (iters > 0 && !is_preloaded && !sink_ones_ready) {
     __memcpy_io0_async(sink_n, prm.sink + hb, GH * sizeof(float), GDRAM2NRAM);
     __bang_write_value(s_n, kDim, 1.0f);
     __sync_io0_io1_move_compute<false,
@@ -669,13 +895,12 @@ __mlu_func__ void verify_split_body(const Params& prm,
     __bang_load_matrix_async(
         split_ones_w, s_n, NRAM2WRAM, kDim, 1, sizeof(float), false);
   }
-  bool sink_scaled = false;
-  int32_t cached_r = -1;
+  bool sink_scaled = sink_ones_ready;
+  int32_t cached_r = is_preloaded ? preloaded_r : -1;
 
   for (int32_t iter = 0; iter < iters; ++iter) {
     const int32_t w = slot + iter * slots;
     if (w >= items) {
-      cluster_barrier();
       cluster_barrier();
       cluster_barrier();
       continue;
@@ -689,33 +914,45 @@ __mlu_func__ void verify_split_body(const Params& prm,
     locate_query_nram(
         prm, reqs, pref_cached, i, meta_n + 4, &r, &req_off, &req_end, &s);
 
-    __memcpy_io0_async(q_n,
-                       q + static_cast<int64_t>(i) * q_elems + hb * kDim,
-                       GH * kRowBytes,
-                       GDRAM2NRAM);
+    const bool use_preloaded = is_preloaded && (iter == 0);
     const bool req_changed = (r != cached_r);
+    if (!use_preloaded) {
+      if (iter > 0) {
+        __sync_io();
+      }
+      const bool split_q_io =
+          (GH >= 32) && (!compressed || prm.compressed_columns <= 2048);
+      load_q_w_direct<GH>(
+          q_w, q + static_cast<int64_t>(i) * q_elems + hb * kDim, split_q_io);
+      if (compressed && e1 > e0) {
+        __memcpy_io0_async(topk_n,
+                           prm.topk + static_cast<int64_t>(i) * prm.kcap + e0,
+                           (e1 - e0) * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
+    }
     if (req_changed) {
-      if (cached_r >= 0) {
+      if (cached_r >= 0 && !use_preloaded) {
         __sync_io0_io1_move_compute<false,
                                     false,
                                     false,
                                     true,
-                                    true,
                                     false,
+                                    true,
                                     false,
                                     false>();
       }
-      __memcpy_io0_async(
+      __memcpy_io1_async(
           meta_n + 8, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
       if constexpr (!kWideSwa) {
-        __memcpy_io0_async(
+        __memcpy_io1_async(
             stab_n,
             prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
             prm.swa_columns * sizeof(int32_t),
             GDRAM2NRAM);
       }
       if (compressed && e1 > e0 && prm.compressed_columns <= kCtabNram) {
-        __memcpy_io0_async(ctab_n,
+        __memcpy_io1_async(ctab_n,
                            prm.compressed_table + static_cast<int64_t>(r) *
                                                       prm.compressed_row_stride,
                            prm.compressed_columns * sizeof(int32_t),
@@ -723,13 +960,9 @@ __mlu_func__ void verify_split_body(const Params& prm,
       }
       cached_r = r;
     }
-    if (compressed && e1 > e0) {
-      __memcpy_io0_async(topk_n,
-                         prm.topk + static_cast<int64_t>(i) * prm.kcap + e0,
-                         (e1 - e0) * sizeof(int32_t),
-                         GDRAM2NRAM);
+    if (!use_preloaded || req_changed) {
+      __sync_io();
     }
-    __sync_io();
     if (!sink_scaled) {
       __sync_move();
       __bang_mul_scalar(sink_n, sink_n, kLog2e, GH);
@@ -738,7 +971,7 @@ __mlu_func__ void verify_split_body(const Params& prm,
 
     const int32_t begin = __load_nram(meta_n + 8);
     if constexpr (kWideSwa) {
-      if (req_changed) {
+      if (req_changed || use_preloaded) {
         load_verify_wide_pages_nram(prm, r, begin, req_end - req_off);
       }
     }
@@ -753,8 +986,6 @@ __mlu_func__ void verify_split_body(const Params& prm,
                          prm.compressed_columns * sizeof(int32_t),
                          GDRAM2NRAM);
     }
-
-    __bang_load_matrix_async(q_w, q_n, NRAM2WRAM, GH, kDim, kRowBytes, false);
 
     const int32_t pos = begin + s;
     const int64_t offset = static_cast<int64_t>(req_off);
@@ -776,88 +1007,179 @@ __mlu_func__ void verify_split_body(const Params& prm,
     const int32_t ncp = (nc + kAlign - 1) / kAlign * kAlign;
     const int32_t cp = nsp + ncp;
     if (ns < nsp) {
-      __bang_write_value(kv_n + ns * kDim, (nsp - ns) * kDim, (bfloat16_t)0.0f);
+      __bang_write_value(
+          kv_n + ns * kDim, (nsp - ns) * kDim, static_cast<bfloat16_t>(0.0f));
     }
     if (nc < ncp) {
-      __bang_write_value(
-          kv_n + (nsp + nc) * kDim, (ncp - nc) * kDim, (bfloat16_t)0.0f);
+      __bang_write_value(kv_n + (nsp + nc) * kDim,
+                         (ncp - nc) * kDim,
+                         static_cast<bfloat16_t>(0.0f));
     }
-    __sync_io();
+    // Wait for SWA IO0 loads before Move/Compute read kv_n[0..nsp).
+    __sync_io0_io1_move_compute<true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                                true>();
+    const int32_t c0 = (nc >= 128) ? ((nc >> 1) & ~63) : 0;
     if (nc > 0) {
-      const int32_t n0 = (nc + 1) / 2;
+      const int32_t first_n = c0 > 0 ? c0 : nc;
+      const int32_t n0 = (first_n + 1) >> 1;
       __gather_io0_async(
           kv_n + nsp * kDim, comp, off_n, kRowBytes, GDRAM2NRAM, kRowBytes, n0);
-      if (nc > n0) {
+      if (first_n > n0) {
         __gather_io1_async(kv_n + (nsp + n0) * kDim,
                            comp,
                            off_n + n0,
                            kRowBytes,
                            GDRAM2NRAM,
                            kRowBytes,
-                           nc - n0);
+                           first_n - n0);
       }
     }
-    __sync_move();
 
-    if (ncp == 0 && nsp > 0) {
-      __sync_compute();
-      __bang_load_matrix_async(
-          kv_w, kv_n, NRAM2WRAM, nsp, kDim, kRowBytes, true);
-    }
+    // 3-stage overlapped load_kv_w_slice_async + QK across [SWA | TopK_0 |
+    // TopK_1].
     if (nsp > 0) {
-      asm volatile(
-          "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
-          "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]);\n\t"
-          :
-          : [dst] "r"(s_n),
-            [src] "r"(kv_n),
-            [flt] "r"(q_w),
-            [ci] "i"(kDim),
-            [h] "r"(nsp),
-            [co] "i"(GH),
-            [opnd] "r"(c2));
-    }
-    if (ncp > 0) {
-      __sync_io();
-      __sync_compute();
-      __bang_load_matrix_async(
-          kv_w, kv_n, NRAM2WRAM, cp, kDim, kRowBytes, true);
-      asm volatile(
-          "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
-          "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]);\n\t"
-          :
-          : [dst] "r"(s_n + nsp * GH),
-            [src] "r"(kv_n + nsp * kDim),
-            [flt] "r"(q_w),
-            [ci] "i"(kDim),
-            [h] "r"(ncp),
-            [co] "i"(GH),
-            [opnd] "r"(c2));
-    }
-    if (cp > 0) {
       if (ns < nsp) {
-        __bang_write_value(s_n + ns * GH, (nsp - ns) * GH, -INFINITY);
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    true,
+                                    false>();
       }
-      if (nc < ncp) {
-        __bang_write_value(s_n + (nsp + nc) * GH, (ncp - nc) * GH, -INFINITY);
+      if (ncp == 0) {
+        load_kv_w_slice_async(kv_w, kv_n, nsp, nsp, 0);
+      } else {
+        load_kv_w_slice_async(kv_w, kv_n, nsp, cp, 0);
       }
-      __bang_maxpool(m_n, s_n, GH, 1, cp, 1, cp, 1, 1);
+      split_qk_rows<GH>(p_n, s_n, kv_n, nsp, c2);
+    }
+    const int32_t tail_off = nsp + c0;
+    const int32_t tail_rows = ncp - c0;
+    const bool defer_tail_lm =
+        (cp > 0) && (ncp > 0) &&
+        (tail_off * kRowBytes >=
+         cp * GH * static_cast<int32_t>(sizeof(bfloat16_t)));
+    if (cp > 0) {
+      if (ncp > 0) {
+        if (c0 > 0) {
+          __sync_io0_io1_move_compute<true,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true,
+                                      true>();
+          const int32_t rem = nc - c0;
+          const int32_t r0 = (rem + 1) >> 1;
+          __gather_io0_async(kv_n + (nsp + c0) * kDim,
+                             comp,
+                             off_n + c0,
+                             kRowBytes,
+                             GDRAM2NRAM,
+                             kRowBytes,
+                             r0);
+          if (rem > r0) {
+            __gather_io1_async(kv_n + (nsp + c0 + r0) * kDim,
+                               comp,
+                               off_n + c0 + r0,
+                               kRowBytes,
+                               GDRAM2NRAM,
+                               kRowBytes,
+                               rem - r0);
+          }
+          load_kv_w_slice_async(kv_w, kv_n + nsp * kDim, c0, cp, nsp);
+          split_qk_rows<GH>(
+              p_n + nsp * GH, s_n + nsp * GH, kv_n + nsp * kDim, c0, c2);
+        }
+        __sync_io0_io1_move_compute<true,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    true>();
+        if (!defer_tail_lm) {
+          if (nc < ncp) {
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        true,
+                                        false>();
+          }
+          load_kv_w_slice_async(
+              kv_w, kv_n + tail_off * kDim, tail_rows, cp, tail_off);
+        }
+        split_qk_rows<GH>(p_n + tail_off * GH,
+                          s_n + tail_off * GH,
+                          kv_n + tail_off * kDim,
+                          tail_rows,
+                          c2);
+      }
+      if constexpr (GH >= 32) {
+        if (ns < nsp) {
+          __bang_write_value(p_n + ns * GH,
+                             (nsp - ns) * GH,
+                             static_cast<bfloat16_t>(-INFINITY));
+        }
+        if (nc < ncp) {
+          __bang_write_value(p_n + (nsp + nc) * GH,
+                             (ncp - nc) * GH,
+                             static_cast<bfloat16_t>(-INFINITY));
+        }
+        __bang_maxpool(m_bf_n, p_n, GH, 1, cp, 1, cp, 1, 1);
+        __bang_bfloat162float(m_n, m_bf_n, GH);
+      } else {
+        if (ns < nsp) {
+          __bang_write_value(s_n + ns * GH, (nsp - ns) * GH, -INFINITY);
+        }
+        if (nc < ncp) {
+          __bang_write_value(s_n + (nsp + nc) * GH, (ncp - nc) * GH, -INFINITY);
+        }
+        __bang_maxpool(m_n, s_n, GH, 1, cp, 1, cp, 1, 1);
+      }
     } else {
       __bang_write_value(m_n, GH, -INFINITY);
     }
-    __sync_compute();
-    __memcpy(sm_m + core * kHeads, m_n, GH * sizeof(float), NRAM2SRAM);
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false>();
+    __memcpy_async(sm_m + core * kHeads, m_n, GH * sizeof(float), NRAM2SRAM);
+    __sync_move();
     cluster_barrier();
 
     int32_t holders = (1 << QC) - 1;
     if (nswa <= (QC - 1) * SWC) {
-      __memcpy(all_n, sm_m, kCores * kHeads * sizeof(float), SRAM2NRAM);
+      __memcpy(all_n + gb * kHeads,
+               sm_m + gb * kHeads,
+               QC * kHeads * sizeof(float),
+               SRAM2NRAM);
       holders = 0;
       for (int32_t j = 0; j < QC; ++j) {
         holders |= all_n[(gb + j) * kHeads] > -INFINITY ? (1 << j) : 0;
       }
     } else {
-      __memcpy_async(all_n, sm_m, kCores * kHeads * sizeof(float), SRAM2NRAM);
+      __memcpy_async(all_n + gb * kHeads,
+                     sm_m + gb * kHeads,
+                     QC * kHeads * sizeof(float),
+                     SRAM2NRAM);
       __sync_io0_io1_move_compute<false,
                                   false,
                                   true,
@@ -867,13 +1189,121 @@ __mlu_func__ void verify_split_body(const Params& prm,
                                   false,
                                   true>();
     }
+    if (defer_tail_lm) {
+      load_kv_w_slice_async(
+          kv_w, kv_n + tail_off * kDim, tail_rows, cp, tail_off);
+    }
     __bang_maximum(m_n, all_n + gb * kHeads, all_n + (gb + 1) * kHeads, GH);
     for (int32_t j = 2; j < QC; ++j) {
       __bang_maximum(m_n, m_n, all_n + (gb + j) * kHeads, GH);
     }
+    bool sm_l_pending = false;
     if (cp > 0) {
-      __bang_cycle_sub(s_n, s_n, m_n, cp * GH, GH);
-      __bang_pow2(s_n, s_n, cp * GH);
+      if constexpr (GH >= 32) {
+        __bang_float2bfloat16(m_bf_n, m_n, GH);
+        __bang_cycle_sub(p_n, p_n, m_bf_n, cp * GH, GH);
+        __bang_pow2(p_n, p_n, cp * GH);
+        if (ns < nsp) {
+          __bang_write_value(
+              p_n + ns * GH, (nsp - ns) * GH, static_cast<bfloat16_t>(0.0f));
+        }
+        if (nc < ncp) {
+          __bang_write_value(p_n + (nsp + nc) * GH,
+                             (ncp - nc) * GH,
+                             static_cast<bfloat16_t>(0.0f));
+        }
+        if (defer_tail_lm) {
+          asm volatile(
+              "pool.sum.nram.precvt.f32.bf16 [%[dst]], [%[src]], %[ic], 1, "
+              "%[iw], 1, %[kw], 1, 1;\n\t"
+              :
+              : [dst] "r"(l_n),
+                [src] "r"(p_n),
+                [ic] "i"(GH),
+                [iw] "r"(cp),
+                [kw] "r"(cp));
+          __bang_transpose(pt_n, p_n, cp, GH);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          sm_l_pending = true;
+        } else {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          move_transpose_p_bf16<GH>(pt_n, p_n, cp);
+          asm volatile(
+              "pool.sum.nram.precvt.f32.bf16 [%[dst]], [%[src]], %[ic], 1, "
+              "%[iw], 1, %[kw], 1, 1;\n\t"
+              :
+              : [dst] "r"(l_n),
+                [src] "r"(p_n),
+                [ic] "i"(GH),
+                [iw] "r"(cp),
+                [kw] "r"(cp));
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          __memcpy_async(
+              sm_l + core * kHeads, l_n, GH * sizeof(float), NRAM2SRAM);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+        }
+      } else {
+        __bang_cycle_sub(s_n, s_n, m_n, cp * GH, GH);
+        __bang_pow2(s_n, s_n, cp * GH);
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    true,
+                                    false>();
+        move_transpose_split_p_f32_to_bf16<GH>(pt_n, s_n, cp);
+        __bang_sumpool(l_n, s_n, GH, 1, cp, 1, cp, 1, 1);
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    true,
+                                    false>();
+        __memcpy_async(
+            sm_l + core * kHeads, l_n, GH * sizeof(float), NRAM2SRAM);
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+      }
+    } else {
+      __bang_write_value(l_n, GH, 0.0f);
       __sync_io0_io1_move_compute<false,
                                   false,
                                   false,
@@ -882,32 +1312,8 @@ __mlu_func__ void verify_split_body(const Params& prm,
                                   false,
                                   true,
                                   false>();
-      move_transpose_split_p_f32_to_bf16<GH>(pt_n, s_n, cp);
-      __bang_sumpool(l_n, s_n, GH, 1, cp, 1, cp, 1, 1);
-    } else {
-      __bang_write_value(l_n, GH, 0.0f);
+      __memcpy_async(sm_l + core * kHeads, l_n, GH * sizeof(float), NRAM2SRAM);
     }
-    __sync_compute();
-    __memcpy(sm_l + core * kHeads, l_n, GH * sizeof(float), NRAM2SRAM);
-    cluster_barrier();
-
-    __memcpy_async(all_n, sm_l, kCores * kHeads * sizeof(float), SRAM2NRAM);
-    __bang_sub(tmp_n, sink_n, m_n, GH);
-    __bang_pow2(tmp_n, tmp_n, GH);
-    __sync_io0_io1_move_compute<false,
-                                false,
-                                true,
-                                false,
-                                false,
-                                false,
-                                false,
-                                true>();
-    __bang_add(l_n, all_n + gb * kHeads, all_n + (gb + 1) * kHeads, GH);
-    for (int32_t j = 2; j < QC; ++j) {
-      __bang_add(l_n, l_n, all_n + (gb + j) * kHeads, GH);
-    }
-    __bang_add(l_n, l_n, tmp_n, GH);
-    __bang_recip(l_n, l_n, GH);
 
     float* const own_n = QC == 4 ? o_n + lc * SL : kvf_n + L::kOwnOff;
     if (cp > 0) {
@@ -917,31 +1323,93 @@ __mlu_func__ void verify_split_body(const Params& prm,
         __bang_conv(
             dst, pt_n + j * HPC * cp, kv_w, cp, HPC, 1, 1, 1, 1, 1, kDim);
         if (j != lc) {
-          __sync_compute();
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          if (sm_l_pending) {
+            __memcpy_async(
+                sm_l + core * kHeads, l_n, GH * sizeof(float), NRAM2SRAM);
+            sm_l_pending = false;
+          }
           __memcpy_async(sm_o + core * kHeads * kDim + j * SL,
                          dst,
                          SL * sizeof(float),
                          NRAM2SRAM);
         }
       }
-      __sync_compute();
-      __sync_move();
     }
+    __sync_move();
     cluster_barrier();
 
+    __memcpy_async(all_n + gb * kHeads,
+                   sm_l + gb * kHeads,
+                   QC * kHeads * sizeof(float),
+                   SRAM2NRAM);
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+    if (cp > 0) {
+      __sync_io0_io1_move_compute<false,
+                                  false,
+                                  false,
+                                  true,
+                                  false,
+                                  false,
+                                  true,
+                                  false>();
+    }
+    __bang_sub(tmp_n, sink_n, m_n, GH);
+    __bang_pow2(tmp_n, tmp_n, GH);
+    __bang_add(l_n, all_n + gb * kHeads, all_n + (gb + 1) * kHeads, GH);
+    for (int32_t j = 2; j < QC; ++j) {
+      __bang_add(l_n, l_n, all_n + (gb + j) * kHeads, GH);
+    }
+    __bang_add(l_n, l_n, tmp_n, GH);
+    __bang_recip(l_n, l_n, GH);
+
     int32_t nf = 0;
+    int32_t first_added = 0;
     for (int32_t j = 0; j < QC; ++j) {
       if (j != lc && (holders & (1 << j))) {
         __memcpy_async(kvf_n + L::kForeignOff + nf * SL,
                        sm_o + (gb + j) * kHeads * kDim + lc * SL,
                        SL * sizeof(float),
                        SRAM2NRAM);
+        if (QC == 4 && cp > 0 && nf == 0) {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          __bang_add(own_n, own_n, kvf_n + L::kForeignOff, SL);
+          first_added = 1;
+        }
         ++nf;
       }
     }
-    __sync_move();
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
     float* acc = cp > 0 ? own_n : kvf_n + L::kForeignOff;
-    int32_t f = cp > 0 ? 0 : 1;
+    int32_t f = cp > 0 ? first_added : 1;
     for (; f + 1 < nf; f += 2) {
       __bang_fusion(FUSION_FAA,
                     acc,
@@ -1004,7 +1472,8 @@ __mlu_func__ void verify_split_body(const Params& prm,
   // dual-channel IO0+IO1.
   const int32_t split_pad_first = valid + (ncores - 1 - gcore);
   if (do_pad && split_pad_first < prm.nq) {
-    __bang_write_value(q_n, kHeads * kDim, (bfloat16_t)0.0f);
+    __sync_move();
+    __bang_write_value(q_n, kHeads * kDim, static_cast<bfloat16_t>(0.0f));
     __sync_compute();
     for (int32_t row = split_pad_first, p = 0; row < prm.nq;
          row += ncores, ++p) {
@@ -1133,8 +1602,8 @@ __mlu_func__ void mpu_load_verify_r0_sram(const Params& prm,
     if constexpr (kWideSwa) {
       idx = static_cast<uint32_t>((t >> 7) - lo_p0);
     } else {
-      idx = static_cast<uint32_t>(t >> 7) %
-            static_cast<uint32_t>(prm.swa_columns);
+      const uint32_t swa_cols = static_cast<uint32_t>(prm.swa_columns);
+      idx = (swa_cols == 1U) ? 0U : (static_cast<uint32_t>(t >> 7) % swa_cols);
     }
     const int64_t slot =
         static_cast<int64_t>(__load_sram(r_stab + idx)) * kPage +
@@ -1149,7 +1618,9 @@ __mlu_func__ void mpu_load_verify_r0_sram(const Params& prm,
                  cnt * kRowBytes,
                  GDRAM2SRAM);
   if (rows < rp) {
-    __sramset_async(dst_kv + rows * kDim, (rp - rows) * kDim, (bfloat16_t)0.0f);
+    __sramset_async(dst_kv + rows * kDim,
+                    (rp - rows) * kDim,
+                    static_cast<bfloat16_t>(0.0f));
   }
 }
 
@@ -1167,6 +1638,48 @@ __mlu_func__ void r0_load_q_io0(bfloat16_t* dst_q,
                        HPC * kRowBytes,
                        kQRowBytes,
                        cnt - 1);
+  }
+}
+
+template <int32_t HPC>
+__mlu_func__ void r0_load_q_dual(bfloat16_t* dst_q,
+                                 const bfloat16_t* src_q,
+                                 int32_t cnt) {
+  if (cnt == 1) {
+    constexpr int32_t kHalf = HPC / 2;
+    __memcpy_io0_async(dst_q, src_q, kHalf * kRowBytes, GDRAM2NRAM);
+    __memcpy_io1_async(dst_q + kHalf * kDim,
+                       src_q + kHalf * kDim,
+                       (HPC - kHalf) * kRowBytes,
+                       GDRAM2NRAM);
+    return;
+  }
+  const int32_t c0 = (cnt + 1) >> 1;
+  const int32_t c1 = cnt - c0;
+  if (c0 == 1) {
+    __memcpy_io0_async(dst_q, src_q, HPC * kRowBytes, GDRAM2NRAM);
+  } else {
+    __memcpy_io0_async(dst_q,
+                       src_q,
+                       HPC * kRowBytes,
+                       GDRAM2NRAM,
+                       HPC * kRowBytes,
+                       kQRowBytes,
+                       c0 - 1);
+  }
+  if (c1 == 1) {
+    __memcpy_io1_async(dst_q + c0 * HPC * kDim,
+                       src_q + static_cast<int64_t>(c0) * kHeads * kDim,
+                       HPC * kRowBytes,
+                       GDRAM2NRAM);
+  } else {
+    __memcpy_io1_async(dst_q + c0 * HPC * kDim,
+                       src_q + static_cast<int64_t>(c0) * kHeads * kDim,
+                       HPC * kRowBytes,
+                       GDRAM2NRAM,
+                       HPC * kRowBytes,
+                       kQRowBytes,
+                       c1 - 1);
   }
 }
 
@@ -1215,7 +1728,8 @@ __mlu_func__ void verify_r0_body(const Params& prm,
                                  bool init_meta,
                                  bool do_pad,
                                  int32_t cluster_off = 0,
-                                 int32_t cluster_shift = 3) {
+                                 int32_t cluster_shift = 3,
+                                 bool mpu_meta_preloaded = false) {
   constexpr int32_t CH = kHeads / G;
   constexpr int32_t HPC = CH / kCores;
   constexpr bool kSingleWave = (G > 1);
@@ -1249,7 +1763,7 @@ __mlu_func__ void verify_r0_body(const Params& prm,
       return;
     }
     if (iters > 0) {
-      if (init_meta) {
+      if (init_meta && !mpu_meta_preloaded) {
         __sramset_async(sm_ones, kDim, 1.0f);
         __memcpy_async(sm_sink, prm.sink, kHeads * sizeof(float), GDRAM2SRAM);
         if (reqs <= kMaxR0Requests) {
@@ -1462,14 +1976,30 @@ __mlu_func__ void verify_r0_body(const Params& prm,
     const int32_t m_act = cnt * HPC;
     const int32_t m_pad = HPC >= 8 ? m_act : ((m_act + 7) & ~7);
 
-    if (kSingleWave || it == 0) {
+    if constexpr (!kSingleWave) {
+      if (it == 0) {
+        r0_load_q_dual<HPC>(
+            q_n, q + (static_cast<int64_t>(off) * kHeads + hb) * kDim, cnt);
+        __sync_io0_io1_move_compute<true,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    false>();
+      } else {
+        __sync_io_move_compute(true, false, false, false, true, false);
+      }
+    } else {
       r0_load_q_io0<HPC>(
           q_n, q + (static_cast<int64_t>(off) * kHeads + hb) * kDim, cnt);
+      __sync_io_move_compute(true, false, false, false, true, false);
     }
-    __sync_io_move_compute(true, false, false, false, true, false);
     if (HPC < 8 && m_act < m_pad) {
-      __bang_write_value(
-          q_n + m_act * kDim, (m_pad - m_act) * kDim, (bfloat16_t)0.0f);
+      __bang_write_value(q_n + m_act * kDim,
+                         (m_pad - m_act) * kDim,
+                         static_cast<bfloat16_t>(0.0f));
       __sync_io_move_compute(false, false, true, false, true, false);
     }
     __bang_load_matrix_async(
@@ -1501,7 +2031,7 @@ __mlu_func__ void verify_r0_body(const Params& prm,
     const bool use_odd =
         kSingleWave ? (tail_prefetched && tail_buf_odd) : ((it & 1) != 0);
     const bfloat16_t* cur_sm_kv = use_odd ? sm_kv1 : sm_kv0;
-    __memcpy_async(kv_n, cur_sm_kv, rows * kRowBytes, SRAM2NRAM);
+    __memcpy_async(kv_n, cur_sm_kv, rp * kRowBytes, SRAM2NRAM);
     if (!kSingleWave && do_commit && hg == 0 && core == 0) {
       __sync_io0_io1_move_compute<false,
                                   false,
@@ -1527,7 +2057,8 @@ __mlu_func__ void verify_r0_body(const Params& prm,
         if constexpr (kWideSwa) {
           idx = static_cast<uint32_t>((t >> 7) - lo_p0);
         } else {
-          idx = static_cast<uint32_t>(t >> 7) % swa_cols;
+          idx = (swa_cols == 1U) ? 0U
+                                 : (static_cast<uint32_t>(t >> 7) % swa_cols);
         }
         const int64_t slot =
             static_cast<int64_t>(__load_sram(r_stab + idx)) * kPage +
@@ -1545,20 +2076,34 @@ __mlu_func__ void verify_r0_body(const Params& prm,
     if (kSingleWave || it == 0) {
       if (init_meta) {
         __bang_mul_scalar(sink_n, sink_n, kLog2e, kHeads);
-        __sync_compute();
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    true,
+                                    false>();
       }
-      __memcpy(r0_sink_n,
-               sink_n + hb,
-               HPC * sizeof(float),
-               NRAM2NRAM,
-               HPC * sizeof(float),
-               0,
-               kMaxReqCnt - 1);
+      __memcpy_async(r0_sink_n,
+                     sink_n + hb,
+                     HPC * sizeof(float),
+                     NRAM2NRAM,
+                     HPC * sizeof(float),
+                     0,
+                     kMaxReqCnt - 1);
+      __sync_io0_io1_move_compute<false,
+                                  false,
+                                  true,
+                                  false,
+                                  false,
+                                  false,
+                                  false,
+                                  true>();
     }
-    __bang_load_matrix_async(
-        r0_kv_w, cur_sm_kv, SRAM2WRAM, rp, kDim, kRowBytes, true);
+    load_kv_w_tp_async(r0_kv_w, kv_n, rp);
 
-    if ((!kSingleWave && it > 0) || !init_meta) {
+    if (!init_meta) {
       __sync_io0_io1_move_compute<true,
                                   true,
                                   false,
@@ -1567,41 +2112,97 @@ __mlu_func__ void verify_r0_body(const Params& prm,
                                   false,
                                   false,
                                   true>();
-    }
-    asm volatile(
-        "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
-        "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]);\n\t"
-        :
-        : [dst] "r"(s_n),
-          [src] "r"(kv_n),
-          [flt] "r"(r0_q_w),
-          [ci] "i"(kDim),
-          [h] "r"(rows),
-          [co] "r"(m_pad),
-          [opnd] "r"(c2));
-    // Exact per-query TARGET_CAUSAL sliding-window mask over [lo, begin + cnt):
-    for (int32_t u = 0; u < cnt - 1; ++u) {
-      const int32_t s0 = (lo + u + kWindow) - begin;
-      if (s0 < cnt) {
-        __bang_write_value(
-            s_n + u * m_pad + s0 * HPC, (cnt - s0) * HPC, -INFINITY);
-      }
+    } else if (!kSingleWave && it > 0) {
+      __sync_io0_io1_move_compute<false,
+                                  true,
+                                  false,
+                                  false,
+                                  false,
+                                  false,
+                                  false,
+                                  true>();
     }
     const int32_t base_curr = begin - lo;
-    for (int32_t k = 1; k < cnt; ++k) {
-      __bang_write_value(s_n + (base_curr + k) * m_pad, k * HPC, -INFINITY);
-    }
+    const bool use_r0_bf16 =
+        (HPC == 16) && (m_pad >= 32) && ((m_pad & 31) == 0);
+    if (use_r0_bf16) {
+      bfloat16_t* const p_bf_n = reinterpret_cast<bfloat16_t*>(s_n);
+      bfloat16_t* const r0_m_bf_n = reinterpret_cast<bfloat16_t*>(r0_tmp_n);
+      asm volatile(
+          "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
+          "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]), "
+          ".cvt.dst.rn.bf16();\n\t"
+          :
+          : [dst] "r"(p_bf_n),
+            [src] "r"(kv_n),
+            [flt] "r"(r0_q_w),
+            [ci] "i"(kDim),
+            [h] "r"(rows),
+            [co] "r"(m_pad),
+            [opnd] "r"(c2));
+      for (int32_t u = 0; u < cnt - 1; ++u) {
+        const int32_t s0 = (lo + u + kWindow) - begin;
+        if (s0 < cnt) {
+          __bang_write_value(p_bf_n + u * m_pad + s0 * HPC,
+                             (cnt - s0) * HPC,
+                             static_cast<bfloat16_t>(-INFINITY));
+        }
+      }
+      for (int32_t k = 1; k < cnt; ++k) {
+        __bang_write_value(p_bf_n + (base_curr + k) * m_pad,
+                           k * HPC,
+                           static_cast<bfloat16_t>(-INFINITY));
+      }
+      __bang_maxpool(r0_m_bf_n, p_bf_n, m_pad, rows, 1, rows, 1, 1, 1);
+      __bang_bfloat162float(r0_m_n, r0_m_bf_n, m_pad);
+      __bang_cycle_sub(p_bf_n, p_bf_n, r0_m_bf_n, rows * m_pad, m_pad);
+      __bang_pow2(p_bf_n, p_bf_n, rows * m_pad);
+      if (rows < rp) {
+        __bang_write_value(p_bf_n + rows * m_pad,
+                           (rp - rows) * m_pad,
+                           static_cast<bfloat16_t>(0.0f));
+      }
+      __sync_io_move_compute(false, false, true, false, true, false);
+      move_transpose_p_bf16_dyn(pt_n, p_bf_n, rp, m_pad);
 
-    __bang_maxpool(r0_m_n, s_n, m_pad, rows, 1, rows, 1, 1, 1);
-    __bang_cycle_sub(s_n, s_n, r0_m_n, rows * m_pad, m_pad);
-    __bang_pow2(s_n, s_n, rows * m_pad);
-    if (rows < rp) {
-      __bang_write_value(s_n + rows * m_pad, (rp - rows) * m_pad, 0.0f);
-    }
-    __sync_io_move_compute(false, false, true, false, true, false);
-    move_transpose_p_f32_to_nram_bf16(pt_n, s_n, rp, m_pad);
+      __bang_sumpool(r0_m_bf_n, p_bf_n, m_pad, rows, 1, rows, 1, 1, 1);
+      __bang_bfloat162float(r0_l_n, r0_m_bf_n, m_pad);
+    } else {
+      asm volatile(
+          "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
+          "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]);\n\t"
+          :
+          : [dst] "r"(s_n),
+            [src] "r"(kv_n),
+            [flt] "r"(r0_q_w),
+            [ci] "i"(kDim),
+            [h] "r"(rows),
+            [co] "r"(m_pad),
+            [opnd] "r"(c2));
+      // Exact per-query TARGET_CAUSAL sliding-window mask over [lo, begin +
+      // cnt):
+      for (int32_t u = 0; u < cnt - 1; ++u) {
+        const int32_t s0 = (lo + u + kWindow) - begin;
+        if (s0 < cnt) {
+          __bang_write_value(
+              s_n + u * m_pad + s0 * HPC, (cnt - s0) * HPC, -INFINITY);
+        }
+      }
+      for (int32_t k = 1; k < cnt; ++k) {
+        __bang_write_value(s_n + (base_curr + k) * m_pad, k * HPC, -INFINITY);
+      }
 
-    __bang_sumpool(r0_l_n, s_n, m_pad, rows, 1, rows, 1, 1, 1);
+      __bang_maxpool(r0_m_n, s_n, m_pad, rows, 1, rows, 1, 1, 1);
+      __bang_cycle_sub(s_n, s_n, r0_m_n, rows * m_pad, m_pad);
+      __bang_pow2(s_n, s_n, rows * m_pad);
+      if (rows < rp) {
+        __bang_write_value(s_n + rows * m_pad, (rp - rows) * m_pad, 0.0f);
+      }
+      __sync_io_move_compute(false, false, true, false, true, false);
+      move_transpose_p_f32_to_nram_bf16(pt_n, s_n, rp, m_pad);
+
+      __bang_sumpool(r0_l_n, s_n, m_pad, rows, 1, rows, 1, 1, 1);
+    }
     __bang_sub(r0_tmp_n, r0_sink_n, r0_m_n, m_pad);
     __bang_pow2(r0_tmp_n, r0_tmp_n, m_pad);
     __bang_add(r0_l_n, r0_l_n, r0_tmp_n, m_pad);
@@ -1643,7 +2244,8 @@ __mlu_func__ void verify_r0_body(const Params& prm,
           if constexpr (kWideSwa) {
             idx = static_cast<uint32_t>((t >> 7) - lo_p0);
           } else {
-            idx = static_cast<uint32_t>(t >> 7) % swa_cols;
+            idx = (swa_cols == 1U) ? 0U
+                                   : (static_cast<uint32_t>(t >> 7) % swa_cols);
           }
           const int64_t slot =
               static_cast<int64_t>(__load_sram(r_stab + idx)) * kPage +
@@ -1707,7 +2309,7 @@ __mlu_func__ void verify_r0_body(const Params& prm,
     const int32_t first_row = valid + static_cast<int32_t>(clusterId);
     if (first_row < prm.nq) {
       bfloat16_t* const z_pad = reinterpret_cast<bfloat16_t*>(o_n);
-      __bang_write_value(z_pad, kPadElems, (bfloat16_t)0.0f);
+      __bang_write_value(z_pad, kPadElems, static_cast<bfloat16_t>(0.0f));
       __sync_io0_io1_move_compute<false,
                                   false,
                                   false,
@@ -1778,17 +2380,23 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                                          int32_t q_cnt,
                                          int32_t tid,
                                          int32_t tdim,
-                                         bool do_pad) {
-  bfloat16_t* const qc1_kv0 = reinterpret_cast<bfloat16_t*>(pool_n);
-  bfloat16_t* const qc1_kv1 = reinterpret_cast<bfloat16_t*>(pool_n + 131072);
+                                         bool do_pad,
+                                         bool entry_preloaded = false,
+                                         int32_t spec_q0 = -1,
+                                         int32_t spec_r = -1) {
+  bfloat16_t* const qc1_kv = reinterpret_cast<bfloat16_t*>(pool_n);
+  bfloat16_t* const ep_obf = qc1_kv + 192 * kDim;
   float* const qc1_o = reinterpret_cast<float*>(pool_n + 262144);
   bfloat16_t* const qc1_obf = reinterpret_cast<bfloat16_t*>(qc1_o);
   float* const qc1_s = reinterpret_cast<float*>(pool_n + 393216);
+  bfloat16_t* const qc1_p = reinterpret_cast<bfloat16_t*>(qc1_s);
   bfloat16_t* const qc1_pt = reinterpret_cast<bfloat16_t*>(pool_n + 425984);
-  int32_t* const qc1_ctab_wide = reinterpret_cast<int32_t*>(pool_n + 442368);
+  int32_t* const qc1_ctab_wide = reinterpret_cast<int32_t*>(pool_n + 458752);
 
-  float* const mt_n = all_n;
   float* const ps_n = all_n + kHeads;
+  bfloat16_t* const m_bf_n = reinterpret_cast<bfloat16_t*>(all_n + 2 * kHeads);
+  bfloat16_t* const mt_bf_n = reinterpret_cast<bfloat16_t*>(all_n + 3 * kHeads);
+  bfloat16_t* const diff_bf_n = reinterpret_cast<bfloat16_t*>(all_n);
 
   const bool has_comp =
       prm.ratio > 0 && prm.kcap > 0 && prm.compressed_columns > 0;
@@ -1824,33 +2432,36 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                       &req_end,
                       &s);
     int32_t slot = 0;
-    int32_t buf = 0;
 
-    __bang_write_value(qc1_s, kDim, 1.0f);
-    __memcpy_io0_async(sink_n, prm.sink, kHeads * sizeof(float), GDRAM2NRAM);
-    qc1_issue_req_meta<kWideSwa>(prm, r, qc1_ctab_wide);
-    __memcpy_io0_async(reinterpret_cast<bfloat16_t*>(qc1_o),
-                       q + static_cast<int64_t>(q_start) * q_elems,
-                       kHeads * kRowBytes,
-                       GDRAM2NRAM);
-    if (has_comp) {
-      __memcpy_io0_async(topk_n,
-                         prm.topk + static_cast<int64_t>(q_start) * prm.kcap,
-                         prm.kcap * sizeof(int32_t),
-                         GDRAM2NRAM);
+    const bool hit_q0 = entry_preloaded && (q_start == spec_q0);
+    const bool hit_meta = hit_q0 && (r == spec_r) &&
+                          (!has_comp || prm.compressed_columns <= kCtabNram);
+    if (!entry_preloaded) {
+      __bang_write_value(qc1_s, kDim, 1.0f);
+      __memcpy_io0_async(sink_n, prm.sink, kHeads * sizeof(float), GDRAM2NRAM);
     }
-    __sync_io();
-    __sync_compute();
-
-    __bang_load_matrix_async(
-        qc1_ones_w, qc1_s, NRAM2WRAM, kDim, 1, sizeof(float), false);
-    __bang_load_matrix_async(qc1_q_w(0),
-                             reinterpret_cast<bfloat16_t*>(qc1_o),
-                             NRAM2WRAM,
-                             kHeads,
-                             kDim,
-                             kRowBytes,
-                             false);
+    if (!hit_meta) {
+      qc1_issue_req_meta<kWideSwa>(prm, r, qc1_ctab_wide);
+    }
+    if (!hit_q0) {
+      const bool split_q0 = !has_comp || prm.compressed_columns <= kCtabNram;
+      load_q_w_direct<kHeads>(
+          qc1_q_w(0), q + static_cast<int64_t>(q_start) * q_elems, split_q0);
+      if (has_comp) {
+        __memcpy_io0_async(topk_n,
+                           prm.topk + static_cast<int64_t>(q_start) * prm.kcap,
+                           prm.kcap * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
+    }
+    if (!entry_preloaded) {
+      __sync_io();
+      __sync_compute();
+      __bang_load_matrix_async(
+          qc1_ones_w, qc1_s, NRAM2WRAM, kDim, 1, sizeof(float), false);
+    } else if (!hit_meta || !hit_q0) {
+      __sync_io();
+    }
     __bang_mul_scalar(sink_n, sink_n, kLog2e, kHeads);
     __sync_move();
 
@@ -1868,7 +2479,7 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
     bool cache_swa_pending = rem_q0 > 0;
     int32_t cache_extra_rows = rem_q0;
 
-    load_swa_slice<kWideSwa>(prm, qc1_kv0, begin, offset, lo, 0, nswa);
+    load_swa_slice<kWideSwa>(prm, qc1_kv, begin, offset, lo, 0, nswa);
     if (cache_swa_pending) {
       __memcpy_io0_async(qc1_pt,
                          current + (offset + s + 1) * kDim,
@@ -1878,7 +2489,10 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
 
     int32_t nc =
         has_comp ? compact_topk(prm, r, prm.kcap, qc1_ctab_wide, qc1_s) : 0;
-    int32_t cur_tiles = 1 + (nc + kQc1Tile - 1) / kQc1Tile;
+    int32_t cur_tiles =
+        1 + static_cast<int32_t>((static_cast<uint32_t>(nc) + 255U) >> 8);
+    bool swa_from_sram = false;
+    bool prev_ep_active = false;
 
     for (int32_t i = q_start; i < q_end; ++i) {
       const int32_t inext = i + 1;
@@ -1910,47 +2524,70 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
       }
       const int32_t nxt_slot = slot ^ 1;
 
+      bfloat16_t* m_bf_cur = m_bf_n;
+      bfloat16_t* m_bf_alt = mt_bf_n;
       for (int32_t t = 0; t < cur_tiles; ++t) {
-        const int32_t b = buf;
-        const int32_t nb = buf ^ 1;
-        bfloat16_t* const kv_buf = b ? qc1_kv1 : qc1_kv0;
-        bfloat16_t* const kv_nxt = nb ? qc1_kv1 : qc1_kv0;
         const int32_t rows = qc1_tile_rows(nswa, nc, t);
-        const int32_t tp = (rows + kAlign - 1) / kAlign * kAlign;
+        const int32_t tp =
+            static_cast<int32_t>((static_cast<uint32_t>(rows) + 31U) & ~31U);
 
-        __sync_io0_io1_move_compute<true,
-                                    true,
-                                    false,
-                                    false,
-                                    false,
-                                    false,
-                                    true,
-                                    true>();
-        __sync_io0_io1_move_compute<false,
-                                    false,
-                                    true,
-                                    true,
-                                    true,
-                                    true,
-                                    false,
-                                    false>();
+        if (t == 0 && swa_from_sram) {
+          // sm_swa SRAM2NRAM into qc1_kv[0..nswa) was issued on Move at end of
+          // previous query.
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          if (cur_tiles == 1) {
+            __sync_io();
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        true,
+                                        true,
+                                        false,
+                                        false>();
+          }
+        } else {
+          __sync_io0_io1_move_compute<true,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true,
+                                      true>();
+        }
 
+        bool did_cache_swa = false;
         if (t == 0 && cache_swa_pending) {
-          __memcpy_async(sm_swa, kv_buf, nswa * kRowBytes, NRAM2SRAM);
+          __memcpy_async(sm_swa, qc1_kv, nswa * kRowBytes, NRAM2SRAM);
           __memcpy_async(sm_swa + nswa * kDim,
                          qc1_pt,
                          cache_extra_rows * kRowBytes,
                          NRAM2SRAM);
           cache_swa_pending = false;
+          did_cache_swa = true;
         }
         if ((kWideSwa || prm.swa_columns >= 2) && i + 1 == req_end && t == 0) {
+          __sync_io0_io1_move_compute<true,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false>();
           commit_req_from_nram_io1<kWideSwa>(prm,
                                              begin,
                                              req_end - req_off,
-                                             kv_buf + (begin - lo) * kDim,
+                                             qc1_kv + (begin - lo) * kDim,
                                              stab_n);
-        }
-        if (t == 0) {
           __sync_io0_io1_move_compute<false,
                                       true,
                                       false,
@@ -1961,39 +2598,59 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                                       false>();
         }
 
-        if (t + 1 < cur_tiles) {
-          const int32_t next_rows = qc1_tile_rows(nswa, nc, t + 1);
-          const uint64_t* tile_off = off_n + t * kQc1Tile;
-          const int32_t n0 = (next_rows + 1) / 2;
-          __gather_io0_async(
-              kv_nxt, comp, tile_off, kRowBytes, GDRAM2NRAM, kRowBytes, n0);
-          if (next_rows > n0) {
-            __gather_io1_async(kv_nxt + n0 * kDim,
+        // SWA occupies rows [0, 128). IO0 can gather into [128, 192)
+        // immediately. IO1 orders the remaining rows after its output store.
+        if (t == 0 && cur_tiles > 1) {
+          const int32_t next_rows = qc1_tile_rows(nswa, nc, 1);
+          if (next_rows > 128) {
+            const int32_t hi_cnt = next_rows - 128;
+            const int32_t n0 = (hi_cnt + 1) >> 1;
+            __gather_io0_async(qc1_kv + 128 * kDim,
                                comp,
-                               tile_off + n0,
+                               off_n + 128,
                                kRowBytes,
                                GDRAM2NRAM,
                                kRowBytes,
-                               next_rows - n0);
+                               n0);
+            if (hi_cnt > n0) {
+              __gather_io1_async(qc1_kv + (128 + n0) * kDim,
+                                 comp,
+                                 off_n + 128 + n0,
+                                 kRowBytes,
+                                 GDRAM2NRAM,
+                                 kRowBytes,
+                                 hi_cnt - n0);
+            }
           }
-        } else if (has_next) {
-          if (has_comp) {
-            __memcpy_io0_async(
-                topk_n,
-                prm.topk + static_cast<int64_t>(inext) * prm.kcap,
-                prm.kcap * sizeof(int32_t),
-                GDRAM2NRAM);
-          }
+        }
+
+        bool defer_sm_swa_load = false;
+        if (t + 1 == cur_tiles && has_next) {
           if (r_next == r) {
-            const int32_t pos_next = begin + s_next;
-            const int32_t lo_next =
-                pos_next - (kWindow - 1) > 0 ? pos_next - (kWindow - 1) : 0;
-            const int32_t nswa_next = pos_next - lo_next + 1;
-            __memcpy_async(kv_nxt,
-                           sm_swa + (lo_next - lo_cache) * kDim,
-                           nswa_next * kRowBytes,
-                           SRAM2NRAM);
+            load_q_w_direct<kHeads>(qc1_q_w(nxt_slot),
+                                    q + static_cast<int64_t>(inext) * q_elems,
+                                    true);
+            if (has_comp) {
+              __memcpy_io0_async(
+                  topk_n,
+                  prm.topk + static_cast<int64_t>(inext) * prm.kcap,
+                  prm.kcap * sizeof(int32_t),
+                  GDRAM2NRAM);
+            }
+            defer_sm_swa_load = true;
           } else {
+            const bool split_q_next =
+                !has_comp || prm.compressed_columns <= kCtabNram;
+            load_q_w_direct<kHeads>(qc1_q_w(nxt_slot),
+                                    q + static_cast<int64_t>(inext) * q_elems,
+                                    split_q_next);
+            if (has_comp) {
+              __memcpy_io0_async(
+                  topk_n,
+                  prm.topk + static_cast<int64_t>(inext) * prm.kcap,
+                  prm.kcap * sizeof(int32_t),
+                  GDRAM2NRAM);
+            }
             qc1_issue_req_meta<kWideSwa>(prm, r_next, qc1_ctab_wide);
           }
         }
@@ -2007,8 +2664,9 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                                     true,
                                     false>();
         if (rows < tp) {
-          __bang_write_value(
-              kv_buf + rows * kDim, (tp - rows) * kDim, (bfloat16_t)0.0f);
+          __bang_write_value(qc1_kv + rows * kDim,
+                             (tp - rows) * kDim,
+                             static_cast<bfloat16_t>(0.0f));
           __sync_io0_io1_move_compute<false,
                                       false,
                                       false,
@@ -2018,45 +2676,171 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                                       true,
                                       false>();
         }
-        __bang_load_matrix_async(
-            qc1_kv_w(b), kv_buf, NRAM2WRAM, tp, kDim, kRowBytes, true);
+        load_kv_w_tp_async(qc1_kv_w_buf, qc1_kv, tp);
 
         asm volatile(
             "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[flt]], "
-            "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]);\n\t"
+            "%[ci], %[h], 1, 1, 1, 1, 1, %[co], .mul.scalar(%[opnd]), "
+            ".cvt.dst.rn.bf16();\n\t"
             :
-            : [dst] "r"(qc1_s),
-              [src] "r"(kv_buf),
+            : [dst] "r"(qc1_p),
+              [src] "r"(qc1_kv),
               [flt] "r"(qc1_q_w(slot)),
               [ci] "i"(kDim),
               [h] "r"(rows),
               [co] "i"(kHeads),
               [opnd] "r"(c2));
 
-        if (t + 1 == cur_tiles && has_next) {
+        // Wait for QK and the WRAM copy before reusing the NRAM tile for
+        // gather.
+        if (t + 1 < cur_tiles) {
           __sync_io0_io1_move_compute<false,
                                       false,
                                       true,
                                       true,
                                       true,
-                                      false,
+                                      true,
                                       false,
                                       false>();
-          __memcpy_io0_async(kv_buf + kHeads * kDim,
-                             q + static_cast<int64_t>(inext) * q_elems,
-                             kHeads * kRowBytes,
-                             GDRAM2NRAM);
+          const int32_t next_rows = qc1_tile_rows(nswa, nc, t + 1);
+          if (t == 0) {
+            const int32_t lo_cnt = next_rows < 128 ? next_rows : 128;
+            const int32_t m0 = (lo_cnt + 1) >> 1;
+            __gather_io0_async(
+                qc1_kv, comp, off_n, kRowBytes, GDRAM2NRAM, kRowBytes, m0);
+            if (lo_cnt > m0) {
+              __gather_io1_async(qc1_kv + m0 * kDim,
+                                 comp,
+                                 off_n + m0,
+                                 kRowBytes,
+                                 GDRAM2NRAM,
+                                 kRowBytes,
+                                 lo_cnt - m0);
+            }
+          } else {
+            const uint64_t* tile_off = off_n + t * kQc1Tile;
+            const int32_t n0 = (next_rows + 1) >> 1;
+            __gather_io0_async(
+                qc1_kv, comp, tile_off, kRowBytes, GDRAM2NRAM, kRowBytes, n0);
+            if (next_rows > n0) {
+              __gather_io1_async(qc1_kv + n0 * kDim,
+                                 comp,
+                                 tile_off + n0,
+                                 kRowBytes,
+                                 GDRAM2NRAM,
+                                 kRowBytes,
+                                 next_rows - n0);
+            }
+          }
         }
 
-        __bang_maxpool(mt_n, qc1_s, kHeads, rows, 1, rows, 1, 1, 1);
         if (t == 0) {
-          __bang_move(m_n, mt_n, kHeads * sizeof(float));
+          __bang_maxpool(m_bf_cur, qc1_p, kHeads, 1, rows, 1, rows, 1, 1);
+          __bang_cycle_sub(qc1_p, qc1_p, m_bf_cur, rows * kHeads, kHeads);
+          __bang_pow2(qc1_p, qc1_p, rows * kHeads);
+          if (rows < tp) {
+            __bang_write_value(qc1_p + rows * kHeads,
+                               (tp - rows) * kHeads,
+                               static_cast<bfloat16_t>(0.0f));
+          }
+          if (did_cache_swa) {
+            asm volatile(
+                "pool.sum.nram.precvt.f32.bf16 [%[dst]], [%[src]], %[ic], 1, "
+                "%[iw], 1, %[kw], 1, 1;\n\t"
+                :
+                : [dst] "r"(l_n),
+                  [src] "r"(qc1_p),
+                  [ic] "i"(kHeads),
+                  [iw] "r"(rows),
+                  [kw] "r"(rows));
+            if (t + 1 == cur_tiles) {
+              __bang_bfloat162float(m_n, m_bf_cur, kHeads);
+              __bang_sub(tmp_n, sink_n, m_n, kHeads);
+              __bang_pow2(tmp_n, tmp_n, kHeads);
+              __bang_add(tmp_n, tmp_n, l_n, kHeads);
+              __bang_recip(tmp_n, tmp_n, kHeads);
+            }
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true>();
+            __bang_transpose(qc1_pt, qc1_p, tp, kHeads);
+          } else {
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        true,
+                                        false>();
+            move_transpose_p_bf16<kHeads>(qc1_pt, qc1_p, tp);
+            asm volatile(
+                "pool.sum.nram.precvt.f32.bf16 [%[dst]], [%[src]], %[ic], 1, "
+                "%[iw], 1, %[kw], 1, 1;\n\t"
+                :
+                : [dst] "r"(l_n),
+                  [src] "r"(qc1_p),
+                  [ic] "i"(kHeads),
+                  [iw] "r"(rows),
+                  [kw] "r"(rows));
+            if (t + 1 == cur_tiles) {
+              __bang_bfloat162float(m_n, m_bf_cur, kHeads);
+              __bang_sub(tmp_n, sink_n, m_n, kHeads);
+              __bang_pow2(tmp_n, tmp_n, kHeads);
+              __bang_add(tmp_n, tmp_n, l_n, kHeads);
+              __bang_recip(tmp_n, tmp_n, kHeads);
+            }
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true>();
+          }
         } else {
-          __bang_maximum(mt_n, mt_n, m_n, kHeads);
-          __bang_sub(tmp_n, m_n, mt_n, kHeads);
-          __bang_pow2(tmp_n, tmp_n, kHeads);
-          __bang_mul(l_n, l_n, tmp_n, kHeads);
-          __bang_move(m_n, mt_n, kHeads * sizeof(float));
+          __bang_maxpool(m_bf_alt, qc1_p, kHeads, 1, rows, 1, rows, 1, 1);
+          __bang_maximum(m_bf_alt, m_bf_alt, m_bf_cur, kHeads);
+          __bang_cycle_sub(qc1_p, qc1_p, m_bf_alt, rows * kHeads, kHeads);
+          __bang_pow2(qc1_p, qc1_p, rows * kHeads);
+          if (rows < tp) {
+            __bang_write_value(qc1_p + rows * kHeads,
+                               (tp - rows) * kHeads,
+                               static_cast<bfloat16_t>(0.0f));
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          move_transpose_p_bf16<kHeads>(qc1_pt, qc1_p, tp);
+          __bang_sub(diff_bf_n, m_bf_cur, m_bf_alt, kHeads);
+          asm volatile(
+              "pow2.nram.f32.bf16 [%[dst]], [%[src]], %[n];\n\t"
+              :
+              : [dst] "r"(tmp_n), [src] "r"(diff_bf_n), [n] "i"(kHeads));
+          bfloat16_t* const m_swp = m_bf_cur;
+          m_bf_cur = m_bf_alt;
+          m_bf_alt = m_swp;
+          asm volatile(
+              "pool.sum.nram.precvt.f32.bf16 [%[dst]], [%[src]], %[ic], 1, "
+              "%[iw], 1, %[kw], 1, 1;\n\t"
+              :
+              : [dst] "r"(ps_n),
+                [src] "r"(qc1_p),
+                [ic] "i"(kHeads),
+                [iw] "r"(rows),
+                [kw] "r"(rows));
+          __bang_fusion(FUSION_FMA, l_n, l_n, tmp_n, ps_n, kHeads, kHeads);
           asm volatile(
               "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[flt]], "
               "1, 1, %[m], 1, 1, 1, 1, %[co], "
@@ -2068,45 +2852,29 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                 [m] "i"(kHeads),
                 [co] "i"(kDim),
                 [part] "r"(qc1_o));
+          if (t + 1 == cur_tiles) {
+            __bang_bfloat162float(m_n, m_bf_cur, kHeads);
+            __bang_sub(tmp_n, sink_n, m_n, kHeads);
+            __bang_pow2(tmp_n, tmp_n, kHeads);
+            __bang_add(tmp_n, tmp_n, l_n, kHeads);
+            __bang_recip(tmp_n, tmp_n, kHeads);
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
         }
-
-        __bang_cycle_sub(qc1_s, qc1_s, m_n, rows * kHeads, kHeads);
-        __bang_pow2(qc1_s, qc1_s, rows * kHeads);
-        if (rows < tp) {
-          __bang_write_value(qc1_s + rows * kHeads, (tp - rows) * kHeads, 0.0f);
-        }
-        __sync_io0_io1_move_compute<false,
-                                    false,
-                                    false,
-                                    true,
-                                    false,
-                                    false,
-                                    true,
-                                    false>();
-        move_transpose_p_f32_to_nram_bf16(qc1_pt, qc1_s, tp, kHeads);
-
-        __bang_sumpool(ps_n, qc1_s, kHeads, rows, 1, rows, 1, 1, 1);
-        if (t == 0) {
-          __bang_move(l_n, ps_n, kHeads * sizeof(float));
-        } else {
-          __bang_add(l_n, l_n, ps_n, kHeads);
-        }
-
-        __sync_io0_io1_move_compute<false,
-                                    false,
-                                    true,
-                                    false,
-                                    false,
-                                    false,
-                                    false,
-                                    true>();
         if (t == 0) {
           __bang_conv(
-              qc1_o, qc1_pt, qc1_kv_w(b), tp, kHeads, 1, 1, 1, 1, 1, kDim);
+              qc1_o, qc1_pt, qc1_kv_w_buf, tp, kHeads, 1, 1, 1, 1, 1, kDim);
         } else {
           __bang_conv_partial(qc1_o,
                               qc1_pt,
-                              qc1_kv_w(b),
+                              qc1_kv_w_buf,
                               qc1_o,
                               tp,
                               kHeads,
@@ -2117,11 +2885,33 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                               1,
                               kDim);
         }
-        buf = nb;
+        if (defer_sm_swa_load) {
+          if (t == 0 && did_cache_swa) {
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        true,
+                                        false>();
+          }
+          // The SWA preload uses rows [0, 128), disjoint from the output
+          // staging area at rows [192, 256).
+          const int32_t pos_next = begin + s_next;
+          const int32_t lo_next =
+              pos_next - (kWindow - 1) > 0 ? pos_next - (kWindow - 1) : 0;
+          const int32_t nswa_next = pos_next - lo_next + 1;
+          __memcpy_async(qc1_kv,
+                         sm_swa + (lo_next - lo_cache) * kDim,
+                         nswa_next * kRowBytes,
+                         SRAM2NRAM);
+        }
       }
 
-      bfloat16_t* const ep_obf = (buf ^ 1) ? qc1_kv1 : qc1_kv0;
-      if (prm.swa_columns >= 2 && i + 1 == req_end && cur_tiles == 1) {
+      if ((prev_ep_active && cur_tiles == 1) ||
+          ((kWideSwa || prm.swa_columns >= 2) && i + 1 == req_end &&
+           cur_tiles == 1)) {
         __sync_io0_io1_move_compute<false,
                                     true,
                                     false,
@@ -2131,10 +2921,6 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
                                     false,
                                     true>();
       }
-      __bang_sub(tmp_n, sink_n, m_n, kHeads);
-      __bang_pow2(tmp_n, tmp_n, kHeads);
-      __bang_add(tmp_n, tmp_n, l_n, kHeads);
-      __bang_recip(tmp_n, tmp_n, kHeads);
       asm volatile(
           "conv.nram.rn.f32.f32.f32 [%[dst]], [%[src]], [%[flt]], "
           "1, 1, %[m], 1, 1, 1, 1, %[co], "
@@ -2147,38 +2933,53 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
             [co] "i"(kDim),
             [part] "r"(qc1_o));
 
+      if (has_next && r_next == r) {
+        __sync_io0_io1_move_compute<true,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    true>();
+      }
       const int64_t out_off = static_cast<int64_t>(i) * q_elems;
-      __sync_io0_io1_move_compute<false,
-                                  false,
-                                  false,
-                                  true,
-                                  false,
-                                  true,
-                                  false,
-                                  false>();
-      __memcpy_io1_async(
-          output + out_off, ep_obf, kHeads * kRowBytes, NRAM2GDRAM);
+      if (!has_next) {
+        constexpr int32_t kHalfHeads = kHeads / 2;
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                    false>();
+        __memcpy_io0_async(
+            output + out_off, ep_obf, kHalfHeads * kRowBytes, NRAM2GDRAM);
+        __memcpy_io1_async(output + out_off + kHalfHeads * kDim,
+                           ep_obf + kHalfHeads * kDim,
+                           kHalfHeads * kRowBytes,
+                           NRAM2GDRAM);
+        prev_ep_active = false;
+      } else {
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                    true,
+                                    false,
+                                    false>();
+        __memcpy_io1_async(
+            output + out_off, ep_obf, kHeads * kRowBytes, NRAM2GDRAM);
+        prev_ep_active = true;
+      }
 
       if (has_next) {
-        if (r_next == r && prm.compressed_columns <= kCtabWide) {
-          __sync_io0_io1_move_compute<true,
-                                      false,
-                                      false,
-                                      false,
-                                      false,
-                                      false,
-                                      true,
-                                      true>();
-        } else {
+        if (r_next != r || prm.compressed_columns > kCtabWide) {
           __sync_io();
+          prev_ep_active = false;
         }
-        __bang_load_matrix_async(qc1_q_w(nxt_slot),
-                                 ep_obf + kHeads * kDim,
-                                 NRAM2WRAM,
-                                 kHeads,
-                                 kDim,
-                                 kRowBytes,
-                                 false);
         if (r_next != r) {
           r = r_next;
           req_off = off_next;
@@ -2196,24 +2997,26 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
           const int32_t rem_next_req = (end_in_slice - 1) - inext;
           cache_swa_pending = rem_next_req > 0;
           cache_extra_rows = rem_next_req;
-          load_swa_slice<kWideSwa>(
-              prm, buf ? qc1_kv1 : qc1_kv0, begin, offset, lo, 0, nswa);
+          load_swa_slice<kWideSwa>(prm, qc1_kv, begin, offset, lo, 0, nswa);
           if (cache_swa_pending) {
             __memcpy_io0_async(qc1_pt,
                                current + (offset + s_next + 1) * kDim,
                                cache_extra_rows * kRowBytes,
                                GDRAM2NRAM);
           }
+          swa_from_sram = false;
         } else {
           pos = begin + s_next;
           lo = pos - (kWindow - 1) > 0 ? pos - (kWindow - 1) : 0;
           nswa = pos - lo + 1;
+          swa_from_sram = (!kWideSwa && prm.swa_columns == 1);
         }
         s = s_next;
         slot = nxt_slot;
         nc =
             has_comp ? compact_topk(prm, r, prm.kcap, qc1_ctab_wide, qc1_s) : 0;
-        cur_tiles = 1 + (nc + kQc1Tile - 1) / kQc1Tile;
+        cur_tiles =
+            1 + static_cast<int32_t>((static_cast<uint32_t>(nc) + 255U) >> 8);
         if (nc == 0 || prm.compressed_columns > kCtabWide) {
           __sync_io0_io1_move_compute<false,
                                       false,
@@ -2231,7 +3034,7 @@ __mlu_func__ void verify_qc1_online_body(const Params& prm,
   const int32_t qc1_pad_first = valid + (tdim - 1 - tid);
   if (do_pad && qc1_pad_first < prm.nq) {
     __sync_io();
-    __bang_write_value(qc1_obf, kHeads * kDim, (bfloat16_t)0.0f);
+    __bang_write_value(qc1_obf, kHeads * kDim, static_cast<bfloat16_t>(0.0f));
     __sync_compute();
     for (int32_t row = qc1_pad_first, p = 0; row < prm.nq; row += tdim, ++p) {
       const int64_t elem_off = static_cast<int64_t>(row) * q_elems;
@@ -2257,13 +3060,50 @@ __mlu_func__ void commit_remaining_reqs_ipu(const Params& prm,
   if (req_base >= reqs) {
     return;
   }
-  __sync_io();
-  __sync_all_ipu();
   const bfloat16_t* const current =
       reinterpret_cast<const bfloat16_t*>(prm.current);
   bfloat16_t* const cur_n = reinterpret_cast<bfloat16_t*>(pool_n);
-  bool has_previous = false;
-  for (int32_t r = req_base + tid; r < reqs; r += tdim) {
+  const int32_t r0 = req_base + tid;
+  int32_t cnt0 = 0;
+  int32_t begin0 = 0;
+  if (r0 < reqs) {
+    int32_t off0 = 0;
+    if (pref_cached) {
+      off0 = __load_nram(qpref_n + r0);
+      cnt0 = __load_nram(qpref_n + r0 + 1) - off0;
+    } else {
+      __memcpy(meta_n + 4, prm.kv_prefix + r0, 2 * sizeof(int32_t), GDRAM2NRAM);
+      off0 = __load_nram(meta_n + 4);
+      cnt0 = __load_nram(meta_n + 5) - off0;
+    }
+    if (cnt0 > 0) {
+      __memcpy_io1_async(
+          meta_n + 2, prm.begins + r0, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io1_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(r0) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
+      __memcpy_io0_async(cur_n,
+                         current + static_cast<int64_t>(off0) * kDim,
+                         cnt0 * kRowBytes,
+                         GDRAM2NRAM);
+      __sync_io();
+      begin0 = __load_nram(meta_n + 2);
+      if constexpr (kWideSwa) {
+        load_verify_wide_pages_nram(prm, r0, begin0, cnt0);
+      }
+    }
+  }
+  __sync_all_ipu();
+  bool has_prev = false;
+  if (cnt0 > 0) {
+    commit_req_from_nram_io1<kWideSwa>(prm, begin0, cnt0, cur_n, stab_n);
+    has_prev = true;
+  }
+  for (int32_t r = r0 + tdim; r < reqs; r += tdim) {
     int32_t off = 0;
     int32_t cnt = 0;
     if (pref_cached) {
@@ -2277,7 +3117,9 @@ __mlu_func__ void commit_remaining_reqs_ipu(const Params& prm,
     if (cnt <= 0) {
       continue;
     }
-    if (has_previous) {
+    if (has_prev) {
+      // Wait for prior iteration's IO1 store (cur_n) and scalar reads
+      // (meta_n+2, stab_n) before IO0 reloads.
       __sync_io0_io1_move_compute<false,
                                   true,
                                   false,
@@ -2286,15 +3128,25 @@ __mlu_func__ void commit_remaining_reqs_ipu(const Params& prm,
                                   false,
                                   false,
                                   false>();
-    }
-    has_previous = true;
-    __memcpy_io0_async(meta_n + 2, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
-    if constexpr (!kWideSwa) {
       __memcpy_io0_async(
-          stab_n,
-          prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
-          prm.swa_columns * sizeof(int32_t),
-          GDRAM2NRAM);
+          meta_n + 2, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io0_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
+    } else {
+      __memcpy_io1_async(
+          meta_n + 2, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io1_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
     }
     __memcpy_io0_async(cur_n,
                        current + static_cast<int64_t>(off) * kDim,
@@ -2306,21 +3158,41 @@ __mlu_func__ void commit_remaining_reqs_ipu(const Params& prm,
       load_verify_wide_pages_nram(prm, r, begin, cnt);
     }
     commit_req_from_nram_io1<kWideSwa>(prm, begin, cnt, cur_n, stab_n);
+    has_prev = true;
   }
   __sync_all_pipe();
 }
 
-template <bool kWideSwa>
-__mlu_func__ void verify_unified_impl(Params prm) {
-  const bool use_r0 =
-      (prm.ratio == 0 || prm.kcap == 0 || prm.compressed_columns == 0);
-  if (!use_r0 && __is_mpu()) {
-    return;
+__mlu_func__ void verify_zero_all(const Params& prm,
+                                  int32_t tid,
+                                  int32_t tdim) {
+  if (tid < prm.nq) {
+    bfloat16_t* const z_n = reinterpret_cast<bfloat16_t*>(pool_n);
+    bfloat16_t* const output = reinterpret_cast<bfloat16_t*>(prm.output);
+    const int64_t q_elems = static_cast<int64_t>(kHeads) * kDim;
+    __bang_write_value(z_n, kHeads * kDim, static_cast<bfloat16_t>(0.0f));
+    __sync_compute();
+    for (int32_t row = tid, p = 0; row < prm.nq; row += tdim, ++p) {
+      const int64_t elem_off = static_cast<int64_t>(row) * q_elems;
+      if ((p & 1) == 0) {
+        __memcpy_io0_async(
+            output + elem_off, z_n, kHeads * kRowBytes, NRAM2GDRAM);
+      } else {
+        __memcpy_io1_async(
+            output + elem_off, z_n, kHeads * kRowBytes, NRAM2GDRAM);
+      }
+    }
+    __sync_all_pipe();
   }
+}
+
+template <bool kWideSwa>
+__mlu_func__ void verify_r0_impl(const Params& prm) {
   int32_t* const sm_qpref = reinterpret_cast<int32_t*>(sm_o + 84096);
   int32_t valid = 0;
   bool pref_cached = false;
   int32_t reqs = 0;
+  bool mpu_meta_preloaded = false;
   if (__is_mpu()) {
     if (prm.requests > 0 && prm.requests <= kMaxPrefixCache) {
       __memcpy_async(
@@ -2329,6 +3201,45 @@ __mlu_func__ void verify_unified_impl(Params prm) {
                      prm.kv_prefix,
                      (prm.requests + 1) * sizeof(int32_t),
                      GDRAM2SRAM);
+      if (prm.requests <= kMaxR0Requests) {
+        float* const sm_ones = sm_o + 83456;
+        float* const sm_sink = sm_o + 83968;
+        int32_t* const sm_begins = reinterpret_cast<int32_t*>(sm_o + 84032);
+        int32_t* const sm_stab = reinterpret_cast<int32_t*>(sm_o + 84384);
+        __sramset_async(sm_ones, kDim, 1.0f);
+        __memcpy_async(sm_sink, prm.sink, kHeads * sizeof(float), GDRAM2SRAM);
+        __memcpy_async(
+            sm_begins, prm.begins, prm.requests * sizeof(int32_t), GDRAM2SRAM);
+        if constexpr (!kWideSwa) {
+          const int32_t row_copy_bytes =
+              prm.swa_columns * static_cast<int32_t>(sizeof(int32_t));
+          const int64_t row_stride_bytes =
+              prm.swa_row_stride * static_cast<int64_t>(sizeof(int32_t));
+          if (prm.swa_row_stride == prm.swa_columns || prm.requests == 1) {
+            __memcpy_async(sm_stab,
+                           prm.swa_table,
+                           prm.requests * row_copy_bytes,
+                           GDRAM2SRAM);
+          } else if (row_stride_bytes <= INT32_MAX) {
+            __memcpy_async(sm_stab,
+                           prm.swa_table,
+                           row_copy_bytes,
+                           GDRAM2SRAM,
+                           row_copy_bytes,
+                           static_cast<int32_t>(row_stride_bytes),
+                           prm.requests - 1);
+          } else {
+            for (int32_t rr = 0; rr < prm.requests; ++rr) {
+              __memcpy_async(
+                  sm_stab + rr * prm.swa_columns,
+                  prm.swa_table + static_cast<int64_t>(rr) * prm.swa_row_stride,
+                  row_copy_bytes,
+                  GDRAM2SRAM);
+            }
+          }
+        }
+        mpu_meta_preloaded = true;
+      }
       __sync_io();
       valid = __load_sram(sm_r0_ctrl);
       pref_cached = (valid > 0);
@@ -2365,93 +3276,285 @@ __mlu_func__ void verify_unified_impl(Params prm) {
     const int32_t tid =
         static_cast<int32_t>(clusterId) * kCores + static_cast<int32_t>(coreId);
     const int32_t tdim = static_cast<int32_t>(clusterDim) * kCores;
-    if (tid < prm.nq) {
-      bfloat16_t* const z_n = reinterpret_cast<bfloat16_t*>(pool_n);
-      bfloat16_t* const output = reinterpret_cast<bfloat16_t*>(prm.output);
-      const int64_t q_elems = static_cast<int64_t>(kHeads) * kDim;
-      __bang_write_value(z_n, kHeads * kDim, (bfloat16_t)0.0f);
-      __sync_compute();
-      for (int32_t row = tid, p = 0; row < prm.nq; row += tdim, ++p) {
-        const int64_t elem_off = static_cast<int64_t>(row) * q_elems;
-        if ((p & 1) == 0) {
-          __memcpy_io0_async(
-              output + elem_off, z_n, kHeads * kRowBytes, NRAM2GDRAM);
-        } else {
-          __memcpy_io1_async(
-              output + elem_off, z_n, kHeads * kRowBytes, NRAM2GDRAM);
-        }
-      }
-      __sync_all_pipe();
-    }
+    verify_zero_all(prm, tid, tdim);
     return;
   }
 
+  const int32_t c_id = static_cast<int32_t>(clusterId);
+  int32_t tail_base = 0;
+  int32_t tail_cnt = reqs;
+  bool tail_init = true;
+  if (reqs >= 5) {
+    const int32_t rem = (reqs > 8) ? (reqs & 7) : 0;
+    const bool has_tail = (rem >= 1 && rem <= 4);
+    const int32_t main_cnt = has_tail ? (reqs - rem) : reqs;
+    verify_r0_body<1, kWideSwa>(prm,
+                                valid,
+                                reqs,
+                                pref_cached,
+                                sm_qpref,
+                                0,
+                                main_cnt,
+                                true,
+                                !has_tail,
+                                0,
+                                3,
+                                mpu_meta_preloaded);
+    tail_base = main_cnt;
+    tail_cnt = has_tail ? rem : 0;
+    tail_init = false;
+  }
+  if (tail_cnt == 1) {
+    verify_r0_body<8, kWideSwa>(prm,
+                                valid,
+                                reqs,
+                                pref_cached,
+                                sm_qpref,
+                                tail_base,
+                                1,
+                                tail_init,
+                                true,
+                                0,
+                                3,
+                                tail_init && mpu_meta_preloaded);
+  } else if (tail_cnt == 2 || (tail_cnt == 3 && c_id < 4)) {
+    verify_r0_body<4, kWideSwa>(prm,
+                                valid,
+                                reqs,
+                                pref_cached,
+                                sm_qpref,
+                                tail_base,
+                                tail_cnt == 2 ? 2 : 1,
+                                tail_init,
+                                true,
+                                0,
+                                tail_cnt == 2 ? 3 : 2,
+                                tail_init && mpu_meta_preloaded);
+  } else if (tail_cnt == 3 || tail_cnt == 4) {
+    verify_r0_body<2, kWideSwa>(prm,
+                                valid,
+                                reqs,
+                                pref_cached,
+                                sm_qpref,
+                                tail_cnt == 3 ? (tail_base + 1) : tail_base,
+                                tail_cnt == 3 ? 2 : 4,
+                                tail_init,
+                                true,
+                                tail_cnt == 3 ? 4 : 0,
+                                tail_cnt == 3 ? 2 : 3,
+                                tail_init && mpu_meta_preloaded);
+  }
+  __sync_all_pipe();
+}
+
+template <bool kWideSwa, bool kHasQc2>
+__mlu_func__ void verify_sparse_small_impl(const Params& prm) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t kSpecQc = kHasQc2 ? 2 : 4;
+  constexpr int32_t kSpecS = kCores / kSpecQc;
+  const int32_t core = static_cast<int32_t>(coreId);
+  const int32_t cid = static_cast<int32_t>(clusterId);
+  const int32_t lc = core % kSpecQc;
+  const int32_t slot = cid * kSpecS + core / kSpecQc;
+  const bool compressed =
+      prm.ratio > 0 && prm.kcap > 0 && prm.compressed_columns > 0;
+
+  int32_t valid = 0;
+  bool pref_cached = false;
+  int32_t reqs = 0;
+  bool preloaded = false;
+  int32_t spec_r = -1;
+  if (prm.requests > 0 && prm.requests <= kMaxPrefixCache) {
+    __memcpy_io0_async(meta_n, prm.num_valid_rows, sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_io1_async(qpref_n,
+                       prm.kv_prefix,
+                       (prm.requests + 1) * sizeof(int32_t),
+                       GDRAM2NRAM);
+    if (slot < prm.nq) {
+      using L = SplitLayout<kSpecQc>;
+      float* const s_n = reinterpret_cast<float*>(pool_n + L::kSOff);
+      const int64_t q_elems = static_cast<int64_t>(kHeads) * kDim;
+      const bfloat16_t* const q = reinterpret_cast<const bfloat16_t*>(prm.q);
+      const int32_t kslice = (prm.kcap + kSpecQc - 1) / kSpecQc;
+      const int32_t e0 = lc * kslice < prm.kcap ? lc * kslice : prm.kcap;
+      const int32_t e1 = e0 + kslice < prm.kcap ? e0 + kslice : prm.kcap;
+      const bool split_q_io = !compressed || prm.compressed_columns <= 2048;
+      spec_r = static_cast<int32_t>(static_cast<uint32_t>(slot) / 6U);
+      if (spec_r >= prm.requests) {
+        spec_r = prm.requests - 1;
+      }
+      __memcpy_io0_async(sink_n, prm.sink, kHeads * sizeof(float), GDRAM2NRAM);
+      __bang_write_value(s_n, kDim, 1.0f);
+      __sync_io0_io1_move_compute<false,
+                                  false,
+                                  false,
+                                  true,
+                                  false,
+                                  false,
+                                  true,
+                                  false>();
+      __bang_load_matrix_async(
+          split_ones_w, s_n, NRAM2WRAM, kDim, 1, sizeof(float), false);
+      load_q_w_direct<kHeads>(
+          q_w, q + static_cast<int64_t>(slot) * q_elems, split_q_io);
+      if (compressed && e1 > e0) {
+        __memcpy_io0_async(
+            topk_n,
+            prm.topk + static_cast<int64_t>(slot) * prm.kcap + e0,
+            (e1 - e0) * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
+      __memcpy_io1_async(
+          meta_n + 8, prm.begins + spec_r, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io1_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(spec_r) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
+      if (compressed && e1 > e0 && prm.compressed_columns <= kCtabNram) {
+        __memcpy_io1_async(ctab_n,
+                           prm.compressed_table + static_cast<int64_t>(spec_r) *
+                                                      prm.compressed_row_stride,
+                           prm.compressed_columns * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
+      preloaded = true;
+    }
+    __sync_io();
+    valid = __load_nram(meta_n);
+    pref_cached = (valid > 0);
+    reqs = find_reqs_from_cached_nram(prm.requests, valid);
+  } else {
+    __memcpy(meta_n, prm.num_valid_rows, sizeof(int32_t), GDRAM2NRAM);
+    valid = __load_nram(meta_n);
+    reqs = load_prefix_and_find_reqs_nram(prm, valid, meta_n + 1, &pref_cached);
+  }
+  const int32_t tid = cid * kCores + core;
+  const int32_t tdim = static_cast<int32_t>(clusterDim) * kCores;
+  if (valid <= 0 || reqs <= 0) {
+    __sync_move();
+    verify_zero_all(prm, tid, tdim);
+    return;
+  }
+  if constexpr (kHasQc2) {
+    if (valid > 8) {
+      verify_split_body<2, kHeads, kWideSwa, true>(
+          prm, valid, reqs, pref_cached, 0, valid, true, preloaded, spec_r);
+    } else {
+      __sync_move();
+      verify_split_body<4, kHeads, kWideSwa, false>(
+          prm, valid, reqs, pref_cached, 0, valid, true);
+    }
+  } else {
+    verify_split_body<4, kHeads, kWideSwa, true>(
+        prm, valid, reqs, pref_cached, 0, valid, true, preloaded, spec_r);
+  }
+  if constexpr (!kWideSwa) {
+    if (prm.requests <= kMaxPrefixCache && prm.swa_columns == 1) {
+      commit_remaining_reqs_ipu<false>(prm, pref_cached, 0, reqs, tid, tdim);
+    }
+  }
+}
+
+template <bool kWideSwa>
+__mlu_func__ void verify_sparse_impl(const Params& prm) {
+  if (__is_mpu()) {
+    return;
+  }
   const int32_t tid =
       static_cast<int32_t>(clusterId) * kCores + static_cast<int32_t>(coreId);
   const int32_t tdim = static_cast<int32_t>(clusterDim) * kCores;
-
-  if (use_r0) {
-    const int32_t c_id = static_cast<int32_t>(clusterId);
-    int32_t tail_base = 0;
-    int32_t tail_cnt = reqs;
-    bool tail_init = true;
-    if (reqs >= 5) {
-      const int32_t rem = (reqs > 8) ? (reqs & 7) : 0;
-      const bool has_tail = (rem >= 1 && rem <= 4);
-      const int32_t main_cnt = has_tail ? (reqs - rem) : reqs;
-      verify_r0_body<1, kWideSwa>(prm,
-                                  valid,
-                                  reqs,
-                                  pref_cached,
-                                  sm_qpref,
-                                  0,
-                                  main_cnt,
-                                  true,
-                                  !has_tail,
-                                  0,
-                                  3);
-      tail_base = main_cnt;
-      tail_cnt = has_tail ? rem : 0;
-      tail_init = false;
+  int32_t valid = 0;
+  bool pref_cached = false;
+  int32_t reqs = 0;
+  bool entry_preloaded = false;
+  int32_t spec_q0 = -1;
+  int32_t spec_r = -1;
+  if (prm.requests > 0 && prm.requests <= kMaxPrefixCache) {
+    __memcpy_io0_async(meta_n, prm.num_valid_rows, sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_io1_async(qpref_n,
+                       prm.kv_prefix,
+                       (prm.requests + 1) * sizeof(int32_t),
+                       GDRAM2NRAM);
+    // Preload the first query for a full graph bucket while fetching its live
+    // prefix.
+    const bool has_comp =
+        prm.ratio > 0 && prm.kcap > 0 && prm.compressed_columns > 0;
+    const int32_t spec_rem = prm.nq & 31;
+    const bool spec_split = (prm.nq > 32 && spec_rem >= 1 && spec_rem <= 16);
+    const int32_t spec_qc1 = spec_split ? (prm.nq - spec_rem) : prm.nq;
+    const uint32_t u_sc = static_cast<uint32_t>(spec_qc1);
+    const uint32_t u_td = static_cast<uint32_t>(tdim);
+    const int32_t sb = static_cast<int32_t>(u_sc / u_td);
+    const int32_t sr = static_cast<int32_t>(u_sc % u_td);
+    const int32_t sq0 = tid * sb + (tid < sr ? tid : sr);
+    const int32_t sq1 = sq0 + sb + (tid < sr ? 1 : 0);
+    float* const qc1_s = reinterpret_cast<float*>(pool_n + 393216);
+    __bang_write_value(qc1_s, kDim, 1.0f);
+    __memcpy_io0_async(sink_n, prm.sink, kHeads * sizeof(float), GDRAM2NRAM);
+    if (sq0 < sq1) {
+      spec_q0 = sq0;
+      spec_r = static_cast<int32_t>(static_cast<uint32_t>(sq0) / 6U);
+      if (spec_r >= prm.requests) {
+        spec_r = prm.requests - 1;
+      }
+      const bfloat16_t* const q = reinterpret_cast<const bfloat16_t*>(prm.q);
+      const int64_t q_elems = static_cast<int64_t>(kHeads) * kDim;
+      const bool split_q0 = !has_comp || prm.compressed_columns <= kCtabNram;
+      load_q_w_direct<kHeads>(
+          qc1_q_w(0), q + static_cast<int64_t>(sq0) * q_elems, split_q0);
+      if (has_comp) {
+        __memcpy_io0_async(topk_n,
+                           prm.topk + static_cast<int64_t>(sq0) * prm.kcap,
+                           prm.kcap * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
+      __memcpy_io1_async(
+          meta_n + 8, prm.begins + spec_r, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io1_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(spec_r) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
+      if (has_comp && prm.compressed_columns <= kCtabNram) {
+        __memcpy_io1_async(ctab_n,
+                           prm.compressed_table + static_cast<int64_t>(spec_r) *
+                                                      prm.compressed_row_stride,
+                           prm.compressed_columns * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
     }
-    if (tail_cnt == 1) {
-      verify_r0_body<8, kWideSwa>(prm,
-                                  valid,
-                                  reqs,
-                                  pref_cached,
-                                  sm_qpref,
-                                  tail_base,
-                                  1,
-                                  tail_init,
-                                  true,
-                                  0,
-                                  3);
-    } else if (tail_cnt == 2 || (tail_cnt == 3 && c_id < 4)) {
-      verify_r0_body<4, kWideSwa>(prm,
-                                  valid,
-                                  reqs,
-                                  pref_cached,
-                                  sm_qpref,
-                                  tail_base,
-                                  tail_cnt == 2 ? 2 : 1,
-                                  tail_init,
-                                  true,
-                                  0,
-                                  tail_cnt == 2 ? 3 : 2);
-    } else if (tail_cnt == 3 || tail_cnt == 4) {
-      verify_r0_body<2, kWideSwa>(prm,
-                                  valid,
-                                  reqs,
-                                  pref_cached,
-                                  sm_qpref,
-                                  tail_cnt == 3 ? (tail_base + 1) : tail_base,
-                                  tail_cnt == 3 ? 2 : 4,
-                                  tail_init,
-                                  true,
-                                  tail_cnt == 3 ? 4 : 0,
-                                  tail_cnt == 3 ? 2 : 3);
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false>();
+    __bang_load_matrix_async(
+        qc1_ones_w, qc1_s, NRAM2WRAM, kDim, 1, sizeof(float), false);
+    entry_preloaded = true;
+    __sync_io();
+    valid = __load_nram(meta_n);
+    pref_cached = (valid > 0);
+    reqs = find_reqs_from_cached_nram(prm.requests, valid);
+  } else {
+    __memcpy(meta_n, prm.num_valid_rows, sizeof(int32_t), GDRAM2NRAM);
+    valid = __load_nram(meta_n);
+    reqs = load_prefix_and_find_reqs_nram(prm, valid, meta_n + 1, &pref_cached);
+  }
+  if (valid <= 0 || reqs <= 0) {
+    if (entry_preloaded) {
+      __sync_move();
     }
-    __sync_all_pipe();
+    verify_zero_all(prm, tid, tdim);
     return;
   }
 
@@ -2461,20 +3564,47 @@ __mlu_func__ void verify_unified_impl(Params prm) {
     const int32_t rem_q = valid & 31;
     const bool has_split_tail = (valid > 32 && rem_q >= 1 && rem_q <= 16);
     const int32_t qc1_cnt = has_split_tail ? (valid - rem_q) : valid;
-    verify_qc1_online_body<kWideSwa>(
-        prm, valid, reqs, pref_cached, 0, qc1_cnt, tid, tdim, !has_split_tail);
-    if (has_split_tail) {
-      cluster_barrier();
-    }
+    verify_qc1_online_body<kWideSwa>(prm,
+                                     valid,
+                                     reqs,
+                                     pref_cached,
+                                     0,
+                                     qc1_cnt,
+                                     tid,
+                                     tdim,
+                                     !has_split_tail,
+                                     entry_preloaded,
+                                     spec_q0,
+                                     spec_r);
+    // The split kernel synchronizes the cluster before reusing sm_o.
     split_base = qc1_cnt;
     split_cnt = has_split_tail ? rem_q : 0;
+  } else if (entry_preloaded) {
+    __sync_move();
   }
+  const bool tail_sink_ready = (split_base >= tdim);
   if (split_cnt > 8) {
-    verify_split_body<2, kHeads, kWideSwa>(
-        prm, valid, reqs, pref_cached, split_base, split_cnt, true);
+    verify_split_body<2, kHeads, kWideSwa>(prm,
+                                           valid,
+                                           reqs,
+                                           pref_cached,
+                                           split_base,
+                                           split_cnt,
+                                           true,
+                                           false,
+                                           -1,
+                                           tail_sink_ready);
   } else if (split_cnt > 0) {
-    verify_split_body<4, kHeads, kWideSwa>(
-        prm, valid, reqs, pref_cached, split_base, split_cnt, true);
+    verify_split_body<4, kHeads, kWideSwa>(prm,
+                                           valid,
+                                           reqs,
+                                           pref_cached,
+                                           split_base,
+                                           split_cnt,
+                                           true,
+                                           false,
+                                           -1,
+                                           tail_sink_ready);
   }
   if constexpr (!kWideSwa) {
     if (prm.requests <= kMaxPrefixCache && prm.swa_columns == 1) {
@@ -2483,19 +3613,10 @@ __mlu_func__ void verify_unified_impl(Params prm) {
   }
 }
 
-__mlu_global__ void verify_unified_kernel(Params prm) {
-  prm.swa_columns = *prm.logical_swa_columns;
-  if (prm.swa_columns > kMaxSwaPreloadColumns) {
-    verify_unified_impl<true>(prm);
-  } else {
-    verify_unified_impl<false>(prm);
-  }
-}
-
 // Stream-ordered fallback commit kernel (used only when requests_cap > 64 on
 // r=0 or > 256 on r>0).
 template <bool kWideSwa>
-__mlu_func__ void verify_swa_commit_impl(Params prm) {
+__mlu_func__ void verify_swa_commit_impl(const Params& prm) {
   __memcpy(meta_n, prm.num_valid_rows, sizeof(int32_t), GDRAM2NRAM);
   const int32_t valid = __load_nram(meta_n);
   bool pref_cached = false;
@@ -2512,7 +3633,7 @@ __mlu_func__ void verify_swa_commit_impl(Params prm) {
   const bfloat16_t* const current =
       reinterpret_cast<const bfloat16_t*>(prm.current);
   bfloat16_t* const cur_n = reinterpret_cast<bfloat16_t*>(pool_n);
-  bool has_previous = false;
+  bool has_prev = false;
   for (int32_t r = req_base + static_cast<int32_t>(taskId); r < reqs;
        r += static_cast<int32_t>(taskDim)) {
     int32_t off = 0;
@@ -2528,7 +3649,9 @@ __mlu_func__ void verify_swa_commit_impl(Params prm) {
     if (cnt <= 0) {
       continue;
     }
-    if (has_previous) {
+    if (has_prev) {
+      // Wait for prior iteration's IO1 store (cur_n) and scalar reads
+      // (meta_n+2, stab_n) before IO0 reloads.
       __sync_io0_io1_move_compute<false,
                                   true,
                                   false,
@@ -2537,15 +3660,27 @@ __mlu_func__ void verify_swa_commit_impl(Params prm) {
                                   false,
                                   false,
                                   false>();
-    }
-    has_previous = true;
-    __memcpy_io0_async(meta_n + 2, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
-    if constexpr (!kWideSwa) {
       __memcpy_io0_async(
-          stab_n,
-          prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
-          prm.swa_columns * sizeof(int32_t),
-          GDRAM2NRAM);
+          meta_n + 2, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io0_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
+    } else {
+      // First (and only, for reqs<=32) iteration: overlap begins+stab on IO1
+      // with current on IO0.
+      __memcpy_io1_async(
+          meta_n + 2, prm.begins + r, sizeof(int32_t), GDRAM2NRAM);
+      if constexpr (!kWideSwa) {
+        __memcpy_io1_async(
+            stab_n,
+            prm.swa_table + static_cast<int64_t>(r) * prm.swa_row_stride,
+            prm.swa_columns * sizeof(int32_t),
+            GDRAM2NRAM);
+      }
     }
     __memcpy_io0_async(cur_n,
                        current + static_cast<int64_t>(off) * kDim,
@@ -2557,8 +3692,37 @@ __mlu_func__ void verify_swa_commit_impl(Params prm) {
       load_verify_wide_pages_nram(prm, r, begin, cnt);
     }
     commit_req_from_nram_io1<kWideSwa>(prm, begin, cnt, cur_n, stab_n);
+    has_prev = true;
   }
   __sync_all_pipe();
+}
+
+__mlu_global__ void verify_r0_kernel(Params prm) {
+  prm.swa_columns = *prm.logical_swa_columns;
+  if (prm.swa_columns > kMaxSwaPreloadColumns) {
+    verify_r0_impl<true>(prm);
+  } else {
+    verify_r0_impl<false>(prm);
+  }
+}
+
+template <bool kHasQc2>
+__mlu_global__ void verify_sparse_small_kernel(Params prm) {
+  prm.swa_columns = *prm.logical_swa_columns;
+  if (prm.swa_columns > kMaxSwaPreloadColumns) {
+    verify_sparse_small_impl<true, kHasQc2>(prm);
+  } else {
+    verify_sparse_small_impl<false, kHasQc2>(prm);
+  }
+}
+
+__mlu_global__ void verify_sparse_kernel(Params prm) {
+  prm.swa_columns = *prm.logical_swa_columns;
+  if (prm.swa_columns > kMaxSwaPreloadColumns) {
+    verify_sparse_impl<true>(prm);
+  } else {
+    verify_sparse_impl<false>(prm);
+  }
 }
 
 __mlu_global__ void verify_swa_commit_kernel(Params prm) {
@@ -2576,17 +3740,26 @@ cnrtRet_t launch_verify(cnrtQueue_t queue, const Params& params) {
   if (params.nq <= 0) {
     return cnrtSuccess;
   }
+  const bool use_r0 =
+      params.ratio == 0 || params.kcap == 0 || params.compressed_columns == 0;
   cnrtDim3_t dim = {static_cast<uint32_t>(8 * kCores), 1, 1};
-  verify_unified_kernel<<<dim, cnrtFuncTypeUnion8, queue>>>(params);
+  if (use_r0) {
+    verify_r0_kernel<<<dim, cnrtFuncTypeUnion8, queue>>>(params);
+  } else if (params.nq <= 8) {
+    verify_sparse_small_kernel<false>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(params);
+  } else if (params.nq <= 16) {
+    verify_sparse_small_kernel<true>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(params);
+  } else {
+    verify_sparse_kernel<<<dim, cnrtFuncTypeUnion8, queue>>>(params);
+  }
   cnrtRet_t ret = cnrtGetLastError();
   if (ret != cnrtSuccess) {
     return ret;
   }
-  const bool use_r0 =
-      (params.ratio == 0 || params.kcap == 0 || params.compressed_columns == 0);
-  const bool always_fused = use_r0 ? (params.requests <= kMaxR0Requests)
-                                   : (params.requests <= kMaxPrefixCache);
-  if (!always_fused && params.requests > 0) {
+  const int32_t commit_capacity = use_r0 ? kMaxR0Requests : kMaxPrefixCache;
+  if (params.requests > commit_capacity) {
     const int32_t ctasks = params.requests < 32 ? params.requests : 32;
     cnrtDim3_t cdim = {static_cast<uint32_t>(ctasks), 1, 1};
     verify_swa_commit_kernel<<<cdim, cnrtFuncTypeBlock, queue>>>(params);

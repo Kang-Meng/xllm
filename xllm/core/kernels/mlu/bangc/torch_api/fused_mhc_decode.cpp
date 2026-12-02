@@ -141,14 +141,19 @@ void fused_mhc_decode(const torch::Tensor& x,
   const int64_t workspace_bytes = fused_mhc_decode_workspace_bytes(tokens);
   CHECK_GE(workspace_bytes, 0)
       << "fused_mhc_decode: device query failed or unsupported topology";
-  const torch::Tensor workspace = torch::empty(
-      {workspace_bytes}, torch::dtype(torch::kUInt8).device(device));
+  torch::Tensor workspace;
+  void* workspace_ptr = nullptr;
+  if (workspace_bytes > 0) {
+    workspace =
+        torch::empty({workspace_bytes}, x.options().dtype(torch::kUInt8));
+    workspace_ptr = workspace.data_ptr();
+  }
   const cnrtQueue_t queue = torch_mlu::getCurMLUStream();
   const int32_t status =
       fused_mhc_decode_launch(static_cast<void*>(queue),
                               inputs,
                               outputs,
-                              workspace.data_ptr(),
+                              workspace_ptr,
                               tokens,
                               static_cast<int32_t>(kDim),
                               static_cast<int32_t>(sinkhorn_iter),

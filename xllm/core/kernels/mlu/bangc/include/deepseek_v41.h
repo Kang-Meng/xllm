@@ -27,7 +27,7 @@ struct DSAProjectionOutput {
 
 // Positions index rows of the FP32 RoPE table. Preallocated outputs must be
 // contiguous and disjoint from each other and all inputs.
-DSAProjectionOutput fused_dsa_projection(
+DSAProjectionOutput fused_dsa_attention_projection(
     const torch::Tensor& x,
     const torch::Tensor& w_kv,
     const torch::Tensor& w_qa,

@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <tuple>
 
 #include "kernels/mlu/bangc/include/deepseek_v41.h"
 
@@ -28,7 +29,7 @@ namespace xllm::kernel::mlu::bangc {
 namespace {
 using Stage = PagedAttentionStage;
 
-// The 64-head prefill and decode kernels round intermediate attention scores
+// The 64-head BF16 PV kernels round intermediate attention scores
 // and probabilities to BF16. Bound their L1 and L2 errors against FP64 using
 // the standalone kernel's BF16 rounding baseline, including the rotary tail.
 void check_bf16_pv(const torch::Tensor& actual, const torch::Tensor& expected) {
@@ -45,6 +46,30 @@ void check_bf16_pv(const torch::Tensor& actual, const torch::Tensor& expected) {
       EXPECT_LE(error.norm(order).item<double>(), limit);
     }
   }
+}
+
+// Verify may round the scaled QK and unnormalized probabilities to BF16.
+// Bound that rounding per element in addition to the full/tail FP64 norm
+// checks.
+void check_verify_pv(const torch::Tensor& actual,
+                     const torch::Tensor& expected,
+                     const torch::Tensor& scores,
+                     const torch::Tensor& keys,
+                     const torch::Tensor& sink) {
+  check_bf16_pv(actual, expected);
+  const double log2e = 1.0 / std::log(2.0);
+  const auto logits = (scores * log2e).to(torch::kBFloat16);
+  const auto peak = std::get<0>(logits.max(1, true));
+  const auto probs = (logits - peak)
+                         .to(torch::kFloat64)
+                         .exp2()
+                         .to(torch::kBFloat16)
+                         .to(torch::kFloat64);
+  const auto denom = probs.sum(1, true) + (sink * log2e - peak).exp2();
+  const auto rounded_pv = torch::matmul(probs, keys) / denom;
+  const auto rounding = (rounded_pv - expected).abs();
+  const auto limit = 0.004 + 0.012 * expected.abs() + rounding;
+  ASSERT_TRUE(((actual - expected).abs() <= limit).all().item<bool>());
 }
 
 class PagedAttentionTest : public ::testing::Test {
@@ -213,6 +238,8 @@ class PagedAttentionTest : public ::testing::Test {
       if (q.size(1) == 64 &&
           (stage == Stage::PREFILL || stage == Stage::DECODE)) {
         check_bf16_pv(result[row], expected);
+      } else if (q.size(1) == 64 && stage == Stage::VERIFY) {
+        check_verify_pv(result[row], expected, scores, keys, sink_logits);
       } else {
         ASSERT_TRUE(torch::allclose(result[row], expected, 0.012, 0.004))
             << "max_abs="
@@ -428,6 +455,110 @@ TEST_F(PagedAttentionTest, DecodeGraphReplaysChangingLiveRows) {
     torch_mlu::synchronize();
     check(Stage::DECODE, before);
   }
+}
+
+TEST_F(PagedAttentionTest, SmallVerifyGraphReplaysAcrossSwaWidths) {
+  init(64, 16, 16, 2, 2, 8);
+  map_table_tail(257, 260);
+  meta.swa_table.slice(1, 0, 2).copy_(
+      torch::tensor({{1, 6}, {9, 14}}, torch::kInt32));
+  meta.begins.fill_(32766);
+  layout({5, 4}, {0, 1, 2, 3, 4, 5, 6, 7, 8});
+  const auto before = swa.cpu();
+  torch_mlu::MLUGraph graph;
+  torch_mlu::synchronize();
+  {
+    torch_mlu::mlu::MLUStreamGuard stream(
+        torch_mlu::getStreamFromPool(false, 0));
+    graph.capture_begin();
+    run(Stage::VERIFY);
+    graph.capture_end();
+  }
+  for (int32_t live : {9, 6, 0, 9}) {
+    SCOPED_TRACE(live);
+    std::vector<int32_t> queries(live);
+    std::iota(queries.begin(), queries.end(), 0);
+    const int32_t first = std::min(live, 5);
+    layout({first, live - first}, queries);
+    meta.swa_columns.fill_(live == 9 ? 257 : 2);
+    swa.copy_(before);
+    graph.replay();
+    torch_mlu::synchronize();
+    check(Stage::VERIFY, before);
+  }
+}
+
+TEST_F(PagedAttentionTest, VerifyHighLogitsAcrossCompressedPageBoundary) {
+  constexpr int32_t rows = 64;
+  constexpr int32_t batch = 16;
+  init(64, rows, rows, 2, batch, 2);
+  meta.begins.fill_(8192);
+  meta.topk =
+      torch::tensor({63, 64, -1}, meta.prefix.options()).repeat({rows, 1});
+  // Reverse the two physical pages in each request. Both boundary keys have
+  // the same large score but different values in the last 64 channels.
+  auto pages =
+      torch::arange(2 * batch, torch::kInt32).view({batch, 2}).flip({1});
+  meta.compressed_table.copy_(pages);
+  for (int32_t r = 0; r < batch; ++r) {
+    auto left = compressed[(2 * r + 1) * 64 + 63];
+    auto right = compressed[(2 * r) * 64];
+    left.fill_(1);
+    right.fill_(1);
+    left.slice(0, 0, 64).fill_(0);
+    left.slice(0, 448).fill_(2);
+  }
+  q.slice(0, 0, rows, 2).fill_(8);
+  std::vector<int32_t> queries(rows);
+  std::iota(queries.begin(), queries.end(), 0);
+  layout(std::vector<int32_t>(batch, 4), queries);
+  const auto before = swa.cpu();
+  run(Stage::VERIFY);
+  ASSERT_TRUE(output.isfinite().all().item<bool>());
+  check(Stage::VERIFY, before);
+}
+
+TEST_F(PagedAttentionTest, PackedVerifyRescalesAtLateTopkPeak) {
+  constexpr int32_t batch = 10;
+  constexpr int32_t live = batch * 6;
+  constexpr int32_t capacity = 64;
+  constexpr int32_t topk = 273;
+  init(/*heads=*/64,
+       capacity,
+       capacity,
+       /*compression=*/2,
+       batch,
+       /*columns=*/5);
+  meta.begins.fill_(8192);
+  std::vector<int32_t> queries(live);
+  std::iota(queries.begin(), queries.end(), 0);
+  layout(std::vector<int32_t>(batch, 6), queries);
+  meta.topk = torch::arange(topk, meta.prefix.options()).repeat({capacity, 1});
+
+  // Only even queries align with the peak in the last, partial Top-K tile.
+  // Resolve its physical row through each request's compressed page table.
+  constexpr int32_t page_size = 64;
+  constexpr int32_t peak = topk - 1;
+  const auto pages = meta.compressed_table.select(1, peak / page_size);
+  compressed.index_fill_(
+      0, pages.to(torch::kInt64) * page_size + peak % page_size, 1);
+  q.slice(0, 0, live, 2).fill_(1);
+  const auto before = swa.cpu();
+  run(Stage::VERIFY);
+  check(Stage::VERIFY, before);
+}
+
+TEST_F(PagedAttentionTest, UncompressedVerifyCommitsMixedLengthsAt8K) {
+  const std::vector<int32_t> counts{1, 2, 3, 4, 5, 6, 2, 3};
+  const int32_t live = std::accumulate(counts.begin(), counts.end(), 0);
+  init(64, live, live, 0, static_cast<int32_t>(counts.size()), 2);
+  meta.begins.fill_(8192 - 2);
+  std::vector<int32_t> queries(live);
+  std::iota(queries.begin(), queries.end(), 0);
+  layout(counts, queries);
+  const auto before = swa.cpu();
+  run(Stage::VERIFY);
+  check(Stage::VERIFY, before);
 }
 
 TEST_F(PagedAttentionTest, PackedVerifyCommitsBeforeReloadingNextTable) {

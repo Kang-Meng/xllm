@@ -116,8 +116,8 @@ void set_boundary_positions(Inputs& in) {
   in.positions[-1] = in.rope.size(0);
 }
 
-TEST(FusedDSAQbTest, ReplaysInt8LocalShardWithUpdatedInputs) {
-  Inputs cpu = make_inputs(/*rows=*/24, /*heads=*/8, /*quantized=*/true);
+void check_int8_replay(int32_t rows, int32_t heads) {
+  Inputs cpu = make_inputs(rows, heads, /*quantized=*/true);
   const Inputs in = on_mlu(cpu);
   torch_mlu::synchronize();
   torch_mlu::mlu::MLUStreamGuard stream(
@@ -127,13 +127,32 @@ TEST(FusedDSAQbTest, ReplaysInt8LocalShardWithUpdatedInputs) {
   graph.capture_begin();
   const torch::Tensor out = run(in);
   graph.capture_end();
-  cpu.qr.neg_();
+  cpu.qr.mul_(-2);
   cpu.positions = (cpu.positions + 1).remainder(17);
   set_boundary_positions(cpu);
   in.qr.copy_(cpu.qr);
   in.positions.copy_(cpu.positions);
+  out.fill_(9);
   graph.replay();
   check_output(out, cpu);
+  EXPECT_TRUE(torch::equal(out, run(in)));
+}
+
+TEST(FusedDSAQbTest, ReplaysInt8LocalShardWithUpdatedInputs) {
+  check_int8_replay(/*rows=*/24, /*heads=*/8);
+}
+
+TEST(FusedDSAQbTest, ReplaysFullWidthInt8VerifyWithUpdatedInputs) {
+  check_int8_replay(/*rows=*/192, /*heads=*/64);
+}
+
+TEST(FusedDSAQbTest, ProjectsFullWidthInt8VerifyAtDispatchBoundary) {
+  for (const int32_t rows : {96, 97}) {
+    SCOPED_TRACE(rows);
+    Inputs cpu = make_inputs(rows, /*heads=*/64, /*quantized=*/true);
+    set_boundary_positions(cpu);
+    check_output(run(on_mlu(cpu)), cpu);
+  }
 }
 
 TEST(FusedDSAQbTest, QuantizesPrefillWithLocalChannelScales) {

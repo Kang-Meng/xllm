@@ -120,9 +120,10 @@ MhcReference reference_mhc(
   std::tie(r.pre, r.post, r.comb) =
       reference_sinkhorn(mixes * rms, c.hc_scale, c.hc_base);
   torch::Tensor z = torch::sum(c.pre_in.unsqueeze(-1) * y_rounded, /*dim=*/-2);
+  const torch::Tensor u = z.to(torch::kBFloat16).to(torch::kFloat32);
   r.norm =
-      z *
-      torch::rsqrt(z.square().mean(/*dim=*/-1, /*keepdim=*/true) + kNormEps) *
+      u *
+      torch::rsqrt(u.square().mean(/*dim=*/-1, /*keepdim=*/true) + kNormEps) *
       c.gamma.to(torch::kFloat32);
   return r;
 }
@@ -150,8 +151,8 @@ TEST(FusedMhcDelayedPreTest, MatchesReferenceIncludingTails) {
   const torch::Device device(torch::kPrivateUse1, 0);
   torch::DeviceGuard guard(device);
   // Decode token counts (d-split kernel, every group size and tail), the
-  // large-T handoff to the prefill kernel (640, 4097) and the d-split rounds
-  // between them (300).
+  // large-T handoff to the token-split kernel (640, 4097) and the d-split
+  // rounds between them (300).
   for (const int64_t tokens :
        {1, 3, 8, 9, 17, 33, 63, 65, 89, 128, 129, 257, 300, 640, 4097}) {
     SCOPED_TRACE(tokens);
@@ -192,9 +193,9 @@ TEST(FusedMhcDelayedPreTest,
   const torch::Device device(torch::kPrivateUse1, 0);
   torch::DeviceGuard guard(device);
   const std::vector<int64_t> tokens_to_test = {
-      0,   2,   7,   8,   9,   15,  16,  31,  32,  64,   87,   88,  89,  90,
-      255, 256, 312, 313, 320, 321, 360, 361, 364, 365,  368,  369, 384, 385,
-      416, 417, 448, 449, 464, 465, 511, 512, 513, 2047, 2048, 2049};
+      0,   2,   7,   8,   9,   15,  16,  31,  32,  48,  49,  64,   87,   88,
+      89,  90,  255, 256, 312, 313, 320, 321, 360, 361, 364, 365,  368,  369,
+      384, 385, 416, 417, 448, 449, 464, 465, 511, 512, 513, 2047, 2048, 2049};
   for (const int64_t tokens : tokens_to_test) {
     SCOPED_TRACE(tokens);
     const MhcCase c = make_case(tokens, device);
@@ -225,6 +226,53 @@ TEST(FusedMhcDelayedPreTest,
     EXPECT_LT(relative_l2(pre, r.pre), 3e-3);
     EXPECT_LT(relative_l2(post, r.post), 3e-3);
     EXPECT_LT(relative_l2(comb, r.comb), 3e-3);
+  }
+}
+
+TEST(FusedMhcDelayedPreTest, RoundsCombinedResidualBeforeRmsNorm) {
+  using torch::indexing::Slice;
+  const torch::Device device(torch::kPrivateUse1, 0);
+  torch::DeviceGuard guard(device);
+  const auto bf16 =
+      torch::TensorOptions().device(device).dtype(torch::kBFloat16);
+  const auto fp32 = bf16.dtype(torch::kFloat32);
+  const auto fn = torch::zeros({kMix, kHc * kDim}, bf16);
+  const auto gamma = torch::ones({kDim}, bf16);
+  const auto scale = torch::ones({3}, fp32);
+  const auto base = torch::zeros({kMix}, fp32);
+  const auto expected = torch::full({kDim}, 1.125, bf16);
+  expected.slice(0, kDim / 2).fill_(0.85546875);
+  for (const int64_t tokens : {1, 10, 96, 260, 640}) {
+    SCOPED_TRACE(tokens);
+    const auto x = torch::zeros({tokens, kDim}, bf16);
+    auto residual = torch::zeros({tokens, kHc, kDim}, bf16);
+    if (tokens == 260) {
+      residual = misaligned_copy(residual);
+    }
+    // The first half sums to 1 + 1/512 and rounds to 1 before normalization.
+    residual.index({Slice(), 0, Slice(0, kDim / 2)}).fill_(1);
+    residual.index({Slice(), 0, Slice(kDim / 2)}).fill_(0.7578125);
+    residual.index({Slice(), 1, Slice(0, kDim / 2)}).fill_(1);
+    const auto comb = torch::eye(kHc, fp32).repeat({tokens, 1, 1});
+    const auto post = torch::zeros({tokens, kHc}, fp32);
+    const auto pre = torch::zeros_like(post);
+    pre.select(1, 0).fill_(1);
+    pre.select(1, 1).fill_(1.0 / 512);
+    const auto outputs = kernel::mlu::fused_mhc_delayed_pre(x,
+                                                            residual,
+                                                            fn,
+                                                            gamma,
+                                                            post,
+                                                            comb,
+                                                            pre,
+                                                            scale,
+                                                            base,
+                                                            kSinkhornIter,
+                                                            kHcEps,
+                                                            kNormEps);
+    const auto& norm = std::get<0>(outputs);
+    EXPECT_TRUE(torch::equal(norm[0], expected));
+    EXPECT_TRUE(torch::equal(norm[tokens - 1], expected));
   }
 }
 
@@ -260,7 +308,7 @@ TEST(FusedMhcDelayedPreTest, ZeroInputsProduceZeroResidualAndNorm) {
 TEST(FusedMhcDelayedPreTest, AcceptsMisalignedTensors) {
   const torch::Device device(torch::kPrivateUse1, 0);
   torch::DeviceGuard guard(device);
-  // Large enough that aligned tensors would go to the prefill kernel.
+  // Large enough that aligned tensors would go to the token-split kernel.
   MhcCase c = make_case(/*tokens=*/700, device);
   c.x = misaligned_copy(c.x);
   c.residual_in = misaligned_copy(c.residual_in);
@@ -293,7 +341,7 @@ TEST(FusedMhcDelayedPreTest, AcceptsMisalignedTensors) {
 
 // Cross-queue ordering bugs show up as run-to-run differences. Every group
 // size, the multi-tile pipelines (>= 3 tiles per round, P = 8 and P = 4) and
-// the prefill handoff must give bitwise identical results on repeated
+// the token-split handoff must give bitwise identical results on repeated
 // launches.
 TEST(FusedMhcDelayedPreTest, RepeatedLaunchesAreBitwiseIdentical) {
   const torch::Device device(torch::kPrivateUse1, 0);

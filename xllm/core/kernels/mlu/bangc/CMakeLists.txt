@@ -69,14 +69,19 @@ bang_add_library(xllm_mlu_dcp_indexer_kernel STATIC "${XLLM_DCP_INDEXER_SOURCE}"
   OPTIONS RELEASE -O2 RELWITHDEBINFO -O2 MINSIZEREL -O2)
 bang_add_library(xllm_mlu_dflash2_conv_kernels STATIC ${XLLM_DFLASH2_CONV_SOURCES}
   OPTIONS -Xbang-cnas -fno-instruction-combine)
-# The decode fused MHC kernel was tuned with CNAS software pipelining off; with
-# it on, the P = 4 path is ~0.6 us slower at T = 128.
-set(XLLM_FUSED_MHC_DECODE_SOURCE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/fused_mhc_decode/fused_mhc_decode.mlu")
-list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES "${XLLM_FUSED_MHC_DECODE_SOURCE}")
+# Both delayed-pre kernels schedule their DMA and compute pipelines explicitly.
+set(XLLM_FUSED_MHC_DECODE_SOURCES
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/fused_mhc_decode/fused_mhc_decode.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/fused_mhc_decode/token_split.mlu")
+list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES ${XLLM_FUSED_MHC_DECODE_SOURCES})
 bang_add_library(xllm_mlu_fused_mhc_decode_kernel STATIC
-  "${XLLM_FUSED_MHC_DECODE_SOURCE}"
-  OPTIONS -Xbang-cnas -fno-soft-pipeline)
+  ${XLLM_FUSED_MHC_DECODE_SOURCES}
+  OPTIONS -Xbang-cnas -fno-soft-pipeline -mcmodel=large)
+set(XLLM_DSA_QB_SOURCE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/deepseek_v41/fused_dsa_qb/qb.mlu")
+list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES "${XLLM_DSA_QB_SOURCE}")
+bang_add_library(xllm_mlu_dsa_qb_kernel STATIC "${XLLM_DSA_QB_SOURCE}"
+  OPTIONS -mcmodel=large)
 set(XLLM_SCORE_SELECT_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/src/deepseek_v41/fused_dsa_index_score_select")
 set(XLLM_SCORE_SELECT_SOURCES
@@ -85,7 +90,7 @@ set(XLLM_SCORE_SELECT_SOURCES
 list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES ${XLLM_SCORE_SELECT_SOURCES})
 bang_add_library(xllm_mlu_score_select_kernel STATIC ${XLLM_SCORE_SELECT_SOURCES}
   OPTIONS -Xbang-cnas -fno-soft-pipeline -mcmodel=large)
-foreach(bangc_target xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
+foreach(bangc_target xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
     xllm_mlu_fused_mhc_decode_kernel)
   target_include_directories(${bangc_target} PRIVATE
@@ -107,7 +112,7 @@ target_compile_definitions(xllm_mlu_ops PUBLIC
   "_GLIBCXX_USE_CXX11_ABI=${USE_CXX11_ABI}")
 target_link_libraries(xllm_mlu_ops
   PUBLIC torch
-  PRIVATE xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
+  PRIVATE xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
     xllm_mlu_fused_mhc_decode_kernel torch_mlu glog::glog
     ${XLLM_BANGC_CNRT_LIBRARY})

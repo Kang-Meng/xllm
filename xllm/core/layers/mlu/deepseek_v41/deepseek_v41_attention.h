@@ -64,6 +64,9 @@ class DeepseekV41AttentionImpl final : public torch::nn::Module {
   torch::TensorOptions options_;
   std::unordered_map<std::string, torch::Tensor> weights_;
   ColumnParallelLinear wq_b_{nullptr};
+  torch::Tensor qb_scale_;
+  torch::Tensor qb_smooth_;
+  std::shared_ptr<Stream> restore_stream_;
   DeepseekV41Indexer indexer_{nullptr};
 };
 TORCH_MODULE(DeepseekV41Attention);

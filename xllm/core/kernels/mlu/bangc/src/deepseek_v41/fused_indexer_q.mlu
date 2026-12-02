@@ -177,8 +177,9 @@ __mlu_func__ void ipu_wait_weights(int32_t count) {
       [cnt] "r"(count));
 }
 __mlu_func__ void ipu_wait_block2(int32_t count) {
+  // Finish every IPU's move_rows reads before block 3 reuses sram_cs stage 0.
   __asm__ __volatile__(
-      "barrier.sync.local.cmv %[id], %[cnt];\n\t" ::[id] "r"(kBarB2),
+      "barrier.sync.local.pmv.cmv %[id], %[cnt];\n\t" ::[id] "r"(kBarB2),
       [cnt] "r"(count));
 }
 __mlu_func__ void ipu_sync_cs(int32_t st) {

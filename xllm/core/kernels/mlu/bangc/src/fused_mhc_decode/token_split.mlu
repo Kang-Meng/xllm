@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Prefill delayed-pre MHC boundary in one launch (tensor contract in
+// Token-split delayed-pre MHC boundary in one launch (tensor contract in
 // launcher.h). Per token, with hc_mult = 4 and dim = 5120:
 //
 //   y      = post_in * x + sum_k comb_in[k, :] * residual_in[k]  (fp32)
@@ -21,7 +21,7 @@ limitations under the License.
 //   mixes  = bf16(y) . hc_fn^T                                    (conv unit)
 //   pre, post, comb = Sinkhorn(sigmoid(mixes * rms * scale + base))
 //   z      = sum_h pre_in[h] * bf16(y)[h]  (pre_in, not the new pre)
-//   norm   = rmsnorm(z) * gamma
+//   norm   = rmsnorm(bf16(z)) * gamma
 //
 // residual_out = bf16(y), next_pre = pre, post_out = post, comb_out = comb.
 //
@@ -54,14 +54,13 @@ limitations under the License.
 #include <stdint.h>
 
 #include "kernels/mlu/bangc/src/fused_mhc_common/device_helpers.h"
-#include "kernels/mlu/bangc/src/fused_mhc_common/launch_helpers.h"
-#include "kernels/mlu/bangc/src/fused_mhc_prefill/launcher.h"
+#include "kernels/mlu/bangc/src/fused_mhc_decode/launcher.h"
 
 namespace {
 
+using xllm::kernel::mlu::bangc::fused_mhc_detail::fma_scalar_to_bf16;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::fuse_mul_scalar_mul_vec_cast;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::hc_split_sinkhorn;
-using xllm::kernel::mlu::bangc::fused_mhc_detail::query_topology;
 using xllm::kernel::mlu::bangc::fused_mhc_detail::sum_to;
 
 constexpr int32_t kDim = 5120;
@@ -154,8 +153,6 @@ struct Params {
   float hc_eps;
   float norm_eps;
 };
-
-#if __BANG_ARCH__ > 500
 
 // ---- move-engine dtype conversion (NRAM -> NRAM)
 // ------------------------------------------ ROWS rows of ROW_BYTES source
@@ -537,14 +534,14 @@ __mlu_func__ void v1_chunk_z(const float* x32,
                              const float* yr,
                              float* zh,
                              const float* pz,
-                             float* zsq0) {
+                             bfloat16_t* zbf_out) {
   const float* res32 = x32 + kQ;
   __bang_mul_scalar(zh, const_cast<float*>(yr), pz[0], kQ);
   for (int32_t h = 0; h < kHc; h++) {
     __bang_mul_scalar(y32 + h * kQ, const_cast<float*>(x32), c[16 + h], kQ);
   }
   for (int32_t k = 0; k < kHc; k++) {
-    if (k < 3) {
+    if (k < 2) {
       __bang_fusion(FUSION_FMA,
                     zh,
                     const_cast<float*>(yr) + (k + 1) * kQ,
@@ -552,6 +549,8 @@ __mlu_func__ void v1_chunk_z(const float* x32,
                     zh,
                     kQ,
                     kQ);
+    } else if (k == 2) {
+      fma_scalar_to_bf16(zbf_out, yr + 3 * kQ, pz[3], zh, kQ);
     }
     for (int32_t h = 0; h < kHc; h++) {
       __bang_fusion(FUSION_FMA,
@@ -561,9 +560,6 @@ __mlu_func__ void v1_chunk_z(const float* x32,
                     y32 + h * kQ,
                     kQ,
                     kQ);
-    }
-    if (k == 2 && zsq0 != nullptr) {
-      __bang_mul(zsq0, zh, zh, kQ);
     }
   }
   if (qd == 0) {
@@ -807,6 +803,9 @@ __mlu_func__ void loop_phase(LoopCtx& c, int32_t q) {
 
   // ================= compute =================
   constexpr bool kZil = (kV2p & 1) == 0;  // z of a chunk-0 goes inside V1
+  bfloat16_t* zbf = reinterpret_cast<bfloat16_t*>(
+                        (kV2p >> 1) == 0 ? zsq : NRAM_AT(float, kOffZb)) +
+                    (kV2p & 1) * kQ;
   const bool v2_ok = tok_ok(c, q + kV2t, kV2p >> 1);
   {  // V2 : z of chunk t-4; token-end rmsnorm with its last chunk
     const int32_t tile = q + kV2t;
@@ -834,13 +833,13 @@ __mlu_func__ void loop_phase(LoopCtx& c, int32_t q) {
           FUSION_FMA, zh, const_cast<float*>(yr) + kQ, p1, zh, kQ, kQ);
       __bang_fusion(
           FUSION_FMA, zh, const_cast<float*>(yr) + 2 * kQ, p2, zh, kQ, kQ);
-      __bang_fusion(
-          FUSION_FMA, zh, const_cast<float*>(yr) + 3 * kQ, p3, zh, kQ, kQ);
+      fma_scalar_to_bf16(zbf, yr + 3 * kQ, p3, zh, kQ);
     }
   }
   if (PH == 1 && tok_ok(c, q - 1, 0)) {
     // token a's z is complete after PH1's V2: its sum of squares is reduced
     // here, outside PH3's scalar round trip
+    __bang_bfloat162float(z32, reinterpret_cast<bfloat16_t*>(zsq), kDim);
     __bang_mul(zsq, z32, z32, kQ);
     __bang_fusion(FUSION_FMA, zsq, z32 + kQ, z32 + kQ, zsq, kQ, kQ);
     sum_to(zs, zsq, kQ, scratch + 64);
@@ -849,6 +848,8 @@ __mlu_func__ void loop_phase(LoopCtx& c, int32_t q) {
     const bool oka = tok_ok(c, q - 1, 0), okb = tok_ok(c, q - 1, 1);
     float* zsqb = NRAM_AT(float, kOffZb);
     if (okb) {
+      __bang_bfloat162float(
+          z32 + kDim, reinterpret_cast<bfloat16_t*>(zsqb), kDim);
       __bang_mul(zsqb, z32 + kDim, z32 + kDim, kQ);
       __bang_fusion(
           FUSION_FMA, zsqb, z32 + kDim + kQ, z32 + kDim + kQ, zsqb, kQ, kQ);
@@ -902,7 +903,7 @@ __mlu_func__ void loop_phase(LoopCtx& c, int32_t q) {
                    NRAM_AT(float, kOffYr32 + (kV2p & 1) * kYr32B),
                    z32 + (kV2p >> 1) * kDim + (kV2p & 1) * kQ,
                    pzr,
-                   nullptr);
+                   zbf);
       } else {
         v1_chunk(NRAM_AT(float, kOffF32In + (kV1p & 1) * kF32InB),
                  NRAM_AT(float, kOffY32 + (kV1p & 1) * kY32B),
@@ -934,8 +935,7 @@ __mlu_func__ void loop_phase(LoopCtx& c, int32_t q) {
           FUSION_FMA, zh, const_cast<float*>(yr) + kQ, p1, zh, kQ, kQ);
       __bang_fusion(
           FUSION_FMA, zh, const_cast<float*>(yr) + 2 * kQ, p2, zh, kQ, kQ);
-      __bang_fusion(
-          FUSION_FMA, zh, const_cast<float*>(yr) + 3 * kQ, p3, zh, kQ, kQ);
+      fma_scalar_to_bf16(zbf, yr + 3 * kQ, p3, zh, kQ);
     }
   }
   // conv: K half 0 of tile q-1 at PH3, K half 1 of tile q-1 at PH0 of q+1
@@ -985,10 +985,7 @@ __mlu_func__ void loop_phase(LoopCtx& c, int32_t q) {
   }
 }
 
-#endif  // __BANG_ARCH__ > 500
-
-__mlu_global__ void fused_mhc_prefill_kernel(Params p) {
-#if __BANG_ARCH__ > 500
+__mlu_global__ void fused_mhc_token_split_kernel(Params p) {
   const int32_t cl = taskIdY;
   const int32_t ncl = taskDimY;
   // Contiguous token range of this cluster, balanced at tile granularity.
@@ -1043,34 +1040,18 @@ __mlu_global__ void fused_mhc_prefill_kernel(Params p) {
     loop_phase<3>(ctx, q);
   }
   __sync_cluster();  // last y slots complete: MPU stores them
-#endif
 }
 
 }  // namespace
 
-extern "C" int32_t fused_mhc_prefill_launch(void* queue,
-                                            const void* const* in,
-                                            void* const* out,
-                                            int64_t tokens,
-                                            int32_t dim,
-                                            int32_t sinkhorn_iter,
-                                            float hc_eps,
-                                            float norm_eps) {
-  if (dim != kDim || tokens <= 0 || sinkhorn_iter <= 0) {
-    return 1;
-  }
-  // Every tensor is mandatory and must be 64-byte aligned (DMA / vector
-  // alignment of the row loads).
-  for (int32_t i = 0; i < 9; i++) {
-    if (in[i] == nullptr || (reinterpret_cast<uintptr_t>(in[i]) & 63) != 0) {
-      return 3;
-    }
-  }
-  for (int32_t i = 0; i < 5; i++) {
-    if (out[i] == nullptr || (reinterpret_cast<uintptr_t>(out[i]) & 63) != 0) {
-      return 3;
-    }
-  }
+int32_t fused_mhc_token_split_launch(void* queue,
+                                     const void* const* in,
+                                     void* const* out,
+                                     int64_t tokens,
+                                     int32_t sinkhorn_iter,
+                                     float hc_eps,
+                                     float norm_eps,
+                                     int32_t clusters) {
   Params p;
   p.x = static_cast<const bfloat16_t*>(in[0]);
   p.residual_in = static_cast<const bfloat16_t*>(in[1]);
@@ -1090,15 +1071,11 @@ extern "C" int32_t fused_mhc_prefill_launch(void* queue,
   p.sinkhorn_iter = sinkhorn_iter;
   p.hc_eps = hc_eps;
   p.norm_eps = norm_eps;
-  const int32_t clusters = query_topology().clusters;
-  if (clusters <= 0) {
-    return 2;
-  }
   int64_t tiles = (tokens + kTile - 1) / kTile;
   uint32_t used = static_cast<uint32_t>(tiles < clusters ? tiles : clusters);
   cnrtDim3_t dim3{4, used, 1};
-  fused_mhc_prefill_kernel<<<dim3,
-                             cnrtFuncTypeUnion1,
-                             static_cast<cnrtQueue_t>(queue)>>>(p);
+  fused_mhc_token_split_kernel<<<dim3,
+                                 cnrtFuncTypeUnion1,
+                                 static_cast<cnrtQueue_t>(queue)>>>(p);
   return 0;
 }

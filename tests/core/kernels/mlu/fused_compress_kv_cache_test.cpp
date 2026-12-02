@@ -607,12 +607,20 @@ TEST(FusedCompressKvCacheTest,
 TEST(FusedCompressKvCacheTest, DISABLED_RealAddressesBeyondTwoGiB) {
   const torch::DeviceGuard guard(torch::Device(torch::kPrivateUse1, 0));
   auto d = make_inputs({6}, {131071}, 2);
-  constexpr int64_t kPage = (int64_t{1} << 31) / (128 * 512 * 2) + 1;
-  d.cache = torch::full({kPage + 2, 128, 512}, -7, d.cache.options());
-  d.table.fill_(kPage);
-  d.state_raw = torch::randn({2 * kPage + 2, 32, 512}, d.state_raw.options());
+  constexpr int64_t kTwoGiB = int64_t{1} << 31;
+  const int64_t cache_page = kTwoGiB / d.cache[0].nbytes() + 1;
+  d.cache_storage =
+      torch::full({cache_page + 3, d.cache.size(1), d.cache.size(2)},
+                  -7,
+                  d.cache.options());
+  d.cache = d.cache_storage.slice(0, 1, -1);
+  d.table.fill_(cache_page);
+  const int64_t state_page = kTwoGiB / d.state_raw[0].nbytes() + 1;
+  d.state_raw =
+      torch::randn({state_page + 2, d.state_raw.size(1), d.state_raw.size(2)},
+                   d.state_raw.options());
   d.state_score = torch::randn_like(d.state_raw);
-  d.state_table.fill_(2 * kPage);
+  d.state_table.fill_(state_page);
   check(d);
 }
 

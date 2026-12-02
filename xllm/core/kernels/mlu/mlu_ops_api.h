@@ -395,10 +395,9 @@ fused_mhc_pre(const torch::Tensor& residual,
               double norm_eps);
 
 // Delayed-pre fused MHC boundary (BangC, hc_mult = 4, hidden size 5120). The
-// updated residual streams are combined with pre_in, and the newly computed
-// pre is returned as next_pre for the following sub-layer. Any token count and
-// natural element alignment are accepted: decode token counts use the d-split
-// decode kernel, large 64-byte aligned calls the prefill kernel. Returns
+// updated streams are combined with pre_in and rounded to BF16 before RMSNorm.
+// next_pre feeds the following sub-layer. Supports naturally aligned contiguous
+// tensors at any token count. Returns
 // {norm_out, residual_out, next_pre, post_out, comb_out}.
 std::tuple<torch::Tensor,
            torch::Tensor,

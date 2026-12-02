@@ -1,0 +1,1382 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ */
+#include <bang.h>
+#include <cnrt.h>
+
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection_decode.h"
+
+namespace xllm::kernel::mlu::bangc::projection {
+namespace {
+
+#define DEC_DIV_UP(x, y) (((x) + (y) - 1) / (y))
+
+constexpr int32_t kDecNramBytes = 480 * 1024;
+constexpr int32_t kDecWramBytes = 512 * 1024;
+constexpr int32_t kDecSramBytes = 1920 * 1024;
+constexpr int32_t kDecNormSramOff = kDecSramBytes - 8192;
+constexpr int32_t kDecLtStride = kDecWramBytes / 16;
+
+__mlu_func__ void dec_mpu_prefetch_norm_sram(const NormParams& np,
+                                             int8_t* sram) {
+  int8_t* s_gkv = sram + kDecNormSramOff;
+  int8_t* s_gq = s_gkv + kKvDim * 2;
+  int8_t* s_pos = s_gq + kQRank * 2;
+  __memcpy_async(s_gkv, np.gamma_kv, kKvDim * 2, GDRAM2SRAM);
+  __memcpy_async(s_gq, np.gamma_q, kQRank * 2, GDRAM2SRAM);
+  __memcpy_async(s_pos, np.positions, np.m * 4, GDRAM2SRAM);
+}
+
+__mlu_func__ void dec_load_filter_gdram_lt16(bfloat16_t* wram_dst,
+                                             const bfloat16_t* gdram_src,
+                                             int32_t n,
+                                             int32_t k,
+                                             int32_t ld) {
+  const int32_t bytes = k * 2;
+  const int32_t row =
+      static_cast<int32_t>((static_cast<uint32_t>(bytes) + 63u) & ~63u);
+  if (n == 64) {
+    __memcpy_io0_async(wram_dst,
+                       gdram_src,
+                       bytes,
+                       GDRAM2WRAM,
+                       row,
+                       3,
+                       kDecLtStride,
+                       15,
+                       ld * 2,
+                       63,
+                       0,
+                       0);
+    return;
+  }
+  const uint32_t blocks = static_cast<uint32_t>(n) >> 6;
+  for (uint32_t i = 0; i < blocks; ++i) {
+    __memcpy_io0_async(wram_dst,
+                       gdram_src,
+                       bytes,
+                       GDRAM2WRAM,
+                       row,
+                       3,
+                       kDecLtStride,
+                       15,
+                       ld * 2,
+                       63,
+                       0,
+                       0);
+    wram_dst += (static_cast<uint32_t>(row) << 1);
+    gdram_src += 64 * ld;
+  }
+}
+
+__mlu_func__ void dec_move_filter_lt16(bfloat16_t* wram_dst,
+                                       const bfloat16_t* sram_src,
+                                       int32_t n,
+                                       int32_t k,
+                                       int32_t ld) {
+  const int32_t bytes = k * 2;
+  const int32_t row =
+      static_cast<int32_t>((static_cast<uint32_t>(bytes) + 63u) & ~63u);
+  if (n == 64) {
+    __memcpy_async(wram_dst,
+                   sram_src,
+                   bytes,
+                   SRAM2WRAM,
+                   row,
+                   3,
+                   kDecLtStride,
+                   15,
+                   ld * 2,
+                   63,
+                   0,
+                   0);
+    return;
+  }
+  const uint32_t blocks = static_cast<uint32_t>(n) >> 6;
+  for (uint32_t i = 0; i < blocks; ++i) {
+    __memcpy_async(wram_dst,
+                   sram_src,
+                   bytes,
+                   SRAM2WRAM,
+                   row,
+                   3,
+                   kDecLtStride,
+                   15,
+                   ld * 2,
+                   63,
+                   0,
+                   0);
+    wram_dst += (static_cast<uint32_t>(row) << 1);
+    sram_src += 64 * ld;
+  }
+}
+
+__mlu_func__ void dec_conv_last_bf16(bfloat16_t* dst,
+                                     bfloat16_t* src,
+                                     bfloat16_t* filter,
+                                     float* partial,
+                                     int32_t ci,
+                                     int32_t h,
+                                     int32_t co) {
+  asm volatile(
+      "conv.nram.rn.f32.bf16.bf16 [%[dst]], [%[src]], [%[filter]], %[ci], 1, "
+      "%[h], 1, 1, 1, 1, %[co], .add.partial([%[opnd]]), .cvt.dst.rn.bf16();"
+      "\n\t" ::[dst] "r"(dst),
+      [src] "r"(src),
+      [filter] "r"(filter),
+      [ci] "r"(ci),
+      [h] "r"(h),
+      [co] "r"(co),
+      [opnd] "r"(partial));
+}
+
+__mlu_func__ void dec_row_sums(const bfloat16_t* b16,
+                               float* x,
+                               float* part,
+                               int32_t n,
+                               int32_t rows) {
+  asm volatile(
+      "mult.nram.f32.bf16 [%[d]], [%[a]], [%[a]], %[n];\n\t" ::[d] "r"(x),
+      [a] "r"(b16),
+      [n] "r"(rows * n));
+  __bang_sumpool(part, x, 32, rows, n / 32, 1, n / 32, n / 32, 1);
+}
+
+__mlu_func__ void dec_row_gamma(float* x,
+                                const bfloat16_t* b16,
+                                const bfloat16_t* gamma,
+                                int32_t n,
+                                int32_t rows) {
+  asm volatile(
+      "mult.cycle.nram.f32.bf16 [%[dst]], [%[src]], [%[g]], %[n0], "
+      "%[n1];\n\t" ::[dst] "r"(x),
+      [src] "r"(b16),
+      [g] "r"(gamma),
+      [n0] "r"(rows * n),
+      [n1] "r"(n));
+}
+
+__mlu_func__ void dec_row_apply(bfloat16_t* b16,
+                                const float* x,
+                                const float* scale,
+                                int32_t n,
+                                int32_t rows) {
+  for (int32_t i = 0; i < rows; ++i) {
+    const float s = __load_nram(scale + i);
+    asm volatile(
+        "mult.scalar.nram.bf16.f32 [%[dst]], [%[src]], %[s], %[n];\n\t" ::
+            [dst] "r"(b16 + i * n),
+        [src] "r"(x + i * n),
+        [s] "r"(s),
+        [n] "r"(n));
+  }
+}
+
+__mlu_func__ void dec_norm_range(const NormParams& p,
+                                 int8_t* nram,
+                                 const int8_t* sram,
+                                 int32_t r_begin,
+                                 int32_t n_rows) {
+  constexpr int32_t kMaxR = 8;
+  float* x = reinterpret_cast<float*>(nram);
+  float* part = x + kMaxR * kQRank;
+  float* part_t = part + 1024;
+  float* scale = part_t + 1024;
+  float* scale_s = scale + 32;
+  float* sign = scale_s + 32;
+  float* invn = sign + 64;
+  uint32_t* offs = reinterpret_cast<uint32_t*>(invn + 32);
+  int32_t* posb = reinterpret_cast<int32_t*>(offs + 32);
+  float* fpos = reinterpret_cast<float*>(posb + 32);
+  float* cs = fpos + 32;
+  float* tailf = cs + 2 * kMaxR * kRotary;
+  float* swapf = tailf + n_rows * kRotary;
+  bfloat16_t* tail16 =
+      reinterpret_cast<bfloat16_t*>(tailf + 2 * kMaxR * kRotary);
+  bfloat16_t* swap16 = tail16 + n_rows * kRotary;
+  bfloat16_t* gkv = tail16 + 2 * kMaxR * kRotary;
+  bfloat16_t* gq = gkv + kKvDim;
+  bfloat16_t* kvb = gq + kQRank;
+  bfloat16_t* qb = kvb + kMaxR * kKvDim;
+  float* cs_raw = reinterpret_cast<float*>(qb + kMaxR * kQRank);
+
+  bfloat16_t* kv_base =
+      static_cast<bfloat16_t*>(p.kv) + static_cast<size_t>(r_begin) * kKvDim;
+  bfloat16_t* q_base =
+      static_cast<bfloat16_t*>(p.qr) + static_cast<size_t>(r_begin) * kQRank;
+
+  // Stage gamma and positions on Move while IO0 reads the projected rows.
+  const int8_t* s_gkv = sram + kDecNormSramOff;
+  const int8_t* s_gq = s_gkv + kKvDim * 2;
+  const int8_t* s_pos = s_gq + kQRank * 2;
+  __memcpy_io0_async(kvb, kv_base, n_rows * kKvDim * 2, GDRAM2NRAM);
+  __memcpy_io0_async(qb, q_base, n_rows * kQRank * 2, GDRAM2NRAM);
+  __memcpy_async(posb, s_pos + r_begin * 4, n_rows * 4, SRAM2NRAM);
+  __memcpy_async(gkv, s_gkv, kKvDim * 2, SRAM2NRAM);
+  __memcpy_async(gq, s_gq, kQRank * 2, SRAM2NRAM);
+
+  __bang_write_value(invn, 16, 1.0f / kKvDim);
+  __bang_write_value(invn + 16, 16, 1.0f / kQRank);
+  for (int32_t i = 0; i < 64; i += 2) {
+    __store_nram(sign + i, -1.0f);
+    __store_nram(sign + i + 1, 1.0f);
+  }
+
+  float* cosb = cs;
+  float* sinb = cs + n_rows * kRotary;
+  if (n_rows == 1) {
+    __sync_move();
+    int32_t pos = __load_nram(posb);
+    if (pos < 0) {
+      pos = 0;
+    }
+    if (pos >= p.rope_rows) {
+      pos = p.rope_rows - 1;
+    }
+    __memcpy_io0_async(
+        cs, p.rope + static_cast<size_t>(pos) * 128, 512, GDRAM2NRAM);
+    __sync_io0_io1_move_compute<true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+  } else {
+    // Gather offsets depend only on the SRAM-to-NRAM position transfer.
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+    const int32_t pos_vec = 32;
+    __bang_int322float(fpos, posb, pos_vec, 0);
+    __bang_maxeq_scalar(fpos, fpos, 0.0f, pos_vec);
+    __bang_mineq_scalar(
+        fpos, fpos, static_cast<float>(p.rope_rows - 1), pos_vec);
+    __bang_mul_scalar(fpos, fpos, 512.0f, pos_vec);
+    __bang_float2int32(reinterpret_cast<int32_t*>(offs), fpos, pos_vec, 0);
+
+    // Each gathered RoPE row holds both cosine and sine (512 bytes).
+    __sync_io0_io1_move_compute<true,
+                                false,
+                                false,
+                                true,
+                                true,
+                                false,
+                                false,
+                                true>();
+    __gather_io0_async(cs_raw, p.rope, offs, 512, GDRAM2NRAM, 512, n_rows);
+  }
+
+  dec_row_sums(kvb, x, part, kKvDim, n_rows);
+  dec_row_sums(qb, x, part + 16 * 32, kQRank, n_rows);
+  __bang_transpose(part_t, part, 32, 32);
+  __bang_sumpool(scale, part_t, 32, 32, 1, 32, 1, 1, 1);
+  __bang_mul(scale, scale, invn, 32);
+  __bang_add_scalar(scale, scale, p.eps, 32);
+  __bang_rsqrt(scale, scale, 32);
+
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              true,
+                              false>();
+  __memcpy_async(scale_s, scale, 32 * 4, NRAM2NRAM);
+  dec_row_gamma(x, kvb, gkv, kKvDim, n_rows);
+  __sync_move();
+  dec_row_apply(kvb, x, scale_s, kKvDim, n_rows);
+
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              true,
+                              false>();
+  __memcpy_async(tail16,
+                 kvb + (kKvDim - kRotary),
+                 kRotary * 2,
+                 NRAM2NRAM,
+                 kRotary * 2,
+                 kKvDim * 2,
+                 n_rows - 1);
+  if (n_rows > 1) {
+    // Split the gathered rows into cosine and sine while normalizing Q.
+    __sync_io0_io1_move_compute<true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                                false>();
+    __memcpy_async(cosb, cs_raw, 256, NRAM2NRAM, 256, 512, n_rows - 1);
+    __memcpy_async(sinb, cs_raw + 64, 256, NRAM2NRAM, 256, 512, n_rows - 1);
+  }
+
+  dec_row_gamma(x, qb, gq, kQRank, n_rows);
+  dec_row_apply(qb, x, scale_s + 16, kQRank, n_rows);
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              false,
+                              true,
+                              false,
+                              false>();
+  __memcpy_io1_async(q_base, qb, n_rows * kQRank * 2, NRAM2GDRAM);
+
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true>();
+  const int32_t n_rot = n_rows * kRotary;
+  __bang_rol(reinterpret_cast<uint32_t*>(swap16),
+             reinterpret_cast<uint32_t*>(tail16),
+             16,
+             n_rot >> 1);
+  __bang_cycle_mul(sinb, sinb, sign, n_rot, kRotary);
+  __bang_bfloat162float(tailf, tail16, n_rot * 2);
+  __bang_mul(tailf, tailf, cosb, n_rot * 2);
+  __bang_add(tailf, tailf, swapf, n_rot);
+  __bang_float2bfloat16_rn(tail16, tailf, n_rot);
+
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              true,
+                              false>();
+  __memcpy_async(kvb + (kKvDim - kRotary),
+                 tail16,
+                 kRotary * 2,
+                 NRAM2NRAM,
+                 kKvDim * 2,
+                 kRotary * 2,
+                 n_rows - 1);
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              true,
+                              false,
+                              false>();
+  __memcpy_io1_async(kv_base, kvb, n_rows * kKvDim * 2, NRAM2GDRAM);
+  __sync_io();
+}
+
+// Cluster-interleaved balanced row assignment across 32 IPUs (8 clusters x 4).
+// Spreads small M (<32) across distinct clusters and balances remainder rows
+// uniformly across all 8 clusters instead of leaving trailing clusters idle.
+__mlu_func__ void dec_norm_tail(const NormParams& norm,
+                                int8_t* nram,
+                                const int8_t* sram,
+                                int32_t cid,
+                                int32_t cdim,
+                                int32_t m) {
+  const uint32_t slot_id = static_cast<uint32_t>(coreId * cdim + cid);
+  const uint32_t um = static_cast<uint32_t>(m);
+  const uint32_t base = um >> 5;
+  const uint32_t rem = um & 31u;
+  const uint32_t n_rows = base + (slot_id < rem ? 1u : 0u);
+  if (n_rows > 0u) {
+    const uint32_t r_begin = slot_id * base + (slot_id < rem ? slot_id : rem);
+    dec_norm_range(norm,
+                   nram,
+                   sram,
+                   static_cast<int32_t>(r_begin),
+                   static_cast<int32_t>(n_rows));
+  }
+}
+
+// Build single-K-loop per-cluster plans for c=0/1/2.
+// Every cluster has 1 or 2 sub-tiles (each <= 256 cols), and in split_n=4
+// mode every individual IPU owns 1 contiguous slice within a single segment.
+DecodeTiling build_tiling(int32_t c_mode) {
+  DecodeTiling tiling{};
+  auto make_plan = [](DecodeClusterPlan* cp,
+                      int32_t nsub,
+                      DecodeSubTile s0,
+                      DecodeSubTile s1) {
+    *cp = {};
+    cp->nsub = nsub;
+    cp->sub[0] = s0;
+    cp->sub[1] = s1;
+    cp->total_w = s0.width + (nsub > 1 ? s1.width : 0);
+    // Assign 64-col blocks across 4 IPUs so no IPU ever straddles segments.
+    const int32_t nblk = cp->total_w >> 6;
+    const int32_t nb_base = nblk >> 2;
+    const int32_t nb_rem = nblk & 3;
+    int32_t sram_row = 0;
+    for (int32_t ni = 0; ni < 4; ++ni) {
+      const int32_t my_nblk = nb_base + (ni < nb_rem ? 1 : 0);
+      const int32_t my_w = my_nblk << 6;
+      cp->ipu_w[ni] = my_w;
+      cp->ipu_sram_off[ni] = sram_row;
+      if (my_w > 0) {
+        if (sram_row < s0.width) {
+          cp->ipu_seg[ni] = s0.seg;
+          cp->ipu_col0[ni] = s0.col0 + sram_row;
+        } else {
+          cp->ipu_seg[ni] = s1.seg;
+          cp->ipu_col0[ni] = s1.col0 + (sram_row - s0.width);
+        }
+        if (my_nblk == 2) {
+          const int32_t e = cp->extra_cnt++;
+          cp->extra_ipu[e] = ni;
+          cp->extra_seg[e] = cp->ipu_seg[ni];
+          cp->extra_col0[e] = cp->ipu_col0[ni] + 64;
+        }
+      }
+      sram_row += my_w;
+    }
+  };
+
+  if (c_mode == 0) {
+    // 28x64 = 4x256 + 4x192
+    make_plan(&tiling.plan[0], 1, {0, 0, 256}, {});
+    make_plan(&tiling.plan[1], 1, {0, 256, 256}, {});
+    make_plan(&tiling.plan[2], 1, {1, 0, 256}, {});
+    make_plan(&tiling.plan[3], 1, {1, 256, 256}, {});
+    make_plan(&tiling.plan[4], 1, {1, 512, 192}, {});
+    make_plan(&tiling.plan[5], 1, {1, 704, 192}, {});
+    make_plan(&tiling.plan[6], 1, {1, 896, 192}, {});
+    make_plan(&tiling.plan[7], 1, {1, 1088, 192}, {});
+    tiling.bn = 256;
+  } else if (c_mode == 1) {
+    // 36x64 = 4x256 + 4x320 (each 320 split into 256 + 64 sub-tiles)
+    make_plan(&tiling.plan[0], 1, {0, 0, 256}, {});
+    make_plan(&tiling.plan[1], 1, {0, 256, 256}, {});
+    make_plan(&tiling.plan[2], 2, {1, 0, 256}, {1, 256, 64});
+    make_plan(&tiling.plan[3], 2, {1, 320, 256}, {1, 576, 64});
+    make_plan(&tiling.plan[4], 2, {1, 640, 256}, {1, 896, 64});
+    make_plan(&tiling.plan[5], 2, {1, 960, 256}, {1, 1216, 64});
+    make_plan(&tiling.plan[6], 1, {2, 0, 256}, {});
+    make_plan(&tiling.plan[7], 1, {2, 256, 256}, {});
+    tiling.bn = 320;
+  } else {
+    // 44x64 = 4x384 + 4x320. Cross-segment clusters share one K loop.
+    make_plan(&tiling.plan[0], 2, {0, 0, 256}, {0, 256, 128});
+    make_plan(&tiling.plan[1], 2, {0, 384, 128}, {1, 0, 256});
+    make_plan(&tiling.plan[2], 2, {1, 256, 256}, {1, 512, 128});
+    make_plan(&tiling.plan[3], 2, {1, 640, 256}, {1, 896, 128});
+    make_plan(&tiling.plan[4], 2, {1, 1024, 256}, {2, 0, 64});
+    make_plan(&tiling.plan[5], 2, {2, 64, 256}, {2, 320, 64});
+    make_plan(&tiling.plan[6], 2, {2, 384, 128}, {3, 0, 192});
+    make_plan(&tiling.plan[7], 2, {3, 192, 256}, {3, 448, 64});
+    tiling.bn = 384;
+  }
+  return tiling;
+}
+
+}  // namespace
+
+// Each cluster splits output columns across four IPUs. When X fits in SRAM,
+// the MPU loads all its rows once for the entire K reduction.
+template <int32_t kPairK, int32_t kMpuK, bool kPersistX, int32_t kWramSlots = 3>
+__mlu_global__ void decode_hybrid_kernel(DecodeParams p) {
+  __nram__ int8_t nram[kDecNramBytes];
+  __wram__ int8_t wram[kDecWramBytes];
+  __mlu_shared__ int8_t sram[kDecSramBytes];
+
+  const int32_t cid = clusterId;
+  const int32_t cdim = clusterDim;
+  const DecodeClusterPlan& cp = p.tiling.plan[cid];
+  const int32_t ncore_max = DEC_DIV_UP(p.tiling.bn >> 6, 4) << 6;
+  constexpr int32_t kIpuK = kPairK - kMpuK;
+  constexpr int32_t kPairs = kHidden / kPairK;
+  const int32_t extra_max = p.tiling.bn > 256 ? p.tiling.bn - 256 : 0;
+
+  const int32_t sa_bytes = kPersistX ? (p.m * kHidden * 2) : (p.m * kPairK * 2);
+  const int32_t sb_bytes = p.tiling.bn * kMpuK * 2;
+  const int32_t se_bytes = extra_max * kIpuK * 2;
+  int8_t* sram_a[2];
+  int8_t* sram_b_even[2];
+  int8_t* sram_b_ext[2];
+  sram_a[0] = sram;
+  sram_a[1] = kPersistX ? sram_a[0] : (sram_a[0] + sa_bytes);
+  sram_b_even[0] = (kPersistX ? sram_a[0] : sram_a[1]) + sa_bytes;
+  sram_b_even[1] = sram_b_even[0] + sb_bytes;
+  sram_b_ext[0] = sram_b_even[1] + sb_bytes;
+  sram_b_ext[1] = sram_b_ext[0] + se_bytes;
+
+  bfloat16_t* nram_a0 = reinterpret_cast<bfloat16_t*>(nram);
+  bfloat16_t* nram_a1 = nram_a0 + p.m * kMpuK;
+  float* acc = reinterpret_cast<float*>(
+      nram + kDecNramBytes - p.m * ncore_max * 2 - p.m * ncore_max * 4);
+  bfloat16_t* out16 = reinterpret_cast<bfloat16_t*>(acc + p.m * ncore_max);
+
+  const uint32_t wram_even_elems =
+      static_cast<uint32_t>(ncore_max * kMpuK) >> 4;
+  const uint32_t wram_odd_elems = static_cast<uint32_t>(ncore_max * kIpuK) >> 4;
+  bfloat16_t* wram_even = reinterpret_cast<bfloat16_t*>(wram);
+  bfloat16_t* wram_odd[kWramSlots];
+  wram_odd[0] = wram_even + wram_even_elems;
+  wram_odd[1] = wram_odd[0] + wram_odd_elems;
+  if (kWramSlots > 2) {
+    wram_odd[kWramSlots - 1] = wram_odd[1] + wram_odd_elems;
+  }
+  constexpr uint32_t blk1_wram_off =
+      ((static_cast<uint32_t>(kIpuK * 2) + 63u) & ~63u) << 1;
+
+  const int32_t ni = __is_ipu() ? coreId : 0;
+  const int32_t mt = p.m;
+  const int32_t k_rot =
+      (kPairs == 5)
+          ? (p.tiling.bn == 384
+                 ? ((cid * kPairs) / cdim)
+                 : static_cast<int32_t>(static_cast<uint32_t>(cid) %
+                                        static_cast<uint32_t>(kPairs)))
+          : (cid & (kPairs - 1));
+
+  const int32_t my_seg = cp.ipu_seg[ni];
+  const int32_t my_col0 = cp.ipu_col0[ni];
+  const int32_t my_nc = cp.ipu_w[ni];
+  const int32_t my_sram_off = cp.ipu_sram_off[ni];
+  const bool has_blk1 = (my_nc == 128);
+  const Segment& sg = p.seg[my_seg];
+
+  auto mpu_load_pair = [&](int32_t pi, int32_t slot) {
+    const int32_t kp = (pi + k_rot) % kPairs;
+    const int32_t k0 = kp * kPairK;
+    if (kPersistX) {
+      if (pi == 0) {
+        __memcpy_async(sram_a[0], p.x, p.m * kHidden * 2, GDRAM2SRAM);
+      }
+    } else {
+      const bfloat16_t* xa = static_cast<const bfloat16_t*>(p.x) + k0;
+      __memcpy_async(sram_a[slot],
+                     xa,
+                     kPairK * 2,
+                     GDRAM2SRAM,
+                     kPairK * 2,
+                     kHidden * 2,
+                     p.m - 1);
+    }
+    bfloat16_t* dst_b = reinterpret_cast<bfloat16_t*>(sram_b_even[slot]);
+    for (int32_t sb_i = 0; sb_i < cp.nsub; ++sb_i) {
+      const DecodeSubTile& st = cp.sub[sb_i];
+      const bfloat16_t* wb0 =
+          static_cast<const bfloat16_t*>(p.seg[st.seg].weight) +
+          static_cast<size_t>(st.col0) * kHidden + k0;
+      __memcpy_async(dst_b,
+                     wb0,
+                     kMpuK * 2,
+                     GDRAM2SRAM,
+                     kMpuK * 2,
+                     kHidden * 2,
+                     st.width - 1);
+      dst_b += st.width * kMpuK;
+    }
+    if (cp.extra_cnt > 0) {
+      bfloat16_t* dst_ext = reinterpret_cast<bfloat16_t*>(sram_b_ext[slot]);
+      for (int32_t e = 0; e < cp.extra_cnt; ++e) {
+        const bfloat16_t* wbe =
+            static_cast<const bfloat16_t*>(p.seg[cp.extra_seg[e]].weight) +
+            static_cast<size_t>(cp.extra_col0[e]) * kHidden + k0 + kMpuK;
+        __memcpy_async(dst_ext + e * 64 * kIpuK,
+                       wbe,
+                       kIpuK * 2,
+                       GDRAM2SRAM,
+                       kIpuK * 2,
+                       kHidden * 2,
+                       63);
+      }
+    }
+    if (pi == kPairs - 1) {
+      dec_mpu_prefetch_norm_sram(p.norm, sram);
+    }
+    __sync_io();
+  };
+
+  auto ipu_load_odd_blk0 = [&](int32_t pi, int32_t slot) {
+    if (my_nc > 0) {
+      const int32_t kp = (pi + k_rot) % kPairs;
+      const int32_t k1 = kp * kPairK + kMpuK;
+      const bfloat16_t* wb1 = static_cast<const bfloat16_t*>(sg.weight) +
+                              static_cast<size_t>(my_col0) * kHidden + k1;
+      dec_load_filter_gdram_lt16(wram_odd[slot], wb1, 64, kIpuK, kHidden);
+    }
+  };
+
+  // Prologue: pair 0
+  if (__is_mpu()) {
+    mpu_load_pair(0, 0);
+  } else {
+    ipu_load_odd_blk0(0, 0);
+  }
+  __sync_cluster_wait(0, 5, true, true, false, true, true, false);
+
+  int32_t ws = 0;
+  int32_t nws = 1;
+  for (int32_t pi = 0; pi < kPairs; ++pi) {
+    const int32_t ps = pi & 1;
+    const int32_t ns = ps ^ 1;
+    const bool has_next = (pi + 1) < kPairs;
+
+    if (__is_mpu()) {
+      if (has_next) {
+        mpu_load_pair(pi + 1, ns);
+      }
+    } else {
+      // 3-slot wram_odd guarantees wram_odd[nws] is 2 iterations old (already
+      // drained by prior pair's Compute->Move sync); 2-slot waits Compute->IO0.
+      if (has_next) {
+        if (kWramSlots == 2 && pi > 0) {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      true,
+                                      false,
+                                      false,
+                                      false>();
+        }
+        ipu_load_odd_blk0(pi + 1, nws);
+      }
+      if (my_nc > 0) {
+        const int32_t kp = (pi + k_rot) % kPairs;
+        const int8_t* sa_src =
+            kPersistX ? (sram_a[0] + kp * kPairK * 2) : sram_a[ps];
+        constexpr int32_t sa_stride = (kPersistX ? kHidden : kPairK) * 2;
+        if (pi > 0) {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+        }
+        if (kMpuK >= 512) {
+          // The odd half can run first because its weight is already in WRAM.
+          __memcpy_async(nram_a1,
+                         sa_src + kMpuK * 2,
+                         kIpuK * 2,
+                         SRAM2NRAM,
+                         kIpuK * 2,
+                         sa_stride,
+                         mt - 1);
+          if (has_blk1) {
+            dec_move_filter_lt16(
+                wram_odd[ws] + blk1_wram_off,
+                reinterpret_cast<const bfloat16_t*>(sram_b_ext[ps]) +
+                    ni * 64 * kIpuK,
+                64,
+                kIpuK,
+                kIpuK);
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+
+          if (pi == 0) {
+            __bang_conv(
+                acc, nram_a1, wram_odd[ws], kIpuK, mt, 1, 1, 1, 1, 1, my_nc);
+          } else {
+            __bang_conv_partial(acc,
+                                nram_a1,
+                                wram_odd[ws],
+                                acc,
+                                kIpuK,
+                                mt,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                my_nc);
+          }
+
+          // Overlap Move(nram_a0 + wram_even) with the odd convolution.
+          __memcpy_async(nram_a0,
+                         sa_src,
+                         kMpuK * 2,
+                         SRAM2NRAM,
+                         kMpuK * 2,
+                         sa_stride,
+                         mt - 1);
+          dec_move_filter_lt16(
+              wram_even,
+              reinterpret_cast<const bfloat16_t*>(sram_b_even[ps]) +
+                  my_sram_off * kMpuK,
+              my_nc,
+              kMpuK,
+              kMpuK);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+
+          if (pi == kPairs - 1 && !sg.fp32_out) {
+            dec_conv_last_bf16(
+                out16, nram_a0, wram_even, acc, kMpuK, mt, my_nc);
+          } else {
+            __bang_conv_partial(
+                acc, nram_a0, wram_even, acc, kMpuK, mt, 1, 1, 1, 1, 1, my_nc);
+          }
+        } else {
+          // For kMpuK=256 (kIpuK=768), even Move is ~2x smaller than nram_a1,
+          // so even-first launches conv sooner and overlaps nram_a1 Move.
+          __memcpy_async(nram_a0,
+                         sa_src,
+                         kMpuK * 2,
+                         SRAM2NRAM,
+                         kMpuK * 2,
+                         sa_stride,
+                         mt - 1);
+          dec_move_filter_lt16(
+              wram_even,
+              reinterpret_cast<const bfloat16_t*>(sram_b_even[ps]) +
+                  my_sram_off * kMpuK,
+              my_nc,
+              kMpuK,
+              kMpuK);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+
+          if (pi == 0) {
+            __bang_conv(
+                acc, nram_a0, wram_even, kMpuK, mt, 1, 1, 1, 1, 1, my_nc);
+          } else {
+            __bang_conv_partial(
+                acc, nram_a0, wram_even, acc, kMpuK, mt, 1, 1, 1, 1, 1, my_nc);
+          }
+
+          __memcpy_async(nram_a1,
+                         sa_src + kMpuK * 2,
+                         kIpuK * 2,
+                         SRAM2NRAM,
+                         kIpuK * 2,
+                         sa_stride,
+                         mt - 1);
+          if (has_blk1) {
+            dec_move_filter_lt16(
+                wram_odd[ws] + blk1_wram_off,
+                reinterpret_cast<const bfloat16_t*>(sram_b_ext[ps]) +
+                    ni * 64 * kIpuK,
+                64,
+                kIpuK,
+                kIpuK);
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+
+          if (pi == kPairs - 1 && !sg.fp32_out) {
+            dec_conv_last_bf16(
+                out16, nram_a1, wram_odd[ws], acc, kIpuK, mt, my_nc);
+          } else {
+            __bang_conv_partial(acc,
+                                nram_a1,
+                                wram_odd[ws],
+                                acc,
+                                kIpuK,
+                                mt,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                my_nc);
+          }
+        }
+
+        if (pi == kPairs - 1) {
+          const int32_t esize = sg.fp32_out ? 4 : 2;
+          int8_t* dst = static_cast<int8_t*>(sg.out) +
+                        static_cast<size_t>(my_col0) * esize;
+          void* src =
+              sg.fp32_out ? static_cast<void*>(acc) : static_cast<void*>(out16);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      true,
+                                      false,
+                                      false>();
+          __memcpy_io1_async(dst,
+                             src,
+                             my_nc * esize,
+                             NRAM2GDRAM,
+                             sg.ld * esize,
+                             my_nc * esize,
+                             mt - 1);
+        }
+      }
+    }
+    if (has_next) {
+      __sync_cluster_wait(0, 5, true, true, false, true, true, false);
+      ws = nws;
+      nws = (nws + 1 == kWramSlots) ? 0 : (nws + 1);
+    }
+  }
+
+  if (__is_ipu()) {
+    __sync_compute();
+    __sync_io();
+    __sync_all_ipu();
+    dec_norm_tail(p.norm, nram, sram, cid, cdim, p.m);
+  }
+}
+
+// Four pairs of 1280 K elements are staged in 256-element steps. Double
+// buffering overlaps transfers of the next step with the current convolution.
+template <int32_t kMpuSubs, int32_t kIpuSubs>
+__mlu_global__ void decode_large_hybrid_kernel(DecodeParams p) {
+  __nram__ int8_t nram[kDecNramBytes];
+  __wram__ int8_t wram[kDecWramBytes];
+  __mlu_shared__ int8_t sram[kDecSramBytes];
+
+  const int32_t cid = clusterId;
+  const int32_t cdim = clusterDim;
+  const DecodeClusterPlan& cp = p.tiling.plan[cid];
+  constexpr int32_t kSubK = 256;
+  constexpr int32_t kMpuK = kMpuSubs * kSubK;
+  constexpr int32_t kPairK = (kMpuSubs + kIpuSubs) * kSubK;  // 1280
+  constexpr int32_t kPairs = kHidden / kPairK;               // 4
+
+  const int32_t sa_bytes = p.m * kPairK * 2;
+  const int32_t sb_bytes = p.tiling.bn * kMpuK * 2;
+  int8_t* sram_a[2];
+  int8_t* sram_b[2];
+  sram_a[0] = sram;
+  sram_a[1] = sram_a[0] + sa_bytes;
+  sram_b[0] = sram_a[1] + sa_bytes;
+  sram_b[1] = sram_b[0] + sb_bytes;
+
+  bfloat16_t* nram_a[2];
+  nram_a[0] = reinterpret_cast<bfloat16_t*>(nram);
+  nram_a[1] = nram_a[0] + p.m * kSubK;
+  float* acc = reinterpret_cast<float*>(nram + kDecNramBytes - p.m * 64 * 2 -
+                                        p.m * 64 * 4);
+  bfloat16_t* out16 = reinterpret_cast<bfloat16_t*>(acc + p.m * 64);
+
+  constexpr uint32_t sub_wram_elems = static_cast<uint32_t>(64 * kSubK) >> 4;
+  constexpr uint32_t even_slot_elems = kMpuSubs * sub_wram_elems;
+  constexpr uint32_t odd_slot_elems = kIpuSubs * sub_wram_elems;
+  bfloat16_t* wram_even = reinterpret_cast<bfloat16_t*>(wram);
+  bfloat16_t* wram_odd[3];
+  wram_odd[0] = wram_even + even_slot_elems;
+  wram_odd[1] = wram_odd[0] + odd_slot_elems;
+  wram_odd[2] = wram_odd[1] + odd_slot_elems;
+
+  const int32_t ni = __is_ipu() ? coreId : 0;
+  const int32_t mt = p.m;
+  const int32_t k_rot =
+      (kPairs == 5)
+          ? (p.tiling.bn == 384
+                 ? ((cid * kPairs) / cdim)
+                 : static_cast<int32_t>(static_cast<uint32_t>(cid) %
+                                        static_cast<uint32_t>(kPairs)))
+          : (cid & (kPairs - 1));
+
+  const int32_t my_seg = cp.ipu_seg[ni];
+  const int32_t my_col0 = cp.ipu_col0[ni];
+  const int32_t my_nc = cp.ipu_w[ni];  // 64 or 0 on c=0
+  const int32_t my_sram_off = cp.ipu_sram_off[ni];
+  const Segment& sg = p.seg[my_seg];
+
+  auto mpu_load_pair = [&](int32_t pi, int32_t slot) {
+    const int32_t kp = (pi + k_rot) % kPairs;
+    const int32_t k0 = kp * kPairK;
+    const bfloat16_t* xa = static_cast<const bfloat16_t*>(p.x) + k0;
+    __memcpy_async(sram_a[slot],
+                   xa,
+                   kPairK * 2,
+                   GDRAM2SRAM,
+                   kPairK * 2,
+                   kHidden * 2,
+                   p.m - 1);
+    const DecodeSubTile& st = cp.sub[0];
+    const bfloat16_t* wb0 =
+        static_cast<const bfloat16_t*>(p.seg[st.seg].weight) +
+        static_cast<size_t>(st.col0) * kHidden + k0;
+    __memcpy_async(sram_b[slot],
+                   wb0,
+                   kMpuK * 2,
+                   GDRAM2SRAM,
+                   kMpuK * 2,
+                   kHidden * 2,
+                   st.width - 1);
+    if (pi == kPairs - 1) {
+      dec_mpu_prefetch_norm_sram(p.norm, sram);
+    }
+    __sync_io();
+  };
+
+  auto ipu_load_odd = [&](int32_t pi, int32_t slot) {
+    if (my_nc > 0) {
+      const int32_t kp = (pi + k_rot) % kPairs;
+      const int32_t k1 = kp * kPairK + kMpuK;
+      const bfloat16_t* wb1 = static_cast<const bfloat16_t*>(sg.weight) +
+                              static_cast<size_t>(my_col0) * kHidden + k1;
+      for (int32_t s = 0; s < kIpuSubs; ++s) {
+        dec_load_filter_gdram_lt16(wram_odd[slot] + s * sub_wram_elems,
+                                   wb1 + s * kSubK,
+                                   64,
+                                   kSubK,
+                                   kHidden);
+      }
+    }
+  };
+
+  if (__is_mpu()) {
+    mpu_load_pair(0, 0);
+  } else {
+    ipu_load_odd(0, 0);
+  }
+  __sync_cluster_wait(0, 5, true, true, false, true, true, false);
+
+  int32_t ws = 0;
+  int32_t nws = 1;
+  for (int32_t pi = 0; pi < kPairs; ++pi) {
+    const int32_t ps = pi & 1;
+    const int32_t ns = ps ^ 1;
+    const bool has_next = (pi + 1) < kPairs;
+
+    if (__is_mpu()) {
+      if (has_next) {
+        mpu_load_pair(pi + 1, ns);
+      }
+    } else {
+      if (has_next) {
+        ipu_load_odd(pi + 1, nws);
+      }
+      if (my_nc > 0) {
+        if (pi > 0) {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+        }
+        // Sub-step 0 (IPU odd[0]): Move nram_a[0] only
+        __memcpy_async(nram_a[0],
+                       sram_a[ps] + kMpuK * 2,
+                       kSubK * 2,
+                       SRAM2NRAM,
+                       kSubK * 2,
+                       kPairK * 2,
+                       mt - 1);
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+        if (pi == 0) {
+          __bang_conv(
+              acc, nram_a[0], wram_odd[ws], kSubK, mt, 1, 1, 1, 1, 1, 64);
+        } else {
+          __bang_conv_partial(
+              acc, nram_a[0], wram_odd[ws], acc, kSubK, mt, 1, 1, 1, 1, 1, 64);
+        }
+
+        // Remaining IPU odd sub-steps (s = 1 .. kIpuSubs - 1)
+        for (int32_t s = 1; s < kIpuSubs; ++s) {
+          const int32_t buf = s & 1;
+          __memcpy_async(nram_a[buf],
+                         sram_a[ps] + (kMpuK + s * kSubK) * 2,
+                         kSubK * 2,
+                         SRAM2NRAM,
+                         kSubK * 2,
+                         kPairK * 2,
+                         mt - 1);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          __bang_conv_partial(acc,
+                              nram_a[buf],
+                              wram_odd[ws] + s * sub_wram_elems,
+                              acc,
+                              kSubK,
+                              mt,
+                              1,
+                              1,
+                              1,
+                              1,
+                              1,
+                              64);
+        }
+
+        // MPU even sub-steps (ms = 0 .. kMpuSubs - 1)
+        for (int32_t ms = 0; ms < kMpuSubs; ++ms) {
+          const int32_t s = kIpuSubs + ms;
+          const int32_t buf = s & 1;
+          __memcpy_async(nram_a[buf],
+                         sram_a[ps] + ms * kSubK * 2,
+                         kSubK * 2,
+                         SRAM2NRAM,
+                         kSubK * 2,
+                         kPairK * 2,
+                         mt - 1);
+          dec_move_filter_lt16(wram_even + ms * sub_wram_elems,
+                               reinterpret_cast<const bfloat16_t*>(sram_b[ps]) +
+                                   my_sram_off * kMpuK + ms * kSubK,
+                               64,
+                               kSubK,
+                               kMpuK);
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          if (ms + 1 < kMpuSubs) {
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        true,
+                                        false>();
+          }
+          if (pi == kPairs - 1 && ms == kMpuSubs - 1) {
+            dec_conv_last_bf16(out16,
+                               nram_a[buf],
+                               wram_even + ms * sub_wram_elems,
+                               acc,
+                               kSubK,
+                               mt,
+                               64);
+            int8_t* dst =
+                static_cast<int8_t*>(sg.out) + static_cast<size_t>(my_col0) * 2;
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        true,
+                                        false,
+                                        false>();
+            __memcpy_io1_async(
+                dst, out16, 64 * 2, NRAM2GDRAM, sg.ld * 2, 64 * 2, mt - 1);
+          } else {
+            __bang_conv_partial(acc,
+                                nram_a[buf],
+                                wram_even + ms * sub_wram_elems,
+                                acc,
+                                kSubK,
+                                mt,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                64);
+          }
+        }
+      }
+    }
+    if (has_next) {
+      __sync_cluster_wait(0, 5, true, true, false, true, true, false);
+      ws = nws;
+      nws = (nws == 2) ? 0 : (nws + 1);
+    }
+  }
+
+  if (__is_ipu()) {
+    __sync_compute();
+    __sync_io();
+    __sync_all_ipu();
+    dec_norm_tail(p.norm, nram, sram, cid, cdim, p.m);
+  }
+}
+
+// The four IPUs split rows and each loads its own activations.
+template <int32_t kB, int32_t kPair>
+__mlu_global__ void decode_balanced_kernel(DecodeParams p) {
+  __nram__ int8_t nram[kDecNramBytes];
+  __wram__ int8_t wram[kDecWramBytes];
+  __mlu_shared__ int8_t sram[kDecSramBytes];
+
+  const int32_t cid = clusterId;
+  const int32_t cdim = clusterDim;
+  const DecodeClusterPlan& cp = p.tiling.plan[cid];
+  constexpr int32_t kb = kB;
+  constexpr int32_t steps = kHidden / kb;
+  const int32_t mt_max = DEC_DIV_UP(p.m, 4);
+
+  bfloat16_t* sram_b[2];
+  sram_b[0] = reinterpret_cast<bfloat16_t*>(sram);
+  sram_b[1] = sram_b[0] + kPair * p.tiling.bn * kb;
+
+  bfloat16_t* nram_a[2];
+  nram_a[0] = reinterpret_cast<bfloat16_t*>(nram);
+  nram_a[1] = nram_a[0] + mt_max * kb;
+  float* acc =
+      reinterpret_cast<float*>(nram + kDecNramBytes - mt_max * p.tiling.bn * 2 -
+                               mt_max * p.tiling.bn * 4);
+  bfloat16_t* out16 = reinterpret_cast<bfloat16_t*>(acc + mt_max * p.tiling.bn);
+
+  bfloat16_t* wram_b[2];
+  wram_b[0] = reinterpret_cast<bfloat16_t*>(wram);
+  wram_b[1] = wram_b[0] + (static_cast<uint32_t>(p.tiling.bn * kb) >> 4);
+
+  const int32_t mi = __is_ipu() ? coreId : 0;
+  const int32_t base = p.m >> 2;
+  const int32_t rem = p.m & 3;
+  const int32_t mt = base + (mi < rem ? 1 : 0);
+  const int32_t moff = mi * base + (mi < rem ? mi : rem);
+  const int32_t k_rot =
+      static_cast<int32_t>(static_cast<uint32_t>(cid) %
+                           static_cast<uint32_t>(steps / kPair)) *
+      kPair;
+  const int32_t total_w = cp.total_w;
+  const int32_t nsub = cp.nsub;
+
+  for (int32_t it = 0; it <= steps; ++it) {
+    const bool has_cur = it < steps;
+    const bool has_prev = it > 0;
+    const int32_t ks = has_cur ? (it + k_rot) % steps : 0;
+    const uint32_t uit = static_cast<uint32_t>(it);
+    constexpr uint32_t kPairShift =
+        (kPair == 1) ? 0u : ((kPair == 2) ? 1u : 2u);
+    constexpr uint32_t kPairMask = static_cast<uint32_t>(kPair - 1);
+    bfloat16_t* sb = sram_b[(uit >> kPairShift) & 1u];
+    const bool is_pair_start = (uit & kPairMask) == 0u;
+
+    if (has_cur && __is_mpu() && is_pair_start) {
+      bfloat16_t* dst_b = sb;
+      for (int32_t sb_i = 0; sb_i < nsub; ++sb_i) {
+        const DecodeSubTile& st = cp.sub[sb_i];
+        const bfloat16_t* wb =
+            static_cast<const bfloat16_t*>(p.seg[st.seg].weight) +
+            static_cast<size_t>(st.col0) * kHidden + ks * kb;
+        __memcpy_async(dst_b,
+                       wb,
+                       kPair * kb * 2,
+                       GDRAM2SRAM,
+                       kPair * kb * 2,
+                       kHidden * 2,
+                       st.width - 1);
+        dst_b += st.width * kPair * kb;
+      }
+      if (it == steps - kPair) {
+        dec_mpu_prefetch_norm_sram(p.norm, sram);
+      }
+      __sync_io();
+    }
+    if (!has_cur || is_pair_start) {
+      __sync_cluster_wait(0, 5, true, true, false, true, true, false);
+    }
+    if (__is_ipu()) {
+      if (has_cur && mt > 0) {
+        if (it > 0) {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      true,
+                                      false,
+                                      true,
+                                      false>();
+        }
+        const bfloat16_t* xa = static_cast<const bfloat16_t*>(p.x) +
+                               static_cast<size_t>(moff) * kHidden + ks * kb;
+        __memcpy_io0_async(nram_a[it & 1],
+                           xa,
+                           kb * 2,
+                           GDRAM2NRAM,
+                           kb * 2,
+                           kHidden * 2,
+                           mt - 1);
+        const int32_t sub_k = static_cast<int32_t>(uit & kPairMask) * kb;
+        dec_move_filter_lt16(
+            wram_b[it & 1], sb + sub_k, total_w, kb, kPair * kb);
+      }
+      if (has_prev && mt > 0) {
+        const int32_t prev_s = it - 1;
+        bfloat16_t* a = nram_a[prev_s & 1];
+        bfloat16_t* w = wram_b[prev_s & 1];
+        const bool first = (prev_s == 0);
+        const bool last = (prev_s == steps - 1);
+        int32_t col_off = 0;
+        for (int32_t j = 0; j < nsub; ++j) {
+          const DecodeSubTile& st = cp.sub[j];
+          const Segment& sg = p.seg[st.seg];
+          const int32_t cw = st.width;
+          float* aj = acc + mt_max * col_off;
+          bfloat16_t* wj = w + (col_off >> 4) * kb;
+          bfloat16_t* oj = out16 + mt_max * col_off;
+          if (last && !sg.fp32_out) {
+            dec_conv_last_bf16(oj, a, wj, aj, kb, mt, cw);
+          } else if (first) {
+            __bang_conv(aj, a, wj, kb, mt, 1, 1, 1, 1, 1, cw);
+          } else {
+            __bang_conv_partial(aj, a, wj, aj, kb, mt, 1, 1, 1, 1, 1, cw);
+          }
+          if (last) {
+            const int32_t esize = sg.fp32_out ? 4 : 2;
+            int8_t* dst = static_cast<int8_t*>(sg.out) +
+                          (static_cast<size_t>(moff) * sg.ld + st.col0) * esize;
+            void* src =
+                sg.fp32_out ? static_cast<void*>(aj) : static_cast<void*>(oj);
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        false,
+                                        true,
+                                        false,
+                                        false>();
+            __memcpy_io1_async(dst,
+                               src,
+                               cw * esize,
+                               NRAM2GDRAM,
+                               sg.ld * esize,
+                               cw * esize,
+                               mt - 1);
+          }
+          col_off += cw;
+        }
+      }
+      const bool next_is_barrier =
+          (it + 1 == steps) || (((uit + 1u) & kPairMask) == 0u);
+      if (next_is_barrier) {
+        __sync_io0_io1_move_compute<true,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    true,
+                                    true>();
+      } else {
+        __sync_io0_io1_move_compute<true,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+      }
+    }
+  }
+
+  if (__is_ipu()) {
+    __sync_io();
+    __sync_all_ipu();
+    dec_norm_tail(p.norm, nram, sram, cid, cdim, p.m);
+  }
+}
+
+int32_t launch_decode(const ProjectionArgs& args, cnrtQueue_t queue) {
+  static const DecodeTiling kTilings[] = {build_tiling(/*c_mode=*/0),
+                                          build_tiling(/*c_mode=*/1),
+                                          build_tiling(/*c_mode=*/2)};
+  DecodeParams g{};
+  init_projection(g, args);
+  g.tiling = kTilings[args.c];
+
+  cnrtDim3_t fused_dim = {32, 1, 1};
+  if (args.c == 0 && args.m >= 48 && args.m <= 128) {
+    if (args.m >= 80) {
+      decode_large_hybrid_kernel<1, 4>
+          <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+    } else {
+      decode_large_hybrid_kernel<2, 3>
+          <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+    }
+    return cnrtGetLastError();
+  }
+  const bool use_hybrid = (args.c == 0 && args.m < 48) ||
+                          (args.c == 1 && args.m <= 64) ||
+                          (args.c == 2 && args.m <= 76);
+  if (use_hybrid) {
+    if (args.c == 0) {
+      if (args.m <= 25) {
+        decode_hybrid_kernel<2560, 1024, true, 2>
+            <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+      } else if (args.m <= 36) {
+        decode_hybrid_kernel<2560, 1024, false, 2>
+            <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+      } else {
+        decode_hybrid_kernel<1280, 512, false, 3>
+            <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+      }
+    } else if (args.c == 2 && args.m > 30) {
+      decode_hybrid_kernel<1280, 512, false, 2>
+          <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+    } else if (args.m <= 25) {
+      decode_hybrid_kernel<1024, 512, true, 3>
+          <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+    } else {
+      decode_hybrid_kernel<1024, 512, false, 3>
+          <<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+    }
+  } else if (args.c == 0 && args.m <= 172) {
+    decode_balanced_kernel<512, 2><<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+  } else if (args.c != 0 && args.m <= 150) {
+    decode_balanced_kernel<256, 4><<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+  } else {
+    decode_balanced_kernel<256, 2><<<fused_dim, cnrtFuncTypeUnion8, queue>>>(g);
+  }
+  return cnrtGetLastError();
+}
+
+}  // namespace xllm::kernel::mlu::bangc::projection

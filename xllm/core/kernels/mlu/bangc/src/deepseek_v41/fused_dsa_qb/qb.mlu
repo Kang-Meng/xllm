@@ -582,14 +582,14 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
                      64 * kScaleCh * sizeof(bfloat16_t),
                      GDRAM2SRAM);
     }
-    const int32_t m_h0 = (first_m < kDealM) ? first_m : kDealM;
+    const int32_t m_h0 = (first_m + 1) >> 1;
     load_sram_async(
         sram_a, q_int8, static_cast<uint32_t>(m_h0) * kK * sizeof(int8_t));
-    if (first_m > kDealM) {
+    if (first_m > m_h0) {
       load_sram_async(
           sram_a + kHalfBytesA,
-          q_int8 + static_cast<int64_t>(kDealM) * kK,
-          static_cast<uint32_t>(first_m - kDealM) * kK * sizeof(int8_t));
+          q_int8 + static_cast<int64_t>(m_h0) * kK,
+          static_cast<uint32_t>(first_m - m_h0) * kK * sizeof(int8_t));
     }
     load_sram_async(
         sram_tscale,
@@ -665,18 +665,19 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
           const int32_t m0_next = next_ms * kBlockM;
           const int32_t blk_m_next =
               (m - m0_next < kBlockM) ? (m - m0_next) : kBlockM;
-          const int32_t q_chunk = nb_ld - 4;
-          const int32_t r_in_blk = q_chunk * 64;
-          if (blk_m_next > r_in_blk) {
-            const int32_t chunk_rows =
-                (blk_m_next - r_in_blk < 64) ? (blk_m_next - r_in_blk) : 64;
-            int8_t* dst_sram_a = sram_a + (next_ms & 1) * kSlotBytesA +
-                                 (q_chunk >> 1) * kHalfBytesA +
-                                 (q_chunk & 1) * (64 * kK);
-            load_sram_async(
-                dst_sram_a,
-                q_int8 + static_cast<int64_t>(m0_next + r_in_blk) * kK,
-                static_cast<uint32_t>(chunk_rows) * kK * sizeof(int8_t));
+          const int32_t first_half = (blk_m_next + 1) >> 1;
+          const int32_t chunk = nb_ld - 4;
+          const int32_t half_idx = chunk >> 1;
+          const int32_t start = (chunk & 1) * 64;
+          const int32_t rows = half_idx ? blk_m_next - first_half : first_half;
+          if (rows > start) {
+            const int32_t count = (rows - start < 64) ? rows - start : 64;
+            int8_t* dst = sram_a + (next_ms & 1) * kSlotBytesA +
+                          half_idx * kHalfBytesA + start * kK;
+            const int32_t row = m0_next + half_idx * first_half + start;
+            load_sram_async(dst,
+                            q_int8 + static_cast<int64_t>(row) * kK,
+                            static_cast<uint32_t>(count) * kK);
           }
         } else if (nb_ld == 8 && (ms_ld + 1) < num_m_steps) {
           const int32_t next_ms = ms_ld + 1;
@@ -703,7 +704,6 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
     if (__is_ipu()) {
       const int32_t ipu_m_idx = coreId >> 1;
       const int32_t ipu_n_idx = coreId & 1;
-      const int32_t row_off = ipu_m_idx * kDealM;
       int8_t* wram_b0 = wram_buf;
       int8_t* wram_b1 = wram_buf + (kDealN / 16) * kK * sizeof(int8_t);
       bfloat16_t* wram_ws0 = reinterpret_cast<bfloat16_t*>(wram_buf + 24576);
@@ -715,11 +715,9 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
       if (s_st >= 0 && s_st < total_steps) {
         const int32_t m0_st = ms_st * kBlockM;
         const int32_t blk_m_st = (m - m0_st < kBlockM) ? (m - m0_st) : kBlockM;
-        const int32_t cur_m_st =
-            (blk_m_st > row_off)
-                ? ((blk_m_st - row_off < kDealM) ? (blk_m_st - row_off)
-                                                 : kDealM)
-                : 0;
+        const int32_t first_half = (blk_m_st + 1) >> 1;
+        const int32_t row_off = ipu_m_idx * first_half;
+        const int32_t cur_m_st = ipu_m_idx ? blk_m_st - first_half : first_half;
         if (cur_m_st > 0) {
           bfloat16_t* src_out = nram_out + (s_st & 1) * (kDealM * kDealN);
           bfloat16_t* row_base =
@@ -786,11 +784,10 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
 
         if (ms_mv == 0 && nb_mv == 0) {
           const int32_t blk_m_mv = (m < kBlockM) ? m : kBlockM;
+          const int32_t first_half = (blk_m_mv + 1) >> 1;
+          const int32_t row_off = ipu_m_idx * first_half;
           const int32_t cur_m_mv =
-              (blk_m_mv > row_off)
-                  ? ((blk_m_mv - row_off < kDealM) ? (blk_m_mv - row_off)
-                                                   : kDealM)
-                  : 0;
+              ipu_m_idx ? blk_m_mv - first_half : first_half;
           if (cur_m_mv > 0) {
             int8_t* src_sram_a = sram_a + ipu_m_idx * kHalfBytesA;
             __memcpy_async(
@@ -805,11 +802,10 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
           const int32_t m0_next = next_ms * kBlockM;
           const int32_t blk_m_next =
               (m - m0_next < kBlockM) ? (m - m0_next) : kBlockM;
+          const int32_t first_half = (blk_m_next + 1) >> 1;
+          const int32_t row_off = ipu_m_idx * first_half;
           const int32_t cur_m_next =
-              (blk_m_next > row_off)
-                  ? ((blk_m_next - row_off < kDealM) ? (blk_m_next - row_off)
-                                                     : kDealM)
-                  : 0;
+              ipu_m_idx ? blk_m_next - first_half : first_half;
           if (nb_mv < 12) {
             const int32_t sub_r = (nb_mv - 8) * 32;
             if (cur_m_next > sub_r) {
@@ -885,11 +881,9 @@ __mlu_global__ void gemm_large_int8(const int8_t* q_int8,
       if (s_cp >= 0 && s_cp < total_steps) {
         const int32_t m0_cp = ms_cp * kBlockM;
         const int32_t blk_m_cp = (m - m0_cp < kBlockM) ? (m - m0_cp) : kBlockM;
-        const int32_t cur_m_cp =
-            (blk_m_cp > row_off)
-                ? ((blk_m_cp - row_off < kDealM) ? (blk_m_cp - row_off)
-                                                 : kDealM)
-                : 0;
+        const int32_t first_half = (blk_m_cp + 1) >> 1;
+        const int32_t row_off = ipu_m_idx * first_half;
+        const int32_t cur_m_cp = ipu_m_idx ? blk_m_cp - first_half : first_half;
         int8_t* cur_wram_b = (s_cp & 1) ? wram_b1 : wram_b0;
         bfloat16_t* cur_wram_ws = (s_cp & 1) ? wram_ws1 : wram_ws0;
         if (cur_m_cp > 0) {
@@ -1526,6 +1520,1030 @@ __mlu_global__ void gemm_small_int8(const bfloat16_t* qr_bf16,
                 [src] "r"(dst_last),
                 [seg] "r"(seg)
               : "memory");
+        }
+      }
+    }
+  }
+  if (__is_ipu()) {
+    __sync_io();
+  }
+}
+
+template <int32_t kIo>
+__mlu_func__ void load_verify_block(int8_t* dst_b,
+                                    float* dst_ws,
+                                    const int8_t* weight,
+                                    const float* weight_scale,
+                                    int32_t nb,
+                                    int32_t lane,
+                                    int32_t sub_bytes_b) {
+  auto load_weight = [&](int8_t* db, const int8_t* sw, int32_t segs) {
+    if constexpr (kIo == 0) {
+      __memcpy_io0_async(
+          db, const_cast<int8_t*>(sw), segs * 64 * kK, GDRAM2SRAM);
+    } else {
+      __memcpy_io1_async(
+          db, const_cast<int8_t*>(sw), segs * 64 * kK, GDRAM2SRAM);
+    }
+  };
+  auto load_scale = [&](float* dw, const float* sws, int32_t cnt) {
+    if constexpr (kIo == 0) {
+      __memcpy_io0_async(
+          dw, const_cast<float*>(sws), cnt * sizeof(float), GDRAM2SRAM);
+    } else {
+      __memcpy_io1_async(
+          dw, const_cast<float*>(sws), cnt * sizeof(float), GDRAM2SRAM);
+    }
+  };
+  if (nb < 8) {
+    const int32_t col0 = (nb * 8 + lane) * kHeadDim;
+    load_weight(dst_b, weight + static_cast<int64_t>(col0) * kK, 4);
+    load_scale(dst_ws, weight_scale + col0, 256);
+  } else if (nb < 12) {
+    const int32_t h0 = ((nb - 8) * 8 + lane) * 2;
+#pragma unroll
+    for (int32_t u = 0; u < 2; ++u) {
+      const int32_t col_u = (h0 + u) * kHeadDim + 256;
+      load_weight(dst_b + (2 * u) * sub_bytes_b,
+                  weight + static_cast<int64_t>(col_u) * kK,
+                  2);
+      load_scale(dst_ws + u * 128, weight_scale + col_u, 128);
+    }
+  } else {
+    const int32_t sub_off = (nb < 14) ? 448 : 384;
+    const int32_t g = ((nb < 14) ? (nb - 12) : (nb - 14)) * 8 + lane;
+#pragma unroll
+    for (int32_t u = 0; u < 4; ++u) {
+      const int32_t col_u = (4 * g + u) * kHeadDim + sub_off;
+      load_weight(dst_b + u * sub_bytes_b,
+                  weight + static_cast<int64_t>(col_u) * kK,
+                  1);
+      load_scale(dst_ws + u * 64, weight_scale + col_u, 64);
+    }
+  }
+}
+
+template <bool kNormalStore>
+__mlu_func__ void store_verify_tile(int32_t s_idx,
+                                    bfloat16_t* src_out,
+                                    bfloat16_t* out_bf16,
+                                    int32_t row_off,
+                                    int32_t cur_m,
+                                    int32_t ipu_n_idx) {
+  constexpr int32_t kN = 32768;
+
+  if (cur_m <= 0) {
+    return;
+  }
+  const uint32_t seg = static_cast<uint32_t>(cur_m - 1);
+  bfloat16_t* row_base = out_bf16 + static_cast<int64_t>(row_off) * kN;
+  if (s_idx < 12) {
+    int32_t col_off = 0;
+    if (s_idx < 8) {
+      col_off = (s_idx * 8 + taskIdY) * kHeadDim + ipu_n_idx * 128;
+    } else {
+      const int32_t h_st = ((s_idx - 8) * 8 + taskIdY) * 2 + ipu_n_idx;
+      col_off = h_st * kHeadDim + 256;
+    }
+    bfloat16_t* dst_g = row_base + col_off;
+    if constexpr (kNormalStore) {
+      if ((s_idx & 1) == 0) {
+        asm volatile(
+            "st.stride.async.gdram.nram.io0.dcmnormal [%[dst]], [%[src]], 256, "
+            "%[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_g),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+      } else {
+        asm volatile(
+            "st.stride.async.gdram.nram.io1.dcmnormal [%[dst]], [%[src]], 256, "
+            "%[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_g),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+      }
+    } else {
+      if ((s_idx & 1) == 0) {
+        asm volatile(
+            "st.stride.async.gdram.nram.io0.dcmtransient [%[dst]], [%[src]], "
+            "256, %[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_g),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+      } else {
+        asm volatile(
+            "st.stride.async.gdram.nram.io1.dcmtransient [%[dst]], [%[src]], "
+            "256, %[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_g),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+      }
+    }
+  } else {
+    const int32_t sub_off = (s_idx < 14) ? 448 : 384;
+    const int32_t g =
+        ((s_idx < 14) ? (s_idx - 12) : (s_idx - 14)) * 8 + taskIdY;
+    const int32_t h_a = 4 * g + 2 * ipu_n_idx;
+    bfloat16_t* dst_a = row_base + h_a * kHeadDim + sub_off;
+    bfloat16_t* dst_b = row_base + (h_a + 1) * kHeadDim + sub_off;
+    if constexpr (kNormalStore) {
+      if ((s_idx & 1) == 0) {
+        asm volatile(
+            "st.stride.async.gdram.nram.io0.dcmnormal [%[dst]], [%[src]], 128, "
+            "%[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_a),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+        asm volatile(
+            "st.stride.async.gdram.nram.io0.dcmnormal [%[dst]], [%[src]], 128, "
+            "%[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_b),
+              [src] "r"(src_out + 64),
+              [seg] "r"(seg)
+            : "memory");
+      } else {
+        asm volatile(
+            "st.stride.async.gdram.nram.io1.dcmnormal [%[dst]], [%[src]], 128, "
+            "%[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_a),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+        asm volatile(
+            "st.stride.async.gdram.nram.io1.dcmnormal [%[dst]], [%[src]], 128, "
+            "%[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_b),
+              [src] "r"(src_out + 64),
+              [seg] "r"(seg)
+            : "memory");
+      }
+    } else {
+      if ((s_idx & 1) == 0) {
+        asm volatile(
+            "st.stride.async.gdram.nram.io0.dcmtransient [%[dst]], [%[src]], "
+            "128, %[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_a),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+        asm volatile(
+            "st.stride.async.gdram.nram.io0.dcmtransient [%[dst]], [%[src]], "
+            "128, %[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_b),
+              [src] "r"(src_out + 64),
+              [seg] "r"(seg)
+            : "memory");
+      } else {
+        asm volatile(
+            "st.stride.async.gdram.nram.io1.dcmtransient [%[dst]], [%[src]], "
+            "128, %[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_a),
+              [src] "r"(src_out),
+              [seg] "r"(seg)
+            : "memory");
+        asm volatile(
+            "st.stride.async.gdram.nram.io1.dcmtransient [%[dst]], [%[src]], "
+            "128, %[stride], 256, %[seg];\n\t"
+            :
+            : [stride] "i"(kN * sizeof(bfloat16_t)),
+              [dst] "r"(dst_b),
+              [src] "r"(src_out + 64),
+              [seg] "r"(seg)
+            : "memory");
+      }
+    }
+  }
+}
+
+__mlu_global__ void gemm_verify_int8(const bfloat16_t* qr_bf16,
+                                     const float* smooth,
+                                     const int8_t* weight,
+                                     const float* weight_scale,
+                                     const int32_t* positions,
+                                     const float* rope_cache,
+                                     int32_t rope_rows,
+                                     bfloat16_t* out_bf16,
+                                     int32_t m) {
+  constexpr int32_t kMaxM = 192;
+  constexpr int32_t kDealM = 96;
+  constexpr int32_t kBlockN = 256;
+  constexpr int32_t kDealN = 128;
+  constexpr int32_t kQuantChunk = 24;
+  constexpr int32_t kSubBytesB = 64 * kK;
+  constexpr int32_t kSlotBytesB = 4 * kSubBytesB;
+  constexpr int32_t kHalfBytesA = kDealM * kK + 512;
+  constexpr int32_t kMyBlocks = 16;
+
+  __mlu_shared__ int8_t sram_a[2 * kHalfBytesA];
+  __mlu_shared__ float sram_tscale[kMaxM];
+  __mlu_shared__ int8_t sram_b[3 * kSlotBytesB];
+  __mlu_shared__ float sram_wscale[3 * kBlockN];
+  alignas(128) __mlu_shared__ float sram_cs_raw[kMaxM * 128];
+
+  alignas(128) __nram__ int8_t nram_a[kDealM * kK];  // 120 KiB
+  alignas(128) __nram__ uint8_t
+      nram_arena[(48 + 120 + 144) * 1024];         // 312 KiB unified arena
+  alignas(64) __nram__ float nram_ws[2 * kDealN];  // 1 KiB
+  __wram__ int8_t wram_buf[__MLU_WRAM_SIZE__ * 1024];
+
+  float* nram_ts_128 = reinterpret_cast<float*>(nram_arena);
+  float* nram_c = reinterpret_cast<float*>(nram_arena + 48 * 1024);
+  bfloat16_t* nram_out = reinterpret_cast<bfloat16_t*>(nram_arena + 96 * 1024);
+  float* nram_cos_128 = reinterpret_cast<float*>(nram_arena + 168 * 1024);
+  float* nram_sin_128 = reinterpret_cast<float*>(nram_arena + 216 * 1024);
+  float* nram_swapped = reinterpret_cast<float*>(nram_arena + 264 * 1024);
+
+  const int32_t half0 = (m + 1) >> 1;
+
+  // Prologue: MPU issues block 0 (IO0) and block 1 (IO1)
+  if (__is_mpu()) {
+    load_verify_block<0>(
+        sram_b, sram_wscale, weight, weight_scale, 0, taskIdY, kSubBytesB);
+    load_verify_block<1>(sram_b + kSlotBytesB,
+                         sram_wscale + kBlockN,
+                         weight,
+                         weight_scale,
+                         1,
+                         taskIdY,
+                         kSubBytesB);
+    asm volatile("barrier.sync.local.pio0.cio0 1, 5;\n\t" ::: "memory");
+  }
+  if (__is_ipu()) {
+    const int32_t ipu_m_idx = coreId >> 1;
+    const int32_t ipu_n_idx = coreId & 1;
+    const int32_t row_off = ipu_m_idx ? half0 : 0;
+    const int32_t cur_m = ipu_m_idx ? (m - half0) : half0;
+
+    float* nram_q_fp32 = reinterpret_cast<float*>(nram_arena);
+    float* nram_smooth = reinterpret_cast<float*>(nram_arena + 240 * 1024);
+    float* nram_q_max = reinterpret_cast<float*>(nram_arena + 247 * 1024);
+    float* nram_q_sx = reinterpret_cast<float*>(nram_arena + 248 * 1024);
+    float* nram_ts_vec = reinterpret_cast<float*>(nram_arena + 249 * 1024);
+
+    // Split each half across its 2 cores (ipu_n_idx = 0, 1) so all 4 IPUs work
+    // evenly (my_rows <= 48)
+    const int32_t sub_half = (cur_m + 1) >> 1;
+    const int32_t my_local_start = ipu_n_idx ? sub_half : 0;
+    const int32_t my_rows = ipu_n_idx ? (cur_m - sub_half) : sub_half;
+    const int32_t other_local_start = ipu_n_idx ? 0 : sub_half;
+    const int32_t other_rows = cur_m - my_rows;
+    const int32_t r_start = row_off + my_local_start;
+
+    __memcpy_io0_async(nram_smooth, smooth, kK * sizeof(float), GDRAM2NRAM);
+    if (my_rows > 0) {
+      bfloat16_t* p_qr = reinterpret_cast<bfloat16_t*>(nram_a);
+      const bfloat16_t* src_qr = qr_bf16 + static_cast<int64_t>(r_start) * kK;
+      const uint32_t qr_bytes =
+          static_cast<uint32_t>(my_rows) * kK * sizeof(bfloat16_t);
+      asm volatile(
+          "ld.async.nram.gdram.io0.scmnormal [%[dst]], [%[src]], %[sz];\n\t"
+          :
+          : [dst] "r"(p_qr), [src] "r"(src_qr), [sz] "r"(qr_bytes)
+          : "memory");
+
+      int8_t* sram_a_half = sram_a + ipu_m_idx * kHalfBytesA;
+      asm volatile("sync.pio0.csimd;\n\t" ::: "memory");
+      __bang_bfloat162float(nram_q_fp32, p_qr, my_rows * kK);
+      __bang_cycle_mul(nram_q_fp32, nram_q_fp32, nram_smooth, my_rows * kK, kK);
+      for (int32_t i = 0; i < my_rows; ++i) {
+        float* dst_max = nram_q_max + i * 4;
+        float* src_row = nram_q_fp32 + i * kK;
+        __asm__ volatile("absmax.nram.f32 [%[dst]], [%[src]], %[sz];\n\t"
+                         : [dst] "+r"(dst_max)
+                         : [src] "r"(src_row), [sz] "r"(kK)
+                         : "memory");
+      }
+      __sync_compute();
+      for (int32_t i = 0; i < my_rows; ++i) {
+        float amax = nram_q_max[i * 4];
+        nram_q_sx[i] = amax / 127.0f;
+        float inv_sx = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        __bang_mul_scalar(
+            nram_q_fp32 + i * kK, nram_q_fp32 + i * kK, inv_sx, kK);
+      }
+      int8_t* dst_qi = nram_a + my_local_start * kK;
+      __bang_float2int8_rn(dst_qi, nram_q_fp32, my_rows * kK, 0);
+      __sync_compute();
+      __memcpy_async(sram_a_half + my_local_start * kK,
+                     dst_qi,
+                     my_rows * kK * sizeof(int8_t),
+                     NRAM2SRAM);
+      __memcpy_async(
+          sram_tscale + r_start, nram_q_sx, my_rows * sizeof(float), NRAM2SRAM);
+    }
+
+    asm volatile("barrier.sync.local.pmv.cmv 2, 4;\n\t" ::: "memory");
+    __bang_write_value(nram_ts_vec, kDealM, 0.0f);
+    __sync_compute();
+    if (other_rows > 0) {
+      int8_t* sram_a_half = sram_a + ipu_m_idx * kHalfBytesA;
+      __memcpy_async(nram_a + other_local_start * kK,
+                     sram_a_half + other_local_start * kK,
+                     other_rows * kK * sizeof(int8_t),
+                     SRAM2NRAM);
+    }
+    if (cur_m > 0) {
+      __memcpy_async(
+          nram_ts_vec, sram_tscale + row_off, cur_m * sizeof(float), SRAM2NRAM);
+    }
+    asm volatile("barrier.sync.local.pio.pmv.psimd.cmv.csimd 1, 5;\n\t" ::
+                     : "memory");
+  }
+
+  int32_t slot_ld = 2;
+  int32_t slot_mv = 0;
+  int32_t slot_cp = 0;
+  int32_t slot_st = 0;
+
+  for (int32_t e = 0; e < kMyBlocks; ++e) {
+    if (__is_mpu()) {
+      const int32_t s_ld = e + 2;
+      if (s_ld < kMyBlocks) {
+        int8_t* dst_sram_b = sram_b + slot_ld * kSlotBytesB;
+        float* dst_sram_ws = sram_wscale + slot_ld * kBlockN;
+        if ((s_ld & 1) == 0) {
+          load_verify_block<0>(dst_sram_b,
+                               dst_sram_ws,
+                               weight,
+                               weight_scale,
+                               s_ld,
+                               taskIdY,
+                               kSubBytesB);
+        } else {
+          load_verify_block<1>(dst_sram_b,
+                               dst_sram_ws,
+                               weight,
+                               weight_scale,
+                               s_ld,
+                               taskIdY,
+                               kSubBytesB);
+        }
+        if (++slot_ld == 3) {
+          slot_ld = 0;
+        }
+      }
+      if (e + 1 < kMyBlocks) {
+        if ((e & 1) == 0) {
+          asm volatile("barrier.sync.local.pio1.cio1 1, 5;\n\t" ::: "memory");
+        } else {
+          asm volatile("barrier.sync.local.pio0.cio0 1, 5;\n\t" ::: "memory");
+        }
+      }
+    }
+
+    if (__is_ipu()) {
+      const int32_t ipu_m_idx = coreId >> 1;
+      const int32_t ipu_n_idx = coreId & 1;
+      const int32_t row_off = ipu_m_idx ? half0 : 0;
+      const int32_t cur_m = ipu_m_idx ? (m - half0) : half0;
+      int8_t* wram_b0 = wram_buf;
+      int8_t* wram_b1 = wram_buf + (kDealN / 16) * kK * sizeof(int8_t);
+      bfloat16_t* wram_perm64 = reinterpret_cast<bfloat16_t*>(wram_buf + 24576);
+
+      // Stage 3: pre-sync slot reuse before issuing s_st on same IO queue
+      const int32_t s_st = e - 2;
+      if (e >= 4) {
+        if ((e & 1) == 0) {
+          asm volatile("sync.pio0.csimd;\n\t" ::: "memory");
+        } else {
+          asm volatile("sync.pio1.csimd;\n\t" ::: "memory");
+        }
+      }
+      if (s_st >= 0) {
+        bfloat16_t* src_out = nram_out + slot_st * (kDealM * kDealN);
+        if (++slot_st == 3) {
+          slot_st = 0;
+        }
+        store_verify_tile<true>(
+            s_st, src_out, out_bf16, row_off, cur_m, ipu_n_idx);
+      }
+
+      // Stage 1 (IPU MV): bank-skewed XOR-dephased 128-col weight + contiguous
+      // 128-float wscale move
+      const int32_t s_mv = e;
+      int8_t* dst_wram = (s_mv & 1) ? wram_b1 : wram_b0;
+      int8_t* src_sram_b = sram_b + slot_mv * kSlotBytesB;
+      float* dst_ws = nram_ws + (s_mv & 1) * kDealN;
+      float* src_sram_ws = sram_wscale + slot_mv * kBlockN;
+      if (++slot_mv == 3) {
+        slot_mv = 0;
+      }
+      move_weight_128(dst_wram, src_sram_b, ipu_n_idx, ipu_m_idx, kSubBytesB);
+      __memcpy_async(dst_ws,
+                     src_sram_ws + ipu_n_idx * kDealN,
+                     kDealN * sizeof(float),
+                     SRAM2NRAM);
+      if (cur_m > 0) {
+        if (s_mv == 8) {
+          const float* src_cs = sram_cs_raw + row_off * 128;
+          __memcpy_async(nram_cos_128,
+                         src_cs,
+                         kRopeDim * sizeof(float),
+                         SRAM2NRAM,
+                         kDealN * sizeof(float),
+                         128 * sizeof(float),
+                         cur_m - 1);
+        } else if (s_mv == 9) {
+          const float* src_cs = sram_cs_raw + row_off * 128;
+          __memcpy_async(nram_cos_128 + kRopeDim,
+                         src_cs,
+                         kRopeDim * sizeof(float),
+                         SRAM2NRAM,
+                         kDealN * sizeof(float),
+                         128 * sizeof(float),
+                         cur_m - 1);
+        } else if (s_mv == 10) {
+          const float* src_cs = sram_cs_raw + row_off * 128 + kRopeDim;
+          __memcpy_async(nram_sin_128,
+                         src_cs,
+                         kRopeDim * sizeof(float),
+                         SRAM2NRAM,
+                         kDealN * sizeof(float),
+                         128 * sizeof(float),
+                         cur_m - 1);
+        } else if (s_mv == 11) {
+          const float* src_cs = sram_cs_raw + row_off * 128 + kRopeDim;
+          __memcpy_async(nram_sin_128 + kRopeDim,
+                         src_cs,
+                         kRopeDim * sizeof(float),
+                         SRAM2NRAM,
+                         kDealN * sizeof(float),
+                         128 * sizeof(float),
+                         cur_m - 1);
+        }
+      }
+
+      // The gather consumes position offsets one pipeline step after the load.
+      if (e == 0) {
+        const int32_t sub_half = (cur_m + 1) >> 1;
+        const int32_t my_local_start = ipu_n_idx ? sub_half : 0;
+        const int32_t my_rows = ipu_n_idx ? (cur_m - sub_half) : sub_half;
+        if (my_rows > 0) {
+          uint32_t* p_off =
+              reinterpret_cast<uint32_t*>(nram_arena + 246 * 1024);
+          __memcpy_io1_async(p_off,
+                             positions + row_off + my_local_start,
+                             static_cast<uint32_t>(my_rows) * sizeof(uint32_t),
+                             GDRAM2NRAM);
+        }
+        float* nram_ts_vec = reinterpret_cast<float*>(nram_arena + 249 * 1024);
+        __bang_write_value(nram_c, kDealN * kDealM, 0.0f);
+        __bang_cycle_add(nram_c, nram_c, nram_ts_vec, kDealN * kDealM, kDealM);
+        __bang_transpose(nram_ts_128, nram_c, kDealN, kDealM);
+      } else if (e == 1) {
+        load_rope_perm(wram_perm64,
+                       reinterpret_cast<bfloat16_t*>(nram_arena + 250 * 1024));
+        const int32_t sub_half = (cur_m + 1) >> 1;
+        const int32_t my_local_start = ipu_n_idx ? sub_half : 0;
+        const int32_t my_rows = ipu_n_idx ? (cur_m - sub_half) : sub_half;
+        if (my_rows > 0) {
+          uint32_t* p_off =
+              reinterpret_cast<uint32_t*>(nram_arena + 246 * 1024);
+          float* dst_sram_cs = sram_cs_raw + (row_off + my_local_start) * 128;
+          const uint32_t cnt_u32 = static_cast<uint32_t>(my_rows);
+          rope_offsets(p_off, my_rows, rope_rows);
+          asm volatile("sync.psimd.cio1;\n\t" : "+r"(p_off)::"memory");
+          asm volatile(
+              "gather.vector.async.scmnormal.sram.gdram.nram.io1.u32 [%[dst]], "
+              "[%[src]], [%[off]], 512, %[cnt], 512;\n\t"
+              :
+              : [dst] "r"(dst_sram_cs),
+                [src] "r"(rope_cache),
+                [off] "r"(p_off),
+                [cnt] "r"(cnt_u32)
+              : "memory");
+        }
+      }
+      const int32_t s_cp = e - 1;
+      if (s_cp >= 0 && cur_m > 0) {
+        int8_t* cur_wram = (s_cp & 1) ? wram_b1 : wram_b0;
+        float* cur_ws = nram_ws + (s_cp & 1) * kDealN;
+        bfloat16_t* dst_out = nram_out + slot_cp * (kDealM * kDealN);
+        if (++slot_cp == 3) {
+          slot_cp = 0;
+        }
+        float* c_ptr = nram_c;
+
+        __bang_cycle_mul(c_ptr, nram_ts_128, cur_ws, cur_m * kDealN, kDealN);
+        __asm__ volatile(
+            "conv.nram.rn.f32.s8.s8 [%[dst]], [%[src]], [%[kernel]], %[k], "
+            "%[m], 1, 1, 1, 1, 1, %[n], .mul.partial.rn([%[scale_mat]]), "
+            ".cvt.dst.rn.bf16();\n\t"
+            : [dst] "+r"(dst_out), [scale_mat] "+r"(c_ptr)
+            : [src] "r"(nram_a),
+              [kernel] "r"(cur_wram),
+              [k] "r"(kK),
+              [m] "r"(cur_m),
+              [n] "r"(kDealN)
+            : "memory");
+        if (s_cp == 12 || s_cp == 13) {
+          const int32_t elems = cur_m * kDealN;
+          __bang_bfloat162float(c_ptr, dst_out, elems);
+          __bang_conv(nram_swapped,
+                      dst_out,
+                      wram_perm64,
+                      kRopeDim,
+                      2 * cur_m,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      kRopeDim);
+          __bang_mul(c_ptr, c_ptr, nram_cos_128, elems);
+          __bang_fusion(FUSION_FMA,
+                        c_ptr,
+                        nram_swapped,
+                        nram_sin_128,
+                        c_ptr,
+                        elems,
+                        elems);
+          __bang_float2bfloat16_rn(dst_out, c_ptr, elems);
+        }
+      }
+
+      if (e + 1 < kMyBlocks) {
+        if (e == 0) {
+          asm volatile(
+              "barrier.sync.local.pio.pmv.psimd.cio.cmv.csimd 1, 5;\n\t" ::
+                  : "memory");
+        } else if (e == 2) {
+          asm volatile(
+              "barrier.sync.local.pio1.pmv.psimd.cio.cmv.csimd 1, 5;\n\t" ::
+                  : "memory");
+        } else {
+          asm volatile("barrier.sync.local.pmv.psimd.cio.cmv.csimd 1, 5;\n\t" ::
+                           : "memory");
+        }
+      } else {
+        const int32_t s_last = kMyBlocks - 1;
+        asm volatile("sync.pio0.csimd;\n\t" ::: "memory");
+        const int32_t s_st1 = kMyBlocks - 2;
+        bfloat16_t* src_out1 = nram_out + slot_st * (kDealM * kDealN);
+        asm volatile("sync.psimd.cio0;\n\t" ::: "memory");
+        store_verify_tile<true>(
+            s_st1, src_out1, out_bf16, row_off, cur_m, ipu_n_idx);
+        if (cur_m > 0) {
+          int8_t* last_wram = (s_last & 1) ? wram_b1 : wram_b0;
+          float* last_ws = nram_ws + (s_last & 1) * kDealN;
+          bfloat16_t* dst_last = nram_out + slot_cp * (kDealM * kDealN);
+          float* c_ptr = nram_c;
+          asm volatile("sync.pmv.csimd;\n\t" ::: "memory");
+          __bang_cycle_mul(c_ptr, nram_ts_128, last_ws, cur_m * kDealN, kDealN);
+          __asm__ volatile(
+              "conv.nram.rn.f32.s8.s8 [%[dst]], [%[src]], [%[kernel]], %[k], "
+              "%[m], 1, 1, 1, 1, 1, %[n], .mul.partial.rn([%[scale_mat]]), "
+              ".cvt.dst.rn.bf16();\n\t"
+              : [dst] "+r"(dst_last), [scale_mat] "+r"(c_ptr)
+              : [src] "r"(nram_a),
+                [kernel] "r"(last_wram),
+                [k] "r"(kK),
+                [m] "r"(cur_m),
+                [n] "r"(kDealN)
+              : "memory");
+          asm volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          store_verify_tile<true>(
+              s_last, dst_last, out_bf16, row_off, cur_m, ipu_n_idx);
+        }
+      }
+    }
+  }
+  if (__is_ipu()) {
+    __sync_io();
+  }
+}
+
+__mlu_global__ void quantize_verify_rows(const bfloat16_t* qr,
+                                         const float* smooth,
+                                         const int32_t* positions,
+                                         const float* rope_cache,
+                                         int32_t rope_rows,
+                                         int8_t* q_int8,
+                                         float* token_scale,
+                                         float* cs_raw,
+                                         int32_t m) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t kMaxRowsPerIpu = 8;
+
+  alignas(128) __nram__ float nram_smooth[kK];
+  alignas(128) __nram__ uint16_t nram_qr_u16[kMaxRowsPerIpu * kK];
+  alignas(128) __nram__ float nram_fp32[kMaxRowsPerIpu * kK];
+  alignas(128) __nram__ int8_t nram_qi[kMaxRowsPerIpu * kK];
+  alignas(64) __nram__ float nram_max[kMaxRowsPerIpu * 4];
+  alignas(64) __nram__ float nram_sx[kMaxRowsPerIpu];
+  alignas(128) __nram__ uint32_t nram_off[kMaxRowsPerIpu];
+  alignas(128) __nram__ float nram_cs_raw[kMaxRowsPerIpu * 128];
+
+  const int32_t base_rows = static_cast<int32_t>(
+      static_cast<uint32_t>(m) / static_cast<uint32_t>(taskDim));
+  const int32_t rem = static_cast<int32_t>(static_cast<uint32_t>(m) %
+                                           static_cast<uint32_t>(taskDim));
+  const int32_t my_rows = base_rows + (taskId < rem ? 1 : 0);
+  if (my_rows <= 0) {
+    return;
+  }
+  const int32_t r_start = taskId * base_rows + (taskId < rem ? taskId : rem);
+
+  bfloat16_t* nram_qr = reinterpret_cast<bfloat16_t*>(nram_qr_u16);
+  const bfloat16_t* src_qr = qr + static_cast<int64_t>(r_start) * kK;
+  const uint32_t qr_bytes =
+      static_cast<uint32_t>(my_rows) * kK * sizeof(bfloat16_t);
+  const uint32_t sm_bytes = kK * sizeof(float);
+  const uint32_t pos_bytes = static_cast<uint32_t>(my_rows) * sizeof(uint32_t);
+  uint32_t* p_off = nram_off;
+  asm volatile(
+      "ld.async.nram.gdram.io0.scmnormal [%[dst]], [%[src]], %[sz];\n\t"
+      :
+      : [dst] "r"(nram_qr), [src] "r"(src_qr), [sz] "r"(qr_bytes)
+      : "memory");
+  asm volatile(
+      "ld.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], %[sz];\n\t"
+      :
+      : [dst] "r"(nram_smooth), [src] "r"(smooth), [sz] "r"(sm_bytes)
+      : "memory");
+  asm volatile(
+      "ld.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], %[sz];\n\t"
+      :
+      : [dst] "r"(p_off), [src] "r"(positions + r_start), [sz] "r"(pos_bytes)
+      : "memory");
+  asm volatile("sync.pio1.csimd;\n\t" ::: "memory");
+  rope_offsets(p_off, my_rows, rope_rows);
+  asm volatile("sync.psimd.cio1;\n\t" : "+r"(p_off)::"memory");
+  const uint32_t cnt_u32 = static_cast<uint32_t>(my_rows);
+  asm volatile(
+      "gather.vector.async.scmnormal.nram.gdram.nram.io1.u32 [%[dst]], "
+      "[%[src]], [%[off]], 512, %[cnt], 512;\n\t"
+      :
+      : [dst] "r"(nram_cs_raw),
+        [src] "r"(rope_cache),
+        [off] "r"(p_off),
+        [cnt] "r"(cnt_u32)
+      : "memory");
+  asm volatile("sync.pio1.cio1;\n\t" ::: "memory");
+  float* dst_cs = cs_raw + static_cast<int64_t>(r_start) * 128;
+  const uint32_t cs_bytes =
+      static_cast<uint32_t>(my_rows) * 128 * sizeof(float);
+  asm volatile(
+      "st.async.gdram.nram.io1.dcmnormal [%[dst]], [%[src]], %[sz];\n\t"
+      :
+      : [dst] "r"(dst_cs), [src] "r"(nram_cs_raw), [sz] "r"(cs_bytes)
+      : "memory");
+
+  asm volatile("sync.pio0.csimd;\n\t" ::: "memory");
+  __bang_bfloat162float(nram_fp32, nram_qr, my_rows * kK);
+  __bang_cycle_mul(nram_fp32, nram_fp32, nram_smooth, my_rows * kK, kK);
+  for (int32_t i = 0; i < my_rows; ++i) {
+    float* dst_max = nram_max + i * 4;
+    float* src_row = nram_fp32 + i * kK;
+    __asm__ volatile("absmax.nram.f32 [%[dst]], [%[src]], %[sz];\n\t"
+                     : [dst] "+r"(dst_max)
+                     : [src] "r"(src_row), [sz] "r"(kK)
+                     : "memory");
+  }
+  __sync_compute();
+  for (int32_t i = 0; i < my_rows; ++i) {
+    float amax = nram_max[i * 4];
+    nram_sx[i] = amax / 127.0f;
+    float inv_sx = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    __bang_mul_scalar(nram_fp32 + i * kK, nram_fp32 + i * kK, inv_sx, kK);
+  }
+  __bang_float2int8_rn(nram_qi, nram_fp32, my_rows * kK, 0);
+
+  asm volatile("sync.psimd.cio0;\n\t" ::: "memory");
+  int8_t* dst_qi = q_int8 + static_cast<int64_t>(r_start) * kK;
+  float* dst_sx = token_scale + r_start;
+  const uint32_t qi_bytes =
+      static_cast<uint32_t>(my_rows) * kK * sizeof(int8_t);
+  const uint32_t sx_bytes = static_cast<uint32_t>(my_rows) * sizeof(float);
+  asm volatile(
+      "st.async.gdram.nram.io0.dcmnormal [%[dst]], [%[src]], %[sz];\n\t"
+      :
+      : [dst] "r"(dst_qi), [src] "r"(nram_qi), [sz] "r"(qi_bytes)
+      : "memory");
+  asm volatile(
+      "st.async.gdram.nram.io0.dcmnormal [%[dst]], [%[src]], %[sz];\n\t"
+      :
+      : [dst] "r"(dst_sx), [src] "r"(nram_sx), [sz] "r"(sx_bytes)
+      : "memory");
+  __sync_io();
+}
+
+template <bool kNormalStore>
+__mlu_global__ void gemm_verify_prequant(const int8_t* q_int8,
+                                         const float* token_scale,
+                                         const int8_t* weight,
+                                         const float* weight_scale,
+                                         const float* cs_raw,
+                                         bfloat16_t* out_bf16,
+                                         int32_t m) {
+  constexpr int32_t kDealM = 96;
+  constexpr int32_t kBlockN = 256;
+  constexpr int32_t kDealN = 128;
+  constexpr int32_t kSubBytesB = 64 * kK;
+  constexpr int32_t kSlotBytesB = 4 * kSubBytesB;
+  constexpr int32_t kMyBlocks = 16;
+
+  __mlu_shared__ int8_t sram_b[3 * kSlotBytesB];
+  __mlu_shared__ float sram_wscale[3 * kBlockN];
+
+  alignas(128) __nram__ int8_t nram_a[kDealM * kK];
+  alignas(128) __nram__ uint8_t nram_arena[(48 + 120 + 144) * 1024];
+  alignas(64) __nram__ float nram_ws[2 * kDealN];
+  __wram__ int8_t wram_buf[__MLU_WRAM_SIZE__ * 1024];
+
+  float* nram_ts_128 = reinterpret_cast<float*>(nram_arena);
+  float* nram_c = reinterpret_cast<float*>(nram_arena + 48 * 1024);
+  bfloat16_t* nram_out = reinterpret_cast<bfloat16_t*>(nram_arena + 96 * 1024);
+  float* nram_cos_128 = reinterpret_cast<float*>(nram_arena + 168 * 1024);
+  float* nram_sin_128 = reinterpret_cast<float*>(nram_arena + 216 * 1024);
+  float* nram_swapped = reinterpret_cast<float*>(nram_arena + 264 * 1024);
+
+  const int32_t half0 = (m + 1) >> 1;
+
+  if (__is_mpu()) {
+    load_verify_block<0>(
+        sram_b, sram_wscale, weight, weight_scale, 0, taskIdY, kSubBytesB);
+    load_verify_block<1>(sram_b + kSlotBytesB,
+                         sram_wscale + kBlockN,
+                         weight,
+                         weight_scale,
+                         1,
+                         taskIdY,
+                         kSubBytesB);
+    asm volatile("barrier.sync.local.pio0.cio0 1, 5;\n\t" ::: "memory");
+  }
+  if (__is_ipu()) {
+    const int32_t ipu_m_idx = coreId >> 1;
+    const int32_t row_off = ipu_m_idx ? half0 : 0;
+    const int32_t cur_m = ipu_m_idx ? (m - half0) : half0;
+    float* nram_ts_vec = reinterpret_cast<float*>(nram_out);
+
+    if (cur_m > 0) {
+      const int8_t* src_qi = q_int8 + static_cast<int64_t>(row_off) * kK;
+      const uint32_t qi_bytes =
+          static_cast<uint32_t>(cur_m) * kK * sizeof(int8_t);
+      asm volatile(
+          "ld.async.nram.gdram.io0.scmnormal [%[dst]], [%[src]], %[sz];\n\t"
+          :
+          : [dst] "r"(nram_a), [src] "r"(src_qi), [sz] "r"(qi_bytes)
+          : "memory");
+    }
+    __bang_write_value(nram_ts_vec, kDealM, 0.0f);
+    asm volatile("sync.psimd.cio1;\n\t" ::: "memory");
+    if (cur_m > 0) {
+      const float* src_ts = token_scale + row_off;
+      const uint32_t ts_bytes = static_cast<uint32_t>(cur_m) * sizeof(float);
+      asm volatile(
+          "ld.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], %[sz];\n\t"
+          :
+          : [dst] "r"(nram_ts_vec), [src] "r"(src_ts), [sz] "r"(ts_bytes)
+          : "memory");
+    }
+    asm volatile("barrier.sync.local.pio1.psimd.cio.cmv.csimd 1, 5;\n\t" ::
+                     : "memory");
+  }
+
+  int32_t slot_ld = 2;
+  int32_t slot_mv = 0;
+  int32_t slot_cp = 0;
+  int32_t slot_st = 0;
+
+  for (int32_t e = 0; e < kMyBlocks; ++e) {
+    if (__is_mpu()) {
+      const int32_t s_ld = e + 2;
+      if (s_ld < kMyBlocks) {
+        int8_t* dst_sram_b = sram_b + slot_ld * kSlotBytesB;
+        float* dst_sram_ws = sram_wscale + slot_ld * kBlockN;
+        if ((s_ld & 1) == 0) {
+          load_verify_block<0>(dst_sram_b,
+                               dst_sram_ws,
+                               weight,
+                               weight_scale,
+                               s_ld,
+                               taskIdY,
+                               kSubBytesB);
+        } else {
+          load_verify_block<1>(dst_sram_b,
+                               dst_sram_ws,
+                               weight,
+                               weight_scale,
+                               s_ld,
+                               taskIdY,
+                               kSubBytesB);
+        }
+        if (++slot_ld == 3) {
+          slot_ld = 0;
+        }
+      }
+      if (e + 1 < kMyBlocks) {
+        if ((e & 1) == 0) {
+          asm volatile("barrier.sync.local.pio1.cio1 1, 5;\n\t" ::: "memory");
+        } else {
+          asm volatile("barrier.sync.local.pio0.cio0 1, 5;\n\t" ::: "memory");
+        }
+      }
+    }
+
+    if (__is_ipu()) {
+      const int32_t ipu_m_idx = coreId >> 1;
+      const int32_t ipu_n_idx = coreId & 1;
+      const int32_t row_off = ipu_m_idx ? half0 : 0;
+      const int32_t cur_m = ipu_m_idx ? (m - half0) : half0;
+      int8_t* wram_b0 = wram_buf;
+      int8_t* wram_b1 = wram_buf + (kDealN / 16) * kK * sizeof(int8_t);
+      bfloat16_t* wram_perm64 = reinterpret_cast<bfloat16_t*>(wram_buf + 24576);
+
+      const int32_t s_st = e - 2;
+      if (e >= 4) {
+        if ((e & 1) == 0) {
+          asm volatile("sync.pio0.csimd;\n\t" ::: "memory");
+        } else {
+          asm volatile("sync.pio1.csimd;\n\t" ::: "memory");
+        }
+      }
+      if (s_st >= 0) {
+        bfloat16_t* src_out = nram_out + slot_st * (kDealM * kDealN);
+        if (++slot_st == 3) {
+          slot_st = 0;
+        }
+        store_verify_tile<kNormalStore>(
+            s_st, src_out, out_bf16, row_off, cur_m, ipu_n_idx);
+      }
+
+      const int32_t s_mv = e;
+      int8_t* dst_wram = (s_mv & 1) ? wram_b1 : wram_b0;
+      int8_t* src_sram_b = sram_b + slot_mv * kSlotBytesB;
+      float* dst_ws = nram_ws + (s_mv & 1) * kDealN;
+      float* src_sram_ws = sram_wscale + slot_mv * kBlockN;
+      if (++slot_mv == 3) {
+        slot_mv = 0;
+      }
+      move_weight_128(dst_wram, src_sram_b, ipu_n_idx, ipu_m_idx, kSubBytesB);
+      __memcpy_async(dst_ws,
+                     src_sram_ws + ipu_n_idx * kDealN,
+                     kDealN * sizeof(float),
+                     SRAM2NRAM);
+
+      if (e == 0) {
+        if (cur_m > 0) {
+          const float* src_cos = cs_raw + static_cast<int64_t>(row_off) * 128;
+          const uint32_t seg = static_cast<uint32_t>(cur_m - 1);
+          asm volatile(
+              "ld.stride.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], "
+              "256, 512, 512, %[seg];\n\t"
+              :
+              : [dst] "r"(nram_cos_128), [src] "r"(src_cos), [seg] "r"(seg)
+              : "memory");
+          asm volatile(
+              "ld.stride.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], "
+              "256, 512, 512, %[seg];\n\t"
+              :
+              : [dst] "r"(nram_cos_128 + kRopeDim),
+                [src] "r"(src_cos),
+                [seg] "r"(seg)
+              : "memory");
+        }
+        float* nram_ts_vec = reinterpret_cast<float*>(nram_out);
+        __bang_write_value(nram_c, kDealN * kDealM, 0.0f);
+        __bang_cycle_add(nram_c, nram_c, nram_ts_vec, kDealN * kDealM, kDealM);
+        __bang_transpose(nram_ts_128, nram_c, kDealN, kDealM);
+      } else if (e == 1) {
+        if (cur_m > 0) {
+          const float* src_sin =
+              cs_raw + static_cast<int64_t>(row_off) * 128 + kRopeDim;
+          const uint32_t seg = static_cast<uint32_t>(cur_m - 1);
+          asm volatile(
+              "ld.stride.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], "
+              "256, 512, 512, %[seg];\n\t"
+              :
+              : [dst] "r"(nram_sin_128), [src] "r"(src_sin), [seg] "r"(seg)
+              : "memory");
+          asm volatile(
+              "ld.stride.async.nram.gdram.io1.scmnormal [%[dst]], [%[src]], "
+              "256, 512, 512, %[seg];\n\t"
+              :
+              : [dst] "r"(nram_sin_128 + kRopeDim),
+                [src] "r"(src_sin),
+                [seg] "r"(seg)
+              : "memory");
+        }
+        load_rope_perm(wram_perm64, nram_out + 2 * (kDealM * kDealN));
+      }
+      const int32_t s_cp = e - 1;
+      if (s_cp >= 0 && cur_m > 0) {
+        int8_t* cur_wram = (s_cp & 1) ? wram_b1 : wram_b0;
+        float* cur_ws = nram_ws + (s_cp & 1) * kDealN;
+        bfloat16_t* dst_out = nram_out + slot_cp * (kDealM * kDealN);
+        if (++slot_cp == 3) {
+          slot_cp = 0;
+        }
+        float* c_ptr = nram_c;
+
+        __bang_cycle_mul(c_ptr, nram_ts_128, cur_ws, cur_m * kDealN, kDealN);
+        __asm__ volatile(
+            "conv.nram.rn.f32.s8.s8 [%[dst]], [%[src]], [%[kernel]], %[k], "
+            "%[m], 1, 1, 1, 1, 1, %[n], .mul.partial.rn([%[scale_mat]]), "
+            ".cvt.dst.rn.bf16();\n\t"
+            : [dst] "+r"(dst_out), [scale_mat] "+r"(c_ptr)
+            : [src] "r"(nram_a),
+              [kernel] "r"(cur_wram),
+              [k] "r"(kK),
+              [m] "r"(cur_m),
+              [n] "r"(kDealN)
+            : "memory");
+        if (s_cp == 12 || s_cp == 13) {
+          const int32_t elems = cur_m * kDealN;
+          __bang_bfloat162float(c_ptr, dst_out, elems);
+          __bang_conv(nram_swapped,
+                      dst_out,
+                      wram_perm64,
+                      kRopeDim,
+                      2 * cur_m,
+                      1,
+                      1,
+                      1,
+                      1,
+                      1,
+                      kRopeDim);
+          __bang_mul(c_ptr, c_ptr, nram_cos_128, elems);
+          __bang_fusion(FUSION_FMA,
+                        c_ptr,
+                        nram_swapped,
+                        nram_sin_128,
+                        c_ptr,
+                        elems,
+                        elems);
+          __bang_float2bfloat16_rn(dst_out, c_ptr, elems);
+        }
+      }
+
+      if (e + 1 < kMyBlocks) {
+        if (e == 0) {
+          asm volatile(
+              "barrier.sync.local.pio0.pmv.psimd.cio.cmv.csimd 1, 5;\n\t" ::
+                  : "memory");
+        } else {
+          asm volatile("barrier.sync.local.pmv.psimd.cio.cmv.csimd 1, 5;\n\t" ::
+                           : "memory");
+        }
+      } else {
+        const int32_t s_last = kMyBlocks - 1;
+        asm volatile("sync.pio0.csimd;\n\t" ::: "memory");
+        const int32_t s_st1 = kMyBlocks - 2;
+        bfloat16_t* src_out1 = nram_out + slot_st * (kDealM * kDealN);
+        asm volatile("sync.psimd.cio0;\n\t" ::: "memory");
+        store_verify_tile<kNormalStore>(
+            s_st1, src_out1, out_bf16, row_off, cur_m, ipu_n_idx);
+        if (cur_m > 0) {
+          int8_t* last_wram = (s_last & 1) ? wram_b1 : wram_b0;
+          float* last_ws = nram_ws + (s_last & 1) * kDealN;
+          bfloat16_t* dst_last = nram_out + slot_cp * (kDealM * kDealN);
+          float* c_ptr = nram_c;
+          asm volatile("sync.pmv.csimd;\n\t" ::: "memory");
+          __bang_cycle_mul(c_ptr, nram_ts_128, last_ws, cur_m * kDealN, kDealN);
+          __asm__ volatile(
+              "conv.nram.rn.f32.s8.s8 [%[dst]], [%[src]], [%[kernel]], %[k], "
+              "%[m], 1, 1, 1, 1, 1, %[n], .mul.partial.rn([%[scale_mat]]), "
+              ".cvt.dst.rn.bf16();\n\t"
+              : [dst] "+r"(dst_last), [scale_mat] "+r"(c_ptr)
+              : [src] "r"(nram_a),
+                [kernel] "r"(last_wram),
+                [k] "r"(kK),
+                [m] "r"(cur_m),
+                [n] "r"(kDealN)
+              : "memory");
+          asm volatile("sync.psimd.cio1;\n\t" ::: "memory");
+          store_verify_tile<kNormalStore>(
+              s_last, dst_last, out_bf16, row_off, cur_m, ipu_n_idx);
         }
       }
     }
@@ -2364,6 +3382,69 @@ cnrtRet_t launch_small_int8(cnrtQueue_t queue,
         static_cast<bfloat16_t*>(out_bf16),
         m);
   });
+}
+
+cnrtRet_t launch_verify_int8(cnrtQueue_t queue,
+                             const void* qr,
+                             const float* smooth,
+                             const int8_t* weight,
+                             const float* scale,
+                             const int32_t* positions,
+                             const float* rope,
+                             int32_t rope_rows,
+                             void* out,
+                             int32_t rows,
+                             int8_t* values,
+                             float* tokens,
+                             float* cos_sin) {
+  cnrtDim3_t dim = {4, 8, 1};
+  if (rows == 96) {
+    gemm_verify_int8<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        static_cast<const bfloat16_t*>(qr),
+        smooth,
+        weight,
+        scale,
+        positions,
+        rope,
+        rope_rows,
+        static_cast<bfloat16_t*>(out),
+        rows);
+  } else {
+    quantize_verify_rows<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        static_cast<const bfloat16_t*>(qr),
+        smooth,
+        positions,
+        rope,
+        rope_rows,
+        values,
+        tokens,
+        cos_sin,
+        rows);
+    const cnrtRet_t status = cnrtPeekAtLastError();
+    if (status != cnrtSuccess) {
+      return status;
+    }
+    if (rows <= 128) {
+      gemm_verify_prequant<true>
+          <<<dim, cnrtFuncTypeUnion1, queue>>>(values,
+                                               tokens,
+                                               weight,
+                                               scale,
+                                               cos_sin,
+                                               static_cast<bfloat16_t*>(out),
+                                               rows);
+    } else {
+      gemm_verify_prequant<false>
+          <<<dim, cnrtFuncTypeUnion1, queue>>>(values,
+                                               tokens,
+                                               weight,
+                                               scale,
+                                               cos_sin,
+                                               static_cast<bfloat16_t*>(out),
+                                               rows);
+    }
+  }
+  return cnrtPeekAtLastError();
 }
 
 cnrtRet_t launch_large_int8(cnrtQueue_t queue,

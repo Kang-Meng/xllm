@@ -41,6 +41,22 @@ __mlu_func__ inline void row_sums(float* dst,
   __bang_sumpool(dst, part_t, rows, 1, 32, 1, 32, 32, 1);
 }
 
+// dst = bf16(src0 * scalar + src2) in one SIMD pass (fuses final z FMA + BF16
+// rounding)
+__mlu_func__ inline void fma_scalar_to_bf16(bfloat16_t* dst,
+                                            const float* src0,
+                                            float scalar,
+                                            const float* src2,
+                                            int32_t num) {
+  __asm__ __volatile__(
+      "muladd.nram.bf16.f32 [%[dst]], [%[src0]], %[scalar], [%[src2]], "
+      "%[size];\n\t" ::[dst] "r"(dst),
+      [src0] "r"(src0),
+      [scalar] "r"(scalar),
+      [src2] "r"(src2),
+      [size] "r"(num));
+}
+
 // dst = bf16(src * scalar * vec), one vector pass.
 __mlu_func__ inline void fuse_mul_scalar_mul_vec_cast(bfloat16_t* dst,
                                                       const float* src,

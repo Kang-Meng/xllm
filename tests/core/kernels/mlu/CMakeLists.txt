@@ -167,9 +167,9 @@ cc_test(
 )
 
 cc_test(
-  NAME fused_dsa_projection_mlu_test
+  NAME fused_dsa_attention_projection_mlu_test
   RUN_SERIAL
-  SRCS fused_dsa_projection_test.cpp
+  SRCS fused_dsa_attention_projection_test.cpp
   DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
   ENVIRONMENT "OMP_NUM_THREADS=4;MKL_NUM_THREADS=4"
 )

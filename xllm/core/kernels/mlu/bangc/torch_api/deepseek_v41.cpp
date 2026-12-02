@@ -25,8 +25,8 @@ limitations under the License.
 #include "framework/core/MLUStream.h"
 #include "kernels/mlu/bangc/include/deepseek_v41_constants.h"
 #include "kernels/mlu/bangc/src/deepseek_v41/compress_params.h"
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection.h"
 #include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_output_projection/output_projection.h"
-#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_projection/projection.h"
 #include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_qb/qb.h"
 #include "kernels/mlu/bangc/src/deepseek_v41/indexer_k_params.h"
 #include "kernels/mlu/bangc/src/deepseek_v41/launch.h"
@@ -137,7 +137,7 @@ void check_state(const torch::Tensor& tensor,
 
 }  // namespace
 
-DSAProjectionOutput fused_dsa_projection(
+DSAProjectionOutput fused_dsa_attention_projection(
     const torch::Tensor& x,
     const torch::Tensor& w_kv,
     const torch::Tensor& w_qa,
@@ -346,6 +346,37 @@ torch::Tensor fused_dsa_qb(const torch::Tensor& qr,
                                  out.data_ptr(),
                                  rows,
                                  cols),
+             cnrtSuccess);
+  } else if (cols == 32768 && rows >= 96 && rows <= 192) {
+    torch::Tensor workspace;
+    int8_t* values = nullptr;
+    float* tokens = nullptr;
+    float* cos_sin = nullptr;
+    if (rows > 96) {
+      const int64_t token_offset = rows * kRank;
+      const int64_t rope_offset =
+          token_offset + output_projection::align256(rows * sizeof(float));
+      workspace =
+          torch::empty({rope_offset + rows * kRopeColumns *
+                                          static_cast<int64_t>(sizeof(float))},
+                       qr.options().dtype(torch::kInt8));
+      values = workspace.data_ptr<int8_t>();
+      tokens = reinterpret_cast<float*>(values + token_offset);
+      cos_sin = reinterpret_cast<float*>(values + rope_offset);
+    }
+    CHECK_EQ(dsa_qb::launch_verify_int8(queue,
+                                        qr.data_ptr(),
+                                        smooth.data_ptr<float>(),
+                                        weight.data_ptr<int8_t>(),
+                                        weight_scale.data_ptr<float>(),
+                                        positions.data_ptr<int32_t>(),
+                                        rope.data_ptr<float>(),
+                                        rope_rows,
+                                        out.data_ptr(),
+                                        rows,
+                                        values,
+                                        tokens,
+                                        cos_sin),
              cnrtSuccess);
   } else if (rows <= 128) {
     CHECK_EQ(dsa_qb::launch_small_int8(queue,

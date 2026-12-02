@@ -5,7 +5,7 @@
  */
 #pragma once
 
-#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_projection/projection.h"
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection.h"
 
 namespace xllm::kernel::mlu::bangc::projection {
 

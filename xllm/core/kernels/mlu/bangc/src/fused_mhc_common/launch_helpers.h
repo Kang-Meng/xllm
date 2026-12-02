@@ -51,17 +51,12 @@ inline Topology query_topology() {
   return cached;
 }
 
-// Cores per group for T tokens (measured on mtp_592, 32 IPUs; per-core time ~
-// c(P) + (T / G) * t_tok(P)). P = 16 has the smallest fixed cost but each core
-// holds T / 2 tokens; P = 8 (T / 4 per core) overtakes it at T ~ 9. P = 4
-// (cluster-local groups, 1280-wide slices, deferred split-K conv) has a better
-// slope but more fixed cost (240 KB hc_fn slice per core): P = 8 wins below
-// T ~ 88 and P = 4 above. P = 8 groups span two clusters and their time moves
-// by up to 10% with the allocation history of the tensors; P = 4 groups are
-// cluster local and stay within 0.3%.
-inline int32_t choose_group_cores(int64_t tokens, int32_t total_cores) {
+// Groups of four exchange partials within a single cluster.
+inline int32_t choose_group_cores(int64_t tokens,
+                                  int32_t total_cores,
+                                  int32_t cluster_local_min_tokens) {
   int32_t p = 4;
-  if (tokens < 89) {
+  if (tokens < cluster_local_min_tokens) {
     p = 8;
   }
   if (tokens <= 8) {
@@ -81,10 +76,12 @@ struct Plan {
   int32_t rounds = 0;
 };
 
-inline Plan make_plan(int64_t tokens, const Topology& topo) {
+inline Plan make_plan(int64_t tokens,
+                      const Topology& topo,
+                      int32_t cluster_local_min_tokens) {
   Plan pl;
   const int32_t total = topo.clusters * topo.cores_per_cluster;
-  pl.p = choose_group_cores(tokens, total);
+  pl.p = choose_group_cores(tokens, total, cluster_local_min_tokens);
   pl.groups = total / pl.p;
   pl.group_tokens = static_cast<int32_t>((tokens + pl.groups - 1) / pl.groups);
   const int32_t cap = round_cap(pl.p);

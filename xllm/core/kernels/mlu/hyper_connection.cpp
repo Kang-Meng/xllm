@@ -134,8 +134,6 @@ fused_mhc_delayed_pre(const torch::Tensor& x,
   torch::Tensor next_pre = torch::empty_like(pre_in);
   torch::Tensor post_out = torch::empty_like(post_in);
   torch::Tensor comb_out = torch::empty_like(comb_in);
-  // Decode token counts run the d-split kernel; large calls with 64-byte
-  // aligned tensors are handed to the prefill kernel when it is faster.
   bangc::fused_mhc_decode(x,
                           residual_in,
                           post_in,

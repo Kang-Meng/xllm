@@ -5,9 +5,10 @@
  */
 #include <cnrt.h>
 
-#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_projection/projection.h"
-#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_projection/projection_device.h"
-#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_projection/projection_large_m.h"
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection.h"
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection_decode.h"
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection_device.h"
+#include "kernels/mlu/bangc/src/deepseek_v41/fused_dsa_attention_projection/projection_large_m.h"
 
 namespace xllm::kernel::mlu::bangc::projection {
 namespace {
@@ -96,6 +97,9 @@ int32_t xllm::kernel::mlu::bangc::projection::launch(const ProjectionArgs& args,
   }
   if (args.m > kMaxSmallM) {
     return launch_large_m(args, clusters, queue);
+  }
+  if (args.m <= kMaxDecodeM && clusters == kDecodeClusters) {
+    return launch_decode(args, queue);
   }
   GemmParams g = {};
   init_projection(g, args);

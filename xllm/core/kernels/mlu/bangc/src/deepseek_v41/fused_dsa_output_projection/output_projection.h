@@ -22,6 +22,8 @@ limitations under the License.
 namespace xllm::kernel::mlu::bangc::output_projection {
 
 constexpr int32_t kFusedDecodeMaxRows = 768;
+constexpr int32_t kSmallUnion8Rows = 32;
+constexpr int32_t kMaxUnion8Rows = 192;
 constexpr int32_t kGroupWidth = 4096;
 constexpr int32_t kGroupOut = 1024;
 
@@ -37,6 +39,13 @@ inline int64_t align256(int64_t bytes) { return (bytes + 255) & ~int64_t{255}; }
 inline WorkspaceLayout get_workspace_layout(int64_t m, int64_t g) {
   WorkspaceLayout layout{};
   if (g == 1 && m <= kFusedDecodeMaxRows) {
+    return layout;
+  }
+  if (g == 8 && m <= kMaxUnion8Rows) {
+    // The small kernel writes one peak per IPU, the larger one per cluster.
+    const int64_t peak_rows = m <= kSmallUnion8Rows ? 32 : 8;
+    const int64_t row_stride = (m + 15) & ~int64_t{15};
+    layout.total_bytes = align256(peak_rows * row_stride * sizeof(float));
     return layout;
   }
   const int64_t y_bytes =
