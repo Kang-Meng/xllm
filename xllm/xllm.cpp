@@ -108,10 +108,10 @@ void validate_jev_config(const ModelArgs& model_args) {
 #endif
     CHECK_EQ(model_config.backend(), "llm")
         << "Bidirectional Jev prompt attention requires --backend=llm.";
-    CHECK(supported_impl)
-        << "Bidirectional Jev prompt attention requires --model_impl=python "
-           "(or native/default on NPU); current model_impl='"
-        << model_config.model_impl() << "'.";
+    CHECK(supported_impl) << "Bidirectional Jev prompt attention requires "
+                             "--model_impl=python or python_v2 "
+                             "(or native/default on NPU); current model_impl='"
+                          << model_config.model_impl() << "'.";
     CHECK(!kv_cache_config.enable_prefix_cache())
         << "Bidirectional Jev prompt attention requires "
            "--enable_prefix_cache=false; current value="
@@ -436,7 +436,7 @@ void validate_config(const std::string& model_type) {
         << "XGrammar requires backend=llm or vlm and task=generate";
     CHECK(model_config.model_impl() == "native" ||
           ModelConfig::is_python_model_impl(model_config.model_impl()))
-        << "XGrammar requires model_impl=native or python";
+        << "XGrammar requires model_impl=native, python, or python_v2";
     if (model_config.model_impl() == "native") {
       // The native NPU lm_head uses column-parallel vocab shards and does not
       // gather full-vocabulary logits before the framework sampler. Keep the

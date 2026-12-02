@@ -17,6 +17,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import ModuleType
 from unittest import mock
 
@@ -61,6 +62,35 @@ class WheelMetadataTest(unittest.TestCase):
             egg_info = distribution.get_command_obj("egg_info")
             with open(os.path.join(egg_info.egg_info, "PKG-INFO"), encoding="utf-8") as metadata:
                 self.assertIn("Name: xllm_mlu_torch2.10.0\n", metadata.read())
+
+    def test_python_v2_stages_only_selected_platform_and_cleans_stale_output(self) -> None:
+        setup_module = _load_setup_module()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source" / "xllm" / "python_v2"
+            platforms = source / "platforms"
+            (platforms / "npu").mkdir(parents=True)
+            (platforms / "musa").mkdir()
+            (platforms / "__init__.py").write_text("")
+            (platforms / "npu" / "runtime.py").write_text("# npu")
+            (platforms / "musa" / "runtime.py").write_text("# musa")
+            (source / "runtime.py").write_text("# shared contract")
+            (source / "bridge.py").write_text("# cpp bridge")
+            (source / "__pycache__").mkdir()
+            (source / "__pycache__" / "stale.pyc").write_bytes(b"stale")
+            destination = root / "wheel"
+            setup_module._stage_python_v2_package(str(root / "source"), str(destination), "npu")
+            package = destination / "python_v2"
+            self.assertTrue((package / "runtime.py").is_file())
+            self.assertTrue((package / "bridge.py").is_file())
+            self.assertTrue((package / "platforms" / "npu" / "runtime.py").is_file())
+            self.assertFalse((package / "platforms" / "musa").exists())
+            self.assertFalse((package / "__pycache__").exists())
+            setup_module._stage_python_v2_package(str(root / "source"), str(destination), "musa")
+            self.assertFalse((package / "platforms" / "npu").exists())
+            self.assertTrue((package / "platforms" / "musa" / "runtime.py").is_file())
+            setup_module._stage_python_v2_package(str(root / "source"), str(destination), "cuda")
+            self.assertFalse(package.exists())
 
     def test_install_does_not_request_the_release_pack(self) -> None:
         setup_module = _load_setup_module()

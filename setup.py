@@ -190,6 +190,24 @@ def _stage_python_kernel_package(py_pkg_src: str, py_pkg_dst: str, device: str) 
     )
 
 
+def _stage_python_v2_package(base_dir: str, extdir: str, device: str) -> None:
+    """Ship shared execution contracts and only the selected platform implementation."""
+    source = os.path.join(base_dir, "xllm", "python_v2")
+    destination = os.path.join(extdir, "python_v2")
+    if os.path.isdir(destination):
+        shutil.rmtree(destination)
+    platform_source = os.path.join(source, "platforms", device)
+    if not os.path.isfile(os.path.join(platform_source, "runtime.py")):
+        return
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns("platforms", "__pycache__", "*.pyc"))
+    platforms = os.path.join(destination, "platforms")
+    os.makedirs(platforms)
+    shutil.copy2(os.path.join(source, "platforms", "__init__.py"), platforms)
+    shutil.copytree(
+        platform_source, os.path.join(platforms, device), ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
+
+
 def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) -> None:
     if device != "npu":
         return
@@ -719,6 +737,8 @@ class ExtBuild(build_ext):
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*"),
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
+
+        _stage_python_v2_package(self.base_dir, extdir, self.device)
 
         _stage_triton_npu_runtime_binaries(self.base_dir, extdir, self.device)
 

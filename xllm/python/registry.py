@@ -91,7 +91,15 @@ def get_execution_metadata_builder_classes(
     )
 
 
-def get_model_class(name: str) -> type[nn.Module]:
+def get_model_class(name: str, model_impl: str = "python") -> type[nn.Module]:
+    """Resolve one model class from the executor selected by model_impl."""
+    if model_impl == "python_v2":
+        from xllm.python_v2.registry import get_model_class as get_v2_model_class
+        from xllm.python_v2.runtime import initialize_runtime
+
+        platform = current_platform.device_type()
+        initialize_runtime(platform)
+        return get_v2_model_class(platform, name)
     if name not in _REGISTRY:
         raise KeyError(f"model '{name}' not registered; available: {sorted(_REGISTRY)}")
 

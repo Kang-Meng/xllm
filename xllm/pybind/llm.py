@@ -160,7 +160,7 @@ class LLM:
             raise ValueError("model_type is required for offline inference")
 
         model_impl = utils._normalize_model_impl(model_impl)
-        if model_impl == "python":
+        if utils._is_python_model_impl(model_impl):
             utils._configure_python_runtime()
         options = Options()
         options.model_path = model

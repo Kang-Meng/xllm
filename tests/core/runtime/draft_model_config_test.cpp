@@ -265,7 +265,7 @@ TEST(DraftModelConfigTest,
      AllowsPythonPipelineGraphsWithoutChangingOtherDrafts) {
   auto& model_config = ModelConfig::get_instance();
   const std::string original_model_impl = model_config.model_impl();
-  for (const std::string& model_impl : {"python", "native"}) {
+  for (const std::string& model_impl : {"python", "python_v2", "native"}) {
     model_config.model_impl(model_impl);
     for (const std::string& algorithm : {"DSpark", "DFlash", "DFlash2"}) {
       SCOPED_TRACE(model_impl);
@@ -281,12 +281,15 @@ TEST(DraftModelConfigTest,
 
       configure_block_diffusion_draft(args, options);
 
-      EXPECT_EQ(args.requires_eager_execution(), model_impl != "python");
+      EXPECT_EQ(args.requires_eager_execution(),
+                !ModelConfig::is_python_model_impl(model_impl));
       EXPECT_FALSE(args.draft_query_uses_decode());
       if (algorithm == "DSpark") {
-        EXPECT_EQ(args.dummy_token_count(), model_impl == "python" ? 6 : 1);
+        EXPECT_EQ(args.dummy_token_count(),
+                  ModelConfig::is_python_model_impl(model_impl) ? 6 : 1);
       } else if (algorithm == "DFlash") {
-        EXPECT_EQ(args.dummy_token_count(), model_impl == "python" ? 7 : 1);
+        EXPECT_EQ(args.dummy_token_count(),
+                  ModelConfig::is_python_model_impl(model_impl) ? 7 : 1);
       } else {
         EXPECT_EQ(args.dummy_token_count(), 8);
       }
@@ -365,11 +368,17 @@ INSTANTIATE_TEST_SUITE_P(
                       std::make_tuple(std::string("deepseek_v4"),
                                       std::string("python"),
                                       true),
+                      std::make_tuple(std::string("deepseek_v4"),
+                                      std::string("python_v2"),
+                                      true),
                       std::make_tuple(std::string("deepseek_v41"),
                                       std::string("native"),
                                       false),
                       std::make_tuple(std::string("deepseek_v41"),
                                       std::string("python"),
+                                      true),
+                      std::make_tuple(std::string("deepseek_v41"),
+                                      std::string("python_v2"),
                                       true)));
 
 TEST(DraftModelConfigTest, PreservesNpuCheckpointBlockGeometry) {

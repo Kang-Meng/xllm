@@ -85,7 +85,13 @@ class PublicModelImplTest(unittest.TestCase):
             ("vlm", "VLM", "VLMMaster"),
             ("embedding", "Embedding", "LLMMaster"),
         ):
-            for value, expected in (("native", "native"), ("python", "python"), ("py", "python"), ("", "native")):
+            for value, expected in (
+                ("native", "native"),
+                ("python", "python"),
+                ("py", "python"),
+                ("python_v2", "python_v2"),
+                ("", "native"),
+            ):
                 with self.subTest(api=class_name, model_impl=value):
                     self._construct(module_name, class_name, model_impl=value)
                     options = getattr(self._export, master_name).call_args.args[0]
@@ -134,10 +140,13 @@ class PublicModelImplTest(unittest.TestCase):
 
     def test_python_implementation_bootstraps_the_process_runtime(self) -> None:
         utilities = importlib.import_module("xllm.pybind.utils")
-        with patch.object(utilities, "_configure_python_model_path") as model_path:
-            self._construct("llm", "LLM", model_impl="python")
-        model_path.assert_called_once_with()
-        self._npu_runtime.assert_called_once_with(0)
+        for model_impl in ("python", "python_v2"):
+            with self.subTest(model_impl=model_impl):
+                with patch.object(utilities, "_configure_python_model_path") as model_path:
+                    self._construct("llm", "LLM", model_impl=model_impl)
+                model_path.assert_called_once_with()
+                self._npu_runtime.assert_called_once_with(0)
+                self._npu_runtime.reset_mock()
 
     def test_native_implementation_leaves_the_process_runtime_alone(self) -> None:
         self._construct("llm", "LLM")
@@ -148,6 +157,7 @@ class PublicModelImplTest(unittest.TestCase):
         self.assertEqual(parser.parse_args([]).model_impl, "native")
         self.assertEqual(parser.parse_args(["--model_impl", "python"]).model_impl, "python")
         self.assertEqual(parser.parse_args(["--model_impl", "py"]).model_impl, "py")
+        self.assertEqual(parser.parse_args(["--model_impl", "python_v2"]).model_impl, "python_v2")
         with self.assertRaises(SystemExit):
             parser.parse_args(["--model_impl", "unknown"])
 

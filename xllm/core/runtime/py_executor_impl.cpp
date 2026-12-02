@@ -29,6 +29,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/kv_cache/kv_shard_layout.h"
@@ -65,8 +66,12 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
         options.max_encoder_cache_size() * 1024 * 1024);
   }
   py::module_::import("xllm_runtime");
+  const bool use_v2 = ModelConfig::is_python_v2_model_impl(
+      ModelConfig::get_instance().model_impl());
+  LOG(INFO) << "Python executor v2 routing: " << use_v2;
   py::module_ executor_module =
-      py::module_::import("xllm.python.model_executor.executor");
+      py::module_::import(use_v2 ? "xllm.python_v2.python_v2_executor"
+                                 : "xllm.python.model_executor.executor");
   py_model_output_type_ =
       py::module_::import("xllm.python.model_executor.model_output")
           .attr("ModelOutput");
@@ -94,7 +99,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
     // Python implementation of query rounding / capacity normalization.
     executor_config[/*key=*/"graph_capture_sizes"] = std::move(capture_sizes);
   }
-  py_executor_ = executor_module.attr("ModelExecutor")(
+  const auto executor_class = use_v2 ? "PythonV2Executor" : "ModelExecutor";
+  py_executor_ = executor_module.attr(executor_class)(
       py_causal_lm_->python_model(),
       executor_config,
       options_.max_seqs_per_batch(),

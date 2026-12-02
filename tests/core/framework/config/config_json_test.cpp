@@ -487,9 +487,26 @@ TEST(ModelConfigValidationTest, AcceptsSupportedPythonExecutionModes) {
 #endif
 }
 
+TEST(ModelConfigValidationTest, NormalizesPythonModelImplementations) {
+  EXPECT_EQ(ModelConfig::normalize_model_impl(""), std::string("native"));
+  EXPECT_EQ(ModelConfig::normalize_model_impl("native"), std::string("native"));
+  EXPECT_EQ(ModelConfig::normalize_model_impl("python"), std::string("python"));
+  EXPECT_EQ(ModelConfig::normalize_model_impl("py"), std::string("python"));
+  EXPECT_EQ(ModelConfig::normalize_model_impl("python_v2"),
+            std::string("python_v2"));
+  EXPECT_FALSE(ModelConfig::normalize_model_impl("unknown").has_value());
+
+  EXPECT_TRUE(ModelConfig::is_python_model_impl("python"));
+  EXPECT_TRUE(ModelConfig::is_python_model_impl("py"));
+  EXPECT_TRUE(ModelConfig::is_python_model_impl("python_v2"));
+  EXPECT_FALSE(ModelConfig::is_python_model_impl("native"));
+  EXPECT_TRUE(ModelConfig::is_python_v2_model_impl("python_v2"));
+  EXPECT_FALSE(ModelConfig::is_python_v2_model_impl("python"));
+}
+
 TEST(ModelConfigValidationTest, Qwen35PythonDFlashFollowsBackendSupport) {
   for (const std::string& model_type : {"qwen3_5_text", "qwen3_5_moe_text"}) {
-    for (const std::string& model_impl : {"python", "py"}) {
+    for (const std::string& model_impl : {"python", "py", "python_v2"}) {
       for (const std::string& algorithm :
            {"DFlash", "DFlash2", "dflash2", "DFLASH2", "dspark", "mtp"}) {
         const std::optional<std::string> error =

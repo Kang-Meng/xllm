@@ -567,7 +567,8 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
   }
 #else
   if (ModelConfig::is_python_model_impl(model_impl)) {
-    LOG(ERROR) << "--model_impl=python is only supported on CUDA/NPU builds.";
+    LOG(ERROR) << "--model_impl=python/python_v2 is only supported on CUDA/NPU "
+                  "builds.";
     return nullptr;
   }
 #endif

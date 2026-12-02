@@ -90,6 +90,8 @@ options = module.Options()
 assert options.model_impl == "native"
 options.model_impl = "python"
 assert options.model_impl == "python"
+options.model_impl = "python_v2"
+assert options.model_impl == "python_v2"
 assert "xllm_weight_loader" not in sys.modules
 # DiT worker-only bindings must stay lazy when importing the extension.
 assert "xllm_dit_runtime" not in sys.modules

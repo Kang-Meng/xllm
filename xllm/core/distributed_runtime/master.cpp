@@ -299,7 +299,8 @@ Master::Master(const Options& options, EngineType type)
   // it from --model_impl.
   const std::optional<std::string> model_impl =
       ModelConfig::normalize_model_impl(options_.model_impl());
-  CHECK(model_impl.has_value()) << "model_impl must be native, python, or py";
+  CHECK(model_impl.has_value())
+      << "model_impl must be native, python, py, or python_v2";
   ModelConfig::get_instance().model_impl(model_impl.value());
   const auto model_path =
       std::filesystem::path(options_.model_path()).lexically_normal();

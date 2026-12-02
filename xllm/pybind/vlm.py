@@ -109,7 +109,7 @@ class VLM:
         model_type = utils._infer_model_type(model)
 
         model_impl = utils._normalize_model_impl(model_impl)
-        if model_impl == "python":
+        if utils._is_python_model_impl(model_impl):
             utils._configure_python_runtime()
         options = Options()
         options.model_path = model

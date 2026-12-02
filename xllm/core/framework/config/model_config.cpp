@@ -39,11 +39,12 @@ DEFINE_string(
     "Choose the backend model type. 'llm' for text-only, "
     "'vlm' for multimodal (text and images), 'dit' for diffusion models.");
 
-DEFINE_string(model_impl,
-              "native",
-              "Model executor implementation. 'native' uses the built-in C++ "
-              "model; 'python' runs the graph via the embedded Python "
-              "interpreter ('python' model package).");
+DEFINE_string(
+    model_impl,
+    "native",
+    "Model executor implementation. 'native' uses the built-in C++ "
+    "model; 'python' runs the graph via the legacy embedded Python "
+    "executor; 'python_v2' runs the graph via the python_v2 executor.");
 
 DEFINE_string(task,
               "generate",
@@ -142,7 +143,12 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
   // Single place that tolerates the "py" alias for "python". All callers route
   // their model_impl comparison through here, so the raw config value is never
   // normalized: no separate canonicalization step is needed.
-  return model_impl == "python" || model_impl == "py";
+  return model_impl == "python" || model_impl == "py" ||
+         is_python_v2_model_impl(model_impl);
+}
+
+bool ModelConfig::is_python_v2_model_impl(std::string_view model_impl) {
+  return model_impl == "python_v2";
 }
 
 std::optional<std::string> ModelConfig::normalize_model_impl(
@@ -155,7 +161,8 @@ std::optional<std::string> ModelConfig::normalize_model_impl(
     return std::string("native");
   }
   if (is_python_model_impl(model_impl)) {
-    return std::string("python");
+    return std::string(is_python_v2_model_impl(model_impl) ? "python_v2"
+                                                           : "python");
   }
   return std::nullopt;
 }

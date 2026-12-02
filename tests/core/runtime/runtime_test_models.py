@@ -136,10 +136,10 @@ class _ModelDependencies:
         resolve_model = registry.get_model_class
         aliases = {"qwen3", "DSparkDraftModel", "DFlashDraftModel", "DFlash2DraftModel"}
 
-        def resolve(name: str) -> type[nn.Module]:
+        def resolve(name: str, model_impl: str = "python") -> type[nn.Module]:
             if name in aliases:
                 return RuntimeTestModel
-            return resolve_model(name)
+            return resolve_model(name, model_impl)
 
         self._stack = ExitStack()
         # Substitute the public loader boundary, not a worker's installed leaf.

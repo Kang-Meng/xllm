@@ -21,6 +21,7 @@ limitations under the License.
 #include <limits>
 
 #include "core/common/metrics.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
@@ -48,9 +49,18 @@ torch::Tensor DFlash2WorkerImpl::prepare_draft_noise(
   if (!options_.enable_probabilistic_draft()) {
     force_greedy_draft_sampling(sampling_params);
   }
+  // python_v2 keeps dummy sampling active inside the graph and trims the
+  // padded output at the graph boundary. Legacy Python keeps its existing
+  // skip-on-dummy contract.
+  const bool use_python_v2 = ModelConfig::is_python_v2_model_impl(
+      draft_impl_->context_.get_model_impl());
+  const int64_t noise_batch_size =
+      use_python_v2
+          ? std::max<int64_t>(input.input_params.meta.num_sequences, 1)
+          : input.input_params.meta.num_sequences;
   auto noise = gumbel_noise(
       sampling_params,
-      {input.input_params.meta.num_sequences,
+      {noise_batch_size,
        options_.num_speculative_tokens(),
        draft_impl_->context_.get_model_args().dflash2_selector_top_k()},
       draft_impl_->device());

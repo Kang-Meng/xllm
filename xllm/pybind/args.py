@@ -45,9 +45,9 @@ class ArgumentParser:
         self.parser.add_argument(
             "--model_impl",
             type=str,
-            choices=["native", "python", "py"],
+            choices=["native", "python", "py", "python_v2"],
             default="native",
-            help="Model implementation: native C++ or Python.",
+            help="Model implementation: native C++, Python, or python_v2.",
         )
         self.parser.add_argument("--draft_model", type=str, default="", help="draft hf model path to the model file.")
         self.parser.add_argument(

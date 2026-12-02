@@ -506,7 +506,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   }
 
   py::module_ registry = py::module_::import("xllm.python.registry");
-  py::object model_cls = registry.attr("get_model_class")(py::str(module_name));
+  py::object model_cls = registry.attr("get_model_class")(
+      py::str(module_name), py::str(ModelConfig::get_instance().model_impl()));
   if (!config_dict_) {
     config_dict_ = build_config_dict(parallel_args,
                                      context.get_speculative_runtime_config());

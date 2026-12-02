@@ -111,8 +111,9 @@ host 侧的 context 查询和分支不会在 replay 时重新执行；模型的�
 拥有相同的模型调用方式，后者继续处理 Attention/KV、DP 协议、decode 特殊布局和状态保护。
 本次不将大型 decode 图实现重写成一个万能后端，两者共享底层 capture 入口。
 
-无 Attention 的图执行器按请求数选 bucket，并保持每个请求的完整 query block。例如三个请求、每请求三个 token，
-可填充为四个请求、十二个 token。图缓存同时区分 query width 和输入 Tensor 的非行维度、dtype。
+无 Attention 的图执行器按 token-row bucket 选图，并保持每个请求的完整 query block。例如三个请求、
+每请求三个 token，在配置 bucket 为十二行时可复用同一张图；`query_width` 由 Runner 启动期固定，
+用于校验 bucket 和推导 request capacity。图缓存同时区分 query width 和输入 Tensor 的非行维度、dtype。
 该后端对空批、dummy、ragged 或超出容量的输入在执行前选择 eager，不引入新用户开关。
 
 跨阶段张量复制到下一张图的持久输入，stream 等待保护生产和消费，记录源 Tensor 的 stream 使用。

@@ -52,6 +52,28 @@ def test_deepseek_v4_mtp_registry_entries(
     assert model_class.__name__ == "DeepseekV4MtpForCausalLM"
 
 
+def test_python_v2_registry_selects_independent_model_classes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
+
+    assert (
+        registry.get_model_class("qwen3_5_text", "python_v2").__module__
+        == "xllm.python_v2.platforms.npu.models.qwen3_5"
+    )
+    assert registry.get_model_class("DFlashDraftModel", "python_v2").__module__.endswith(
+        "python_v2.platforms.npu.models.speculative.qwen3_dflash"
+    )
+    assert registry.get_model_class("DSparkDraftModel", "python_v2").__module__.endswith(
+        "python_v2.platforms.npu.models.speculative.qwen3_dspark"
+    )
+
+
+def test_python_v2_registry_rejects_legacy_only_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
+
+    with pytest.raises(ValueError, match="Unsupported python_v2 pipeline"):
+        registry.get_model_class("glm5_next", "python_v2")
+
+
 def test_qwen35_registers_execution_metadata_builder_class() -> None:
     builder_classes = registry.get_execution_metadata_builder_classes("qwen3_5_moe_text")
 

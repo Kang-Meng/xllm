@@ -44,8 +44,8 @@ class Options {
   // model backend
   PROPERTY(std::string, backend);
 
-  // Model executor: "native" runs the built-in C++ models, "python"
-  // runs them through the embedded Python graph backend.
+  // Model executor: "native" runs the built-in C++ models; "python" and
+  // "python_v2" select their respective embedded Python graph backends.
   PROPERTY(std::string, model_impl) = "native";
 
   PROPERTY(bool, use_cpp_chat_template) = true;

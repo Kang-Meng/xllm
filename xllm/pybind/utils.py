@@ -114,12 +114,19 @@ def get_free_port() -> int:
 
 def _normalize_model_impl(model_impl: str) -> str:
     # Keep in lockstep with ModelConfig::normalize_model_impl (the C++ owner of
-    # these aliases): ""/"native" -> "native", "python"/"py" -> "python".
+    # these aliases): ""/"native" -> "native", "python"/"py" -> "python", and
+    # "python_v2" -> "python_v2".
     if model_impl in ("", "native"):
         return "native"
     if model_impl in ("python", "py"):
         return "python"
-    raise ValueError(f"unsupported model_impl: {model_impl}; expected native, python, or py")
+    if model_impl == "python_v2":
+        return "python_v2"
+    raise ValueError(f"unsupported model_impl: {model_impl}; expected native, python, py, or python_v2")
+
+
+def _is_python_model_impl(model_impl: str) -> bool:
+    return model_impl in ("python", "python_v2")
 
 
 def _normalize_offline_nnodes(nnodes: int) -> int:
