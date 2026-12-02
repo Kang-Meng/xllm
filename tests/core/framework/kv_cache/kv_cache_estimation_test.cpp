@@ -791,18 +791,34 @@ TEST(KVCacheEstimationTest, Glm5MtpPreallocatesSpeculativeCheckpoints) {
   EXPECT_EQ(capacity.linear_slot_size(), 832);
 }
 
-TEST(KVCacheEstimationTest, Glm5PrefillDoesNotReserveMtpCheckpoints) {
+TEST(KVCacheEstimationTest, Glm5SpeculativeCacheShrinksForPdPrefill) {
   ModelArgs model_args = make_linear_attention_args();
-  model_args.model_type("glm5_next");
+  model_args.model_type("glm5_next")
+      .index_n_heads(1)
+      .index_head_dim(16)
+      .index_kpool(4)
+      .index_kpool_compress(true)
+      .index_kpool_always_select_tail(true);
   KVCacheEstimateOptions options = make_linear_attention_options();
+  options.dtype = torch::kBFloat16;
   options.num_speculative_tokens = 3;
   options.instance_role = InstanceRole::PREFILL;
+  options.enable_disagg_pd = false;
 
-  KVCacheCapacity capacity = estimate_kv_cache_capacity(model_args, options);
+  const KVCacheCapacity shared_instance_capacity =
+      estimate_kv_cache_capacity(model_args, options);
+  EXPECT_EQ(shared_instance_capacity.linear_conv_state_len(), 5);
+  EXPECT_EQ(shared_instance_capacity.linear_ssm_checkpoint_stride(), 4);
+  EXPECT_EQ(shared_instance_capacity.kpool_tail_len(), 7);
 
-  EXPECT_EQ(capacity.linear_conv_state_len(), 2);
-  EXPECT_EQ(capacity.linear_ssm_checkpoint_stride(), 1);
-  EXPECT_LT(capacity.linear_slot_size(), 832);
+  options.enable_disagg_pd = true;
+  const KVCacheCapacity pd_prefill_capacity =
+      estimate_kv_cache_capacity(model_args, options);
+  EXPECT_EQ(pd_prefill_capacity.linear_conv_state_len(), 2);
+  EXPECT_EQ(pd_prefill_capacity.linear_ssm_checkpoint_stride(), 1);
+  EXPECT_EQ(pd_prefill_capacity.kpool_tail_len(), 4);
+  EXPECT_LT(pd_prefill_capacity.linear_slot_size(),
+            shared_instance_capacity.linear_slot_size());
 }
 #endif
 

@@ -250,12 +250,12 @@ int64_t layerwise_split_block_count(const ModelArgs& model_args,
 
 int64_t effective_num_speculative_tokens(
     const KVCacheEstimateOptions& options) {
-  // A prefill instance never receives speculative decode tokens. Keep the
-  // runtime MTP options intact for draft prefill, but do not reserve decode
-  // checkpoints in its cache shape.
-  return options.instance_role == InstanceRole::PREFILL
-             ? 0
-             : options.num_speculative_tokens;
+  // The PD prefill side runs draft prefill without speculative decode state.
+  if (options.enable_disagg_pd &&
+      options.instance_role == InstanceRole::PREFILL) {
+    return 0;
+  }
+  return options.num_speculative_tokens;
 }
 
 int64_t linear_cache_speculative_tokens(const ModelArgs& model_args,
