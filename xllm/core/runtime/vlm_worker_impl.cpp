@@ -22,15 +22,21 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
 
+#include "common/constants.h"
 #include "common/device_monitor.h"
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/framework/config/load_config.h"
+#if defined(USE_NPU)
+#include "core/framework/embedding_transfer/mooncake_embedding_transfer.h"
+#endif
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/sampling/sampler.h"
 #include "framework/kv_cache/kv_cache.h"
@@ -69,13 +75,200 @@ torch::Tensor select_hidden_rows(const torch::Tensor& hidden_states,
   return hidden_states.index_select(/*dim=*/0, idxes).contiguous();
 }
 
+// Only received items carry an mm_item_index; locally processed media does not.
+bool holds_received_embeddings(const MMBatchData& mm_data) {
+  for (const auto& entry : mm_data.mm_data_vec()) {
+    if (entry.empty() || !entry.hold<MMItemVec>()) {
+      continue;
+    }
+    for (const auto& item : entry.items<MMItemVec>()) {
+      if (item.state().mm_item_index().has_value() && item.is_embedded()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::unique_ptr<EmbeddingReceivePool> make_embedding_receive_pool(
+    uint32_t rank,
+    const torch::Device& device,
+    const runtime::Options& options) {
+  EmbeddingReceivePool::Options pool_options;
+  pool_options.slab.capacity_bytes =
+      options.embedding_receive_pool_size() * kBytesPerMiB;
+  pool_options.rank = rank;
+  pool_options.slab.device = device;
+#if defined(USE_NPU)
+  pool_options.open_memory = [port = options.transfer_listen_port()](
+                                 RegisteredSlabPool::Options& slab,
+                                 std::string& endpoint) {
+    auto transfer = MooncakeEmbeddingTransfer::open(port, slab.device);
+    if (!transfer) {
+      return false;
+    }
+    endpoint = transfer->endpoint();
+    slab = MooncakeEmbeddingTransfer::build_slab_options(
+        transfer, slab.capacity_bytes, slab.device);
+    return true;
+  };
+  pool_options.record_release_event = [receive_device = device] {
+    Device device(receive_device);
+    device.set_device();
+    // The event fences only the deleter's stream. Order it after all consumers
+    // or wait on the host before dropping the final alias. NO_SYNC collectors
+    // retain inputs through ready_event.
+    StreamEventPtr event = device.current_stream()->record_event();
+    CHECK(event) << "Embedding receive release event unavailable";
+    return [event = std::move(event), device]() {
+      device.set_device();
+      return event->query();
+    };
+  };
+#endif
+  return std::make_unique<EmbeddingReceivePool>(std::move(pool_options));
+}
+
 }  // namespace
 
 VLMWorkerImpl::VLMWorkerImpl(const ParallelArgs& parallel_args,
                              const torch::Device& device,
                              const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options) {
+  if (options.embedding_receive_pool_size() > 0) {
+    embedding_receive_pool_ = make_embedding_receive_pool(
+        static_cast<uint32_t>(parallel_args.rank()), device, options);
+  }
   device_.set_device();
+}
+
+VLMWorkerImpl::~VLMWorkerImpl() { shutdown_embedding_resources(); }
+
+EmbeddingReceivePool* VLMWorkerImpl::ready_pool() {
+  return embedding_receive_ready_ ? embedding_receive_pool_.get() : nullptr;
+}
+
+EmbeddingReceivePreparation VLMWorkerImpl::prepare_embedding_receive(
+    const std::string& request_uid,
+    const std::string& attach_id,
+    int64_t late_prepare_fence_unix_ms,
+    std::vector<EmbeddingReceiveItem> items) {
+  auto* pool = ready_pool();
+  if (pool == nullptr) {
+    return WorkerImpl::prepare_embedding_receive(
+        request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+  }
+  // The master sends only the rows; the pool owns columns and dtype.
+  return pool->prepare(
+      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+}
+
+std::vector<EmbeddingTargetAck> VLMWorkerImpl::report_embedding_delivery(
+    std::span<const EmbeddingTargetReport> reports) {
+  auto* pool = ready_pool();
+  if (pool == nullptr) {
+    return {};
+  }
+  return pool->report_batch(reports);
+}
+
+bool VLMWorkerImpl::finish_embedding_receive(
+    const std::string& request_uid,
+    int64_t late_prepare_fence_unix_ms,
+    std::span<const uint32_t> not_written_mm_item_indices) {
+  auto* pool = ready_pool();
+  return pool != nullptr && pool->finish(request_uid,
+                                         late_prepare_fence_unix_ms,
+                                         not_written_mm_item_indices);
+}
+
+bool VLMWorkerImpl::init_embedding_resources() {
+  if (embedding_receive_pool_ == nullptr) {
+    return false;
+  }
+  // The pool sizes every received row from the loaded model.
+  const auto dim = embedding_dim(context_.get_model_args());
+  if (!dim || !embedding_receive_pool_->init(*dim, dtype_)) {
+    return false;
+  }
+  embedding_receive_ready_ = true;
+  return true;
+}
+
+bool VLMWorkerImpl::shutdown_embedding_resources() {
+  if (embedding_receive_pool_ == nullptr) {
+    return false;
+  }
+  // Mirror the destructor: receive aliases must not outlive the event loop.
+  retire_pending_steps();
+  // The pool acknowledges reports while it drains, so readiness must stay set
+  // until it has stopped; only then do the control RPCs get refused here.
+  embedding_receive_pool_->shutdown(kEmbeddingShutdownTimeout);
+  embedding_receive_ready_ = false;
+  return true;
+}
+
+void VLMWorkerImpl::attach_received_embeddings(ForwardInput& input) {
+  // TODO: Once only the driver rank receives embeddings, broadcast them from
+  // the driver here instead of reading a per-rank receive pool.
+  auto* pool = ready_pool();
+  if (pool == nullptr) {
+    return;
+  }
+  auto& mm_data = input.input_params.multimodal.mm_data;
+  const auto& scheduled = mm_data.mm_data_vec();
+  const auto& sequence_attach_ids =
+      input.input_params.embedding.sequence_attach_ids;
+  std::vector<EmbeddingReceivePool::Acquisition> acquisitions;
+  std::vector<std::pair<size_t, size_t>> locations;
+  for (size_t entry_index = 0; entry_index < scheduled.size(); ++entry_index) {
+    const auto& entry = scheduled[entry_index];
+    if (entry.empty() || !entry.hold<MMItemVec>()) {
+      continue;
+    }
+    const auto& items = entry.items<MMItemVec>();
+    for (size_t item_index = 0; item_index < items.size(); ++item_index) {
+      const auto& state = items[item_index].state();
+      const auto item_identity = state.mm_item_index();
+      // Locally processed media has no multimodal item index.
+      if (!item_identity.has_value()) {
+        continue;
+      }
+      const int32_t seq_index = state.seq_index();
+      CHECK(seq_index >= 0 &&
+            static_cast<size_t>(seq_index) < sequence_attach_ids.size())
+          << "Received embedding has no owning sequence: seq_index="
+          << seq_index;
+      const std::string& attach_id = sequence_attach_ids[seq_index];
+      CHECK(!attach_id.empty())
+          << "Received embedding has no attach id: seq_index=" << seq_index;
+      acquisitions.emplace_back(
+          EmbeddingReceivePool::Acquisition{attach_id, *item_identity});
+      locations.emplace_back(entry_index, item_index);
+    }
+  }
+  if (acquisitions.empty()) {
+    return;
+  }
+  auto received = pool->acquire_received_embeddings(acquisitions);
+  CHECK_EQ(received.size(), acquisitions.size());
+  if (std::none_of(received.begin(), received.end(), [](const auto& embedding) {
+        return embedding.has_value();
+      })) {
+    return;
+  }
+  auto entries = std::move(mm_data).take_entries();
+  for (size_t index = 0; index < received.size(); ++index) {
+    if (!received[index].has_value()) {
+      continue;
+    }
+    auto& item = entries[locations[index].first]
+                     .items<MMItemVec>()[locations[index].second];
+    item.mutable_data()[get_embedding_key(item.type())] =
+        std::move(*received[index]);
+  }
+  // EncoderExecutor gathers the scheduled tensors from these entries.
+  mm_data.batch(std::move(entries), /*materialize_tensors=*/false);
 }
 
 bool VLMWorkerImpl::init_model(ModelContext& context) {
@@ -276,6 +469,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     return output;
   }
 
+  // Checked before forward because an encoder cache hit can also embed items.
+  const bool reads_received_embeddings =
+      holds_received_embeddings(input.input_params.multimodal.mm_data);
   // TODO guojinrong, to adapt multi stream parallel later
   // call model executor forward to get hidden states
   auto model_output = model_executor_->forward(
@@ -283,12 +479,27 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   if (!model_output.hidden_states.defined()) {
     fail_aborted_push();
     KvPushFailureIds failures = finish_push();
-
-    if (!failures.failed_request_ids.empty()) {
+    if (!reads_received_embeddings) {
+      if (failures.failed_request_ids.empty()) {
+        return std::nullopt;
+      }
       return make_failed_output(std::move(failures.failed_request_ids),
                                 std::move(failures.unsafe_request_ids));
     }
-    return std::nullopt;
+
+    ForwardOutput completed;
+    completed.failed_request_ids = std::move(failures.failed_request_ids);
+    completed.unsafe_request_ids = std::move(failures.unsafe_request_ids);
+    if (sync_policy != ForwardSyncPolicy::NO_SYNC) {
+      CHECK_EQ(device_.current_stream()->synchronize(), 0);
+      return completed;
+    }
+    // The input copy keeps received embedding aliases alive until the
+    // collector observes ready_event.
+    completed.retained_inputs.emplace_back(
+        std::make_shared<ForwardInput>(input));
+    completed.ready_event = record_current_stream_event(device_);
+    return completed;
   }
   auto& sampling_params = input.sampling_params;
   const bool has_aux_hidden_states = model_output.aux_hidden_states.defined();

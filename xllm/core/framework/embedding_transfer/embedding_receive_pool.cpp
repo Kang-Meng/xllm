@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "core/framework/embedding_transfer/embedding_receive_pool.h"
 
-#include <absl/time/clock.h>
-#include <absl/time/time.h>
 #include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 
@@ -54,17 +52,18 @@ class EmbeddingReceivePool::State final
  public:
   explicit State(Options options) : options_(std::move(options)) {}
 
-  bool init();
-  EmbeddingReceivePreparation prepare(
-      std::vector<EmbeddingItemDescriptor> items,
-      const std::string& request_uid,
-      int64_t prepare_deadline_unix_ms);
+  bool init(int64_t columns, torch::ScalarType dtype);
+  EmbeddingReceivePreparation prepare(const std::string& request_uid,
+                                      const std::string& attach_id,
+                                      int64_t late_prepare_fence_unix_ms,
+                                      std::vector<EmbeddingReceiveItem> items);
   bool finish(const std::string& request_uid,
-              int64_t prepare_deadline_unix_ms,
+              int64_t late_prepare_fence_unix_ms,
               std::span<const uint32_t> not_written_mm_item_indices);
-  std::vector<torch::Tensor> acquire_received_embeddings(
+  std::vector<std::optional<torch::Tensor>> acquire_received_embeddings(
       std::span<const Acquisition> acquisitions);
-  ReportResult report(const EmbeddingTargetReport& report);
+  std::vector<EmbeddingTargetAck> report_batch(
+      std::span<const EmbeddingTargetReport> reports);
   void shutdown(std::chrono::milliseconds timeout);
 
  private:
@@ -74,7 +73,9 @@ class EmbeddingReceivePool::State final
   };
 
   struct Request {
-    int64_t prepare_deadline_unix_ms = 0;
+    int64_t late_prepare_fence_unix_ms = 0;
+    // Internal request id of the scheduled sequence that owns this receive.
+    std::string attach_id;
     std::vector<torch::Tensor> consumer_views;
     std::unordered_map<uint32_t, size_t> mm_item_positions;
     // Manifest positions also index consumer_views.
@@ -86,12 +87,22 @@ class EmbeddingReceivePool::State final
 
   using Requests = std::unordered_map<std::string, Request>;
   using ClosedExpiry = std::pair<int64_t, std::string>;
+  // Scheduled-sequence id -> receive request UID.
+  using AttachIndex = std::unordered_map<std::string, std::string>;
+
+  void remove_attach_ref(const std::string& request_uid,
+                         const Request& request) {
+    const auto found = attach_index_.find(request.attach_id);
+    if (found != attach_index_.end() && found->second == request_uid) {
+      attach_index_.erase(found);
+    }
+  }
 
   void record_closed_request(const std::string& request_uid,
-                             int64_t prepare_deadline_unix_ms) {
+                             int64_t late_prepare_fence_unix_ms) {
     const bool inserted = closed_requests_.insert(request_uid).second;
     CHECK(inserted);
-    closed_expiries_.emplace(prepare_deadline_unix_ms, request_uid);
+    closed_expiries_.emplace(late_prepare_fence_unix_ms, request_uid);
   }
 
   bool has_capacity() const {
@@ -101,8 +112,7 @@ class EmbeddingReceivePool::State final
   // Visits only expired fences and receives whose last range was returned.
   void reap() {
     // A backwards clock adjustment must not reopen an expired Prepare.
-    latest_unix_ms_ =
-        std::max(latest_unix_ms_, absl::ToUnixMillis(absl::Now()));
+    latest_unix_ms_ = std::max(latest_unix_ms_, unix_ms_now());
     while (!closed_expiries_.empty() &&
            closed_expiries_.top().first <= latest_unix_ms_) {
       // Each closed request has exactly one heap entry.
@@ -117,9 +127,10 @@ class EmbeddingReceivePool::State final
       const auto& request = entry->second;
       // Consumer views alias the allocations, so none can remain open.
       CHECK(request.consumer_views.empty() && request.live_allocations == 0);
-      if (latest_unix_ms_ < request.prepare_deadline_unix_ms) {
-        record_closed_request(entry->first, request.prepare_deadline_unix_ms);
+      if (latest_unix_ms_ < request.late_prepare_fence_unix_ms) {
+        record_closed_request(entry->first, request.late_prepare_fence_unix_ms);
       }
+      remove_attach_ref(entry->first, request);
       requests_.erase(entry);
     }
     reap_candidates_.clear();
@@ -251,6 +262,7 @@ class EmbeddingReceivePool::State final
     }
     stopping_ = true;
     stopped.swap(requests_);
+    attach_index_.clear();
     closed_requests_.clear();
     closed_expiries_ = {};
     reap_candidates_.clear();
@@ -262,10 +274,8 @@ class EmbeddingReceivePool::State final
                               int64_t length,
                               std::string request_uid) {
     // Record on the deleter's current stream outside mutex_.
-    std::function<StreamEventQueryStatus()> query;
-    if (options_.record_release_event) {
-      query = options_.record_release_event();
-    }
+    std::function<StreamEventQueryStatus()> query =
+        options_.record_release_event();
     if (query) {
       const StreamEventQueryStatus status = query();
       CHECK(status != StreamEventQueryStatus::ERROR)
@@ -317,6 +327,7 @@ class EmbeddingReceivePool::State final
   std::vector<PendingConsumer> pending_consumers_;
   std::shared_ptr<RegisteredSlabPool> pool_;
   Requests requests_;
+  AttachIndex attach_index_;
   // Receives whose last range has returned, reaped on the next progress().
   std::vector<std::string> reap_candidates_;
   std::unordered_set<std::string> closed_requests_;
@@ -326,13 +337,17 @@ class EmbeddingReceivePool::State final
                       std::greater<ClosedExpiry>>
       closed_expiries_;
   int64_t latest_unix_ms_ = 0;
+  // Fixed by the local model; every prepared row uses this shape and dtype.
+  int64_t columns_ = 0;
+  torch::ScalarType dtype_ = torch::ScalarType::Undefined;
   const Options options_;
   std::string endpoint_;
   bool stopping_ = false;
   bool accepting_ = true;
 };
 
-bool EmbeddingReceivePool::State::init() {
+bool EmbeddingReceivePool::State::init(int64_t columns,
+                                       torch::ScalarType dtype) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!accepting_) {
     return false;
@@ -340,11 +355,23 @@ bool EmbeddingReceivePool::State::init() {
   if (pool_) {
     return true;
   }
+  if (columns <= 0 || dtype == torch::ScalarType::Undefined) {
+    LOG(ERROR) << "Embedding receive pool requires a known row layout";
+    return false;
+  }
+  columns_ = columns;
+  dtype_ = dtype;
 
   CHECK_GT(options_.slab.capacity_bytes, 0)
       << "Embedding receive pool requires positive capacity";
-  CHECK(options_.open_memory)
-      << "Embedding receive pool requires a memory backend";
+  if (!options_.open_memory) {
+    LOG(ERROR) << "Embedding receive pool requires a memory backend";
+    return false;
+  }
+  if (!options_.record_release_event) {
+    LOG(ERROR) << "Embedding receive pool requires a release event recorder";
+    return false;
+  }
   auto pool_options = options_.slab;
   std::string endpoint;
   if (!options_.open_memory(pool_options, endpoint)) {
@@ -358,9 +385,10 @@ bool EmbeddingReceivePool::State::init() {
 }
 
 EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
-    std::vector<EmbeddingItemDescriptor> items,
     const std::string& request_uid,
-    int64_t prepare_deadline_unix_ms) {
+    const std::string& attach_id,
+    int64_t late_prepare_fence_unix_ms,
+    std::vector<EmbeddingReceiveItem> items) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!accepting_) {
     return reject_preparation(StatusCode::UNAVAILABLE,
@@ -372,11 +400,15 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
     return reject_preparation(StatusCode::INVALID_ARGUMENT,
                               "missing receive request UID");
   }
+  if (attach_id.empty()) {
+    return reject_preparation(StatusCode::INVALID_ARGUMENT,
+                              "missing receive attach id");
+  }
   if (items.empty()) {
     return reject_preparation(StatusCode::INVALID_ARGUMENT,
                               "embedding receive requires at least one item");
   }
-  if (prepare_deadline_unix_ms <= latest_unix_ms_) {
+  if (late_prepare_fence_unix_ms <= latest_unix_ms_) {
     return reject_preparation(StatusCode::DEADLINE_EXCEEDED,
                               "receive Prepare deadline has expired");
   }
@@ -389,6 +421,10 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
     return reject_preparation(StatusCode::UNAVAILABLE,
                               "receive request already prepared");
   }
+  if (attach_index_.contains(attach_id)) {
+    return reject_preparation(StatusCode::UNAVAILABLE,
+                              "receive attach id already prepared");
+  }
   if (!has_capacity()) {
     return reject_preparation(
         StatusCode::RESOURCE_EXHAUSTED,
@@ -397,6 +433,7 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
   std::vector<int64_t> lengths;
   lengths.reserve(items.size());
   Request request;
+  request.attach_id = attach_id;
   request.mm_item_positions.reserve(items.size());
   for (size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
@@ -404,10 +441,10 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
       return reject_preparation(StatusCode::INVALID_ARGUMENT,
                                 "preparation requires a unique index per item");
     }
-    const auto nbytes = item.tensor.nbytes();
+    const auto nbytes = embedding_nbytes({item.rows, columns_}, dtype_);
     if (!nbytes) {
       return reject_preparation(StatusCode::INVALID_ARGUMENT,
-                                "invalid embedding tensor shape or dtype");
+                                "invalid embedding row count");
     }
     lengths.emplace_back(*nbytes);
   }
@@ -418,7 +455,7 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
         StatusCode::RESOURCE_EXHAUSTED,
         "fixed receive pool has no complete exclusive range plan");
   }
-  request.prepare_deadline_unix_ms = prepare_deadline_unix_ms;
+  request.late_prepare_fence_unix_ms = late_prepare_fence_unix_ms;
   request.live_allocations = items.size();
   request.items.reserve(items.size());
   request.consumer_views.reserve(items.size());
@@ -442,16 +479,18 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
       state->release_after_consumer(
           *pool, offset, length, std::move(request_uid));
     });
-    auto view = allocation->tensor(descriptor.tensor.shape,
-                                   torch::TensorOptions()
-                                       .dtype(descriptor.tensor.dtype)
-                                       .device(options_.slab.device));
+    auto view = allocation->tensor(
+        {descriptor.rows, columns_},
+        torch::TensorOptions().dtype(dtype_).device(options_.slab.device));
     item.pending_write_buffer = view;
     request.consumer_views.emplace_back(std::move(view));
   }
   const bool inserted =
       requests_.emplace(request_uid, std::move(request)).second;
   CHECK(inserted);
+  const bool attach_inserted =
+      attach_index_.emplace(attach_id, request_uid).second;
+  CHECK(attach_inserted);
   // Install after publishing the receive request. Until then, allocations
   // roll back directly to the pool without recording a consumer event.
   for (size_t index = 0; index < allocations->size(); ++index) {
@@ -463,9 +502,9 @@ EmbeddingReceivePreparation EmbeddingReceivePool::State::prepare(
 
 bool EmbeddingReceivePool::State::finish(
     const std::string& request_uid,
-    int64_t prepare_deadline_unix_ms,
+    int64_t late_prepare_fence_unix_ms,
     std::span<const uint32_t> not_written_mm_item_indices) {
-  if (request_uid.empty() || prepare_deadline_unix_ms <= 0) {
+  if (request_uid.empty() || late_prepare_fence_unix_ms <= 0) {
     return false;
   }
   RetiredAliases retired(*this);
@@ -483,11 +522,11 @@ bool EmbeddingReceivePool::State::finish(
     if (closed_requests_.contains(request_uid)) {
       return true;
     }
-    if (latest_unix_ms_ < prepare_deadline_unix_ms) {
+    if (latest_unix_ms_ < late_prepare_fence_unix_ms) {
       if (!has_capacity()) {
         return false;
       }
-      record_closed_request(request_uid, prepare_deadline_unix_ms);
+      record_closed_request(request_uid, late_prepare_fence_unix_ms);
     }
     return true;
   }
@@ -498,69 +537,89 @@ bool EmbeddingReceivePool::State::finish(
   return writes_drained(request);
 }
 
-std::vector<torch::Tensor>
+std::vector<std::optional<torch::Tensor>>
 EmbeddingReceivePool::State::acquire_received_embeddings(
     std::span<const Acquisition> acquisitions) {
-  size_t item_count = 0;
-  for (const auto& acquisition : acquisitions) {
-    item_count += acquisition.mm_item_indices.size();
-  }
-  std::vector<torch::Tensor> tensors;
-  tensors.reserve(item_count);
+  std::vector<std::optional<torch::Tensor>> tensors;
+  tensors.reserve(acquisitions.size());
 
   std::lock_guard<std::mutex> lock(mutex_);
   CHECK(!stopping_) << "Receive pool is stopped";
-  for (const auto& [request_uid, mm_item_indices] : acquisitions) {
-    const auto found = requests_.find(request_uid);
-    CHECK(found != requests_.end() && !found->second.consumer_views.empty())
-        << "Unknown or retired receive: request_uid=" << request_uid;
-
-    // Failure of a later multimodal item does not invalidate an earlier one.
-    const auto& request = found->second;
-    for (uint32_t mm_item_index : mm_item_indices) {
-      const auto position = request.mm_item_positions.find(mm_item_index);
-      CHECK(position != request.mm_item_positions.end() &&
-            request.items[position->second].write_state ==
-                EmbeddingTargetWriteState::SUCCEEDED)
-          << "Embedding is not readable: request_uid=" << request_uid
-          << ", mm_item_index=" << mm_item_index;
-      tensors.emplace_back(request.consumer_views[position->second]);
+  for (const auto& acquisition : acquisitions) {
+    const auto attach = attach_index_.find(acquisition.attach_id);
+    if (attach == attach_index_.end()) {
+      // No prepared receive for this request (e.g. locally processed media).
+      tensors.emplace_back(std::nullopt);
+      continue;
     }
+    const auto request = requests_.find(attach->second);
+    CHECK(request != requests_.end() && !request->second.consumer_views.empty())
+        << "Unknown or retired receive: request_uid=" << attach->second;
+    const auto position =
+        request->second.mm_item_positions.find(acquisition.mm_item_index);
+    CHECK(position != request->second.mm_item_positions.end())
+        << "Embedding item is not part of the receive: request_uid="
+        << attach->second << ", mm_item_index=" << acquisition.mm_item_index;
+    // The scheduler keeps the receive open until every item it reads is
+    // readable.
+    CHECK(request->second.items[position->second].write_state ==
+          EmbeddingTargetWriteState::SUCCEEDED)
+        << "Embedding is not readable: request_uid=" << attach->second
+        << ", mm_item_index=" << acquisition.mm_item_index;
+    tensors.emplace_back(request->second.consumer_views[position->second]);
   }
   return tensors;
 }
 
-EmbeddingReceivePool::ReportResult EmbeddingReceivePool::State::report(
-    const EmbeddingTargetReport& report) {
-  const auto& [request_uid, mm_item_index] = report.identity;
-  if (report.rank != options_.rank) {
-    LOG(ERROR) << "Embedding report reached the wrong rank: request_uid="
-               << request_uid << ", target_rank=" << report.rank
-               << ", local_rank=" << options_.rank;
-    return {};
-  }
+std::vector<EmbeddingTargetAck> EmbeddingReceivePool::State::report_batch(
+    std::span<const EmbeddingTargetReport> reports) {
+  std::vector<EmbeddingTargetAck> acks;
+  acks.reserve(reports.size());
   RetiredAliases retired(*this);
   std::lock_guard<std::mutex> lock(mutex_);
-  if (stopping_) {
-    return {.should_ack = true};
+  // A stopping pool acknowledges every report so writers stop waiting.
+  const bool accept_all = stopping_;
+  if (!accept_all) {
+    // Reaping once per batch is equivalent: record_write_result does not reap
+    // and the lock keeps other reporters out.
+    progress();
+    CHECK(pool_) << "Embedding receive pool is not initialized";
   }
-  progress();
-  CHECK(pool_) << "Embedding receive pool is not initialized";
-  const auto found = requests_.find(request_uid);
-  if (found == requests_.end()) {
-    return {.should_ack = true};
+  for (size_t index = 0; index < reports.size(); ++index) {
+    const auto& report = reports[index];
+    const auto& request_uid = report.identity.request_uid;
+    const uint32_t mm_item_index = report.identity.mm_item_index;
+    if (!accept_all && report.rank != options_.rank) {
+      LOG(ERROR) << "Embedding report reached the wrong rank: request_uid="
+                 << request_uid << ", target_rank=" << report.rank
+                 << ", local_rank=" << options_.rank;
+      continue;
+    }
+    std::optional<EmbeddingTargetWriteState> write_state;
+    if (!accept_all) {
+      const auto found = requests_.find(request_uid);
+      if (found == requests_.end()) {
+        acks.push_back({.identity = report.identity, .rank = report.rank});
+        continue;
+      }
+      auto& request = found->second;
+      const auto position = request.mm_item_positions.find(mm_item_index);
+      if (position == request.mm_item_positions.end()) {
+        LOG(ERROR) << "Embedding report allocation mismatch: request_uid="
+                   << request_uid << ", mm_item_index=" << mm_item_index;
+        acks.push_back({.identity = report.identity, .rank = report.rank});
+        continue;
+      }
+      auto& item = request.items[position->second];
+      record_write_result(
+          request_uid, mm_item_index, item, report.write_state, retired);
+      write_state = item.write_state;
+    }
+    acks.push_back({.identity = report.identity,
+                    .rank = report.rank,
+                    .write_state = write_state});
   }
-  auto& request = found->second;
-  const auto position = request.mm_item_positions.find(mm_item_index);
-  if (position == request.mm_item_positions.end()) {
-    LOG(ERROR) << "Embedding report allocation mismatch: request_uid="
-               << request_uid << ", mm_item_index=" << mm_item_index;
-    return {.should_ack = true};
-  }
-  auto& item = request.items[position->second];
-  record_write_result(
-      request_uid, mm_item_index, item, report.write_state, retired);
-  return {.should_ack = true, .write_state = item.write_state};
+  return acks;
 }
 
 void EmbeddingReceivePool::State::shutdown(std::chrono::milliseconds timeout) {
@@ -592,32 +651,36 @@ EmbeddingReceivePool::~EmbeddingReceivePool() {
   shutdown(std::chrono::milliseconds::zero());
 }
 
-bool EmbeddingReceivePool::init() { return state_->init(); }
+bool EmbeddingReceivePool::init(int64_t columns, torch::ScalarType dtype) {
+  return state_->init(columns, dtype);
+}
 
 EmbeddingReceivePreparation EmbeddingReceivePool::prepare(
-    std::vector<EmbeddingItemDescriptor> items,
     const std::string& request_uid,
-    int64_t prepare_deadline_unix_ms) {
+    const std::string& attach_id,
+    int64_t late_prepare_fence_unix_ms,
+    std::vector<EmbeddingReceiveItem> items) {
   return state_->prepare(
-      std::move(items), request_uid, prepare_deadline_unix_ms);
+      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
 }
 
 bool EmbeddingReceivePool::finish(
     const std::string& request_uid,
-    int64_t prepare_deadline_unix_ms,
+    int64_t late_prepare_fence_unix_ms,
     std::span<const uint32_t> not_written_mm_item_indices) {
   return state_->finish(
-      request_uid, prepare_deadline_unix_ms, not_written_mm_item_indices);
+      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
 }
 
-std::vector<torch::Tensor> EmbeddingReceivePool::acquire_received_embeddings(
+std::vector<std::optional<torch::Tensor>>
+EmbeddingReceivePool::acquire_received_embeddings(
     std::span<const Acquisition> acquisitions) {
   return state_->acquire_received_embeddings(acquisitions);
 }
 
-EmbeddingReceivePool::ReportResult EmbeddingReceivePool::report(
-    const EmbeddingTargetReport& report) {
-  return state_->report(report);
+std::vector<EmbeddingTargetAck> EmbeddingReceivePool::report_batch(
+    std::span<const EmbeddingTargetReport> reports) {
+  return state_->report_batch(reports);
 }
 
 void EmbeddingReceivePool::shutdown(std::chrono::milliseconds timeout) {

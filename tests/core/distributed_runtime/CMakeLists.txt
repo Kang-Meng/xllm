@@ -75,3 +75,11 @@ cc_test(
   DEPS :distributed_runtime :block :kv_cache :kv_cache_estimation :config
        GTest::gtest_main
 )
+
+cc_test(
+  NAME embedding_receive_coordinator_test
+  TIMEOUT 60
+  CPU_ONLY
+  SRCS embedding_receive_coordinator_test.cpp
+  DEPS :distributed_runtime :runtime :worker_service :embedding_transfer :embedding_receive_pool :platform :util brpc torch GTest::gtest_main
+)

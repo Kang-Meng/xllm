@@ -19,6 +19,10 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
+#include <optional>
+#include <span>
+#include <vector>
+
 #include "common/types.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "forward_params.h"
@@ -148,11 +152,28 @@ class Worker {
   folly::SemiFuture<int64_t> get_active_activation_memory_async();
 
   // Creates or releases the embedding send resources of an encoder worker.
+  bool cancel_embedding_request(const std::string& uid,
+                                int64_t deadline_unix_ms);
   bool init_embedding_resources();
   bool shutdown_embedding_resources();
   // Resolves once the encoder has accepted or rejected the delivery plan.
   folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
+
+  // Embedding receive control completes inline on the caller thread.
+  EmbeddingReceivePreparation prepare_embedding_receive(
+      const std::string& request_uid,
+      const std::string& attach_id,
+      int64_t late_prepare_fence_unix_ms,
+      std::vector<EmbeddingReceiveItem> items);
+  // Returns one ack per delivered report, in input order. A worker without a
+  // receive pool acks nothing.
+  std::vector<EmbeddingTargetAck> report_embedding_delivery(
+      std::span<const EmbeddingTargetReport> reports);
+  bool finish_embedding_receive(
+      const std::string& request_uid,
+      int64_t late_prepare_fence_unix_ms,
+      std::span<const uint32_t> not_written_mm_item_indices);
 
  private:
   WorkerImpl* impl_ = nullptr;

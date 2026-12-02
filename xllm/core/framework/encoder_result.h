@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <google/protobuf/repeated_field.h>
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -29,48 +28,12 @@ limitations under the License.
 
 namespace xllm {
 
-class EmbeddingTensorSpec final {
- public:
-  std::vector<int64_t> shape;
-  torch::ScalarType dtype = torch::ScalarType::Undefined;
-
-  bool operator==(const EmbeddingTensorSpec&) const = default;
-
-  std::optional<int64_t> nbytes() const { return nbytes(shape, dtype); }
-  static std::optional<int64_t> nbytes(torch::IntArrayRef shape,
-                                       torch::ScalarType dtype);
-};
-
-struct EmbeddingItemDescriptor {
-  EmbeddingTensorSpec tensor;
-  uint32_t mm_item_index = 0;
-};
-
-inline bool operator==(const EmbeddingItemDescriptor& left,
-                       const EmbeddingItemDescriptor& right) {
-  return left.mm_item_index == right.mm_item_index &&
-         left.tensor == right.tensor;
-}
-
-struct EmbeddingReceiveSource {
-  std::string endpoint;
-  EmbeddingItemDescriptor item;
-};
-
 struct EncoderResult {
   Status status;
-  EmbeddingTensorSpec tensor;
+  std::vector<int64_t> shape;
+  torch::ScalarType dtype = torch::ScalarType::Undefined;
   std::optional<MMDataItem> mm_item;
 };
-
-void embedding_tensor_spec_to_proto(
-    const EmbeddingTensorSpec& tensor,
-    google::protobuf::RepeatedField<int64_t>* proto_shape,
-    std::string* proto_datatype);
-void proto_to_embedding_tensor_spec(
-    const google::protobuf::RepeatedField<int64_t>& proto_shape,
-    const std::string& proto_datatype,
-    EmbeddingTensorSpec* tensor);
 
 proto::EncoderStatusCode encoder_status_to_proto(const Status& status);
 Status proto_to_encoder_status(proto::EncoderStatusCode code,

@@ -41,6 +41,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/dit_master.h"
 #include "core/distributed_runtime/llm_master.h"
+#include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/multimodal_config.h"
@@ -164,6 +165,20 @@ Master* APIService::get_model_master(const std::string& model_id) const {
     return nullptr;
   }
   return it->second;
+}
+
+void APIService::AbortEmbeddingReceive(
+    ::google::protobuf::RpcController* controller,
+    const proto::AbortEmbeddingReceiveRequest* request,
+    proto::AbortEmbeddingReceiveResponse* /*response*/,
+    ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  auto* master = dynamic_cast<VLMMaster*>(master_);
+  if (!master || request->request_uid().empty() ||
+      !master->cancel_embedding_receive(request->request_uid(),
+                                        request->request_deadline_unix_ms())) {
+    controller->SetFailed("Embedding cancellation is unavailable");
+  }
 }
 
 void APIService::Preprocess(::google::protobuf::RpcController* controller,
@@ -520,11 +535,11 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
     return;
   }
 
-  bool typed_prompt = false;
+  bool has_multimodal_prompt = false;
   if constexpr (requires { req_pb->has_multimodal_prompt(); }) {
-    typed_prompt = req_pb->has_multimodal_prompt();
+    has_multimodal_prompt = req_pb->has_multimodal_prompt();
   }
-  if (req_pb->messages_size() == 0 && !typed_prompt) {
+  if (req_pb->messages_size() == 0 && !has_multimodal_prompt) {
     api_service::write_http_error(
         ctrl, Status::invalid_parameter("Messages is empty!", "messages"));
     return;
@@ -2015,5 +2030,4 @@ void APIService::GetKVCacheSnapshot(
   }
   *response = client->get_kv_cache_snapshot(*request);
 }
-
 }  // namespace xllm

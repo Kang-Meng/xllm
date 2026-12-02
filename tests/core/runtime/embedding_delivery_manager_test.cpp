@@ -30,6 +30,7 @@ limitations under the License.
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -110,6 +111,15 @@ class DeliveryReportServer final : public proto::EmbeddingControlService {
     server_.Join();
   }
 
+  std::atomic<size_t> timeouts{0};
+  void NotifyEmbeddingTimeout(
+      google::protobuf::RpcController* /*controller*/,
+      const proto::NotifyEmbeddingTimeoutRequest* /*request*/,
+      proto::NotifyEmbeddingTimeoutResponse* /*response*/,
+      google::protobuf::Closure* done) override {
+    ++timeouts;
+    done->Run();
+  }
   void ReportEmbeddingDelivery(
       google::protobuf::RpcController* /*controller*/,
       const proto::ReportEmbeddingDeliveryRequest* request,
@@ -200,23 +210,24 @@ class CpuWrite final : public EmbeddingTransfer {
 
 class EmbeddingDeliveryManagerTest : public ::testing::Test {
  protected:
-  void create(size_t max_retained_embeddings = 1) {
+  void create(size_t max_inflight_deliveries = 1) {
     ASSERT_TRUE(reports_.start());
     auto transfer = std::make_unique<CpuWrite>();
     writer_ = transfer.get();
     manager_ = std::make_unique<EmbeddingDeliveryManager>(
-        EmbeddingDeliveryManager::Options{.max_retained_embeddings =
-                                              max_retained_embeddings},
+        EmbeddingDeliveryManager::Options{.max_inflight_deliveries =
+                                              max_inflight_deliveries},
         make_send_pool(),
         std::move(transfer));
   }
 
-  EmbeddingDeliveryPlan plan(const torch::Tensor& source, uint32_t index = 0) {
-    EmbeddingDeliveryPlan plan{
-        .identity = {"encoder-request", index},
-        .report_endpoint = reports_.endpoint(),
-        .tensor = {source.sizes().vec(), source.scalar_type()},
-        .remaining_budget = std::chrono::seconds(10)};
+  EmbeddingDeliveryPlan plan(
+      const torch::Tensor& source,
+      uint32_t index = 0,
+      std::chrono::milliseconds budget = std::chrono::seconds(10)) {
+    EmbeddingDeliveryPlan plan{.identity = {"encoder-request", index},
+                               .report_endpoint = reports_.endpoint(),
+                               .remaining_budget = budget};
     targets_.reserve(2);
     plan.targets.reserve(2);
     for (uint32_t rank : {2u, 3u}) {
@@ -244,7 +255,10 @@ class EmbeddingDeliveryManagerTest : public ::testing::Test {
 TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
   ASSERT_NO_FATAL_FAILURE(create());
   const auto source = torch::ones({1, 8}, torch::kBFloat16);
-  const auto delivery = plan(source);
+  auto delivery = plan(source);
+  // A request can still use a ready transport even with less than one
+  // Report RPC timeout left in its overall budget.
+  delivery.remaining_budget = std::chrono::milliseconds(1900);
   ASSERT_EQ(accept_embedding(*manager_, delivery).code,
             EmbeddingAcceptCode::ACCEPTED);
   EXPECT_EQ(accept_embedding(*manager_, delivery).code,
@@ -268,8 +282,84 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
   }
 }
 
+TEST_F(EmbeddingDeliveryManagerTest, LeaseExpiryDoesNotRetireAnActiveWrite) {
+  ASSERT_NO_FATAL_FAILURE(create(1));
+  auto source = torch::ones({1, 8}, torch::kBFloat16);
+  std::promise<void> release_writer;
+  writer_->gate = release_writer.get_future().share();
+  ScopeGuard release([&] { release_writer.set_value(); });
+  // The write starts inside a short lease and then outlives it.
+  auto delivery = plan(source, /*index=*/0, std::chrono::milliseconds(150));
+  ASSERT_EQ(accept_embedding(*manager_, delivery).code,
+            EmbeddingAcceptCode::ACCEPTED);
+  ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
+  ASSERT_TRUE(
+      test::await_transfer([&] { return reports_.timeouts.load() == 1; }));
+  EXPECT_EQ(writer_->batches.load(), 1u);
+  // Expiry only reports the timeout; the writer still owns the buffer.
+  EXPECT_FALSE(reports_.report(2).has_value());
+  release_writer.set_value();
+  release.dismiss();
+  ASSERT_TRUE(
+      test::await_transfer([&] { return reports_.report(2).has_value(); }));
+  EXPECT_EQ(reports_.report(2)->write_state(),
+            proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
+}
+
+TEST_F(EmbeddingDeliveryManagerTest, StagedSourceWaitsForPlanBeforeLease) {
+  ASSERT_NO_FATAL_FAILURE(create(1));
+  const auto source = torch::ones({1, 8}, torch::kBFloat16);
+  ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
+  // No plan means no lease yet, so the staged output waits under the unclaimed
+  // TTL instead of starting its own clock.
+  std::this_thread::sleep_for(std::chrono::milliseconds(220));
+  EXPECT_EQ(writer_->batches.load(), 0u);
+  ASSERT_EQ(accept_embedding(*manager_, plan(source)).code,
+            EmbeddingAcceptCode::ACCEPTED);
+  ASSERT_TRUE(
+      test::await_transfer([&] { return reports_.report(2).has_value(); }));
+  const auto report = reports_.report(2);
+  EXPECT_EQ(report->write_state(),
+            proto::EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED);
+}
+
+TEST_F(EmbeddingDeliveryManagerTest,
+       RejectsTargetsThatAreNotOneSourceSizedWrite) {
+  ASSERT_NO_FATAL_FAILURE(create());
+  const auto source = torch::ones({1, 8}, torch::kBFloat16);
+  auto delivery = plan(source);
+  // The receiver allocated for a different layout than the staged output.
+  delivery.targets.front().length /= 2;
+  ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
+  // Staging copies the output off the calling thread. Wait for it to land so
+  // Accept compares against the staged tensor instead of taking the
+  // late-staging path that only abandons the delivery after the fact.
+  std::this_thread::sleep_for(std::chrono::milliseconds(220));
+  EXPECT_EQ(accept_embedding(*manager_, delivery).code,
+            EmbeddingAcceptCode::REJECTED);
+  EXPECT_EQ(writer_->batches.load(), 0u);
+}
+
+TEST_F(EmbeddingDeliveryManagerTest, CancellationBeforeAcceptFencesLateSource) {
+  ASSERT_NO_FATAL_FAILURE(create());
+  const auto source = torch::ones({1, 8}, torch::kBFloat16);
+  auto delivery = plan(source);
+  const auto future =
+      std::chrono::system_clock::now() + std::chrono::seconds(10);
+  const int64_t expiry = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             future.time_since_epoch())
+                             .count();
+  ASSERT_TRUE(manager_->cancel_embedding_request(delivery.identity.request_uid,
+                                                 expiry));
+  EXPECT_EQ(accept_embedding(*manager_, delivery).code,
+            EmbeddingAcceptCode::REJECTED);
+  EXPECT_EQ(publish_embedding(*manager_, source).status.code(),
+            StatusCode::CANCELLED);
+  EXPECT_EQ(writer_->batches.load(), 0u);
+}
+
 TEST_F(EmbeddingDeliveryManagerTest, WritesQueuedDuringSubmissionShareNext) {
-  ASSERT_NO_FATAL_FAILURE(create(/*max_retained_embeddings=*/3));
+  ASSERT_NO_FATAL_FAILURE(create(/*max_inflight_deliveries=*/3));
   std::promise<void> release_writer;
   writer_->gate = release_writer.get_future().share();
   ScopeGuard release([&] { release_writer.set_value(); });

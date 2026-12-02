@@ -115,6 +115,7 @@ bool AsyncResponseProcessor::prepare_completed_output(
 void AsyncResponseProcessor::process_failed_request(
     std::shared_ptr<Request> request,
     Status status) {
+  request->release_embedding_receive();
   request->record_timing_failure(status);
   // schedule the response handling
   auto runnable = [this, request, status = std::move(status)]() {
@@ -147,6 +148,7 @@ void AsyncResponseProcessor::process_completed_request(
     std::shared_ptr<Request> request,
     bool terminal) {
   if (terminal) {
+    request->release_embedding_receive();
     // PD admission marks timing pd_local, so snapshot keeps Decode partial
     // even if a handed-off PREFILL request reaches this completion path.
     request->update_timing_after_execution(/*generation_terminal=*/true);
@@ -203,6 +205,7 @@ void AsyncResponseProcessor::batch_process_completed_requests(
   for (size_t i = 0; i < requests_size; ++i) {
     auto& request = requests[i];
     if (terminal) {
+      request->release_embedding_receive();
       // As above, PD admission's pd_local marker prevents a complete Decode.
       request->update_timing_after_execution(/*generation_terminal=*/true);
     }

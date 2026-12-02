@@ -184,6 +184,7 @@ Sequence::Sequence(const Sequence& other, size_t index)
       tokens_(other.tokens_),
       input_embedding_(other.input_embedding_),
       mm_data_(other.mm_data_),
+      embedding_receive_state_(other.embedding_receive_state_),
       mrope_position_delta_(other.mrope_position_delta_),
       mrope_positions_(other.mrope_positions_),
       output_embedding_(other.output_embedding_),
@@ -207,6 +208,7 @@ Sequence::Sequence(const Sequence& other, size_t index)
       matched_stop_token_count_(other.matched_stop_token_count_),
       closed_(other.closed_),
       dp_rank_(other.dp_rank_),
+      dp_rank_pinned_(other.dp_rank_pinned_),
       cur_generated_token_idx_(other.cur_generated_token_idx_),
       first_token_(other.first_token_),
       is_pre_scheduled_step_prefill_(other.is_pre_scheduled_step_prefill_),
@@ -754,10 +756,15 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
   }
 
   AUTO_COUNTER(detokenization_latency_seconds_non_stream);
+
+  // NOTE: enable_schedule_overlap will generate an extra '-1' token.
+  // we need to ignore these '-1' tokens.
   const auto ids = tokens();
   const size_t size = num_valid_tokens();
-  const size_t decodable_token_count = get_decodable_token_count(size);
+
   output.generated_token_count = num_committed_generated_tokens();
+
+  const size_t decodable_token_count = get_decodable_token_count(size);
 
   if (output_embedding_.defined()) {
     output.embedding = output_embedding_;

@@ -15,11 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "butil/base64.h"
@@ -29,6 +31,15 @@ limitations under the License.
 #include "multimodal.pb.h"
 
 namespace xllm {
+
+struct PreparedMultimodalInput;
+class VLMMaster;
+
+namespace proto {
+class ChatRequest;
+class CompletionRequest;
+}  // namespace proto
+
 namespace mm_service_utils {
 
 template <typename Outputs, typename GetMedia>
@@ -164,15 +175,50 @@ inline Status build_messages(const google::protobuf::RepeatedPtrField<
   }
 
   for (auto& msg : out_messages) {
-    if (msg.calc_count("image_url") > image_limit) {
+    // Every content item except text is modality data; the limit bounds how
+    // many one message may carry.
+    const auto* contents = std::get_if<MMContentVec>(&msg.content);
+    if (contents == nullptr) {
+      continue;
+    }
+    const int32_t media_count = static_cast<int32_t>(std::count_if(
+        contents->begin(), contents->end(), [](const MMContent& item) {
+          return item.type != "text";
+        }));
+    if (media_count > image_limit) {
       return {StatusCode::INVALID_ARGUMENT,
-              "Number of images in a single message exceeds "
-              "the allowed image limit."};
+              "Number of media items in a single message exceeds "
+              "the allowed media limit."};
     }
   }
 
   return {};
 }
+
+// Per-instance inputs for decoding a multimodal prompt. Built once per
+// request instead of threading the same values through every service.
+struct MultimodalPromptContext {
+  std::string local_instance_name;
+  int32_t image_limit = 0;
+  // Revision of the provider registered by this instance, or nullopt before
+  // registration. Embedding sources must match it.
+  std::optional<std::string> registered_model_revision;
+  // Whether the local engine owns an embedding receive pool.
+  bool can_receive_embeddings = false;
+};
+
+MultimodalPromptContext make_prompt_context(const VLMMaster& master);
+
+// A prompt carries either local media in input or remote encoder outputs in
+// input.embedding_receive. Embedding sources must target the local instance.
+// Each source's rows come from its item's mm_token_num; columns and dtype
+// belong to the receiving model and are filled in by the worker.
+Status decode_multimodal_prompt(const proto::ChatRequest& request,
+                                const MultimodalPromptContext& context,
+                                PreparedMultimodalInput& input);
+Status decode_multimodal_prompt(const proto::CompletionRequest& request,
+                                const MultimodalPromptContext& context,
+                                PreparedMultimodalInput& input);
 
 }  // namespace mm_service_utils
 }  // namespace xllm

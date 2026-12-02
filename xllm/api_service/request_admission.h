@@ -32,6 +32,26 @@ Status rate_limiter_rejection_status(const RateLimiter& rate_limiter);
 // Shared rejection for an unknown model name across all API services.
 Status model_not_supported_status();
 
+Status validate_text_prompt(bool has_multimodal_prompt);
+
+// Acquires one slot for a text-only call or completes the call with an error.
+template <typename Call>
+bool admit_text_call(Call& call, RateLimiter& rate_limiter) {
+  if (rate_limiter.is_limited()) {
+    call.finish_with_error(rate_limiter_rejection_status(rate_limiter));
+    return false;
+  }
+
+  const Status status =
+      validate_text_prompt(call.request().has_multimodal_prompt());
+  if (!status.ok()) {
+    rate_limiter.decrease_one_request();
+    call.finish_with_error(status);
+    return false;
+  }
+  return true;
+}
+
 // Validates model, batch budget, then current occupancy. Callers must validate
 // request shape and supply a positive count. A batch larger than the total
 // budget is a non-retryable parameter error; contention remains retryable.

@@ -170,11 +170,14 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .max_tokens_for_graph_mode(max_tokens_for_graph_mode)
       .task_type(task_type)
       .instance_role(instance_role)
+      .embedding_receive_pool_size(
+          MultimodalConfig::get_instance().embedding_receive_pool_size())
       .embedding_send_pool_size(
           MultimodalConfig::get_instance().embedding_send_pool_size())
       .max_encoder_cache_size(max_encoder_cache_size);
   if (backend == "vlm") {
     MultimodalConfig::validate_embedding_pool_sizes(
+        runner_options.embedding_receive_pool_size(),
         runner_options.embedding_send_pool_size(),
         runner_options.max_encoder_cache_size());
   }

@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -857,8 +858,6 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
-  const std::string connector =
-      lowercase_ascii(disagg.kv_cache_transfer_mode());
   const std::string runtime_version = XLLM_BUILD_VERSION;
   const std::string hardware_runtime_version =
       Platform::type_str() + ";torch=" + std::to_string(TORCH_VERSION_MAJOR) +
@@ -874,6 +873,12 @@ collect_native_provider_descriptor_config(
     }
     return std::nullopt;
   }
+  if (aggregated &&
+      MultimodalConfig::get_instance().embedding_receive_pool_size() > 0) {
+    // Service routes Encoder outputs only to aggregated Engines that
+    // publish this feature.
+    api_features.emplace_back(kEmbeddingReceiveApiFeature);
+  }
 
   if (aggregated && model_config.enable_qwen3_reranker() &&
       parallel.dp_size() == 1 && parallel.cp_size() == 1 &&
@@ -884,10 +889,10 @@ collect_native_provider_descriptor_config(
   }
 
   if (*role == proto::ENGINE_ROLE_PREFILL && model_config.backend() == "vlm") {
-    api_features.emplace_back("multimodal_preprocess");
+    api_features.emplace_back(kMultimodalPreprocessApiFeature);
   }
 
-  return ProviderDescriptorConfig{
+  ProviderDescriptorConfig config{
       .engine_uid = instance_info.name,
       .instance_pool_id = DistributedConfig::get_instance().instance_pool_id(),
       .api_address = instance_info.name,
@@ -908,28 +913,33 @@ collect_native_provider_descriptor_config(
       .cp = cp,
       .super_node_id =
           util::get_optional_string_env("EA_SUPER_POD_ID").value_or(""),
-      .kv_layout_contract =
-          kv_layout_contract(model_args, block_manager_pool.options()),
-      .kv_cache_dtype = kv_cache.kv_cache_dtype(),
-      .block_size = static_cast<uint32_t>(block_manager_pool.block_size()),
       .hash_version = static_cast<uint32_t>(*hash_version),
-      .hash_seed = kv_cache.xxh3_128bits_seed(),
-      .cache_groups = cache_groups(block_manager_pool),
-      .head_shard_mapping_contract = head_shard_mapping_contract(
-          model_args, tp, dp, cp, static_cast<uint32_t>(kv_split_size)),
-      .connector = connector,
-      .connector_version = "builtin-" + runtime_version,
-      .scheduler_class = aggregated ? "continuous" : "disagg_pd",
-      .max_num_seqs = static_cast<uint32_t>(scheduler.max_seqs_per_batch()),
-      .max_num_batched_tokens =
-          static_cast<uint64_t>(scheduler.max_tokens_per_batch()),
-      .scheduler_policy_contract = scheduler_policy_contract(scheduler),
-      .supports_local_prefill_decode = *role == proto::ENGINE_ROLE_DECODE &&
-                                       scheduler.enable_chunked_prefill() &&
-                                       scheduler.enable_mix_batch(),
-      .supports_prefill_only = *role == proto::ENGINE_ROLE_PREFILL,
-      .api_features = api_features,
+      .api_features = std::move(api_features),
   };
+  if (encoder) {
+    return config;
+  }
+
+  config.kv_layout_contract =
+      kv_layout_contract(model_args, block_manager_pool.options());
+  config.kv_cache_dtype = kv_cache.kv_cache_dtype();
+  config.block_size = static_cast<uint32_t>(block_manager_pool.block_size());
+  config.hash_seed = kv_cache.xxh3_128bits_seed();
+  config.cache_groups = cache_groups(block_manager_pool);
+  config.head_shard_mapping_contract = head_shard_mapping_contract(
+      model_args, tp, dp, cp, static_cast<uint32_t>(kv_split_size));
+  config.connector = lowercase_ascii(disagg.kv_cache_transfer_mode());
+  config.connector_version = "builtin-" + runtime_version;
+  config.scheduler_class = aggregated ? "continuous" : "disagg_pd";
+  config.max_num_seqs = static_cast<uint32_t>(scheduler.max_seqs_per_batch());
+  config.max_num_batched_tokens =
+      static_cast<uint64_t>(scheduler.max_tokens_per_batch());
+  config.scheduler_policy_contract = scheduler_policy_contract(scheduler);
+  config.supports_local_prefill_decode = *role == proto::ENGINE_ROLE_DECODE &&
+                                         scheduler.enable_chunked_prefill() &&
+                                         scheduler.enable_mix_batch();
+  config.supports_prefill_only = *role == proto::ENGINE_ROLE_PREFILL;
+  return config;
 }
 
 std::optional<ProviderDescriptorConfig>

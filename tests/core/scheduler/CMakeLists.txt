@@ -23,6 +23,10 @@ target_link_libraries(request_phase_output_test PUBLIC
     $<$<BOOL:${USE_NPU}>:hccl>
     $<$<BOOL:${USE_NPU}>:c_sec>
     $<$<BOOL:${USE_NPU}>:nnopbase>)
+# Batch pulls runtime's params_utils, which needs request's DiT input sources.
+# Rescan these archives by path without merging their transitive target cycles.
+target_link_libraries(request_phase_output_test PRIVATE
+  "$<LINK_GROUP:RESCAN,$<TARGET_FILE:runtime>,$<TARGET_FILE:batch>,$<TARGET_FILE:request>>")
 
 cc_test(
   NAME
@@ -34,6 +38,7 @@ cc_test(
     linear_prefix_admission_policy_test.cpp
   DEPS
     :config
+    :embedding_receive_state
     :scheduler
     :xllm_server
     :block

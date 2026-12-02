@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
@@ -120,9 +121,9 @@ folly::Expected<std::vector<torch::Tensor>, Status> EmbeddingSendPool::allocate(
                               (tensor.scalar_type() == torch::kFloat32 ||
                                tensor.scalar_type() == torch::kFloat16 ||
                                tensor.scalar_type() == torch::kBFloat16);
-    const auto bytes = is_supported ? EmbeddingTensorSpec::nbytes(
-                                          tensor.sizes(), tensor.scalar_type())
-                                    : std::nullopt;
+    const auto bytes =
+        is_supported ? embedding_nbytes(tensor.sizes(), tensor.scalar_type())
+                     : std::nullopt;
     if (!bytes) {
       return folly::makeUnexpected(
           Status{StatusCode::INVALID_ARGUMENT,

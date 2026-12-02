@@ -15,7 +15,6 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -667,9 +666,11 @@ struct ForwardOutput {
   // buffers stopped being written. Always a subset of failed_request_ids; the
   // scheduler leases their Decode blocks when it releases the reservation.
   std::vector<std::string> unsafe_request_ids;
-  // Keep no-sync input tensor handles alive until downstream consumers finish
-  // using outputs on the same compute stream. Composite workers append child
-  // outputs' retained inputs here. Local runtime handles; not in proto/shm.
+  // Keep no-sync inputs alive through every device use. Before releasing the
+  // final references on a stream not ordered after their consumers, wait for
+  // ready_event to complete on the host. Destroying ready_event is not a wait.
+  // Composite workers append child outputs' retained inputs here. Local runtime
+  // handles; not in proto/shm.
   std::vector<std::shared_ptr<ForwardInput>> retained_inputs;
   // Device-side readiness dependency for no-sync outputs. This local runtime
   // handle is intentionally not included in proto or shared-memory transport.

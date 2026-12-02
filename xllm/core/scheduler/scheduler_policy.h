@@ -136,6 +136,24 @@ enum class SchedulerPolicyKind {
 // schedule_decode_from_queue, token computation, block allocation, preemption)
 // live in the base class. Each subclass only implements the top-level
 // scheduling order and queue management strategy.
+// Single source of truth for token-granular waiting on received embeddings:
+// when true, a prefill chunk may start as soon as the embeddings it reads have
+// arrived, so the scheduler hands EmbeddingSpan lists to
+// start_embedding_receive() and SchedulerPolicy::allocate_for_prefill() stops a
+// chunk at the first missing input. Token granularity needs every prefill chunk
+// to go through allocate_for_prefill on a single, unsplit prompt:
+//   - UnifiedPolicy (mix batch + multi_slo_and_prio) allocates chunks itself
+//     and admits inputs at request granularity.
+//   - nnodes > 1 spreads prompt tokens over nodes the coordinator does not
+//     track here; cp_size > 1 splits them across context-parallel ranks, so a
+//     chunk boundary is no longer a local readiness boundary.
+//   - speculative tokens extend the chunk past the host-visible prompt and
+//     read positions the receive state does not cover.
+// Other configurations wait for every received embedding before prefill.
+bool supports_chunked_embedding_receive(
+    const BatchMode& batch_mode,
+    const ContinuousScheduler::Options& options);
+
 class SchedulerPolicy {
  public:
   SchedulerPolicy(const BatchMode& mode,
@@ -158,6 +176,11 @@ class SchedulerPolicy {
                       size_t num_preempted_requests);
   // Publishes this step's decode load to the PD decode admission gate.
   void publish_decode_load(const SchedulerState& state);
+  // Received inputs live on one DP rank, so each request is pinned before its
+  // receive starts. Uses the load and prefix-hit routing of prefill admission.
+  void pin_receive_dp_rank(
+      const std::vector<std::shared_ptr<Request>>& requests,
+      const SchedulerState& state);
 
  protected:
   // ===== Common phases (internal) =====
@@ -177,6 +200,13 @@ class SchedulerPolicy {
   bool bind_prefill_dp(const std::shared_ptr<Request>& request,
                        const SchedulerState& state,
                        const std::vector<size_t>& reserved_footprint = {});
+  // Least-loaded eligible rank, or the best prefix hit when loads are
+  // balanced; -1 when no rank is eligible. `pending_per_dp` adds load not yet
+  // tracked by state.dp_request_load.
+  int32_t choose_prefill_dp_rank(const Sequence& sequence,
+                                 const SchedulerState& state,
+                                 const std::vector<size_t>& reserved_footprint,
+                                 const std::vector<size_t>& pending_per_dp);
   void mark_dp_running(const std::shared_ptr<Request>& request,
                        const SchedulerState& state);
   void mark_dp_waiting(const std::shared_ptr<Request>& request,
@@ -211,11 +241,16 @@ class SchedulerPolicy {
   size_t compute_prefill_tokens(Sequence* seq,
                                 size_t remaining_budget,
                                 const SchedulerState& state);
-  bool allocate_for_prefill(Sequence* seq,
-                            size_t token_budget,
-                            size_t* actual_tokens,
-                            SchedulerState& state,
-                            bool skip_shared = false);
+  enum class PrefillAllocation : int8_t {
+    ALLOCATED = 0,
+    NO_BLOCKS = 1,
+    WAIT_EMBEDDING = 2,
+  };
+  PrefillAllocation allocate_for_prefill(Sequence* seq,
+                                         size_t token_budget,
+                                         size_t* actual_tokens,
+                                         SchedulerState& state,
+                                         bool skip_shared = false);
   void allocate_shared_blocks_for(Sequence* seq, SchedulerState& state);
   // Restores preempted PD decode requests from host cache in FIFO order per
   // DP rank, as many per step as headroom and budget allow.

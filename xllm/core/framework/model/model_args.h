@@ -802,6 +802,27 @@ struct ModelArgs {
   PROPERTY(std::vector<bool>, temporal_downsample) = {};
 };
 
+// Width of one encoder embedding row as this model merges it into its input
+// embeddings: the projected rows followed by one block per DeepStack level, or
+// the plain hidden size without DeepStack. Nullopt when the model does not
+// declare its size.
+inline std::optional<int64_t> embedding_dim(const ModelArgs& args) {
+  const int64_t deepstack_levels =
+      static_cast<int64_t>(args.mm_deepstack_visual_indexes().size());
+  if (deepstack_levels > 0) {
+    // The vision tower concatenates its projected output with one block per
+    // DeepStack level, so the row is (1 + N) times the projection width.
+    if (args.mm_projection_dim() <= 0) {
+      return std::nullopt;
+    }
+    return args.mm_projection_dim() * (1 + deepstack_levels);
+  }
+  if (args.hidden_size() <= 0) {
+    return std::nullopt;
+  }
+  return args.hidden_size();
+}
+
 // Full, sparse and sliding attention use paged KV rather than Conv/SSM state.
 inline bool is_paged_kv_layer_type(std::string_view layer_type) {
   return layer_type == "full_attention" || layer_type == "attention" ||

@@ -26,6 +26,7 @@ limitations under the License.
 #include "common/message.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
+#include "core/framework/embedding_transfer/embedding_receive_request.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/structured_output_compiler.h"
@@ -70,15 +71,6 @@ class VLMRequestFactory final {
 
   ~VLMRequestFactory() = default;
 
-  std::shared_ptr<Request> create_encoder_request(
-      std::vector<Message> messages,
-      uint32_t mm_item_index,
-      std::optional<XXH3Key> media_key,
-      const RequestParams& sp,
-      std::optional<Call*> call,
-      OutputCallback callback);
-
-  Status validate_multimodal_request(const RequestParams& sp) const;
   Status preprocess(PreparedMultimodalInput& input) const;
 
   // completion: a text prompt plus already-decoded multimodal data.
@@ -99,6 +91,21 @@ class VLMRequestFactory final {
                                           OutputCallback callback,
                                           bool use_prompt_as_is = false);
 
+  // A multimodal prompt with input.embedding_receive.sources receives remote
+  // encoder outputs; input then carries only token_ids and metadata.
+  std::shared_ptr<Request> create_request(PreparedMultimodalInput input,
+                                          const RequestParams& sp,
+                                          std::optional<Call*> call,
+                                          OutputCallback callback);
+
+  std::shared_ptr<Request> create_encoder_request(
+      std::vector<Message> messages,
+      uint32_t mm_item_index,
+      std::optional<XXH3Key> media_key,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback);
+
  private:
   OutputsFunc rpc_response_handler_;
 
@@ -112,6 +119,10 @@ class VLMRequestFactory final {
                        BinaryPayload payload,
                        const std::optional<XXH3Key>& media_key,
                        MMData& mm_data) const;
+
+  Status process_prepared_input(PreparedMultimodalInput& input,
+                                std::optional<Call*> call,
+                                MMData& mm_data) const;
 
   std::shared_ptr<Request> create_request_from_messages(
       std::vector<Message> messages,
@@ -132,10 +143,13 @@ class VLMRequestFactory final {
       std::optional<uint32_t> mm_item_index,
       std::optional<ChatTemplateGenerationMode> generation_mode);
 
+  // A request that receives embeddings carries the source manifest and the
+  // Service deadline bounding them as one value.
   std::shared_ptr<Request> build_request(
       std::string prompt,
       std::vector<int32_t> prompt_tokens,
       MMData mm_data,
+      EmbeddingReceiveRequest embedding_receive,
       const RequestParams& sp,
       std::optional<Call*> call,
       OutputCallback callback,

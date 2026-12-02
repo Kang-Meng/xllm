@@ -23,8 +23,12 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <string>
+#include <vector>
 
 #include "common/types.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "executor.h"
 #include "forward_params.h"
 #if defined(USE_XGRAMMAR)
@@ -77,11 +81,28 @@ class WorkerImpl {
 
   virtual ~WorkerImpl();
 
-  // Encoders create their embedding send resources on demand.
   virtual bool init_embedding_resources() { return false; }
   virtual bool shutdown_embedding_resources() { return false; }
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(EmbeddingDeliveryPlan plan);
+  // True when received embeddings may be aliased by the last step output.
+  virtual bool has_embedding_receive_pool() const { return false; }
+  // Embedding receive control. Implementations without a receive resource keep
+  // the defaults: Prepare reports the pool unavailable, reports are unacked and
+  // Finish/cancel are refused.
+  virtual EmbeddingReceivePreparation prepare_embedding_receive(
+      const std::string& request_uid,
+      const std::string& attach_id,
+      int64_t late_prepare_fence_unix_ms,
+      std::vector<EmbeddingReceiveItem> items);
+  virtual std::vector<EmbeddingTargetAck> report_embedding_delivery(
+      std::span<const EmbeddingTargetReport> reports);
+  virtual bool finish_embedding_receive(
+      const std::string& request_uid,
+      int64_t late_prepare_fence_unix_ms,
+      std::span<const uint32_t> not_written_mm_item_indices);
+  virtual bool cancel_embedding_request(const std::string& uid,
+                                        int64_t deadline_unix_ms);
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(ModelContext& context) = 0;
@@ -356,6 +377,11 @@ class WorkerImpl {
   std::mutex cache_initialization_mutex_;
   std::optional<KVCacheCapacity> profiled_cache_capacity_;
   bool allocating_profiled_cache_ = false;
+
+  // Waits for scheduled steps, then retires the retained overlap output and
+  // the inputs it keeps alive after its device work completes.
+  void retire_pending_steps();
+  virtual void attach_received_embeddings(ForwardInput& input);
 
   struct HierarchyKVCacheTransferContext {
     KVCacheShape kv_cache_shape;

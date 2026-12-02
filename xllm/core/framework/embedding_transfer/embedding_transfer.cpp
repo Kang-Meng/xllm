@@ -23,6 +23,23 @@ limitations under the License.
 #include "core/util/registered_slab_pool.h"
 
 namespace xllm {
+
+std::optional<int64_t> embedding_nbytes(torch::IntArrayRef shape,
+                                        torch::ScalarType dtype) {
+  if (static_cast<uint32_t>(dtype) >=
+          static_cast<uint32_t>(torch::ScalarType::Undefined) ||
+      shape.empty()) {
+    return std::nullopt;
+  }
+  int64_t bytes = static_cast<int64_t>(torch::elementSize(dtype));
+  for (const int64_t size : shape) {
+    if (size <= 0 || size > std::numeric_limits<int64_t>::max() / bytes) {
+      return std::nullopt;
+    }
+    bytes *= size;
+  }
+  return bytes;
+}
 namespace {
 
 static_assert(static_cast<int32_t>(EmbeddingAcceptCode::ACCEPTED) ==
@@ -128,11 +145,25 @@ proto::EmbeddingTargetWriteState target_write_state_to_proto(
   LOG(FATAL) << "Embedding report requires a terminal write state";
 }
 
+// A wire hash is either the full key or an encoding error. It must not fold
+// into the all-zero key, which is itself a legal identity.
+std::optional<XXH3Key> proto_to_mm_hash(const std::string& bytes) {
+  if (bytes.size() != sizeof(XXH3Key::data)) {
+    return std::nullopt;
+  }
+  return XXH3Key(reinterpret_cast<const uint8_t*>(bytes.data()));
+}
+
+void mm_hash_to_proto(const XXH3Key& key, std::string* bytes) {
+  bytes->assign(reinterpret_cast<const char*>(key.data), sizeof(key.data));
+}
+
 void embedding_delivery_identity_to_proto(
     const EmbeddingDeliveryIdentity& identity,
     proto::EmbeddingDeliveryIdentity* proto_identity) {
   proto_identity->set_request_uid(identity.request_uid);
   proto_identity->set_mm_item_index(identity.mm_item_index);
+  mm_hash_to_proto(identity.mm_hash, proto_identity->mutable_mm_hash());
 }
 
 // A target must be a nonnull range of exactly the embedding byte count.
@@ -142,16 +173,11 @@ bool is_valid_target_range(const EmbeddingWriteTarget& target,
          target.address <= std::numeric_limits<uint64_t>::max() - target.length;
 }
 
-void embedding_tensor_layout_to_proto(const EmbeddingTensorSpec& spec,
-                                      proto::EmbeddingTensorLayout* layout) {
-  embedding_tensor_spec_to_proto(
-      spec, layout->mutable_shape(), layout->mutable_datatype());
-}
-
-void proto_to_embedding_tensor_layout(
-    const proto::EmbeddingTensorLayout& layout,
-    EmbeddingTensorSpec* spec) {
-  proto_to_embedding_tensor_spec(layout.shape(), layout.datatype(), spec);
+// A plan is decoded before the source exists, so only its range structure can
+// be checked here; the sender checks each length against the staged tensor.
+bool is_valid_unbounded_target(const EmbeddingWriteTarget& target) {
+  return target.address != 0 && target.length != 0 &&
+         target.address <= std::numeric_limits<uint64_t>::max() - target.length;
 }
 
 }  // namespace
@@ -167,33 +193,28 @@ void embedding_delivery_plan_to_proto(
   for (const auto& target : plan.targets) {
     embedding_write_target_to_proto(target, proto_plan->add_targets());
   }
-  embedding_tensor_layout_to_proto(plan.tensor, proto_plan->mutable_tensor());
-  proto_plan->set_remaining_budget_ms(
-      static_cast<uint32_t>(plan.remaining_budget.count()));
+  proto_plan->set_remaining_budget_ms(static_cast<uint32_t>(std::min<int64_t>(
+      plan.remaining_budget.count(), std::numeric_limits<uint32_t>::max())));
 }
 
 std::optional<EmbeddingDeliveryPlan> proto_to_embedding_delivery_plan(
     const proto::EmbeddingDeliveryPlan& proto_plan) {
   const auto& identity = proto_plan.identity();
+  const auto mm_hash = proto_to_mm_hash(identity.mm_hash());
   if (identity.request_uid().empty() || proto_plan.report_endpoint().empty() ||
-      proto_plan.targets_size() == 0 || !proto_plan.has_tensor() ||
-      proto_plan.remaining_budget_ms() == 0) {
+      proto_plan.targets_size() == 0 || proto_plan.remaining_budget_ms() == 0 ||
+      !mm_hash) {
     return std::nullopt;
   }
   EmbeddingDeliveryPlan plan;
-  plan.identity = {identity.request_uid(), identity.mm_item_index()};
+  plan.identity = {identity.request_uid(), identity.mm_item_index(), *mm_hash};
   plan.report_endpoint = proto_plan.report_endpoint();
-  proto_to_embedding_tensor_layout(proto_plan.tensor(), &plan.tensor);
-  const auto bytes = plan.tensor.nbytes();
-  if (!bytes) {
-    return std::nullopt;
-  }
   plan.remaining_budget =
       std::chrono::milliseconds(proto_plan.remaining_budget_ms());
   plan.targets.reserve(proto_plan.targets_size());
   for (const auto& proto_target : proto_plan.targets()) {
     auto target = proto_to_embedding_write_target(proto_target);
-    if (!is_valid_target_range(target, static_cast<uint64_t>(*bytes)) ||
+    if (!is_valid_unbounded_target(target) ||
         (!plan.targets.empty() && target.rank <= plan.targets.back().rank)) {
       return std::nullopt;
     }
@@ -246,10 +267,17 @@ std::vector<EmbeddingTargetReport> proto_to_embedding_target_reports(
       continue;
     }
     const auto& identity = proto_report.identity();
-    reports.emplace_back(EmbeddingTargetReport{
-        .identity = {identity.request_uid(), identity.mm_item_index()},
-        .rank = proto_report.rank(),
-        .write_state = *write_state});
+    const auto mm_hash = proto_to_mm_hash(identity.mm_hash());
+    if (!mm_hash) {
+      LOG(ERROR) << "Dropping embedding report with an invalid mm_hash";
+      continue;
+    }
+    reports.emplace_back(
+        EmbeddingTargetReport{.identity = {identity.request_uid(),
+                                           identity.mm_item_index(),
+                                           *mm_hash},
+                              .rank = proto_report.rank(),
+                              .write_state = *write_state});
   }
   return reports;
 }
@@ -276,34 +304,45 @@ std::vector<EmbeddingTargetAck> proto_to_embedding_target_acks(
   acks.reserve(response.acknowledged_targets_size());
   for (const auto& proto_ack : response.acknowledged_targets()) {
     const auto& identity = proto_ack.identity();
+    const auto mm_hash = proto_to_mm_hash(identity.mm_hash());
+    if (!mm_hash) {
+      LOG(ERROR) << "Dropping embedding ack with an invalid mm_hash";
+      continue;
+    }
     acks.emplace_back(EmbeddingTargetAck{
-        .identity = {identity.request_uid(), identity.mm_item_index()},
+        .identity = {identity.request_uid(),
+                     identity.mm_item_index(),
+                     *mm_hash},
         .rank = proto_ack.rank(),
         .write_state = proto_to_target_write_state(proto_ack.write_state())});
   }
   return acks;
 }
 
-void embedding_receive_item_to_proto(const EmbeddingTensorSpec& spec,
-                                     uint32_t mm_item_index,
-                                     proto::EmbeddingReceiveTensor* tensor) {
-  embedding_tensor_layout_to_proto(spec, tensor->mutable_tensor());
-  tensor->set_mm_item_index(mm_item_index);
+void embedding_receive_item_to_proto(const EmbeddingReceiveItem& item,
+                                     proto::EmbeddingReceiveItem* proto_item) {
+  proto_item->set_mm_item_index(item.mm_item_index);
+  mm_hash_to_proto(item.mm_hash, proto_item->mutable_mm_hash());
+  proto_item->set_rows(static_cast<uint64_t>(item.rows));
 }
 
-std::optional<std::vector<EmbeddingItemDescriptor>>
+std::optional<std::vector<EmbeddingReceiveItem>>
 proto_to_embedding_receive_items(
     const proto::PrepareEmbeddingReceiveRequest& request) {
-  std::vector<EmbeddingItemDescriptor> items;
-  items.reserve(request.tensors_size());
-  for (const auto& tensor : request.tensors()) {
-    if (!tensor.has_mm_item_index()) {
+  std::vector<EmbeddingReceiveItem> items;
+  items.reserve(request.items_size());
+  for (const auto& proto_item : request.items()) {
+    const auto mm_hash = proto_to_mm_hash(proto_item.mm_hash());
+    if (!proto_item.has_mm_item_index() || proto_item.rows() == 0 ||
+        proto_item.rows() >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+        !mm_hash) {
       return std::nullopt;
     }
-    EmbeddingItemDescriptor item;
-    proto_to_embedding_tensor_layout(tensor.tensor(), &item.tensor);
-    item.mm_item_index = tensor.mm_item_index();
-    items.emplace_back(std::move(item));
+    items.emplace_back(
+        EmbeddingReceiveItem{.mm_item_index = proto_item.mm_item_index(),
+                             .mm_hash = *mm_hash,
+                             .rows = static_cast<int64_t>(proto_item.rows())});
   }
   return items;
 }
@@ -339,11 +378,8 @@ EmbeddingReceivePreparation proto_to_embedding_receive_preparation(
 }
 
 bool is_valid_embedding_receive_target(const EmbeddingWriteTarget& target,
-                                       const EmbeddingTensorSpec& spec,
                                        uint32_t rank) {
-  const auto bytes = spec.nbytes();
-  return bytes && target.rank == rank &&
-         is_valid_target_range(target, static_cast<uint64_t>(*bytes)) &&
+  return target.rank == rank && is_valid_unbounded_target(target) &&
          target.address % RegisteredSlabPool::kAlignment == 0;
 }
 

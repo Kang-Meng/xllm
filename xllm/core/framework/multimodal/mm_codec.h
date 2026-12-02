@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <string_view>
@@ -33,7 +34,6 @@ Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
                                         PreparedMultimodalInput& output);
 
 Status decode_media_input(const proto::MMInputData& source, MMContent& content);
-bool valid_image_media_input(const proto::ImageMediaInput& image);
 Status decode_image_media_input(const proto::ImageMediaInput& image,
                                 MMContent& content,
                                 std::string& payload);

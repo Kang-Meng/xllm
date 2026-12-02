@@ -42,6 +42,15 @@ limitations under the License.
 
 namespace xllm {
 
+bool supports_chunked_embedding_receive(
+    const BatchMode& batch_mode,
+    const ContinuousScheduler::Options& options) {
+  return batch_mode.enable_chunked_prefill && options.nnodes() == 1 &&
+         options.cp_size() == 1 && options.num_speculative_tokens() == 0 &&
+         !(batch_mode.enable_mix_batch &&
+           batch_mode.priority_strategy == "multi_slo_and_prio");
+}
+
 namespace {
 
 std::vector<size_t> count_prefill_requests_per_dp(const SchedulerState& state) {
@@ -64,6 +73,22 @@ std::vector<size_t> count_prefill_requests_per_dp(const SchedulerState& state) {
     }
   }
   return counts;
+}
+
+// Shared prefix hits advance the KV cursor without computing new tokens.
+size_t private_kv_tokens(const Sequence& sequence) {
+  const size_t shared_tokens = sequence.num_prefix_cache_tokens();
+  const size_t cached_tokens = sequence.kv_cache_tokens_num();
+  return cached_tokens > shared_tokens ? cached_tokens - shared_tokens : 0;
+}
+
+// Drops a prefix-cache match that is the only KV a pending sequence holds.
+void release_shared_prefix_match(Sequence* seq, SchedulerState& state) {
+  const bool has_shared_kv = seq->kv_state().shared_tokens_num() > 0 ||
+                             seq->host_kv_state().shared_tokens_num() > 0;
+  if (has_shared_kv && private_kv_tokens(*seq) == 0) {
+    state.kv_cache_manager->deallocate(seq);
+  }
 }
 
 // Align chunk down to kv_split_size*block_size.
@@ -198,6 +223,51 @@ size_t maybe_cap_linear_state_prefill_chunk(size_t current_tokens,
   return std::min(candidate_tokens, tokens_to_next_checkpoint);
 }
 
+// Ends a chunk at or before ready_tokens with the alignment of a chunk limited
+// by budget. Returns cached_tokens when no aligned end fits.
+size_t align_prefill_end(size_t cached_tokens,
+                         size_t ready_tokens,
+                         const SchedulerState& state,
+                         Sequence* seq) {
+  if (ready_tokens <= cached_tokens) {
+    return cached_tokens;
+  }
+  size_t tokens = maybe_align_cp_chunk_tokens(
+      ready_tokens - cached_tokens,
+      ::xllm::ParallelConfig::get_instance().kv_split_size_effective(),
+      state.kv_cache_manager->block_size(),
+      seq->num_tokens() - cached_tokens);
+  tokens =
+      maybe_cap_linear_state_prefill_chunk(cached_tokens, tokens, state, seq);
+  CHECK_LE(tokens, ready_tokens - cached_tokens);
+  return cached_tokens + tokens;
+}
+
+void reserve_full_footprint(const Sequence& sequence,
+                            size_t block_size,
+                            std::vector<size_t>& reserved_full_footprint) {
+  const int32_t dp_rank = sequence.dp_rank();
+  CHECK(dp_rank >= 0 &&
+        dp_rank < static_cast<int32_t>(reserved_full_footprint.size()))
+      << "seq dp_rank=" << dp_rank << " out of range [0,"
+      << reserved_full_footprint.size() << ")";
+  reserved_full_footprint[dp_rank] +=
+      (sequence.num_tokens() + block_size - 1) / block_size;
+}
+
+// A started prefill still needs its full footprint once its inputs arrive.
+void reserve_full_footprints(Request& request,
+                             const SchedulerState& state,
+                             std::vector<size_t>& reserved_full_footprint) {
+  const size_t block_size =
+      static_cast<size_t>(state.kv_cache_manager->block_size());
+  for (const auto& sequence : request.sequences()) {
+    if (!sequence->finished() && private_kv_tokens(*sequence) > 0) {
+      reserve_full_footprint(*sequence, block_size, reserved_full_footprint);
+    }
+  }
+}
+
 }  // namespace
 
 // =============================================================================
@@ -230,17 +300,77 @@ bool SchedulerPolicy::bind_prefill_dp(
   }
   Sequence* sequence = request->sequences().front().get();
   if (sequence->dp_rank() >= 0 || sequence->has_any_blocks()) {
+    if (sequence->dp_rank_pinned()) {
+      // pin_receive_dp_rank() routed it without tracking; it is waiting load
+      // on that rank once queued.
+      track_dp_request(request, state);
+    }
     return true;
   }
   if (state.dp_request_load == nullptr) {
     return true;
   }
+  const int32_t selected = choose_prefill_dp_rank(*sequence,
+                                                  state,
+                                                  reserved_footprint,
+                                                  /*pending_per_dp=*/{});
+  if (selected < 0) {
+    return false;
+  }
+  sequence->set_dp_rank(selected);
+  track_dp_request(request, state);
+  return true;
+}
+
+void SchedulerPolicy::pin_receive_dp_rank(
+    const std::vector<std::shared_ptr<Request>>& requests,
+    const SchedulerState& state) {
+  const size_t dp_size = state.dp_request_load == nullptr
+                             ? 0
+                             : state.dp_request_load->waiting().size();
+  // Requests routed in this call are not in the load counts yet.
+  std::vector<size_t> pending_per_dp(dp_size, 0);
+  for (const auto& request : requests) {
+    Sequence* first = request->sequences().front().get();
+    int32_t dp_rank = -1;
+    if (dp_size > 0 && supports_load_aware_routing(state) &&
+        request->sequences().size() == 1 && !request->check_beam_search() &&
+        request->best_of() == 1) {
+      dp_rank = choose_prefill_dp_rank(*first,
+                                       state,
+                                       /*reserved_footprint=*/{},
+                                       pending_per_dp);
+    }
+    if (dp_rank < 0) {
+      // Every rank is at the prefill cap, or load-aware routing does not
+      // apply; receive still needs a rank now.
+      dp_rank = state.kv_cache_manager->select_dp_rank();
+    }
+    for (const auto& sequence : request->sequences()) {
+      sequence->pin_dp_rank(dp_rank);
+    }
+    if (static_cast<size_t>(dp_rank) < pending_per_dp.size()) {
+      ++pending_per_dp[dp_rank];
+    }
+  }
+}
+
+int32_t SchedulerPolicy::choose_prefill_dp_rank(
+    const Sequence& sequence,
+    const SchedulerState& state,
+    const std::vector<size_t>& reserved_footprint,
+    const std::vector<size_t>& pending_per_dp) {
   const auto& dp_waiting = state.dp_request_load->waiting();
   const auto& dp_running = state.dp_request_load->running();
   const auto& routing_config = SchedulerConfig::get_instance();
   const size_t dp_size = dp_waiting.size();
   if (dp_size == 0 || dp_running.size() != dp_size) {
-    return false;
+    return -1;
+  }
+  std::vector<size_t> dp_load(dp_size, 0);
+  for (size_t rank = 0; rank < dp_size; ++rank) {
+    dp_load[rank] = dp_waiting[rank] + dp_running[rank] +
+                    (rank < pending_per_dp.size() ? pending_per_dp[rank] : 0);
   }
   const auto prefills = should_limit_prefill_requests(state)
                             ? count_prefill_requests_per_dp(state)
@@ -254,7 +384,7 @@ bool SchedulerPolicy::bind_prefill_dp(
     if (!reserved_footprint.empty()) {
       const size_t total = state.kv_cache_manager->num_blocks();
       const size_t footprint = util::ceil_div(
-          sequence->num_tokens(),
+          sequence.num_tokens(),
           static_cast<size_t>(state.kv_cache_manager->block_size()));
       if (rank >= reserved_footprint.size() || footprint > total ||
           reserved_footprint[rank] > total - footprint) {
@@ -268,14 +398,13 @@ bool SchedulerPolicy::bind_prefill_dp(
       continue;
     }
     candidates.emplace_back(rank);
-    const size_t load = dp_waiting[rank] + dp_running[rank];
-    if (load < best_load) {
+    if (dp_load[rank] < best_load) {
       selected = static_cast<int32_t>(rank);
-      best_load = load;
+      best_load = dp_load[rank];
     }
   }
   if (selected < 0) {
-    return false;
+    return -1;
   }
   bool imbalanced = false;
   size_t selected_hit_tokens = 0;
@@ -283,9 +412,8 @@ bool SchedulerPolicy::bind_prefill_dp(
     size_t min_load = std::numeric_limits<size_t>::max();
     size_t max_load = 0;
     for (size_t rank : candidates) {
-      const size_t load = dp_waiting[rank] + dp_running[rank];
-      min_load = std::min(min_load, load);
-      max_load = std::max(max_load, load);
+      min_load = std::min(min_load, dp_load[rank]);
+      max_load = std::max(max_load, dp_load[rank]);
     }
     imbalanced =
         max_load - min_load >
@@ -293,40 +421,37 @@ bool SchedulerPolicy::bind_prefill_dp(
         static_cast<double>(max_load) >
             static_cast<double>(min_load) *
                 routing_config.dp_balance_rel_threshold();
-    if (!imbalanced && state.enable_prefix_cache &&
-        sequence->num_tokens() > 0) {
+    if (!imbalanced && state.enable_prefix_cache && sequence.num_tokens() > 0) {
       int32_t hit_rank = -1;
       size_t best_hit = 0;
       size_t hit_load = std::numeric_limits<size_t>::max();
       const auto hits = state.kv_cache_manager->prefix_hit_tokens_per_dp(
-          *sequence, candidates);
+          sequence, candidates);
       for (size_t index = 0; index < candidates.size(); ++index) {
         const size_t rank = candidates[index];
         const size_t hit = index < hits.size() ? hits[index] : 0;
-        const size_t load = dp_waiting[rank] + dp_running[rank];
-        if (hit > best_hit || (hit > 0 && hit == best_hit && load < hit_load)) {
+        if (hit > best_hit ||
+            (hit > 0 && hit == best_hit && dp_load[rank] < hit_load)) {
           best_hit = hit;
-          hit_load = load;
+          hit_load = dp_load[rank];
           hit_rank = static_cast<int32_t>(rank);
         }
       }
       if (hit_rank >= 0 && static_cast<double>(best_hit) /
-                                   static_cast<double>(sequence->num_tokens()) >
+                                   static_cast<double>(sequence.num_tokens()) >
                                routing_config.dp_cache_threshold()) {
         selected = hit_rank;
         selected_hit_tokens = best_hit;
       }
     }
   }
-  sequence->set_dp_rank(selected);
-  track_dp_request(request, state);
   VLOG(1) << "[DPRouting] rank=" << selected << " min_load=" << best_load
           << " imbalanced=" << imbalanced
           << " hit_tokens=" << selected_hit_tokens
           << " waiting=" << dp_waiting[selected]
           << " running=" << dp_running[selected];
   dp_routing_cursor_ = (dp_routing_cursor_ + 1) % dp_size;
-  return true;
+  return selected;
 }
 
 void SchedulerPolicy::mark_dp_running(const std::shared_ptr<Request>& request,
@@ -468,6 +593,7 @@ bool SchedulerPolicy::collect_terminal(
     return false;
   }
   if (!connection_status_updated) {
+    request->update_embedding_receive_status();
     request->update_connection_status();
   }
   if (!request->finished() && !request->cancelled()) {
@@ -506,6 +632,7 @@ std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
   bool has_terminal_waiter = false;
   size_t num_polled_waiters = 0;
   for (const auto& request : state.decode_queue) {
+    request->update_embedding_receive_status();
     request->update_connection_status();
     ++num_polled_waiters;
     if (request->finished() || request->cancelled()) {
@@ -645,7 +772,7 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       // metric and round-robin tie-break as KVCacheManager::select_dp_rank.
       Sequence* sequence = request->sequences()[0].get();
       int32_t dp_rank = sequence->dp_rank();
-      if (!sequence->has_any_blocks() &&
+      if (!sequence->has_any_blocks() && !sequence->dp_rank_pinned() &&
           (!supports_load_aware_routing(state) ||
            request->sequences().size() != 1 || request->check_beam_search() ||
            request->best_of() != 1 || dp_rank < 0)) {
@@ -662,6 +789,8 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     size_t allocated_seqs = 0;
     double allocated_estimate_latency = 0;
     bool can_schedule = true;
+    // Missing inputs or a full pinned rank hold back only this request.
+    bool defer_request = false;
     std::vector<Sequence*> prefill_sequences;
     std::vector<size_t> prefill_sequences_budget;
     prefill_sequences.reserve(request->sequences().size());
@@ -681,8 +810,11 @@ void SchedulerPolicy::schedule_prefill_from_queue(
               << state.model_args.max_concurrent_prefills_per_dp()
               << " prefill requests; deferring remaining prefills";
           can_schedule = false;
+          defer_request = prefill_sequence->dp_rank_pinned();
           break;
         }
+        // An assigned rank is kept, so a pinned sequence stays on the rank
+        // that holds its inputs.
         prefill_sequence->set_dp_rank(dp_rank);
       } else if (!budget.dp_group_token_caps.empty() &&
                  prefill_sequence->dp_rank() < 0) {
@@ -735,11 +867,21 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       size_t actual_tokens = 0;
       // allocate_for_prefill internally handles cleanup on failure:
       // - Fresh requests (no prior blocks): prefix cache blocks are released
-      //   and sequence is reset inside kv_cache_manager->allocate().
+      //   on NO_BLOCKS by kv_cache_manager->allocate() and on WAIT_EMBEDDING
+      //   by allocate_for_prefill itself.
       // - In-flight chunked requests: existing blocks are preserved.
       // No external deallocate needed here.
-      if (!allocate_for_prefill(
-              prefill_sequence.get(), num_tokens, &actual_tokens, state)) {
+      const PrefillAllocation allocation = allocate_for_prefill(
+          prefill_sequence.get(), num_tokens, &actual_tokens, state);
+      if (allocation == PrefillAllocation::WAIT_EMBEDDING) {
+        if (batch_mode_.enable_chunked_prefill) {
+          reserve_full_footprints(*request, state, reserved_full_footprint);
+        }
+        can_schedule = false;
+        defer_request = true;
+        break;
+      }
+      if (allocation == PrefillAllocation::NO_BLOCKS) {
         can_schedule = false;
         blocks_exhausted = true;
         break;
@@ -757,6 +899,11 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     }
 
     if (!can_schedule) {
+      if (defer_request) {
+        skipped.emplace_back(request);
+        queue->pop_top();
+        continue;
+      }
       break;
     }
     // Keep requests whose sequences received no tokens in the prefill queue.
@@ -791,13 +938,7 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       const size_t block_size =
           static_cast<size_t>(state.kv_cache_manager->block_size());
       for (auto* seq : prefill_sequences) {
-        const int32_t dp_rank = seq->dp_rank();
-        CHECK(dp_rank >= 0 &&
-              dp_rank < static_cast<int32_t>(reserved_full_footprint.size()))
-            << "seq dp_rank=" << dp_rank << " out of range [0,"
-            << reserved_full_footprint.size() << ")";
-        reserved_full_footprint[dp_rank] +=
-            (seq->num_tokens() + block_size - 1) / block_size;
+        reserve_full_footprint(*seq, block_size, reserved_full_footprint);
       }
     }
   }
@@ -839,19 +980,19 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
       kv_cache_tokens_num, num_tokens, state, seq);
 }
 
-bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
-                                           size_t token_budget,
-                                           size_t* actual_tokens,
-                                           SchedulerState& state,
-                                           bool skip_shared) {
+SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
+    Sequence* seq,
+    size_t token_budget,
+    size_t* actual_tokens,
+    SchedulerState& state,
+    bool skip_shared) {
   if (!skip_shared) {
     allocate_shared_blocks_for(seq, state);
   }
   const size_t cached_tokens = seq->kv_cache_tokens_num();
   size_t target_tokens = 0;
   if (!batch_mode_.enable_chunked_prefill) {
-    *actual_tokens = seq->num_need_compute_tokens();
-    target_tokens = cached_tokens + *actual_tokens;
+    target_tokens = cached_tokens + seq->num_need_compute_tokens();
   } else {
     // Shared prefix matching can advance cached tokens after the chunk budget
     // was computed. Recap so the chunk still ends on a linear checkpoint.
@@ -859,9 +1000,39 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
         cached_tokens, token_budget, state, seq);
     target_tokens = std::min(cached_tokens + token_budget, seq->num_tokens());
     CHECK_GT(target_tokens, cached_tokens);
-    *actual_tokens = target_tokens - cached_tokens;
   }
-  return state.kv_cache_manager->allocate(seq, target_tokens);
+  const size_t ready_tokens =
+      seq->embedding_ready_end(cached_tokens, target_tokens);
+  if (ready_tokens < target_tokens) {
+    const bool started = private_kv_tokens(*seq) > 0;
+    bool allow_partial = started;
+    if (is_pd_prefill_role(options_) &&
+        seq->num_tokens() <=
+            static_cast<size_t>(options_.max_tokens_per_chunk_for_prefill())) {
+      // Overlap one useful prefix with remote image production. Coalesce the
+      // remaining images to avoid one language-model forward per arrival.
+      const size_t block_size = state.kv_cache_manager->block_size();
+      allow_partial = !started && ready_tokens > cached_tokens &&
+                      ready_tokens - cached_tokens >= block_size;
+    }
+    target_tokens =
+        supports_chunked_embedding_receive(batch_mode_, options_) &&
+                allow_partial
+            ? align_prefill_end(cached_tokens, ready_tokens, state, seq)
+            : cached_tokens;
+  }
+  if (target_tokens <= cached_tokens) {
+    // A waiting sequence keeps no prefix match taken by this call.
+    if (!skip_shared) {
+      release_shared_prefix_match(seq, state);
+    }
+    *actual_tokens = 0;
+    return PrefillAllocation::WAIT_EMBEDDING;
+  }
+  *actual_tokens = target_tokens - cached_tokens;
+  return state.kv_cache_manager->allocate(seq, target_tokens)
+             ? PrefillAllocation::ALLOCATED
+             : PrefillAllocation::NO_BLOCKS;
 }
 
 void SchedulerPolicy::allocate_shared_blocks_for(Sequence* seq,
@@ -1145,7 +1316,9 @@ SchedulerPolicy::RestoreOutcome SchedulerPolicy::try_restore(
     return RestoreOutcome::OUT_OF_BUDGET;
   }
   size_t actual_tokens = 0;
-  if (!allocate_for_prefill(sequence, num_tokens, &actual_tokens, state)) {
+  // Pending input is handled like missing headroom.
+  if (allocate_for_prefill(sequence, num_tokens, &actual_tokens, state) !=
+      PrefillAllocation::ALLOCATED) {
     return RestoreOutcome::NO_ROOM;
   }
 
@@ -1236,6 +1409,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
 
     bool has_enough_budget = true;
     bool has_enough_blocks = true;
+    bool terminal = false;
     size_t allocated_tokens = 0;
     size_t allocated_seqs = 0;
     double allocated_estimate_latency = 0;
@@ -1374,17 +1548,28 @@ void SchedulerPolicy::schedule_decode_from_queue(
             break;
           }
         }
-        const bool allocated =
-            is_prefill ? allocate_for_prefill(sequence.get(),
-                                              num_tokens,
-                                              &num_tokens,
-                                              state,
-                                              /*skip_shared=*/true)
-                       : state.kv_cache_manager->allocate(
-                             sequence.get(),
-                             sequence->num_tokens() +
-                                 state.min_speculative_tokens_required);
-        if (!allocated) {
+        PrefillAllocation allocation = PrefillAllocation::ALLOCATED;
+        if (is_prefill) {
+          allocation = allocate_for_prefill(sequence.get(),
+                                            num_tokens,
+                                            &num_tokens,
+                                            state,
+                                            /*skip_shared=*/true);
+        } else if (!state.kv_cache_manager->allocate(
+                       sequence.get(),
+                       sequence->num_tokens() +
+                           state.min_speculative_tokens_required)) {
+          allocation = PrefillAllocation::NO_BLOCKS;
+        }
+        if (allocation == PrefillAllocation::WAIT_EMBEDDING) {
+          // Every live request in the decode queue has the embeddings
+          // needed by any sibling still in prefill.
+          terminal = collect_terminal(request, state, finished);
+          CHECK(terminal) << "decode queue prefill waits for input, "
+                          << "request_id=" << request->request_id();
+          break;
+        }
+        if (allocation == PrefillAllocation::NO_BLOCKS) {
           has_enough_blocks = false;
           break;
         }
@@ -1399,6 +1584,10 @@ void SchedulerPolicy::schedule_decode_from_queue(
       }
     }
 
+    if (terminal) {
+      queue->pop_top();
+      continue;
+    }
     if (has_enough_budget && has_enough_blocks) {
       if (blocked_decode_.lock() == request) {
         blocked_decode_.reset();
@@ -1656,8 +1845,11 @@ void SchedulerPolicy::handle_unschedulable_head(
       state.kv_cache_manager->has_pending_async_block_release()) {
     return;
   }
+  // A skipped chunked prefill, e.g. one waiting for inputs, keeps its KV and
+  // will release it, so a fresh head waits for it instead of failing.
   if (state.running_sequences.empty() && !queue->empty() &&
-      state.decode_queue.empty()) {
+      state.decode_queue.empty() &&
+      (queue == &state.chunk_queue || state.chunk_queue.empty())) {
     std::shared_ptr<Request> request(queue->top());
     queue->pop_top();
     if (blocks_exhausted && is_inflight_restore(request.get())) {

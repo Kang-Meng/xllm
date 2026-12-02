@@ -43,6 +43,14 @@ Status model_not_supported_status() {
           FailureReason::MODEL_NOT_FOUND};
 }
 
+Status validate_text_prompt(bool has_multimodal_prompt) {
+  if (!has_multimodal_prompt) {
+    return {};
+  }
+  return {StatusCode::INVALID_ARGUMENT,
+          "Multimodal prompts require the VLM Prefill path"};
+}
+
 Status admit_rpc_request(const std::string& model,
                          const absl::flat_hash_set<std::string>& models,
                          RateLimiter* rate_limiter,

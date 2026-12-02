@@ -25,7 +25,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/embedding_transfer/embedding_transfer.h"
-#include "core/framework/encoder_result.h"
 #include "core/platform/stream_event.h"
 #include "core/util/registered_slab_pool.h"
 
@@ -41,22 +40,19 @@ class EmbeddingReceivePool final {
   struct Options {
     RegisteredSlabPool::Options slab;
     uint32_t rank = 0;
-    // Registration runs under the receive mutex and must not reenter the pool.
+    // Required. Registration runs under the receive mutex and must not
+    // reenter the pool.
     std::function<bool(RegisteredSlabPool::Options&, std::string&)> open_memory;
-    // The final tensor deleter calls this outside the pool mutex. An empty
-    // query is valid only when no device read can still access the buffer;
-    // serving always records an NPU event, and host-only tests leave it unset.
+    // Required. The final tensor deleter calls this outside the pool mutex.
+    // The returned query may be empty only when no device read can still
+    // access the buffer; serving records an NPU event here.
     RecordReleaseEvent record_release_event;
   };
 
   struct Acquisition {
-    std::string request_uid;
-    std::vector<uint32_t> mm_item_indices;
-  };
-
-  struct ReportResult {
-    bool should_ack = false;
-    std::optional<EmbeddingTargetWriteState> write_state = std::nullopt;
+    // Attach id of the scheduled sequence (its internal request id).
+    std::string attach_id;
+    uint32_t mm_item_index = 0;
   };
 
   explicit EmbeddingReceivePool(Options options);
@@ -64,23 +60,32 @@ class EmbeddingReceivePool final {
 
   // Returns false if the memory backend cannot open or after shutdown.
   // Prepare, finish, report and acquisition require a successful init.
-  bool init();
-  EmbeddingReceivePreparation prepare(
-      std::vector<EmbeddingItemDescriptor> items,
-      const std::string& request_uid,
-      int64_t prepare_deadline_unix_ms);
+  // Columns and dtype describe one embedding row of the local model and are
+  // fixed for the lifetime of the pool.
+  bool init(int64_t columns, torch::ScalarType dtype);
+  // `attach_id` is the scheduled sequence's internal request id; acquisition
+  // uses it (plus item index) to find this receive exactly.
+  EmbeddingReceivePreparation prepare(const std::string& request_uid,
+                                      const std::string& attach_id,
+                                      int64_t late_prepare_fence_unix_ms,
+                                      std::vector<EmbeddingReceiveItem> items);
   // Returns true once acquisition is closed and all target writes have ended.
   bool finish(const std::string& request_uid,
-              int64_t prepare_deadline_unix_ms,
+              int64_t late_prepare_fence_unix_ms,
               std::span<const uint32_t> not_written_mm_item_indices);
-  // Returns tensor views in acquisition order, then item order within each
-  // acquisition. The scheduler must ensure every item is readable and keep the
-  // receive open until this call returns.
-  std::vector<torch::Tensor> acquire_received_embeddings(
+  // Returns one tensor view per acquisition, in the same order. An absent
+  // value means no prepared receive matches that (attach_id, mm_item_index),
+  // which is the normal case for locally processed media. The scheduler must
+  // ensure every matched item is readable and keep the receive open until this
+  // call returns.
+  std::vector<std::optional<torch::Tensor>> acquire_received_embeddings(
       std::span<const Acquisition> acquisitions);
   void shutdown(std::chrono::milliseconds timeout);
-  // Ignores a report routed to another rank, leaving it unacknowledged.
-  ReportResult report(const EmbeddingTargetReport& report);
+  // Returns one ack per delivered report, in input order. A report routed to
+  // another rank is dropped without an ack; a report with no matching receive
+  // item is still acknowledged with no write state.
+  std::vector<EmbeddingTargetAck> report_batch(
+      std::span<const EmbeddingTargetReport> reports);
 
  private:
   class State;

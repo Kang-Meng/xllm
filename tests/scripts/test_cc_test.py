@@ -475,6 +475,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
         )
         cpu_targets += (
             "embedding_receive_pool_test",
+            "embedding_receive_coordinator_test",
             "embedding_delivery_manager_test",
         )
         self.assertTrue(set(cpu_targets).isdisjoint(device_targets))
@@ -502,7 +503,10 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 runtime_source = source / "xllm/core/runtime" / relative_source
                 runtime_source.parent.mkdir(parents=True, exist_ok=True)
                 runtime_source.touch()
-            for relative_source in ("async_response_processor.cpp", "profile/decode_graph_warmup_plan.cpp"):
+            for relative_source in (
+                "async_response_processor.cpp",
+                "profile/decode_graph_warmup_plan.cpp",
+            ):
                 scheduler_source = source / "xllm/core/scheduler" / relative_source
                 scheduler_source.parent.mkdir(parents=True, exist_ok=True)
                 scheduler_source.touch()

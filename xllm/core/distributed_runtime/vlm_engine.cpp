@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
@@ -46,8 +47,9 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/prefix_cache/block_hasher.h"
+#include "core/framework/request/request.h"
 #include "core/runtime/forward_shared_memory_manager.h"
-#include "core/runtime/worker.h"
+#include "distributed_runtime/embedding_receive_coordinator.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -126,6 +128,8 @@ VLMEngine::VLMEngine(const runtime::Options& options,
       /*pool_name=*/"VLMEngine.forward_input");
 }
 
+VLMEngine::~VLMEngine() = default;
+
 runtime::DecodeGraphWarmupConfig VLMEngine::decode_graph_warmup_config() const {
   return build_decode_graph_warmup_config(options_);
 }
@@ -161,14 +165,11 @@ bool VLMEngine::init(MasterStatus master_status) {
     return false;
   }
 
-  // Allocate transfer pools before measuring memory available for KV cache.
-  const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
-  if (is_encoder && !init_embedding_resources()) {
-    LOG(ERROR) << "Failed to initialize embedding resources";
-    return false;
-  }
-
-  if (is_encoder) {
+  if (options_.instance_role() == InstanceRole::ENCODER) {
+    if (!init_embedding_resources()) {
+      LOG(ERROR) << "Failed to initialize embedding resources";
+      return false;
+    }
     // Encoder batches use logical block IDs for admission and packing.
     // Encoding never reads language-model KV tensors.
     // TODO: Remove these logical blocks once the encoder runs on a stateless
@@ -276,6 +277,12 @@ bool VLMEngine::init_model(MasterStatus master_status) {
 bool VLMEngine::initialize_kv_cache() {
   CHECK_EQ(KVCacheConfig::get_instance().decode_dsa_host_memory_gb(), 0)
       << "--decode_dsa_host_memory_gb is not supported by VLMEngine.";
+  // Allocate the receive pool before workers profile memory for KV cache.
+  if (options_.embedding_receive_pool_size() > 0 &&
+      !init_embedding_resources()) {
+    LOG(ERROR) << "Failed to initialize embedding resources";
+    return false;
+  }
   const CacheBlockCounts hbm = profile_worker_cache(worker_clients_);
   std::vector<CacheBlockCounts> host_by_rank;
   if (!allocate_worker_cache(worker_clients_, hbm, &host_by_rank)) {
@@ -709,6 +716,9 @@ void VLMEngine::accept_embedding_delivery_async(
 }
 
 void VLMEngine::shutdown_embedding_resources() {
+  if (embedding_receive_coordinator_) {
+    embedding_receive_coordinator_->shutdown();
+  }
   if (options_.instance_role() == InstanceRole::ENCODER &&
       !worker_clients_.front()->shutdown_embedding_resources()) {
     LOG(ERROR) << "Could not confirm embedding send shutdown for "
@@ -737,7 +747,85 @@ bool VLMEngine::init_embedding_resources() {
       initialized = false;
     }
   }
-  return initialized;
+  if (is_encoder || !initialized) {
+    return initialized;
+  }
+  // The receive coordinator is created once the control endpoint is known.
+  can_receive_embeddings_ = true;
+  return true;
+}
+
+bool VLMEngine::can_receive_embeddings() const {
+  return can_receive_embeddings_;
+}
+
+void VLMEngine::set_embedding_report_endpoint(std::string endpoint) {
+  CHECK(can_receive_embeddings_);
+  CHECK(embedding_receive_coordinator_ == nullptr)
+      << "embedding report endpoint was already set";
+  // Only the leader master initializes the engine, so it owns every worker.
+  // TODO: Pass the DP-local CP x TP layout once receive supports cp_size > 1.
+  embedding_receive_coordinator_ =
+      std::make_unique<EmbeddingReceiveCoordinator>(
+          dp_size_,
+          dp_local_tp_size_,
+          worker_clients_,
+          std::move(endpoint),
+          std::chrono::milliseconds(
+              MultimodalConfig::get_instance().embedding_receive_timeout_ms()),
+          kEmbeddingShutdownTimeout);
+}
+
+bool VLMEngine::cancel_embedding_receive(std::string uid,
+                                         int64_t deadline_unix_ms) {
+  if (options_.instance_role() == InstanceRole::ENCODER) {
+    worker_clients_.front()
+        ->cancel_embedding_request_async(uid, deadline_unix_ms)
+        .via(&folly::InlineExecutor::instance())
+        .thenTry([uid](folly::Try<bool> result) {
+          if (!result.hasValue() || !result.value()) {
+            LOG(WARNING) << "Encoder cancellation unavailable: request_uid="
+                         << uid;
+          }
+        });
+    return true;
+  }
+  return embedding_receive_coordinator_ &&
+         embedding_receive_coordinator_->cancel_receive(std::move(uid),
+                                                        deadline_unix_ms);
+}
+
+bool VLMEngine::notify_embedding_timeout(std::string uid,
+                                         uint32_t mm_item_index) {
+  return embedding_receive_coordinator_ &&
+         embedding_receive_coordinator_->notify_item_timeout(std::move(uid),
+                                                             mm_item_index);
+}
+
+bool VLMEngine::report_embedding_delivery_async(
+    std::vector<EmbeddingTargetReport> reports,
+    std::function<void(std::vector<EmbeddingTargetAck>)> done) {
+  if (!embedding_receive_coordinator_) {
+    return false;
+  }
+  embedding_receive_coordinator_->report_async(std::move(reports),
+                                               std::move(done));
+  return true;
+}
+
+void VLMEngine::start_embedding_receive(Request& consumer) {
+  CHECK(embedding_receive_coordinator_);
+  const auto& receive = consumer.state().embedding_receive;
+  CHECK(has_remote_embeddings(receive));
+  const auto& sequences = consumer.sequences();
+  CHECK(!sequences.empty());
+  const auto& sequence = sequences.front();
+  CHECK(sequence->dp_rank_pinned());
+  consumer.set_embedding_receive_state(
+      embedding_receive_coordinator_->start(consumer.service_request_id(),
+                                            consumer.request_id(),
+                                            sequence->dp_rank(),
+                                            receive));
 }
 
 bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,

@@ -40,6 +40,8 @@ message PreprocessItemRequest {
   uint32 mm_item_index = 1;
   ImageMediaInput image = 2; // Legacy image metadata callers.
   MMInputData media = 3;
+  // Carries the grid and media hash for prompt expansion without reloading media.
+  MMDataItem metadata = 4;
 }
 
 message PreprocessRequest {
@@ -49,9 +51,8 @@ message PreprocessRequest {
   repeated PreprocessItemRequest items = 5;
   reserved 6;
   reserved "expected_processor_digest";
-  // Presence selects Native prompt preparation, even for empty text.
-  // Each item must set media, leave image unset, and use a unique index in
-  // [0, items_size). Without this field, the legacy path reads item.image.
+  // Presence selects prompt preparation, even for empty text. Each item uses
+  // a unique index in [0, items_size). Metadata items require prompt_text.
   optional string prompt_text = 7;
 }
 
@@ -71,7 +72,11 @@ message PreprocessResponse {
   ProviderEngineKey engine = 4;
   reserved 5;
   reserved "processor_digest";
+  // Per-item metadata for successful requests without prompt_text.
+  // Older servers may also send these results with prompt data.
   repeated PreprocessItemResult items = 6;
+  // Successful requests with prompt_text return tokens and ordered mm_data
+  // items. Each item carries its zero-based request index in mm_item_index.
   repeated int32 token_ids = 7;
   MMDataEntry mm_data = 8;
 }

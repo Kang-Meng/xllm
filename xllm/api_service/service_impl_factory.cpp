@@ -80,9 +80,9 @@ void ServiceImplFactory::create(
           const std::vector<std::string>& models) {
          auto* vlm_master = dynamic_cast<VLMMaster*>(master);
 
+         const InstanceRole role(vlm_master->options().instance_role());
          if (vlm_master->options().enable_service_routing() &&
-             InstanceRole(vlm_master->options().instance_role()) ==
-                 InstanceRole::PREFILL) {
+             (role == InstanceRole::PREFILL || role == InstanceRole::ENCODER)) {
            self->multimodal_preprocess_service_impl_ =
                std::make_unique<MultimodalPreprocessServiceImpl>(vlm_master);
          }

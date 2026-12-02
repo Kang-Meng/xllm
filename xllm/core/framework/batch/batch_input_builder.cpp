@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -208,6 +209,7 @@ BatchInputBuilder::BatchInputBuilder(
   state_.num_scheduled_tokens.reserve(sequences.size());
   state_.num_computed_tokens.reserve(sequences.size());
   state_.is_prefilling.reserve(sequences.size());
+  state_.scheduled_mm_data_vec.reserve(sequences.size());
   state_.mtp_shifted_token_ids.reserve(reserve_size);
   const EPLBConfig& eplb_config = EPLBConfig::get_instance();
   build_eplb_decode_token_mask_ = eplb_config.enable_eplb();
@@ -545,6 +547,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     thread_state.num_scheduled_tokens.reserve(sequences_per_thread);
     thread_state.num_computed_tokens.reserve(sequences_per_thread);
     thread_state.is_prefilling.reserve(sequences_per_thread);
+    thread_state.sequence_attach_ids.reserve(sequences_per_thread);
     thread_state.kv_cache_tokens_nums.reserve(sequences_per_thread);
     if constexpr (Platform::is_npu() || Platform::is_musa()) {
       thread_state.seq_lens.reserve(sequences_per_thread);
@@ -618,6 +621,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   size_t total_paged_indices = 0;
   size_t total_engram_history = 0;
   size_t total_engram_lookback = 0;
+  size_t total_multimodal_slots = 0;
   for (const auto& state : thread_builder_states) {
     total_tokens += state.flatten_tokens_vec.size();
     total_seqs += state.block_tables_vec.size();
@@ -625,6 +629,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     total_paged_indices += state.paged_kv_indices.size();
     total_engram_history += state.engram_history.size();
     total_engram_lookback += state.engram_lookback_token_ids.size();
+    total_multimodal_slots += state.scheduled_mm_data_vec.size();
   }
   state_.flatten_tokens_vec.reserve(total_tokens);
   if (!use_mrope_) {
@@ -646,9 +651,11 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   state_.linear_state_ids.reserve(total_seqs);
   state_.linear_state_read_ids.reserve(total_seqs);
   state_.request_ids.reserve(total_seqs);
+  state_.sequence_attach_ids.reserve(total_seqs);
   state_.extra_token_ids.reserve(total_seqs);
   state_.engram_history.reserve(total_engram_history);
   state_.engram_lookback_token_ids.reserve(total_engram_lookback);
+  state_.scheduled_mm_data_vec.reserve(total_multimodal_slots);
   state_.paged_kv_indices.reserve(total_paged_indices);
   state_.paged_kv_indptr.reserve(total_seqs + 1);
   state_.paged_kv_last_page_len.reserve(total_seqs);
@@ -781,6 +788,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.request_ids.insert(state_.request_ids.end(),
                               state.request_ids.begin(),
                               state.request_ids.end());
+    state_.sequence_attach_ids.insert(state_.sequence_attach_ids.end(),
+                                      state.sequence_attach_ids.begin(),
+                                      state.sequence_attach_ids.end());
     state_.extra_token_ids.insert(state_.extra_token_ids.end(),
                                   state.extra_token_ids.begin(),
                                   state.extra_token_ids.end());
@@ -803,9 +813,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.transfer_kv_infos.insert(state_.transfer_kv_infos.end(),
                                     state.transfer_kv_infos.begin(),
                                     state.transfer_kv_infos.end());
-    state_.scheduled_mm_data_vec.insert(state_.scheduled_mm_data_vec.end(),
-                                        state.scheduled_mm_data_vec.begin(),
-                                        state.scheduled_mm_data_vec.end());
+    for (auto& slot : state.scheduled_mm_data_vec) {
+      state_.scheduled_mm_data_vec.emplace_back(std::move(slot));
+    }
 
     // for flashinfer
     // we skip the first '0' element
@@ -877,6 +887,9 @@ void BatchInputBuilder::process_single_sequence(
   state.max_seq_len = std::max(state.max_seq_len, seq_len);
   state.q_max_seq_len = std::max(state.q_max_seq_len, padded_q_seq_len);
   state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
+  // Per-sequence even for intermediate chunks; received embeddings attach by
+  // this id plus mm_item_index.
+  state.sequence_attach_ids.emplace_back(sequence->request_id());
   if (sequence->instance_id() != 0) {
     state.sequence_instance_ids.emplace_back(sequence->instance_id());
   }
@@ -1342,6 +1355,11 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   }
 
   ForwardInput forward_input;
+  // Intermediate chunks can have no sampling rows, but still carry work for
+  // multimodal items.
+  forward_input.sampling_params.is_embeddings =
+      !sequences_.empty() &&
+      sequences_.front()->sampling_param()->is_embeddings;
 
   // Create tensors
   forward_input.token_ids =
@@ -1428,11 +1446,16 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       torch::tensor(state_.paged_kv_last_page_len, torch::kInt);
 #endif
 
-  // Setup multimodal data
+  // Initial multimodal inputs form a context-free prefix. Scheduled slots
+  // follow in sequence order, compacted independently of the sequence index
+  // retained by each item.
+  const size_t num_multimodal_slots =
+      mm_data_vec_.size() + state_.scheduled_mm_data_vec.size();
   std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
-  batch_mm_data_vec.insert(batch_mm_data_vec.end(),
-                           state_.scheduled_mm_data_vec.begin(),
-                           state_.scheduled_mm_data_vec.end());
+  batch_mm_data_vec.reserve(num_multimodal_slots);
+  for (auto& slot : state_.scheduled_mm_data_vec) {
+    batch_mm_data_vec.emplace_back(std::move(slot));
+  }
   input_params.multimodal.mm_data.batch(
       std::move(batch_mm_data_vec),
       /*materialize_tensors=*/commit_sequence_state_);
@@ -1467,6 +1490,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
         input_params.embedding.linear_state_read_ids, torch::kInt);
   }
   input_params.embedding.request_ids = std::move(state_.request_ids);
+  input_params.embedding.sequence_attach_ids =
+      std::move(state_.sequence_attach_ids);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
   input_params.embedding.engram_history = std::move(state_.engram_history);
   if (!state_.mtp_shifted_token_ids.empty()) {

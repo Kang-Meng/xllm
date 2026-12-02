@@ -21,6 +21,8 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "common/macros.h"
@@ -37,6 +39,7 @@ limitations under the License.
 #include "util/threadpool.h"
 
 namespace xllm {
+class EmbeddingReceiveCoordinator;
 
 class VLMEngine : public Engine {
  public:
@@ -44,11 +47,21 @@ class VLMEngine : public Engine {
   VLMEngine(const runtime::Options& options,
             std::shared_ptr<DistManager> dist_manager = nullptr);
 
-  ~VLMEngine() override = default;
+  ~VLMEngine() override;
 
+  bool can_receive_embeddings() const override;
+  void start_embedding_receive(Request& consumer) override;
+  bool cancel_embedding_receive(std::string uid,
+                                int64_t deadline_unix_ms) override;
+  bool notify_embedding_timeout(std::string uid,
+                                uint32_t mm_item_index) override;
+  bool report_embedding_delivery_async(
+      std::vector<EmbeddingTargetReport> reports,
+      std::function<void(std::vector<EmbeddingTargetAck>)> done) override;
   void accept_embedding_delivery_async(
       EmbeddingDeliveryPlan plan,
       std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  void set_embedding_report_endpoint(std::string endpoint) override;
   void shutdown_embedding_resources() override;
 
   ForwardOutput step(std::vector<Batch>& batch) override;
@@ -152,6 +165,12 @@ class VLMEngine : public Engine {
   std::unique_ptr<ThreadPool> threadpool_ = nullptr;
 
   // config for kv cache
+
+  // Declared last so it is destroyed before the workers and thread pool.
+  // Set once the receive worker pools are initialized; the coordinator itself
+  // is created when the report endpoint is assigned.
+  bool can_receive_embeddings_ = false;
+  std::unique_ptr<EmbeddingReceiveCoordinator> embedding_receive_coordinator_;
 };
 
 }  // namespace xllm

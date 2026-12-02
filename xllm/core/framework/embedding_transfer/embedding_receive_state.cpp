@@ -82,30 +82,6 @@ size_t EmbeddingReceiveState::ready_end(size_t begin, size_t end) const {
   return end;
 }
 
-std::shared_ptr<const void> EmbeddingReceiveState::pin() {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++active_pins_;
-  }
-  return std::shared_ptr<const void>(
-      this,
-      [self = shared_from_this()](const void* /*unused*/) { self->unpin(); });
-}
-
-void EmbeddingReceiveState::unpin() {
-  std::function<void()> notify;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    CHECK_GT(active_pins_, 0u);
-    if (--active_pins_ == 0 && release_requested_) {
-      notify = std::move(on_consumer_done_);
-    }
-  }
-  if (notify) {
-    notify();
-  }
-}
-
 void EmbeddingReceiveState::request_release() {
   std::function<void()> notify;
   {
@@ -114,9 +90,7 @@ void EmbeddingReceiveState::request_release() {
       return;
     }
     release_requested_ = true;
-    if (active_pins_ == 0) {
-      notify = std::move(on_consumer_done_);
-    }
+    notify = std::move(on_consumer_done_);
   }
   if (notify) {
     notify();
@@ -126,11 +100,10 @@ void EmbeddingReceiveState::request_release() {
 bool EmbeddingReceiveState::can_finish() const {
   std::lock_guard<std::mutex> lock(mutex_);
   // A failure can bypass consumer release only if no item was ever readable.
-  return active_pins_ == 0 &&
-         (release_requested_ || (failure_ && ready_items_.empty()));
+  return release_requested_ || (failure_ && ready_items_.empty());
 }
 
-bool EmbeddingReceiveState::publish_ready_item(uint32_t mm_item_index) {
+bool EmbeddingReceiveState::mark_item_ready(uint32_t mm_item_index) {
   std::lock_guard<std::mutex> lock(mutex_);
   ready_items_.insert(mm_item_index);
   return all_items_ready_locked();

@@ -85,15 +85,19 @@ struct BatchMode {
   std::string priority_strategy = "fcfs";
 };
 
-class CancelRequestQueue final {
+// Hands requests from other threads to the scheduler thread.
+class RequestHandoffQueue final {
  public:
   void submit(std::shared_ptr<Request> request);
+  void submit_all(std::vector<std::shared_ptr<Request>> requests);
   std::vector<std::shared_ptr<Request>> take_all();
 
  private:
   std::mutex mutex_;
   std::vector<std::shared_ptr<Request>> requests_;
 };
+
+using CancelRequestQueue = RequestHandoffQueue;
 
 class ContinuousScheduler : public Scheduler {
  public:
@@ -209,7 +213,7 @@ class ContinuousScheduler : public Scheduler {
     return prefill_queue_->size() + chunk_queue_->size() +
            decode_restore_waiting_.size() +
            rerank_waiting_members_.load(std::memory_order_relaxed) +
-           prefetching_requests_.load(std::memory_order_relaxed);
+           pending_admission_requests();
   }
 
   const DPRequestLoad& get_dp_request_load() const { return dp_request_load_; }
@@ -278,6 +282,18 @@ class ContinuousScheduler : public Scheduler {
   void schedule_rerank_group(ScheduleBudget& budget);
 
   virtual void enqueue_ready_request(std::shared_ptr<Request> request);
+  virtual bool overlaps_decode_admission(const Request& /*request*/) const {
+    return false;
+  }
+  // False retains input admission ownership for a later consumer step.
+  virtual bool enqueue_input_ready_request(std::shared_ptr<Request> request) {
+    enqueue_ready_request(std::move(request));
+    return true;
+  }
+  void queue_embedding_admission(std::shared_ptr<Request> request);
+  void clear_embedding_admission();
+  void drain_embedding_admission();
+  bool retire_terminal_input_request(const std::shared_ptr<Request>& request);
   virtual void release_failed_request(const std::shared_ptr<Request>& request) {
   }
   virtual bool reject_queued_request(const std::shared_ptr<Request>& request) {
@@ -313,7 +329,13 @@ class ContinuousScheduler : public Scheduler {
   // owns the requests and manages their lifetimes.
   folly::MPMCQueue<std::shared_ptr<Request>> request_queue_;
 
-  std::atomic<size_t> prefetching_requests_{0};
+  // Accepted requests not yet enqueued or retired: DP routing and storage
+  // prefetch plus embedding admission. get_waiting_requests_num() and the
+  // prefetch gauge read it as waiting work.
+  size_t pending_admission_requests() const {
+    return prefetching_requests_.load(std::memory_order_relaxed) +
+           embedding_admission_requests_.load(std::memory_order_relaxed);
+  }
 
   // a batch of requests in running state, sorted by priority from high to low.
   // This may include decoding requests and prefill requests in chunked prefill
@@ -429,6 +451,30 @@ class ContinuousScheduler : public Scheduler {
   void update_memory_metrics(std::vector<Sequence*>& sequences);
 
   void create_queues(const Options& options);
+
+  // On the scheduler thread: pins each queued receive request to a DP rank,
+  // starts its receive, then hands it to storage prefetch.
+  void route_embedding_receives();
+  // Storage prefetch, then embedding admission or the ready queue.
+  void prefetch_for_admission(std::shared_ptr<Request> request);
+
+  // Chunked prefill waits only for the received embeddings each chunk reads.
+  // Derived from supports_chunked_embedding_receive() so the policy's wait
+  // granularity cannot drift from the spans handed to start_embedding_receive.
+  bool enable_chunked_embedding_receive_ = false;
+  // Fixed by engine initialization. Without it no request can carry received
+  // embeddings, so the scheduler skips embedding routing and admission.
+  bool receives_embeddings_ = false;
+  // Requests waiting for DP routing or storage prefetch. Incremented by
+  // add_request(); decremented by the prefetch callback, or for a request
+  // retired before routing.
+  std::atomic<size_t> prefetching_requests_{0};
+  // Requests owned by embedding admission, including a batch being drained.
+  // Changed only where requests enter or leave embedding_admission_.
+  std::atomic<size_t> embedding_admission_requests_{0};
+  // Accepted receive requests the scheduler thread has not routed yet.
+  RequestHandoffQueue embedding_routing_;
+  RequestHandoffQueue embedding_admission_;
 };
 
 // Resolves the BatchMode from the scheduler options and global configs.

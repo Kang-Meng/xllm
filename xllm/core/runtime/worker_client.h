@@ -19,6 +19,8 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <limits>
+#include <string>
+#include <vector>
 
 #include "common/types.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
@@ -40,18 +42,22 @@ namespace xllm {
 // which just a wrapper of worker instance.
 class WorkerClient {
  public:
+  WorkerClient() = default;
+  explicit WorkerClient(Worker* w) : worker_(w) {}
+  virtual ~WorkerClient() = default;
+
   virtual uint64_t forward_input_limit() const {
     return std::numeric_limits<uint64_t>::max();
   }
   virtual void cancel_execution() {}
   // Encoder workers create and release their embedding send resources.
+  virtual folly::SemiFuture<bool> cancel_embedding_request_async(
+      const std::string& uid,
+      int64_t deadline_unix_ms);
   virtual folly::SemiFuture<bool> init_embedding_resources_async();
   virtual bool shutdown_embedding_resources();
   virtual folly::SemiFuture<EmbeddingDeliveryAcceptance>
   accept_embedding_delivery_async(const EmbeddingDeliveryPlan& plan);
-  WorkerClient() = default;
-  explicit WorkerClient(Worker* w) : worker_(w) {}
-  virtual ~WorkerClient() = default;
 
   // initialize model, cache manager. blocking call
   virtual bool init_model(const std::string& model_weights_path,
@@ -156,6 +162,21 @@ class WorkerClient {
   virtual int64_t get_active_activation_memory();
 
   virtual folly::SemiFuture<int64_t> get_active_activation_memory_async();
+
+  virtual folly::SemiFuture<EmbeddingReceivePreparation>
+  prepare_embedding_receive_async(
+      const std::string& request_uid,
+      const std::string& attach_id,
+      int64_t late_prepare_fence_unix_ms,
+      const std::vector<EmbeddingReceiveItem>& items);
+  // Resolves true once the worker has closed acquisition and drained writes.
+  virtual folly::SemiFuture<bool> finish_embedding_receive_async(
+      const std::string& request_uid,
+      int64_t late_prepare_fence_unix_ms,
+      const std::vector<uint32_t>& not_written_mm_item_indices);
+  virtual folly::SemiFuture<std::vector<EmbeddingTargetAck>>
+  report_embedding_delivery_async(
+      const std::vector<EmbeddingTargetReport>& reports);
 
  private:
   Worker* worker_ = nullptr;  // not owend

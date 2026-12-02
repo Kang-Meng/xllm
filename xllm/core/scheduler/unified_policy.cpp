@@ -153,6 +153,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
 
     bool budget_exhausted = false;
     bool blocks_exhausted = false;
+    bool input_failed = false;
     size_t allocated_tokens = 0;
     size_t allocated_seqs = 0;
     double allocated_estimate_latency = 0;
@@ -269,6 +270,16 @@ void UnifiedPolicy::schedule_from_unified_queue(
         max_handle_num_tokens += state.min_speculative_tokens_required;
       }
       CHECK_GT(max_handle_num_tokens, kv_cache_tokens_num);
+      // Unified scheduling only admits inputs at request granularity (see
+      // ContinuousScheduler), so ready inputs stop a chunk short only after
+      // they failed or were released.
+      if (sequence->is_prefill_stage() &&
+          sequence->embedding_ready_end(kv_cache_tokens_num,
+                                        max_handle_num_tokens) <
+              max_handle_num_tokens) {
+        input_failed = true;
+        break;
+      }
       size_t current_step_handle_tokens =
           max_handle_num_tokens - kv_cache_tokens_num;
 
@@ -292,6 +303,14 @@ void UnifiedPolicy::schedule_from_unified_queue(
       allocated_copy_units += current_step_copy_units;
       candidate_sequences.emplace_back(sequence.get());
       candidate_token_budgets.emplace_back(current_step_handle_tokens);
+    }
+
+    if (input_failed) {
+      const bool terminal = collect_terminal(request, state, finished);
+      CHECK(terminal) << "unified prefill waits for input, request_id="
+                      << unified.front()->request_id();
+      unified.pop_front();
+      continue;
     }
 
     if (!blocks_exhausted && !budget_exhausted) {

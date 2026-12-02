@@ -15,19 +15,20 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "common.pb.h"
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/request/request_token_accounting.h"
 #include "request_base.h"
@@ -53,6 +54,14 @@ class Request : public RequestBase {
           RateLimiter* rate_limiter = nullptr);
 
   ~Request() override;
+
+  // Requests consumer release; pinned dispatches and receive cleanup may defer
+  // the actual release of received embeddings.
+  void release_embedding_receive();
+  bool can_admit_embedding_receive() const;
+  void update_embedding_receive_status();
+  void set_embedding_receive_state(
+      std::shared_ptr<EmbeddingReceiveState> receive_state);
 
   bool finished() const;
 
@@ -269,6 +278,7 @@ class Request : public RequestBase {
   }
 
  private:
+  void set_sequence_embedding_receive_state();
   // Caller holds timing_metrics_mutex_; each phase records or skips once.
   void observe_terminal_timing_locked(const char* exclusion);
   RequestTokenAccounting request_tokens_;
@@ -280,6 +290,7 @@ class Request : public RequestBase {
   std::atomic<bool> output_length_observed_{false};
   // Reuse capacity across the serialized response deltas of this request.
   std::vector<OutputTokenProgress> token_progress_buf_;
+  std::shared_ptr<EmbeddingReceiveState> embedding_receive_state_;
   RequestState state_;
   std::shared_ptr<RequestFailureState> failure_state_ =
       std::make_shared<RequestFailureState>();

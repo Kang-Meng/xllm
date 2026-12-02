@@ -64,6 +64,22 @@ class SpeculativeEngineBase final : public Engine {
   // return the active activation memory
   std::vector<int64_t> get_active_activation_memory() const override;
 
+  // EPD receive runs on the target engine; drafts never read embeddings.
+  bool can_receive_embeddings() const override;
+  void start_embedding_receive(Request& consumer) override;
+  bool cancel_embedding_receive(std::string uid,
+                                int64_t deadline_unix_ms) override;
+  bool notify_embedding_timeout(std::string uid,
+                                uint32_t mm_item_index) override;
+  bool report_embedding_delivery_async(
+      std::vector<EmbeddingTargetReport> reports,
+      std::function<void(std::vector<EmbeddingTargetAck>)> done) override;
+  void accept_embedding_delivery_async(
+      EmbeddingDeliveryPlan plan,
+      std::function<void(EmbeddingDeliveryAcceptance)> done) override;
+  void set_embedding_report_endpoint(std::string endpoint) override;
+  void shutdown_embedding_resources() override;
+
   // P/D
   bool pull_kv_blocks(const int32_t src_dp_size,
                       const int32_t src_dp_rank,

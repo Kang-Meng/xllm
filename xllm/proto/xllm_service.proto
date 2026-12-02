@@ -25,6 +25,7 @@ import "sample.proto";
 import "chat.proto";
 import "embedding.proto";
 import "encoder.proto";
+import "embedding_transfer.proto";
 import "image_generation.proto";
 import "audio_generation.proto";
 import "audio_transcription.proto";
@@ -74,6 +75,8 @@ message ResumeResponse {
 }
 
 service XllmAPIService {
+  rpc AbortEmbeddingReceive(AbortEmbeddingReceiveRequest)
+      returns (AbortEmbeddingReceiveResponse);
   rpc Preprocess (PreprocessRequest) returns (PreprocessResponse);
 
   rpc Completions (CompletionRequest) returns (CompletionResponse);

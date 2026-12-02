@@ -17,7 +17,7 @@ cc_library(
   NAME embedding_transfer
   HDRS embedding_transfer.h
   SRCS embedding_transfer.cpp
-  DEPS :common :encoder_result :util torch absl::hash glog::glog proto::xllm_proto
+  DEPS :common :encoder_result :util torch absl::hash absl::time glog::glog proto::xllm_proto
 )
 
 cc_library(

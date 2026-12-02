@@ -166,12 +166,35 @@ class WorkerService : public proto::DistributeWorker {
                    proto::Status* resp,
                    ::google::protobuf::Closure* done) override;
 
+  void PrepareEmbeddingReceive(
+      google::protobuf::RpcController* controller,
+      const proto::PrepareEmbeddingReceiveRequest* request,
+      proto::PrepareEmbeddingReceiveResponse* response,
+      google::protobuf::Closure* done) override;
+
+  void ReportEmbeddingDelivery(
+      google::protobuf::RpcController* controller,
+      const proto::ReportEmbeddingDeliveryRequest* request,
+      proto::ReportEmbeddingDeliveryResponse* response,
+      google::protobuf::Closure* done) override;
+
+  void FinishEmbeddingReceive(
+      google::protobuf::RpcController* controller,
+      const proto::FinishEmbeddingReceiveRequest* request,
+      proto::FinishEmbeddingReceiveResponse* response,
+      google::protobuf::Closure* done) override;
+
   void AcceptEmbeddingDelivery(
       google::protobuf::RpcController* controller,
       const proto::AcceptEmbeddingDeliveryRequest* request,
       proto::AcceptEmbeddingDeliveryResponse* response,
       google::protobuf::Closure* done) override;
 
+  void CancelEmbeddingRequest(
+      google::protobuf::RpcController* controller,
+      const proto::AbortEmbeddingReceiveRequest* request,
+      proto::Status* response,
+      google::protobuf::Closure* done) override;
   void InitEmbeddingResources(google::protobuf::RpcController* controller,
                               const proto::Empty* request,
                               proto::Status* response,

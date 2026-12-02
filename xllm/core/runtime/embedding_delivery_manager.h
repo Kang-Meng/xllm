@@ -27,10 +27,12 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/framework/embedding_transfer/embedding_send_pool.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/encoder_result.h"
 #include "core/util/threadpool.h"
 
 namespace xllm {
@@ -42,9 +44,11 @@ struct Options;
 class EmbeddingDeliveryManager final {
  public:
   struct Options {
-    // Counts embeddings from key reservation until removal. Serving uses the
-    // default; tests lower it to exercise exhaustion.
-    size_t max_retained_embeddings = 4096;
+    // Caps in-flight deliveries counted from key reservation until removal.
+    size_t max_inflight_deliveries = 4096;
+    // Device memory (MiB) reserved for the enabled encoder cache when sizing
+    // the send pool; 0 when no cache is enabled. Only create() reads it.
+    int64_t encoder_cache_mib = 0;
   };
 
   EmbeddingDeliveryManager(Options options,
@@ -55,7 +59,7 @@ class EmbeddingDeliveryManager final {
   static std::unique_ptr<EmbeddingDeliveryManager> create(
       const torch::Device& device,
       const runtime::Options& options,
-      int64_t encoder_cache_mib);
+      Options manager_options);
 
   struct StageOutcome {
     // True once staging takes responsibility for the producer input lifetime.
@@ -71,9 +75,11 @@ class EmbeddingDeliveryManager final {
       const MMBatchData& device_inputs,
       StreamEventPtr producer_event);
   // The plan must come from proto_to_embedding_delivery_plan, which validates
-  // its targets, layout and budget.
+  // its targets and budget.
   void accept(EmbeddingDeliveryPlan plan,
               std::function<void(EmbeddingDeliveryAcceptance)> done);
+  bool cancel_embedding_request(const std::string& uid,
+                                int64_t deadline_unix_ms);
   // Returns whether report draining finished within the shutdown deadline.
   bool shutdown(std::chrono::milliseconds timeout);
 
@@ -85,7 +91,6 @@ class EmbeddingDeliveryManager final {
     EmbeddingWriteTarget target;
     EmbeddingTargetWriteState write_state = EmbeddingTargetWriteState::PENDING;
     ReportPhase report_phase = ReportPhase::WAITING;
-    uint32_t retries = 0;
     TimePoint retry_at{};
   };
 
@@ -100,9 +105,16 @@ class EmbeddingDeliveryManager final {
 
   struct Delivery {
     DeliveryPhase phase = DeliveryPhase::STAGING;
+    // Unclaimed source TTL, independent of the receive lease.
     TimePoint expires_at{};
+    // When the receiver's lease on its target buffers ends. Derived from the
+    // plan's remaining budget, so it matches the deadline the receiver itself
+    // enforces. A cancel shortens it, which also bounds any in-flight write.
+    TimePoint lease_expires_at{};
+    bool timeout_notified = false;
+    bool report_unacknowledged = false;
+    std::atomic<bool> cancelled{false};
     torch::Tensor source;
-    EmbeddingTensorSpec expected_tensor;
     std::string report_endpoint;
     // Empty until a plan is accepted.
     std::vector<TargetProgress> targets;
@@ -117,6 +129,7 @@ class EmbeddingDeliveryManager final {
   struct WriteOwner {
     EmbeddingDeliveryIdentity key;
     size_t target_index = 0;
+    std::shared_ptr<Delivery> delivery;
   };
 
   class CallbackLink;
@@ -125,10 +138,18 @@ class EmbeddingDeliveryManager final {
   void schedule(TimePoint due, Event event);
   EmbeddingDeliveryAcceptance accept_on_control(EmbeddingDeliveryPlan plan,
                                                 TimePoint received_at);
-  void on_staged(const DeliveryKeys& keys, std::vector<torch::Tensor> sources);
+  void on_staged(const DeliveryKeys& keys,
+                 std::vector<torch::Tensor> sources,
+                 TimePoint staged_at);
   void start_writes(const EmbeddingDeliveryIdentity& key, Delivery& delivery);
+  // True when every target is exactly one source-sized write. The receiving
+  // side owns the layout, so its target lengths are the only shape the sender
+  // must agree with.
+  static bool targets_match_source(const std::vector<TargetProgress>& targets,
+                                   const torch::Tensor& source);
   // Submits every queued write together until the queue is empty.
   void drain_writes();
+  void notify_timeout(const EmbeddingDeliveryIdentity& key, Delivery& delivery);
   void abandon(const EmbeddingDeliveryIdentity& key,
                Delivery& delivery,
                const char* reason);
@@ -146,9 +167,12 @@ class EmbeddingDeliveryManager final {
   void erase_if_finished(const EmbeddingDeliveryIdentity& key,
                          Delivery& delivery);
   void erase_delivery(const EmbeddingDeliveryIdentity& key, Delivery& delivery);
+  // deliveries_by_uid_ maintenance; callers hold deliveries_mutex_.
+  void index_delivery(const EmbeddingDeliveryIdentity& key);
+  void unindex_delivery(const EmbeddingDeliveryIdentity& key);
   void notify_drain();
 
-  const size_t max_retained_embeddings_;
+  const size_t max_inflight_deliveries_;
   const std::unique_ptr<EmbeddingSendPool> pool_;
   const std::shared_ptr<EmbeddingTransfer> transfer_;
   const std::shared_ptr<CallbackLink> callback_link_;
@@ -161,6 +185,13 @@ class EmbeddingDeliveryManager final {
   // fields. Producers can only erase a STAGING entry on submission failure.
   std::mutex deliveries_mutex_;
   Deliveries deliveries_;
+  // Keys by request UID so cancellation does not scan every retained delivery.
+  // Guarded by deliveries_mutex_.
+  std::unordered_map<std::string, std::vector<EmbeddingDeliveryIdentity>>
+      deliveries_by_uid_;
+  // A cancellation may overtake both Encode and Accept. Guarded by
+  // deliveries_mutex_.
+  std::unordered_set<std::string> cancelled_requests_;
   // Shutdown waits for reserved submissions to queue completion before
   // draining the pool and closing callbacks.
   std::condition_variable stage_submissions_drained_;

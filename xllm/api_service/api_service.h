@@ -51,6 +51,10 @@ class APIService : public proto::XllmAPIService {
              const std::vector<std::string>& model_repository_names,
              const std::vector<std::string>& model_versions);
   ~APIService() = default;
+  void AbortEmbeddingReceive(::google::protobuf::RpcController* controller,
+                             const proto::AbortEmbeddingReceiveRequest* request,
+                             proto::AbortEmbeddingReceiveResponse* /*response*/,
+                             ::google::protobuf::Closure* done) override;
   void Preprocess(::google::protobuf::RpcController* controller,
                   const proto::PreprocessRequest* request,
                   proto::PreprocessResponse* response,

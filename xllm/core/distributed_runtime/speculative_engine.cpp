@@ -156,6 +156,57 @@ SpeculativeEngineBase<TargetEngine>::get_active_activation_memory() const {
 }
 
 template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::can_receive_embeddings() const {
+  return engine_->can_receive_embeddings();
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::start_embedding_receive(
+    Request& consumer) {
+  engine_->start_embedding_receive(consumer);
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::cancel_embedding_receive(
+    std::string uid,
+    int64_t deadline_unix_ms) {
+  return engine_->cancel_embedding_receive(std::move(uid), deadline_unix_ms);
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::notify_embedding_timeout(
+    std::string uid,
+    uint32_t mm_item_index) {
+  return engine_->notify_embedding_timeout(std::move(uid), mm_item_index);
+}
+
+template <typename TargetEngine>
+bool SpeculativeEngineBase<TargetEngine>::report_embedding_delivery_async(
+    std::vector<EmbeddingTargetReport> reports,
+    std::function<void(std::vector<EmbeddingTargetAck>)> done) {
+  return engine_->report_embedding_delivery_async(std::move(reports),
+                                                  std::move(done));
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::accept_embedding_delivery_async(
+    EmbeddingDeliveryPlan plan,
+    std::function<void(EmbeddingDeliveryAcceptance)> done) {
+  engine_->accept_embedding_delivery_async(std::move(plan), std::move(done));
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::set_embedding_report_endpoint(
+    std::string endpoint) {
+  engine_->set_embedding_report_endpoint(std::move(endpoint));
+}
+
+template <typename TargetEngine>
+void SpeculativeEngineBase<TargetEngine>::shutdown_embedding_resources() {
+  engine_->shutdown_embedding_resources();
+}
+
+template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::pull_kv_blocks(
     const int32_t src_dp_size,
     const int32_t src_dp_rank,

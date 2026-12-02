@@ -28,6 +28,8 @@ limitations under the License.
 #include "core/common/instance_name.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/request/request_params.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/binary_payload.h"
@@ -47,17 +49,28 @@ bool finish_encoder_error(EncoderCall& call, const Status& status) {
   return call.finish_proto(status);
 }
 
-std::vector<Message> build_encoder_request_messages(
-    const std::string& image_url) {
+// Builds the single-item encode request. `media` carries the modality, and the
+// legacy `image_url` is accepted while older Services still send it.
+Status build_encoder_request_messages(const proto::EncoderRequest& request,
+                                      std::vector<Message>& messages) {
+  MMContent content(/*type=*/"image_url", std::string());
+  if (request.has_media()) {
+    Status status = decode_media_input(request.media(), content);
+    if (!status.ok()) {
+      return status;
+    }
+  } else {
+    content = MMContent(/*type=*/"image_url", ImageURL{request.image_url()});
+  }
   MMContentVec contents;
   contents.reserve(2);
-  contents.emplace_back(/*type=*/"image_url", ImageURL{image_url});
+  contents.emplace_back(std::move(content));
   contents.emplace_back(/*type=*/"text", std::string());
 
-  std::vector<Message> messages;
+  messages.clear();
   messages.reserve(1);
   messages.emplace_back(/*role=*/"user", std::move(contents));
-  return messages;
+  return {};
 }
 
 template <typename EmbeddingCall>
@@ -248,6 +261,18 @@ void MMEmbeddingServiceImpl::process_async_impl(
   rate_limit_guard.dismiss();
 }
 
+std::chrono::steady_clock::time_point EncoderCall::request_deadline() const {
+  if (!request().has_request_deadline_unix_ms()) {
+    return Clock::time_point::max();
+  }
+  const auto wait =
+      remaining_wait_unix_ms(request().request_deadline_unix_ms());
+  if (!wait) {
+    return Clock::now();
+  }
+  return Clock::now() + *wait;
+}
+
 void MMEmbeddingServiceImpl::process_async_impl(
     std::shared_ptr<EncoderCall> call) {
   if (!call->request_payload_status().ok()) {
@@ -255,6 +280,12 @@ void MMEmbeddingServiceImpl::process_async_impl(
     return;
   }
   const auto& request = call->request();
+  if (call->is_disconnected()) {
+    finish_encoder_error(
+        *call,
+        {StatusCode::CANCELLED, "Encoder request expired or disconnected"});
+    return;
+  }
   const auto& model_revision = ModelConfig::get_instance().model_revision();
   if (master_->options().instance_role() != InstanceRole::ENCODER ||
       model_revision.empty()) {
@@ -262,7 +293,8 @@ void MMEmbeddingServiceImpl::process_async_impl(
         *call, {StatusCode::UNAVAILABLE, "Encoder is not configured"});
     return;
   }
-  if (request.request_uid().empty() || request.image_url().empty() ||
+  if (request.request_uid().empty() ||
+      (!request.has_media() && request.image_url().empty()) ||
       request.model_revision() != model_revision) {
     finish_encoder_error(*call,
                          {StatusCode::INVALID_ARGUMENT,
@@ -283,6 +315,13 @@ void MMEmbeddingServiceImpl::process_async_impl(
           *call, {StatusCode::UNAVAILABLE, "Encoder target identity changed"});
       return;
     }
+  }
+  std::vector<Message> messages;
+  if (const Status media_status =
+          build_encoder_request_messages(request, messages);
+      !media_status.ok()) {
+    finish_encoder_error(*call, media_status);
+    return;
   }
   if (master_->get_rate_limiter()->is_limited()) {
     finish_encoder_error(*call,
@@ -312,7 +351,7 @@ void MMEmbeddingServiceImpl::process_async_impl(
         reinterpret_cast<const uint8_t*>(request.mm_hash().data()));
   }
   master_->handle_encoder_request(
-      build_encoder_request_messages(request.image_url()),
+      std::move(messages),
       request.mm_item_index(),
       std::move(media_key),
       std::move(params),

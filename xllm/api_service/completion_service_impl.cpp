@@ -26,12 +26,14 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "api_service/mm_service_utils.h"
 #include "api_service/request_admission.h"
 #include "api_service/utils.h"
 #include "completion.pb.h"
 #include "core/common/instance_name.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_timing.h"
 #include "core/runtime/xservice_client.h"
@@ -229,7 +231,8 @@ void CompletionServiceImpl::process_async_rpc_impl(
     req_output.log_request_status();
     return master->handle_rpc_response(req_output);
   };
-  Status validation_status = request_params.validate_multimodal_input();
+  Status validation_status = api_service_internal::validate_text_prompt(
+      request->has_multimodal_prompt());
   if (!validation_status.ok()) {
     callback({std::move(validation_status),
               service_request_id,
@@ -282,11 +285,8 @@ void CompletionServiceImpl::process_async_impl(
     return;
   }
 
-  // Preserve the rejection cause: sleep and configured concurrency are not
-  // interchangeable from the caller's perspective.
-  if (unlikely(master->get_rate_limiter()->is_limited())) {
-    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
-        *master->get_rate_limiter()));
+  if (!api_service_internal::admit_text_call(*call,
+                                             *master->get_rate_limiter())) {
     return;
   }
 
@@ -371,19 +371,30 @@ void MMCompletionServiceImpl::process_async_rpc_impl(
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
   RequestParams request_params(*request, "", "");
-  if (!request->has_multimodal_prompt() && request->token_ids_size() > 0) {
+  request_params.timing = std::make_shared<RequestTiming>();
+  request_params.timing->record_arrival(arrival_time);
+  if (request->has_multimodal_prompt()) {
+    PreparedMultimodalInput input;
+    Status status = mm_service_utils::decode_multimodal_prompt(
+        *request, mm_service_utils::make_prompt_context(*master_), input);
+    if (!status.ok()) {
+      callback({std::move(status),
+                request->service_request_id(),
+                request->source_xservice_addr()});
+      return;
+    }
+    rate_limit_guard.dismiss();
+    master_->handle_request(std::move(input),
+                            std::move(request_params),
+                            std::nullopt,
+                            std::move(callback),
+                            /*is_chat=*/false);
+    return;
+  }
+  if (request->token_ids_size() > 0) {
     request_params.prompt_tokens.emplace(request->token_ids().begin(),
                                          request->token_ids().end());
   }
-  status = master_->validate_multimodal_request(request_params);
-  if (!status.ok()) {
-    callback({std::move(status),
-              request->service_request_id(),
-              request->source_xservice_addr()});
-    return;
-  }
-  request_params.timing = std::make_shared<RequestTiming>();
-  request_params.timing->record_arrival(arrival_time);
   rate_limit_guard.dismiss();
   master_->handle_request(request->prompt(),
                           MMData{},
@@ -406,17 +417,20 @@ void MMCompletionServiceImpl::process_async_impl(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
   RequestParams params(
       request, call->get_x_request_id(), call->get_x_request_time());
-  call->clear_multimodal_prompt();
   params.timing = call->request_timing();
-  auto status = master_->validate_multimodal_request(params);
-  if (call->take_request_iobuf().size() != 0 && status.ok()) {
+  PreparedMultimodalInput input;
+  Status status;
+  if (!request.has_multimodal_prompt()) {
     status = {StatusCode::INVALID_ARGUMENT,
-              "Typed image cannot include a legacy binary attachment"};
-  }
-  if (status.ok() && !params.multimodal_prompt) {
+              "VLM Completion ingress requires a multimodal prompt"};
+  } else if (call->take_request_iobuf().size() != 0) {
     status = {StatusCode::INVALID_ARGUMENT,
-              "VLM Completion ingress requires typed media"};
+              "Multimodal prompt cannot include a legacy binary attachment"};
+  } else {
+    status = mm_service_utils::decode_multimodal_prompt(
+        request, mm_service_utils::make_prompt_context(*master_), input);
   }
+  call->clear_multimodal_prompt();
   if (!status.ok()) {
     call->finish_with_error(status);
     return;
@@ -427,8 +441,7 @@ void MMCompletionServiceImpl::process_async_impl(
       request.has_stream_options() && request.stream_options().include_usage();
   ingress_guard.dismiss();
   master_->handle_request(
-      std::string{},
-      MMData{},
+      std::move(input),
       std::move(params),
       call.get(),
       [call,
@@ -447,7 +460,8 @@ void MMCompletionServiceImpl::process_async_impl(
         }
         return send_result_to_client_brpc(
             call, request_id, created_time, model, output, {});
-      });
+      },
+      /*is_chat=*/false);
 }
 
 }  // namespace xllm

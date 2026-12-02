@@ -473,7 +473,7 @@ TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
   };
 
   // Reject both the previous layout and an unknown newer layout before parsing.
-  for (const uint64_t tag : {0x584C4C4D0000000FULL, 0x584C4C4D00000011ULL}) {
+  for (const uint64_t tag : {0x584C4C4D00000010ULL, 0x584C4C4D00000012ULL}) {
     SCOPED_TRACE(tag);
     std::string other_payload = payload;
     std::memcpy(other_payload.data(), &tag, sizeof(tag));

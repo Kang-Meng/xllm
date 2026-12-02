@@ -21,11 +21,20 @@ namespace xllm {
 
 class Engine;
 
-// Encoder-side delivery control RPCs. Callbacks complete after the encoder
-// workers have answered.
+// Dedicated embedding control RPCs complete after the workers reply.
 class EmbeddingControlService final : public proto::EmbeddingControlService {
  public:
   explicit EmbeddingControlService(Engine& engine) : engine_(engine) {}
+  void NotifyEmbeddingTimeout(
+      ::google::protobuf::RpcController* controller,
+      const proto::NotifyEmbeddingTimeoutRequest* request,
+      proto::NotifyEmbeddingTimeoutResponse* response,
+      ::google::protobuf::Closure* done) override;
+  void ReportEmbeddingDelivery(
+      google::protobuf::RpcController* controller,
+      const proto::ReportEmbeddingDeliveryRequest* request,
+      proto::ReportEmbeddingDeliveryResponse* response,
+      google::protobuf::Closure* done) override;
   void AcceptEmbeddingDelivery(
       google::protobuf::RpcController* controller,
       const proto::AcceptEmbeddingDeliveryRequest* request,

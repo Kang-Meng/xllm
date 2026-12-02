@@ -22,6 +22,14 @@ cc_test(
   DEPS :embedding_receive_pool :platform :util torch GTest::gtest_main
 )
 
+cc_test(
+  NAME embedding_transfer_proto_test
+  TIMEOUT 60
+  CPU_ONLY
+  SRCS embedding_transfer_proto_test.cpp
+  DEPS :embedding_transfer :platform :util torch GTest::gtest_main
+)
+
 if(USE_NPU)
   cc_test(
     NAME mooncake_embedding_transfer_test

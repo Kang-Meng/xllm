@@ -44,13 +44,13 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/speculative/speculative_token_stats.h"
-#include "core/runtime/forward_params.h"
-#include "core/runtime/params_utils.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
+#include "runtime/forward_params.h"
+#include "runtime/params_utils.h"
 #include "util/env_var.h"
 #include "util/timer.h"
 #include "worker.pb.h"
@@ -1068,6 +1068,52 @@ void WorkerService::GetActiveActivationMemory(
   return;
 }
 
+void WorkerService::PrepareEmbeddingReceive(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::PrepareEmbeddingReceiveRequest* request,
+    proto::PrepareEmbeddingReceiveResponse* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  auto items = proto_to_embedding_receive_items(*request);
+  if (!items) {
+    embedding_receive_preparation_to_proto(
+        {{StatusCode::INVALID_ARGUMENT, "invalid receive manifest"}}, response);
+    return;
+  }
+  embedding_receive_preparation_to_proto(
+      worker_->prepare_embedding_receive(request->request_uid(),
+                                         request->attach_id(),
+                                         request->late_prepare_fence_unix_ms(),
+                                         std::move(*items)),
+      response);
+}
+
+void WorkerService::ReportEmbeddingDelivery(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::ReportEmbeddingDeliveryRequest* request,
+    proto::ReportEmbeddingDeliveryResponse* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  const auto reports = proto_to_embedding_target_reports(*request);
+  embedding_target_acks_to_proto(worker_->report_embedding_delivery(reports),
+                                 response);
+}
+
+void WorkerService::FinishEmbeddingReceive(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::FinishEmbeddingReceiveRequest* request,
+    proto::FinishEmbeddingReceiveResponse* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  const auto& not_written_mm_item_indices =
+      request->not_written_mm_item_indices();
+  response->set_writes_drained(worker_->finish_embedding_receive(
+      request->request_uid(),
+      request->late_prepare_fence_unix_ms(),
+      std::span(not_written_mm_item_indices.data(),
+                not_written_mm_item_indices.size())));
+}
+
 void WorkerService::AcceptEmbeddingDelivery(
     google::protobuf::RpcController* /*controller*/,
     const proto::AcceptEmbeddingDeliveryRequest* request,
@@ -1089,6 +1135,15 @@ void WorkerService::AcceptEmbeddingDelivery(
       });
 }
 
+void WorkerService::CancelEmbeddingRequest(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::AbortEmbeddingReceiveRequest* request,
+    proto::Status* response,
+    google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  response->set_ok(worker_->cancel_embedding_request(
+      request->request_uid(), request->request_deadline_unix_ms()));
+}
 void WorkerService::InitEmbeddingResources(
     google::protobuf::RpcController* /*controller*/,
     const proto::Empty* /*request*/,

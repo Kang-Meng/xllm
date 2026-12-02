@@ -18,6 +18,7 @@ limitations under the License.
 #include <folly/Function.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -53,6 +54,10 @@ class VLMMaster : public Master {
   void shutdown();
 
   void prepare_embedding_shutdown();
+  bool cancel_embedding_receive(const std::string& uid,
+                                int64_t deadline_unix_ms) {
+    return engine_->cancel_embedding_receive(uid, deadline_unix_ms);
+  }
 
   // completion
   void handle_request(std::string prompt,
@@ -68,6 +73,14 @@ class VLMMaster : public Master {
                       std::optional<Call*> call,
                       OutputCallback callback,
                       bool use_prompt_as_is = false);
+
+  // A multimodal prompt with input.embedding_receive.sources receives remote
+  // encoder outputs instead of processing local media in input.
+  void handle_request(PreparedMultimodalInput input,
+                      RequestParams sp,
+                      std::optional<Call*> call,
+                      OutputCallback callback,
+                      bool is_chat);
 
   void handle_encoder_request(std::vector<Message> messages,
                               uint32_t mm_item_index,
@@ -102,23 +115,40 @@ class VLMMaster : public Master {
 
   using PreprocessCallback =
       std::function<void(Status, MMData, std::vector<int32_t>)>;
-  void preprocess(MMContentVec media,
-                  std::optional<std::string> prompt,
-                  BinaryPayload payload,
-                  PreprocessCallback callback);
+  // With empty media, metadata from an earlier call is expanded into the
+  // prompt without loading or preprocessing media.
+  void preprocess(PreparedMultimodalInput input, PreprocessCallback callback);
 
-  Status validate_multimodal_request(const RequestParams& sp) const {
-    return request_factory_->validate_multimodal_request(sp);
+  // Model revision of the registered provider, or nullopt before registration.
+  std::optional<std::string> registered_model_revision() const;
+
+  // Fixed at engine initialization: whether embedding sources can be received.
+  bool can_receive_embeddings() const {
+    return engine_->can_receive_embeddings();
   }
 
-  int get_image_limit() { return options_.limit_image_per_prompt(); }
+  int get_image_limit() const { return options_.limit_image_per_prompt(); }
 
   const std::string& model_type() const { return model_args_.model_type(); }
 
  private:
   using Task = folly::Function<void()>;
 
-  // Separate listener for encoder Accept RPCs.
+  enum class RequestLatency : int8_t { NONE, CHAT, COMPLETION };
+  using RequestFactory =
+      folly::Function<std::shared_ptr<Request>(const RequestParams&,
+                                               const OutputCallback&,
+                                               std::optional<Call*>)>;
+
+  // Shared work for every request entry point: pending accounting, rate-limit
+  // guard, parameter validation, factory call and queue-full rejection.
+  void enqueue_request(RequestParams sp,
+                       std::optional<Call*> call,
+                       OutputCallback callback,
+                       RequestLatency latency,
+                       RequestFactory create_request);
+
+  // Separate listener for encoder Accept and Prefill Report RPCs.
   std::string start_embedding_control_server();
   void stop_embedding_control_server();
 

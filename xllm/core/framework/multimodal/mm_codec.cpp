@@ -15,6 +15,8 @@ limitations under the License.
 ==============================================================================*/
 #include "core/framework/multimodal/mm_codec.h"
 
+#include <google/protobuf/map.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -42,16 +44,18 @@ extern "C" {
 #include "core/util/scope_guard.h"
 
 namespace xllm {
+
 namespace {
 constexpr size_t kMaxImageBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxImageHeaderBytes = 16 * 1024;
 constexpr size_t kDataUrlOverheadBytes = 256;
 constexpr size_t kMaxHeaderCount = 32;
 
-bool valid_remote_image(
+bool valid_bounded_media_source(
     std::string_view url,
     size_t byte_count,
-    const std::vector<std::pair<std::string_view, std::string_view>>& headers) {
+    const google::protobuf::Map<std::string, std::string>& headers,
+    std::string_view data_url_prefix) {
   if (byte_count > kMaxImageBytes ||
       url.size() > ((kMaxImageBytes + 2) / 3) * 4 + kDataUrlOverheadBytes) {
     return false;
@@ -70,11 +74,8 @@ bool valid_remote_image(
   if (header_bytes > kMaxImageHeaderBytes) {
     return false;
   }
-  if (byte_count == 0 && url.substr(0, 7) != "http://" &&
-      url.substr(0, 8) != "https://" && url.substr(0, 11) != "data:image/") {
-    return false;
-  }
-  return true;
+  return byte_count != 0 || url.starts_with("http://") ||
+         url.starts_with("https://") || url.starts_with(data_url_prefix);
 }
 
 }  // namespace
@@ -82,77 +83,54 @@ bool valid_remote_image(
 Status decode_media_input(const proto::MMInputData& source,
                           MMContent& content) {
   const std::string& type = source.type();
-  ImageURL url;
-  if (type == "image_url" && source.has_image_url()) {
-    url.url = source.image_url().url();
-    for (const auto& [key, value] : source.image_url().headers()) {
-      url.headers.emplace(key, value);
-    }
-  } else if (type == "video_url" && source.has_video_url()) {
-    url.url = source.video_url().url();
-    for (const auto& [key, value] : source.video_url().headers()) {
-      url.headers.emplace(key, value);
-    }
-  } else if (type == "audio_url" && source.has_audio_url()) {
-    url.url = source.audio_url().url();
-    for (const auto& [key, value] : source.audio_url().headers()) {
-      url.headers.emplace(key, value);
-    }
-  } else {
-    return {StatusCode::INVALID_ARGUMENT, "Missing Native media source"};
-  }
-  ImageURL validated = url;
-  const std::string prefix = type == "video_url"   ? "data:video/"
-                             : type == "audio_url" ? "data:audio/"
-                                                   : "data:image/";
-  if (url.url.rfind("data:", 0) == 0) {
-    if (url.url.rfind(prefix, 0) != 0) {
+  const auto decode = [&](const auto& input,
+                          std::string_view data_url_prefix,
+                          auto& output) -> Status {
+    const std::string_view url = input.url();
+    if (url.starts_with("data:") && !url.starts_with(data_url_prefix)) {
       return {StatusCode::INVALID_ARGUMENT, "Mismatched media data URL"};
     }
-    validated.url.replace(0, prefix.size(), "data:image/");
+    if (!valid_bounded_media_source(url, 0, input.headers(), data_url_prefix)) {
+      return {StatusCode::INVALID_ARGUMENT, "Invalid bounded media source"};
+    }
+    content.type = type;
+    output.url = input.url();
+    output.headers.clear();
+    output.headers.reserve(input.headers().size());
+    for (const auto& [key, value] : input.headers()) {
+      output.headers.emplace(key, value);
+    }
+    return {};
+  };
+  if (type == "image_url" && source.has_image_url()) {
+    return decode(source.image_url(), "data:image/", content.image_url);
   }
-  std::vector<std::pair<std::string_view, std::string_view>> headers;
-  headers.reserve(validated.headers.size());
-  for (const auto& [key, value] : validated.headers) {
-    headers.emplace_back(key, value);
+  if (type == "video_url" && source.has_video_url()) {
+    return decode(source.video_url(), "data:video/", content.video_url);
   }
-  if (!valid_remote_image(validated.url, 0, headers)) {
-    return {StatusCode::INVALID_ARGUMENT, "Invalid bounded media source"};
+  if (type == "audio_url" && source.has_audio_url()) {
+    return decode(source.audio_url(), "data:audio/", content.audio_url);
   }
-  content.type = type;
-  content.image_url = url;
-  content.video_url = {url.url, url.headers};
-  content.audio_url = {url.url, url.headers};
-  return {};
-}
-
-bool valid_image_media_input(const proto::ImageMediaInput& image) {
-  if (image.headers_size() > kMaxHeaderCount ||
-      image.content_case() == proto::ImageMediaInput::CONTENT_NOT_SET ||
-      (image.has_data() && image.data().empty())) {
-    return false;
-  }
-  std::vector<std::pair<std::string_view, std::string_view>> headers;
-  headers.reserve(image.headers_size());
-  for (const auto& [key, value] : image.headers()) {
-    headers.emplace_back(key, value);
-  }
-  return valid_remote_image(image.url(), image.data().size(), headers);
+  return {StatusCode::INVALID_ARGUMENT, "Missing Native media source"};
 }
 
 Status decode_image_media_input(const proto::ImageMediaInput& image,
                                 MMContent& content,
                                 std::string& payload) {
-  if (!valid_image_media_input(image)) {
+  if (image.content_case() == proto::ImageMediaInput::CONTENT_NOT_SET ||
+      (image.has_data() && image.data().empty()) ||
+      !valid_bounded_media_source(
+          image.url(), image.data().size(), image.headers(), "data:image/")) {
     return {StatusCode::INVALID_ARGUMENT, "Invalid image input"};
   }
   content.type = "image_url";
   auto& url = content.image_url;
-  url.url = image.url();
   if (image.has_data()) {
     url.url = "data:image/jpeg;binary," + std::to_string(payload.size()) + "," +
               std::to_string(image.data().size());
     payload.append(image.data());
+  } else {
+    url.url = image.url();
   }
   url.headers.clear();
   url.headers.reserve(image.headers_size());
@@ -166,11 +144,9 @@ Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
                                         PreparedMultimodalInput& output) {
   PreparedMultimodalInput input;
   input.token_ids.assign(prompt.token_ids().begin(), prompt.token_ids().end());
-  proto::MMDataEntry metadata = prompt.mm_data();
-  for (auto& item : *metadata.mutable_items()) {
-    item.mutable_state()->clear_mm_token_mask();
-  }
-  auto decoded = proto_to_mmdata_entry(metadata);
+  // Local prompt processing rebuilds the token masks.
+  auto decoded = proto_to_mmdata_entry(prompt.mm_data(),
+                                       /*decode_token_mask=*/false);
   if (!decoded) {
     return {StatusCode::INVALID_ARGUMENT, "Invalid prepared media metadata"};
   }

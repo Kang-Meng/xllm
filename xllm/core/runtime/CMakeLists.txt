@@ -132,6 +132,7 @@ cc_library(
     :constraint
     :encoder_cache
     :encoder_result
+    :embedding_receive_pool
     :embedding_delivery_manager
     :embedding_transfer
     $<$<BOOL:${USE_NPU}>:mooncake_embedding_transfer>
@@ -165,6 +166,7 @@ cc_library(
     Folly::folly
     absl::strings
     absl::synchronization
+    absl::hash
     absl::flat_hash_map
     proto::xllm_proto
     $<$<BOOL:${USE_MLU}>:xllm_mlu_ops>
@@ -173,6 +175,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:torch_musa>
     $<$<BOOL:${USE_DCU}>:hip::host>
 )
+
 
 cc_library(
   NAME embedding_delivery_manager

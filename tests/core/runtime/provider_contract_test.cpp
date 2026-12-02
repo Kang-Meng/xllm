@@ -17,12 +17,16 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "core/common/types.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/block/block_manager_pool.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -250,6 +254,52 @@ TEST(ProviderContractTest, TaskOnlyDescriptorPublishesStaticNonKvState) {
   const auto state = builder.build(snapshot, &error);
   ASSERT_TRUE(state.has_value()) << error;
   EXPECT_EQ(state->per_dp_size(), 0);
+}
+
+TEST(ProviderContractTest, AggregatedReceiverPublishesEmbeddingReceive) {
+  auto& model = ModelConfig::get_instance();
+  auto& parallel = ParallelConfig::get_instance();
+  auto& disagg = DisaggPDConfig::get_instance();
+  auto& multimodal = MultimodalConfig::get_instance();
+  const ModelConfig saved_model = model;
+  const ParallelConfig saved_parallel = parallel;
+  const DisaggPDConfig saved_disagg = disagg;
+  const MultimodalConfig saved_multimodal = multimodal;
+  const ScopeGuard restore_config([&] {
+    model = saved_model;
+    parallel = saved_parallel;
+    disagg = saved_disagg;
+    multimodal = saved_multimodal;
+  });
+  model.backend("vlm").model_id("test-model");
+  parallel.tp_size(1).dp_size(1).cp_size(1).ep_size(1).kv_split_size(1);
+  disagg.enable_disagg_pd(false);
+
+  const DescriptorEngine engine(/*model_type=*/"");
+  InstanceInfo instance;
+  instance.name = "127.0.0.1:7442";
+  instance.incarnation_id = "test-incarnation";
+  instance.type = "DEFAULT";
+  BlockManagerPool::Options options;
+  options.num_blocks(128)
+      .block_size(128)
+      .enable_prefix_cache(false)
+      .max_seqs_per_batch(1)
+      .max_tokens_per_batch(128);
+  const BlockManagerPool pool(options);
+  const auto publishes_receive = [&](int64_t pool_size) {
+    multimodal.embedding_receive_pool_size(pool_size);
+    std::string error;
+    const auto config = collect_native_provider_descriptor_config(
+        instance, engine, pool, &error);
+    EXPECT_TRUE(config.has_value()) << error;
+    return config.has_value() &&
+           std::find(config->api_features.begin(),
+                     config->api_features.end(),
+                     kEmbeddingReceiveApiFeature) != config->api_features.end();
+  };
+  EXPECT_FALSE(publishes_receive(/*pool_size=*/0));
+  EXPECT_TRUE(publishes_receive(/*pool_size=*/64));
 }
 
 }  // namespace

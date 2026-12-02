@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -30,8 +29,11 @@ limitations under the License.
 
 namespace xllm {
 
-class EmbeddingReceiveState final
-    : public std::enable_shared_from_this<EmbeddingReceiveState> {
+// Release is requested only on the scheduler thread between steps, while no
+// batch reads the received embeddings.
+// TODO: Pin the embeddings a batch reads once receivers support schedule
+// overlap, so release waits for the asynchronous step.
+class EmbeddingReceiveState final {
  public:
   // Spans must be sorted and nonoverlapping. Without spans, every item is
   // required.
@@ -44,21 +46,18 @@ class EmbeddingReceiveState final
   // Largest e in [begin, end] such that [begin, e) has every embedding it
   // reads. Monotonic in readiness; returns begin after a failure.
   size_t ready_end(size_t begin, size_t end) const;
-  // Keeps received embeddings readable until the returned pin is released.
-  std::shared_ptr<const void> pin();
   std::optional<Status> failure() const;
   bool can_admit() const;
   void request_release();
 
-  bool publish_ready_item(uint32_t mm_item_index);
+  // Marks one item readable. Returns true once every item is ready.
+  bool mark_item_ready(uint32_t mm_item_index);
   void publish_failure(Status status);
-  // Failure prevents new pins. If any item became readable, Finish still waits
-  // for consumer release and the last pin.
+  // If any item became readable, Finish still waits for consumer release.
   bool can_finish() const;
 
  private:
   bool all_items_ready_locked() const;
-  void unpin();
 
   const size_t item_count_;
   const std::optional<std::vector<EmbeddingSpan>> embedding_spans_;
@@ -67,7 +66,6 @@ class EmbeddingReceiveState final
   std::function<void()> on_consumer_done_;
   std::unordered_set<uint32_t> ready_items_;
   std::optional<Status> failure_;
-  size_t active_pins_ = 0;
   bool release_requested_ = false;
 };
 

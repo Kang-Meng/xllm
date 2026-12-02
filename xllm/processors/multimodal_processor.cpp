@@ -15,11 +15,13 @@ limitations under the License.
 
 #include "processors/multimodal_processor.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "common/metrics.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/multimodal/mm_input.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "models/model_registry.h"
 #include "processors/cacheable_multimodal_processor.h"

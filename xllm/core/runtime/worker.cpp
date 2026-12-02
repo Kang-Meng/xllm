@@ -23,12 +23,15 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "common/metrics.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/runtime/dflash2_worker_impl.h"
 #include "core/runtime/dflash_worker_impl.h"
+#include "core/runtime/embedding_delivery_manager.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -272,18 +275,43 @@ folly::SemiFuture<bool> Worker::stop_profile_async() {
   });
   return future;
 }
-
-bool Worker::shutdown_embedding_resources() {
-  return impl_->shutdown_embedding_resources();
+EmbeddingReceivePreparation Worker::prepare_embedding_receive(
+    const std::string& request_uid,
+    const std::string& attach_id,
+    int64_t late_prepare_fence_unix_ms,
+    std::vector<EmbeddingReceiveItem> items) {
+  return impl_->prepare_embedding_receive(
+      request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
 }
 
-bool Worker::init_embedding_resources() {
-  return impl_->init_embedding_resources();
+std::vector<EmbeddingTargetAck> Worker::report_embedding_delivery(
+    std::span<const EmbeddingTargetReport> reports) {
+  return impl_->report_embedding_delivery(reports);
+}
+
+bool Worker::finish_embedding_receive(
+    const std::string& request_uid,
+    int64_t late_prepare_fence_unix_ms,
+    std::span<const uint32_t> not_written_mm_item_indices) {
+  return impl_->finish_embedding_receive(
+      request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
 }
 
 folly::SemiFuture<EmbeddingDeliveryAcceptance>
 Worker::accept_embedding_delivery_async(EmbeddingDeliveryPlan plan) {
   return impl_->accept_embedding_delivery_async(std::move(plan));
+}
+
+bool Worker::shutdown_embedding_resources() {
+  return impl_->shutdown_embedding_resources();
+}
+
+bool Worker::cancel_embedding_request(const std::string& uid,
+                                      int64_t deadline_unix_ms) {
+  return impl_->cancel_embedding_request(uid, deadline_unix_ms);
+}
+bool Worker::init_embedding_resources() {
+  return impl_->init_embedding_resources();
 }
 
 }  // namespace xllm

@@ -25,7 +25,7 @@ limitations under the License.
 #include <span>
 #include <vector>
 
-#include "core/framework/encoder_result.h"
+#include "core/common/types.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/platform/device.h"
 #include "core/util/registered_slab_pool.h"

@@ -24,6 +24,8 @@ import "provider.proto";
 
 message EncoderRequest {
   string model_revision = 1;
+  // Legacy image-only media source. New callers set `media` instead; `media`
+  // takes precedence when both are present.
   string image_url = 2;
   string request_uid = 3;
   // Zero-based index of the multimodal item within this request, in input order.
@@ -34,6 +36,11 @@ message EncoderRequest {
   // Optional identity of the selected encoder, which can come from Preprocess.
   // Encode rejects the request if the registered identity differs.
   ProviderEngineKey expected_engine = 6;
+  // Original Service expiry, including time spent waiting for Encode.
+  optional int64 request_deadline_unix_ms = 7;
+  // Media to encode: an image, video or audio URL. `type` selects the
+  // modality and the matching URL field must be set.
+  MMInputData media = 8;
 }
 
 enum EncoderStatusCode {

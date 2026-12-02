@@ -128,7 +128,7 @@ TEST_F(ConstraintSnapshotTransportTest, PagedHostMirrorsRespectGraphOwnership) {
 }
 #endif
 
-TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV16WithAndWithoutIds) {
+TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV17WithAndWithoutIds) {
   ForwardInput input;
   input.input_params.adapter_ids = {5, 7};
   auto& sequence_ids = input.input_params.execution_batch.sequence_instance_ids;
@@ -140,7 +140,7 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV16WithAndWithoutIds) {
     uint64_t tag = 0;
     ASSERT_GE(packed.payload().size(), sizeof(tag));
     std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-    EXPECT_EQ(tag, 0x584C4C4D00000010ULL);
+    EXPECT_EQ(tag, 0x584C4C4D00000011ULL);
     ForwardInput lazy = stage_packed_input_on_cpu(packed);
     lazy.input_params.execution_batch.sequence_instance_ids = {99};
     ForwardInput restored;
@@ -321,7 +321,7 @@ TEST_F(ConstraintSnapshotTransportTest,
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000010ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000011ULL);
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput unpacked;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(

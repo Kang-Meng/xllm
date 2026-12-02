@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/lora/lora_runtime.h"
+#include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_params.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/binary_payload.h"
@@ -567,7 +568,8 @@ void ChatServiceImpl::process_async_rpc_impl(
   std::vector<Message> messages =
       chat_messages_from_proto(*request, /*mode=*/ServingMode::LLM);
 
-  Status validation_status = request_params.validate_multimodal_input();
+  Status validation_status = api_service_internal::validate_text_prompt(
+      request->has_multimodal_prompt());
   if (!validation_status.ok()) {
     callback({std::move(validation_status),
               service_request_id,
@@ -648,12 +650,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     call->finish_with_error(api_service_internal::model_not_supported_status());
     return;
   }
-  // LLMMaster path (existing logic)
-  // The limiter distinguishes a sleeping model from an exhausted concurrency
-  // allowance; clients must not treat both failures as the same retry cause.
-  if (unlikely(master->get_rate_limiter()->is_limited())) {
-    call->finish_with_error(api_service_internal::rate_limiter_rejection_status(
-        *master->get_rate_limiter()));
+  if (!api_service_internal::admit_text_call(*call,
+                                             *master->get_rate_limiter())) {
     return;
   }
 
@@ -821,23 +819,35 @@ void MMChatServiceImpl::process_async_rpc_impl(
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
   RequestParams request_params(*request, "", "");
-  if (!request->has_multimodal_prompt() && request->token_ids_size() > 0) {
-    request_params.prompt_tokens.emplace(request->token_ids().begin(),
-                                         request->token_ids().end());
-  }
-  status = master_->validate_multimodal_request(request_params);
-  if (!status.ok()) {
-    callback({std::move(status),
-              request->service_request_id(),
-              request->source_xservice_addr()});
-    return;
-  }
   request_params.timing = std::make_shared<RequestTiming>();
   request_params.timing->record_arrival(arrival_time);
   api_service::preserve_special_tokens_for_tool_parser(
       request_params, tool_call_parser_format_);
+  if (request->has_multimodal_prompt()) {
+    PreparedMultimodalInput input;
+    Status prompt_status = mm_service_utils::decode_multimodal_prompt(
+        *request, mm_service_utils::make_prompt_context(*master_), input);
+    if (!prompt_status.ok()) {
+      callback({std::move(prompt_status),
+                request->service_request_id(),
+                request->source_xservice_addr()});
+      return;
+    }
+    rate_limit_guard.dismiss();
+    master_->handle_request(std::move(input),
+                            std::move(request_params),
+                            std::nullopt,
+                            std::move(callback),
+                            /*is_chat=*/true);
+    return;
+  }
+  // Only the legacy message path materializes Messages.
   std::vector<Message> messages =
       chat_messages_from_proto(*request, /*mode=*/ServingMode::VLM);
+  if (request->token_ids_size() > 0) {
+    request_params.prompt_tokens.emplace(request->token_ids().begin(),
+                                         request->token_ids().end());
+  }
   rate_limit_guard.dismiss();
   master_->handle_request(std::move(messages),
                           std::move(request_params),
@@ -866,17 +876,20 @@ void MMChatServiceImpl::process_chat_request(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
   request_params.timing = call->request_timing();
   BinaryPayload payload(call->take_request_iobuf());
+  PreparedMultimodalInput input;
   if constexpr (std::is_same_v<ChatCallType, ChatCall>) {
+    Status status;
+    if (!rpc_request.has_multimodal_prompt()) {
+      status = {StatusCode::INVALID_ARGUMENT,
+                "VLM Chat ingress requires a multimodal prompt"};
+    } else if (!payload.empty()) {
+      status = {StatusCode::INVALID_ARGUMENT,
+                "Multimodal prompt cannot include a legacy binary attachment"};
+    } else {
+      status = mm_service_utils::decode_multimodal_prompt(
+          rpc_request, mm_service_utils::make_prompt_context(*master_), input);
+    }
     call->clear_multimodal_prompt();
-    Status status = master_->validate_multimodal_request(request_params);
-    if (status.ok() && !payload.empty()) {
-      status = {StatusCode::INVALID_ARGUMENT,
-                "Typed image cannot include a legacy binary attachment"};
-    }
-    if (status.ok() && !request_params.multimodal_prompt) {
-      status = {StatusCode::INVALID_ARGUMENT,
-                "VLM Chat ingress requires typed media"};
-    }
     if (!status.ok()) {
       call->finish_with_error(status);
       return;
@@ -916,13 +929,7 @@ void MMChatServiceImpl::process_chat_request(
   auto saved_request_id = request_params.request_id;
   auto saved_tools = request_params.tools;
 
-  // schedule the request
-  rate_limit_guard.dismiss();
-  master_->handle_request(
-      std::move(messages),
-      std::move(request_params),
-      std::move(payload),
-      call.get(),
+  OutputCallback callback =
       [call,
        model,
        master = master_,
@@ -937,34 +944,47 @@ void MMChatServiceImpl::process_chat_request(
        is_force_reasoning = is_force_reasoning,
        stream_parser =
            stream_parser](const RequestOutput& req_output) mutable -> bool {
-        if (req_output.status.has_value()) {
-          const auto& status = req_output.status.value();
-          if (!status.ok()) {
-            return call->finish_with_error(status);
-          }
-        }
+    if (req_output.status.has_value()) {
+      const auto& status = req_output.status.value();
+      if (!status.ok()) {
+        return call->finish_with_error(status);
+      }
+    }
 
-        if (stream) {
-          // send delta to client
-          return send_delta_to_client_brpc(call,
-                                           include_usage,
-                                           &first_message_sent,
-                                           request_id,
-                                           created_time,
-                                           model,
-                                           req_output,
-                                           stream_parser);
-        }
-        return send_result_to_client_brpc(call,
-                                          request_id,
-                                          created_time,
-                                          model,
-                                          req_output,
-                                          tool_call_parser_format,
-                                          reasoning_parser_format,
-                                          is_force_reasoning,
-                                          json_tools);
-      });
+    if (stream) {
+      return send_delta_to_client_brpc(call,
+                                       include_usage,
+                                       &first_message_sent,
+                                       request_id,
+                                       created_time,
+                                       model,
+                                       req_output,
+                                       stream_parser);
+    }
+    return send_result_to_client_brpc(call,
+                                      request_id,
+                                      created_time,
+                                      model,
+                                      req_output,
+                                      tool_call_parser_format,
+                                      reasoning_parser_format,
+                                      is_force_reasoning,
+                                      json_tools);
+  };
+  rate_limit_guard.dismiss();
+  if constexpr (std::is_same_v<ChatCallType, ChatCall>) {
+    master_->handle_request(std::move(input),
+                            std::move(request_params),
+                            call.get(),
+                            std::move(callback),
+                            /*is_chat=*/true);
+  } else {
+    master_->handle_request(std::move(messages),
+                            std::move(request_params),
+                            std::move(payload),
+                            call.get(),
+                            std::move(callback));
+  }
 }
 
 }  // namespace xllm

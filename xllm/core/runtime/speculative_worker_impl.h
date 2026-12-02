@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -112,6 +113,37 @@ class SpeculativeWorkerImpl : public WorkerImpl {
       const std::vector<KVTransferMapping>& mappings) override {
     return impl_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
   };
+
+  // Received embeddings are owned and read by the target worker only; the
+  // speculative wrapper forwards control to it.
+  bool has_embedding_receive_pool() const override {
+    return impl_->has_embedding_receive_pool();
+  }
+  EmbeddingReceivePreparation prepare_embedding_receive(
+      const std::string& request_uid,
+      const std::string& attach_id,
+      int64_t late_prepare_fence_unix_ms,
+      std::vector<EmbeddingReceiveItem> items) override {
+    return impl_->prepare_embedding_receive(
+        request_uid, attach_id, late_prepare_fence_unix_ms, std::move(items));
+  }
+  std::vector<EmbeddingTargetAck> report_embedding_delivery(
+      std::span<const EmbeddingTargetReport> reports) override {
+    return impl_->report_embedding_delivery(reports);
+  }
+  bool finish_embedding_receive(
+      const std::string& request_uid,
+      int64_t late_prepare_fence_unix_ms,
+      std::span<const uint32_t> not_written_mm_item_indices) override {
+    return impl_->finish_embedding_receive(
+        request_uid, late_prepare_fence_unix_ms, not_written_mm_item_indices);
+  }
+  bool init_embedding_resources() override {
+    return impl_->init_embedding_resources();
+  }
+  bool shutdown_embedding_resources() override {
+    return impl_->shutdown_embedding_resources();
+  }
 
  protected:
   virtual void apply_target_model_overrides(ModelArgs& args) const;

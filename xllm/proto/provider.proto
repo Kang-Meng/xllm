@@ -489,8 +489,8 @@ message PromptMediaSource {
   string endpoint = 3;
   reserved 4;
   reserved "lease";
-  repeated int64 shape = 7;
-  string datatype = 8;
+  reserved 7, 8;
+  reserved "shape", "datatype";
   // Required for an encoder output source; zero identifies the first item.
   optional uint32 mm_item_index = 9;
 }
@@ -500,12 +500,9 @@ message MultimodalPrompt {
   repeated int32 token_ids = 1;
   MMDataEntry mm_data = 2;
   repeated PromptMediaSource sources = 3;
-  // Prepared prompts require an exact registered model revision and metadata
-  // contract. Media sources follow input order.
+  // Model revision the Service selected for this prompt. The receiver rejects a
+  // prompt whose revision differs from its registered provider.
   string model_revision = 4;
-  // Legacy descriptive hint; payload structure determines decoding. This field
-  // is not a capability or cache-routing switch.
-  string metadata_format = 5;
   // Rendered text before the Native prompt processor expands media tokens.
   string prompt_text = 6;
 }

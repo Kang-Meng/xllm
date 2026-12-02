@@ -442,8 +442,15 @@ service DistributeWorker {
   rpc StartProfile (Empty) returns (Status);
   rpc StopProfile (Empty) returns (Status);
 
+  rpc CancelEmbeddingRequest(AbortEmbeddingReceiveRequest) returns (Status);
   rpc InitEmbeddingResources(Empty) returns (Status);
+  rpc PrepareEmbeddingReceive(PrepareEmbeddingReceiveRequest)
+      returns (PrepareEmbeddingReceiveResponse);
   rpc AcceptEmbeddingDelivery(AcceptEmbeddingDeliveryRequest)
       returns (AcceptEmbeddingDeliveryResponse);
+  rpc ReportEmbeddingDelivery(ReportEmbeddingDeliveryRequest)
+      returns (ReportEmbeddingDeliveryResponse);
+  rpc FinishEmbeddingReceive(FinishEmbeddingReceiveRequest)
+      returns (FinishEmbeddingReceiveResponse);
   rpc ShutdownEmbeddingResources(Empty) returns (Status);
 }

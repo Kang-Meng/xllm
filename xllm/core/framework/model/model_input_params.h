@@ -595,6 +595,12 @@ struct ModelEmbeddingInput {
   // request ids of each sequence, used by suffix decoding request identity
   std::vector<std::string> request_ids;
 
+  // Attach id (internal request id) of every scheduled sequence,
+  // index-aligned with sequence order. Unlike request_ids (last chunk only),
+  // this is populated for every prefill chunk so workers can address a receive
+  // session exactly.
+  std::vector<std::string> sequence_attach_ids;
+
   // V4.1 Engram history, newest token first per request. Host KV restore
   // does not restore the Python-side compressed-token slot cache.
   std::vector<int32_t> engram_lookback_token_ids;
@@ -624,6 +630,7 @@ struct ModelEmbeddingInput {
     out.linear_state_read_indices =
         safe_to(linear_state_read_indices, device, true);
     out.request_ids = request_ids;
+    out.sequence_attach_ids = sequence_attach_ids;
     out.engram_lookback_token_ids = engram_lookback_token_ids;
     out.input_token_ids_host = input_token_ids_host;
     out.extra_token_ids = extra_token_ids;

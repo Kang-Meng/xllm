@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/framework/encoder_result.h"
 
 #include <glog/logging.h>
+#include <google/protobuf/repeated_field.h>
 
 #include <limits>
 #include <utility>
@@ -24,43 +25,31 @@ limitations under the License.
 #include "core/util/utils.h"
 
 namespace xllm {
+namespace {
 
-std::optional<int64_t> EmbeddingTensorSpec::nbytes(torch::IntArrayRef shape,
-                                                   torch::ScalarType dtype) {
-  if (static_cast<uint32_t>(dtype) >=
-          static_cast<uint32_t>(torch::ScalarType::Undefined) ||
-      shape.empty()) {
-    return std::nullopt;
-  }
-  int64_t bytes = static_cast<int64_t>(torch::elementSize(dtype));
-  for (const int64_t size : shape) {
-    if (size <= 0 || size > std::numeric_limits<int64_t>::max() / bytes) {
-      return std::nullopt;
-    }
-    bytes *= size;
-  }
-  return bytes;
-}
-
-void embedding_tensor_spec_to_proto(
-    const EmbeddingTensorSpec& tensor,
+void embedding_tensor_to_proto(
+    torch::IntArrayRef shape,
+    torch::ScalarType dtype,
     google::protobuf::RepeatedField<int64_t>* proto_shape,
     std::string* proto_datatype) {
-  proto_shape->Assign(tensor.shape.begin(), tensor.shape.end());
-  if (tensor.dtype == torch::ScalarType::Undefined) {
+  proto_shape->Assign(shape.begin(), shape.end());
+  if (dtype == torch::ScalarType::Undefined) {
     proto_datatype->clear();
     return;
   }
-  *proto_datatype = util::torch_datatype_to_proto(tensor.dtype);
+  *proto_datatype = util::torch_datatype_to_proto(dtype);
 }
 
-void proto_to_embedding_tensor_spec(
+void proto_to_embedding_tensor(
     const google::protobuf::RepeatedField<int64_t>& proto_shape,
     const std::string& proto_datatype,
-    EmbeddingTensorSpec* tensor) {
-  tensor->dtype = util::datatype_proto_to_torch(proto_datatype);
-  tensor->shape.assign(proto_shape.begin(), proto_shape.end());
+    std::vector<int64_t>* shape,
+    torch::ScalarType* dtype) {
+  *dtype = util::datatype_proto_to_torch(proto_datatype);
+  shape->assign(proto_shape.begin(), proto_shape.end());
 }
+
+}  // namespace
 
 proto::EncoderStatusCode encoder_status_to_proto(const Status& status) {
   switch (status.code()) {
@@ -97,9 +86,10 @@ void encoder_result_to_proto(const EncoderResult& result,
                              proto::EncoderResponse* proto_result) {
   proto_result->set_code(encoder_status_to_proto(result.status));
   proto_result->set_message(result.status.message());
-  embedding_tensor_spec_to_proto(result.tensor,
-                                 proto_result->mutable_shape(),
-                                 proto_result->mutable_datatype());
+  embedding_tensor_to_proto(result.shape,
+                            result.dtype,
+                            proto_result->mutable_shape(),
+                            proto_result->mutable_datatype());
   if (result.mm_item.has_value()) {
     CHECK(mmdata_item_to_proto(*result.mm_item,
                                proto_result->mutable_media_item(),
@@ -113,8 +103,10 @@ EncoderResult proto_to_encoder_result(
   result.status =
       proto_to_encoder_status(proto_result.code(), proto_result.message());
   if (result.status.ok()) {
-    proto_to_embedding_tensor_spec(
-        proto_result.shape(), proto_result.datatype(), &result.tensor);
+    proto_to_embedding_tensor(proto_result.shape(),
+                              proto_result.datatype(),
+                              &result.shape,
+                              &result.dtype);
   }
   if (proto_result.has_media_item()) {
     result.mm_item = proto_to_mmdata_item(proto_result.media_item());

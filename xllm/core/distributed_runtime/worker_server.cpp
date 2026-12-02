@@ -490,6 +490,8 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
     LoRAConfig::from_options(options).append_config_json(worker_config);
     worker_config["model_id"] = options.model_id();
   }
+  worker_config["embedding_receive_pool_size"] =
+      options.embedding_receive_pool_size();
   worker_config["embedding_send_pool_size"] =
       options.embedding_send_pool_size();
   worker_config["max_cache_size"] = options.max_cache_size();

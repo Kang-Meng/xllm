@@ -15,12 +15,19 @@ limitations under the License.
 
 #include "api_service/mm_service_utils.h"
 
+#include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
+#include "api_service/completion_json_parser.h"
 #include "common.pb.h"
+#include "completion.pb.h"
+#include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/encoder_result.h"
+#include "core/framework/multimodal/mm_data.h"
 #include "multimodal.pb.h"
 
 namespace xllm::mm_service_utils {
@@ -95,14 +102,15 @@ TEST(MMServiceUtilsTest, RejectsInvalidMessageContentType) {
   EXPECT_EQ(status.message(), "message content type is invalid.");
 }
 
-TEST(MMServiceUtilsTest, RejectsMessageExceedingImageLimit) {
+TEST(MMServiceUtilsTest, RejectsMessageExceedingMediaLimit) {
   proto::MMChatRequest request;
   proto::MMChatMessage* message = request.add_messages();
-  for (const std::string& url : {"first", "second"}) {
-    proto::MMInputData* content = message->add_content();
-    content->set_type("image_url");
-    content->mutable_image_url()->set_url(url);
-  }
+  proto::MMInputData* image = message->add_content();
+  image->set_type("image_url");
+  image->mutable_image_url()->set_url("image");
+  proto::MMInputData* video = message->add_content();
+  video->set_type("video_url");
+  video->mutable_video_url()->set_url("video");
   std::vector<Message> messages;
 
   const Status status =
@@ -110,8 +118,8 @@ TEST(MMServiceUtilsTest, RejectsMessageExceedingImageLimit) {
   EXPECT_FALSE(status.ok());
   EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(status.message(),
-            "Number of images in a single message exceeds the allowed image "
-            "limit.");
+            "Number of media items in a single message exceeds the allowed "
+            "media limit.");
 }
 
 TEST(MMServiceUtilsTest, PreservesRequestStrings) {
@@ -137,7 +145,7 @@ TEST(MMServiceUtilsTest, PreservesRequestStrings) {
   std::vector<Message> messages;
 
   const Status status =
-      build_messages(request.messages(), messages, /*image_limit=*/1);
+      build_messages(request.messages(), messages, /*image_limit=*/3);
   ASSERT_TRUE(status.ok());
   ASSERT_TRUE(text->has_text());
   EXPECT_EQ(text->text(), payload);
@@ -223,6 +231,60 @@ TEST(MMServiceUtilsTest, PreservesReasoningContentAndToolCallHistory) {
   EXPECT_FALSE(messages[2].reasoning_content.has_value());
   ASSERT_TRUE(messages[2].tool_call_id.has_value());
   EXPECT_EQ(messages[2].tool_call_id.value(), "call_1");
+}
+
+TEST(MMServiceUtilsTest, DecodesEmbeddingSourcesFromPreparedCompletion) {
+  proto::CompletionRequest request;
+  request.mutable_routing()->set_prefill_name("prefill");
+  auto* prompt = request.mutable_multimodal_prompt();
+  prompt->add_token_ids(42);
+  prompt->set_model_revision("rev-1");
+  auto* metadata = prompt->mutable_mm_data();
+  metadata->set_is_item_vec(true);
+  metadata->set_type(MMType::IMAGE);
+  auto* item = metadata->add_items();
+  item->set_type(MMType::IMAGE);
+  item->set_mm_item_index(7);
+  const XXH3Key image_hash = hash_string("image");
+  item->mutable_state()->set_schedule_data_key(image_hash.data,
+                                               sizeof(image_hash.data));
+  item->mutable_state()->set_mm_token_num(1);
+  item->mutable_state()->set_token_pos_length(1);
+  auto* source = prompt->add_sources();
+  source->set_mm_item_index(7);
+  source->set_endpoint("encoder:1234");
+
+  std::string json;
+  ASSERT_TRUE(google::protobuf::util::MessageToJsonString(request, &json).ok());
+  auto [status, prepared] = preprocess_completion_prompt(json);
+  ASSERT_TRUE(status.ok()) << status.message();
+  proto::CompletionRequest decoded;
+  ASSERT_TRUE(
+      google::protobuf::util::JsonStringToMessage(prepared, &decoded).ok());
+  PreparedMultimodalInput input;
+  const auto decode = [&](bool can_receive_embeddings) {
+    return decode_multimodal_prompt(
+        decoded,
+        MultimodalPromptContext{
+            .local_instance_name = "prefill",
+            .image_limit = 1,
+            .registered_model_revision = "rev-1",
+            .can_receive_embeddings = can_receive_embeddings},
+        input);
+  };
+  EXPECT_EQ(decode(/*can_receive_embeddings=*/false).code(),
+            StatusCode::INVALID_ARGUMENT);
+  // Rows come from the item's mm_token_num; the worker owns the row layout.
+  ASSERT_TRUE(decode(/*can_receive_embeddings=*/true).ok());
+  EXPECT_EQ(input.token_ids, std::vector<int32_t>{42});
+  EXPECT_TRUE(input.media.empty());
+  ASSERT_TRUE(input.embedding_receive.sources);
+  ASSERT_EQ(input.embedding_receive.sources->size(), 1u);
+  EXPECT_EQ(input.embedding_receive.sources->front().endpoint, "encoder:1234");
+  const auto& descriptor = input.embedding_receive.sources->front();
+  EXPECT_EQ(descriptor.mm_item_index, 7u);
+  EXPECT_EQ(descriptor.mm_hash, image_hash);
+  EXPECT_EQ(descriptor.rows, 1);
 }
 
 }  // namespace

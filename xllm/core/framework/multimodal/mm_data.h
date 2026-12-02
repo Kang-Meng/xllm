@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "core/common/message.h"
 #include "core/common/types.h"
+#include "core/framework/embedding_transfer/embedding_receive_request.h"
 #include "core/framework/multimodal/embedding_span.h"
 #include "core/framework/multimodal/mm_data_item.h"
 #include "core/framework/multimodal/mm_type.h"
@@ -202,9 +203,9 @@ struct PreparedMultimodalInput {
   MMContentVec media;
   BinaryPayload payload;
   std::optional<std::string> prompt;
-  // Sorted, nonoverlapping prompt spans of received embeddings. Set only with
-  // embedding sources.
-  std::vector<EmbeddingSpan> embedding_spans;
+  // Remote encoder outputs this prompt receives, with the Service deadline
+  // that bounds them. No sources means everything is processed locally.
+  EmbeddingReceiveRequest embedding_receive;
 };
 
 }  // namespace xllm

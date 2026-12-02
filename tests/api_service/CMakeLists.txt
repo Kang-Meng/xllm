@@ -79,9 +79,12 @@ cc_test(
   SRCS
     mm_service_utils_test.cpp
   DEPS
+    api_service
     proto::xllm_proto
     brpc
     GTest::gtest_main
+  ENVIRONMENT
+    "${_api_json_test_env}"
 )
 
 cc_test(

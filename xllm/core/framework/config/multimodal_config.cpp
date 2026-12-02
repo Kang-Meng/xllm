@@ -18,10 +18,14 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <limits>
+#include <string>
 
 #include "core/common/constants.h"
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/disagg_pd_config.h"
+#include "core/framework/config/distributed_config.h"
+#include "core/framework/config/service_config.h"
 
 DEFINE_bool(use_ctc,
             false,
@@ -121,20 +125,38 @@ DEFINE_int32(video_decode_total_mib,
              2560,
              "Maximum retained sampled RGB storage per server process in MiB.");
 
+DEFINE_bool(enable_mm_encoder_dp,
+            false,
+            "Enable encoder data parallelism for multi-modal models.");
+
+DEFINE_int64(embedding_receive_pool_size,
+             0,
+             "Prefill receive pool capacity in MiB (1 MiB = 1048576 bytes); "
+             "zero disables reception.");
+
 DEFINE_int64(embedding_send_pool_size,
              4096,
              "Encoder rank 0 send pool capacity in MiB. "
              "Zero sizes the pool from the encoder device memory budget. "
              "Default is 4096 MiB.");
 
+DEFINE_int64(embedding_delivery_max_inflight_deliveries,
+             4096,
+             "Maximum in-flight encoder deliveries from key reservation until "
+             "delivery acknowledgement.");
+
+DEFINE_int32(
+    embedding_receive_timeout_ms,
+    60000,
+    "Prefill receive budget in ms for one remote embedding request, "
+    "from Prepare until every item is readable. Prefill owns this "
+    "deadline; the Service does not provide one. It covers encoder "
+    "queueing plus encoding, so it must absorb the slowest modality "
+    "the deployment serves (video encodes run far longer than images).");
 DEFINE_int32(embedding_control_port,
              7778,
              "Port of the embedding control brpc server. Encoders receive "
-             "Accept calls.");
-
-DEFINE_bool(enable_mm_encoder_dp,
-            false,
-            "Enable encoder data parallelism for multi-modal models.");
+             "Accept calls and Prefill instances receive Reports.");
 
 namespace xllm {
 
@@ -157,8 +179,11 @@ void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_max_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_receive_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_send_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_control_port);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_delivery_max_inflight_deliveries);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_receive_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mm_encoder_dp);
 }
 
@@ -181,8 +206,11 @@ void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
   XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_max_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(video_decode_total_mib);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_receive_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_send_pool_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_control_port);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_delivery_max_inflight_deliveries);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_receive_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mm_encoder_dp);
 }
 
@@ -190,9 +218,15 @@ void MultimodalConfig::append_config_json(
     nlohmann::ordered_json& config_json) const {
   const MultimodalConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, embedding_receive_pool_size);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, embedding_send_pool_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, embedding_control_port);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, embedding_delivery_max_inflight_deliveries);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, embedding_receive_timeout_ms);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, use_ctc);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_embedding_modality_tags);
@@ -231,19 +265,6 @@ void MultimodalConfig::append_config_json(
       config_json, default_config, enable_mm_encoder_dp);
 }
 
-void MultimodalConfig::validate_embedding_pool_sizes(
-    int64_t send_mib,
-    int64_t encoder_cache_mib) {
-  const auto validate_capacity = [](int64_t mib, const char* name) {
-    constexpr int64_t kMaxCapacityMiB =
-        std::numeric_limits<int64_t>::max() / kBytesPerMiB;
-    CHECK_GE(mib, 0) << name << " must be >= 0";
-    CHECK_LE(mib, kMaxCapacityMiB) << name << " exceeds int64 bytes";
-  };
-  validate_capacity(send_mib, "embedding_send_pool_size");
-  validate_capacity(encoder_cache_mib, "max_encoder_cache_size");
-}
-
 MultimodalConfig& MultimodalConfig::get_instance() {
   static MultimodalConfig config;
   return config;
@@ -269,6 +290,74 @@ void MultimodalConfig::initialize() {
     CHECK(modality == "image" || modality == "video" || modality == "audio")
         << "Unsupported mm_args modality: " << modality;
     CHECK(values.is_object()) << "mm_args." << modality << " must be an object";
+  }
+}
+
+void MultimodalConfig::validate_embedding_pool_sizes(
+    int64_t receive_mib,
+    int64_t send_mib,
+    int64_t encoder_cache_mib) {
+  const auto validate_capacity = [](int64_t mib, const char* name) {
+    constexpr int64_t kMaxCapacityMiB =
+        std::numeric_limits<int64_t>::max() / kBytesPerMiB;
+    CHECK_GE(mib, 0) << name << " must be >= 0";
+    CHECK_LE(mib, kMaxCapacityMiB) << name << " exceeds int64 bytes";
+  };
+  validate_capacity(receive_mib, "embedding_receive_pool_size");
+  validate_capacity(send_mib, "embedding_send_pool_size");
+  validate_capacity(encoder_cache_mib, "max_encoder_cache_size");
+}
+
+void MultimodalConfig::validate() const {
+  if (max_processor_cache_items() < 0) {
+    LOG(FATAL) << "max_processor_cache_items must be >= 0.";
+  }
+  if (fps_min_frames() < 0) {
+    LOG(FATAL) << "fps_min_frames must be >= 0.";
+  }
+  if (fps_max_frames() < 0) {
+    LOG(FATAL) << "fps_max_frames must be >= 0.";
+  }
+  if (fps_max_frames() < fps_min_frames()) {
+    LOG(FATAL) << "fps_max_frames must be greater than or equal to "
+                  "fps_min_frames.";
+  }
+  if (video_max_token_num() == 0 || video_max_token_num() < -1) {
+    LOG(FATAL) << "video_max_token_num must be -1 or greater than 0.";
+  }
+  if (audio_max_upload_file_mb() <= 0) {
+    LOG(FATAL) << "audio_max_upload_file_mb must be positive.";
+  }
+  if (audio_max_decode_duration_s() < 0) {
+    LOG(FATAL) << "audio_max_decode_duration_s must be >= 0 (0 disables the "
+                  "limit).";
+  }
+
+  const DisaggPDConfig& disagg_pd_config = DisaggPDConfig::get_instance();
+  const bool is_encoder = disagg_pd_config.instance_role() == "ENCODER";
+  const bool receives_embeddings = embedding_receive_pool_size() > 0;
+  if (!is_encoder && !receives_embeddings) {
+    return;
+  }
+  const int32_t control_port = embedding_control_port();
+  CHECK(control_port > 0 && control_port <= 65535)
+      << "embedding_control_port must be in [1, 65535]";
+  const ServiceConfig& service_config = ServiceConfig::get_instance();
+  CHECK_NE(control_port, service_config.port())
+      << "embedding_control_port must differ from the API port";
+  CHECK_NE(control_port, disagg_pd_config.transfer_listen_port())
+      << "embedding_control_port must differ from transfer_listen_port";
+  if (receives_embeddings && disagg_pd_config.enable_disagg_pd()) {
+    CHECK_NE(control_port, disagg_pd_config.disagg_pd_port())
+        << "embedding_control_port must differ from disagg_pd_port";
+  }
+  if (receives_embeddings ||
+      DistributedConfig::get_instance().enable_service_routing()) {
+    const std::string& host = service_config.host();
+    CHECK(!host.empty() && host != "0.0.0.0" && host != "::" &&
+          host != "[::]" && host != "*")
+        << "Embedding control requires a dialable host. "
+           "Set --host to an address reachable by peer instances.";
   }
 }
 

@@ -17,6 +17,9 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
+#include <atomic>
+
+#include "core/framework/embedding_transfer/embedding_receive_pool.h"
 #include "executor.h"
 #include "forward_params.h"
 #include "framework/encoder_cache/encoder_cache.h"
@@ -41,7 +44,25 @@ class VLMWorkerImpl : public WorkerImpl {
                 const torch::Device& device,
                 const runtime::Options& options);
 
-  ~VLMWorkerImpl() override = default;
+  ~VLMWorkerImpl() override;
+  // The pool object exists from construction, but every receive is sized from
+  // the loaded model, so operations are refused until init succeeds.
+  bool has_embedding_receive_pool() const override {
+    return embedding_receive_pool_ != nullptr;
+  }
+  EmbeddingReceivePreparation prepare_embedding_receive(
+      const std::string& request_uid,
+      const std::string& attach_id,
+      int64_t late_prepare_fence_unix_ms,
+      std::vector<EmbeddingReceiveItem> items) override;
+  std::vector<EmbeddingTargetAck> report_embedding_delivery(
+      std::span<const EmbeddingTargetReport> reports) override;
+  bool finish_embedding_receive(
+      const std::string& request_uid,
+      int64_t late_prepare_fence_unix_ms,
+      std::span<const uint32_t> not_written_mm_item_indices) override;
+  bool init_embedding_resources() override;
+  bool shutdown_embedding_resources() override;
 
   // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
@@ -57,6 +78,12 @@ class VLMWorkerImpl : public WorkerImpl {
       ForwardInput& input) override;
 
  private:
+  // Null unless the pool was initialized from the loaded model and has not
+  // been shut down. Every receive and attach entry point goes through this.
+  EmbeddingReceivePool* ready_pool();
+
+  void attach_received_embeddings(ForwardInput& input) override;
+
   // Execute forward + sampling on the given compute stream without a host-side
   // synchronize, recording a ready event for cross-step dependency. Shared by
   // the schedule-overlap decode fast path.
@@ -75,6 +102,9 @@ class VLMWorkerImpl : public WorkerImpl {
       bool record_ready_event = true);
 
   MMSideOutputCache mm_side_output_cache_{/*max_size=*/64 * 1024 * 1024};
+
+  std::unique_ptr<EmbeddingReceivePool> embedding_receive_pool_;
+  std::atomic<bool> embedding_receive_ready_{false};
 };
 
 }  // namespace xllm

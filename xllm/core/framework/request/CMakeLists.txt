@@ -85,6 +85,7 @@ cc_library(
     :chat_template_base
     :multimodal
     :encoder_result
+    :embedding_receive_state
     :util
     :json_object_grammar
     :xgrammar_constraint

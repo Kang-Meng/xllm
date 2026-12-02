@@ -148,7 +148,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v15: added a transfer kind and request ID per entry and an optional index
 // per multimodal item.
 // v16: removes the per-entry transfer fields and retains the item index.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000010ULL;
+// v17: adds the per-sequence request IDs used to attach received embeddings.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000011ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -2502,6 +2503,7 @@ inline void deserialize_forward_input_payload(
     }
   }
   read_string_vector(context, input_params.embedding.request_ids);
+  read_string_vector(context, input_params.embedding.sequence_attach_ids);
   read_vector(context, input_params.embedding.engram_lookback_token_ids);
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.engram_history);
@@ -2665,8 +2667,7 @@ size_t calculate_raw_encoder_result_size(
     return size;
   }
   size += type_size<int32_t> + get_string_size(result->status.message()) +
-          get_vector_size(result->tensor.shape) + type_size<int8_t> +
-          type_size<bool>;
+          get_vector_size(result->shape) + type_size<int8_t> + type_size<bool>;
   if (result->mm_item) {
     size += get_mm_item_size(*result->mm_item);
   }
@@ -2749,8 +2750,8 @@ void write_raw_encoder_result(char*& buffer,
   write_data(buffer,
              static_cast<int32_t>(encoder_status_to_proto(result->status)));
   write_string(buffer, result->status.message());
-  write_vector(buffer, result->tensor.shape);
-  write_data(buffer, static_cast<int8_t>(result->tensor.dtype));
+  write_vector(buffer, result->shape);
+  write_data(buffer, static_cast<int8_t>(result->dtype));
   write_data(buffer, result->mm_item.has_value());
   if (result->mm_item) {
     write_mm_item(buffer, *result->mm_item);
@@ -2808,8 +2809,8 @@ void read_raw_encoder_result(const char*& buffer,
   int8_t dtype;
   read_data(buffer, dtype);
   if (decoded.status.ok()) {
-    decoded.tensor.shape = std::move(shape);
-    decoded.tensor.dtype = static_cast<torch::ScalarType>(dtype);
+    decoded.shape = std::move(shape);
+    decoded.dtype = static_cast<torch::ScalarType>(dtype);
   }
 
   bool has_mm_item = false;
@@ -3058,6 +3059,8 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.embedding.linear_state_read_ids);
   write_string_vector(context.descriptor, input_params.embedding.request_ids);
+  write_string_vector(context.descriptor,
+                      input_params.embedding.sequence_attach_ids);
   write_vector(context.descriptor,
                input_params.embedding.engram_lookback_token_ids);
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);

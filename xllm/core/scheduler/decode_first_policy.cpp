@@ -174,11 +174,18 @@ void DecodeFirstPolicy::redistribute_remaining_budget(
                                   budget.dp_group_token_used[dp_rank]);
     }
     size_t actual_tokens = 0;
-    if (!allocate_for_prefill(sequence,
-                              alloc_budget,
-                              &actual_tokens,
-                              state,
-                              /*skip_shared=*/true)) {
+    if (allocate_for_prefill(sequence,
+                             alloc_budget,
+                             &actual_tokens,
+                             state,
+                             /*skip_shared=*/true) !=
+        PrefillAllocation::ALLOCATED) {
+      // The sequence keeps its earlier chunk, e.g. when a larger chunk would
+      // read inputs that have not arrived. Charge it again.
+      budget.remaining_token_budget -= token_budget;
+      if (!budget.dp_group_token_used.empty()) {
+        budget.dp_group_token_used[sequence->dp_rank()] += token_budget;
+      }
       break;
     }
 

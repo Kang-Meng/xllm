@@ -311,7 +311,9 @@ Master::Master(const Options& options, EngineType type)
       master_status_(options_.master_status()) {
   if (type == EngineType::VLM || type == EngineType::VLMSSM) {
     MultimodalConfig::validate_embedding_pool_sizes(
-        options_.embedding_send_pool_size(), options_.max_encoder_cache_size());
+        options_.embedding_receive_pool_size(),
+        options_.embedding_send_pool_size(),
+        options_.max_encoder_cache_size());
   }
   if (options_.instance_role() == InstanceRole::ENCODER) {
     CHECK_EQ(options_.task_type(), "mm_embed")
@@ -451,32 +453,32 @@ Master::Master(const Options& options, EngineType type)
 #if defined(USE_NPU)
   EPLBConfig& eplb_config = EPLBConfig::get_instance();
   ParallelConfig& parallel_config = ParallelConfig::get_instance();
-  if (options.rank_tablefile().has_value()) {
-    eplb_config.rank_tablefile(options.rank_tablefile().value());
+  if (options_.rank_tablefile().has_value()) {
+    eplb_config.rank_tablefile(options_.rank_tablefile().value());
   }
-  if (options.communication_backend().has_value()) {
+  if (options_.communication_backend().has_value()) {
     parallel_config.communication_backend(
-        options.communication_backend().value());
+        options_.communication_backend().value());
   }
   validate_rank_tablefile_backend();
   parallel_state::sync_torch_npu_rank_table_file_env(
       eplb_config.rank_tablefile());
-  if (options.expert_parallel_degree().has_value()) {
+  if (options_.expert_parallel_degree().has_value()) {
     eplb_config.expert_parallel_degree(
-        options.expert_parallel_degree().value());
+        options_.expert_parallel_degree().value());
   }
-  if (options.enable_eplb().has_value()) {
-    eplb_config.enable_eplb(options.enable_eplb().value());
+  if (options_.enable_eplb().has_value()) {
+    eplb_config.enable_eplb(options_.enable_eplb().value());
   }
-  if (options.redundant_experts_num().has_value()) {
-    eplb_config.redundant_experts_num(options.redundant_experts_num().value());
+  if (options_.redundant_experts_num().has_value()) {
+    eplb_config.redundant_experts_num(options_.redundant_experts_num().value());
   }
-  if (options.eplb_update_interval().has_value()) {
-    eplb_config.eplb_update_interval(options.eplb_update_interval().value());
+  if (options_.eplb_update_interval().has_value()) {
+    eplb_config.eplb_update_interval(options_.eplb_update_interval().value());
   }
-  if (options.eplb_min_peak_load_improvement().has_value()) {
+  if (options_.eplb_min_peak_load_improvement().has_value()) {
     eplb_config.eplb_min_peak_load_improvement(
-        options.eplb_min_peak_load_improvement().value());
+        options_.eplb_min_peak_load_improvement().value());
   }
   CHECK(!eplb_config.enable_eplb() ||
         (type != EngineType::VLM && type != EngineType::VLMSSM))
@@ -507,7 +509,7 @@ Master::Master(const Options& options, EngineType type)
   validate_layerwise_split_size_startup_config(
       options_, model_type, global_world_size);
   ParallelConfig::get_instance().enable_multi_stream_parallel(
-      options.enable_multi_stream_parallel() && (options.nnodes() > 1));
+      options_.enable_multi_stream_parallel() && (options_.nnodes() > 1));
   if (ParallelConfig::get_instance().enable_multi_stream_parallel()) {
     LOG(FATAL)
         << "Multi-stream parallel is refactoring now, will be supported later.";
@@ -516,7 +518,8 @@ Master::Master(const Options& options, EngineType type)
   LOG(INFO) << "Creating engine with devices: "
             << DeviceNameUtils::to_string(devices);
 
-  if (options_.enable_disagg_pd()) {
+  const bool disagg_pd = options_.enable_disagg_pd();
+  if (disagg_pd) {
     // Enable service routing in disagg pd mode
     options_.enable_service_routing(true);
     if (options_.instance_role() == InstanceRole::PREFILL) {
@@ -524,6 +527,33 @@ Master::Master(const Options& options, EngineType type)
       options_.enable_schedule_overlap(false);
       LOG(WARNING) << "Force to disable schedule overlap for prefill instance "
                       "in disagg pd mode.";
+    }
+  }
+  if (options_.embedding_receive_pool_size() > 0) {
+    const InstanceRole::RoleType receive_role =
+        disagg_pd ? InstanceRole::PREFILL : InstanceRole::DEFAULT;
+    CHECK(options_.instance_role() == receive_role)
+        << "embedding_receive_pool_size requires a disaggregated PD Prefill "
+           "or an aggregated DEFAULT instance";
+    // The receive coordinator indexes each DP group as a dense TP range.
+    // Context parallelism widens a DP group by cp_size, so it would prepare
+    // another group's workers.
+    CHECK_EQ(options_.cp_size(), 1)
+        << "embedding_receive_pool_size does not support context parallelism; "
+           "set cp_size=1 or embedding_receive_pool_size=0";
+    if (!disagg_pd) {
+      CHECK(options_.enable_service_routing())
+          << "embedding_receive_pool_size requires enable_service_routing";
+      CHECK(!SchedulerConfig::get_instance().use_zero_evict())
+          << "embedding_receive_pool_size does not support use_zero_evict";
+      // Embedding receive relies on the synchronous schedule; PD Prefill
+      // disables overlap above.
+      // TODO: Support schedule overlap for E+PD receivers. Receive admission,
+      // dispatch pins and buffer release must follow the asynchronous step.
+      options_.enable_schedule_overlap(false);
+      SchedulerConfig::get_instance().enable_schedule_overlap(false);
+      LOG(WARNING) << "Force to disable schedule overlap for aggregated "
+                      "instance receiving embeddings.";
     }
   }
 
@@ -542,16 +572,17 @@ Master::Master(const Options& options, EngineType type)
     eng_options.model_path(options_.model_path())
         .model_id(options_.model_id())
         .devices(devices)
-        .backend(options.backend())
-        .block_size(options.block_size())
-        .max_cache_size(options.max_cache_size())
-        .max_memory_utilization(options.max_memory_utilization())
+        .backend(options_.backend())
+        .block_size(options_.block_size())
+        .max_cache_size(options_.max_cache_size())
+        .max_memory_utilization(options_.max_memory_utilization())
         .enable_prefix_cache(options_.enable_prefix_cache())
+        .embedding_receive_pool_size(options_.embedding_receive_pool_size())
         .embedding_send_pool_size(options_.embedding_send_pool_size())
         .max_encoder_cache_size(options_.max_encoder_cache_size())
         .max_processor_cache_items(options_.max_processor_cache_items())
-        .max_linear_state_cache_slots(options.max_linear_state_cache_slots())
-        .task_type(options.task_type())
+        .max_linear_state_cache_slots(options_.max_linear_state_cache_slots())
+        .task_type(options_.task_type())
         .enable_mla(options_.enable_mla())
         .enable_flashcomm1(options_.enable_flashcomm1())
         .flashcomm1_min_prefill_tokens(options_.flashcomm1_min_prefill_tokens())
@@ -573,11 +604,11 @@ Master::Master(const Options& options, EngineType type)
         .output_shm_size(options_.output_shm_size() * 1024 * 1024)
         .is_local(options_.is_local())
         .enable_schedule_overlap(options_.enable_schedule_overlap())
-        .master_node_addr(options.master_node_addr())
-        .nnodes(options.nnodes())
-        .node_rank(options.node_rank())
-        .dp_size(options.dp_size())
-        .ep_size(options.ep_size())
+        .master_node_addr(options_.master_node_addr())
+        .nnodes(options_.nnodes())
+        .node_rank(options_.node_rank())
+        .dp_size(options_.dp_size())
+        .ep_size(options_.ep_size())
         .max_tokens_per_batch(options_.max_tokens_per_batch())
         .max_seqs_per_batch(options_.max_seqs_per_batch())
         .enable_graph(options_.enable_graph())
@@ -592,8 +623,7 @@ Master::Master(const Options& options, EngineType type)
     apply_runtime_kv_cache_options(options_, eng_options);
     apply_runtime_lora_options(options_, eng_options);
 
-    auto engine = std::make_unique<VLMEngine>(eng_options);
-    engine_ = std::move(engine);
+    engine_ = std::make_unique<VLMEngine>(eng_options);
   } else if (type == EngineType::SSM || type == EngineType::VLMSSM) {
     if (type == EngineType::VLMSSM) {
       const std::string model_type =
@@ -638,6 +668,7 @@ Master::Master(const Options& options, EngineType type)
         .max_encoder_cache_size(options_.max_encoder_cache_size())
         .max_memory_utilization(options_.max_memory_utilization())
         .enable_prefix_cache(options_.enable_prefix_cache())
+        .embedding_receive_pool_size(options_.embedding_receive_pool_size())
         .max_linear_state_cache_slots(options_.max_linear_state_cache_slots())
         .num_speculative_tokens(options_.num_speculative_tokens())
         .speculative_algorithm(options_.speculative_algorithm())
@@ -651,11 +682,11 @@ Master::Master(const Options& options, EngineType type)
         .task_type(options_.task_type())
         .enable_mla(options_.enable_mla())
         .npu_kernel_backend(options_.npu_kernel_backend())
-        .master_node_addr(options.master_node_addr())
-        .nnodes(options.nnodes())
-        .node_rank(options.node_rank())
-        .dp_size(options.dp_size())
-        .ep_size(options.ep_size())
+        .master_node_addr(options_.master_node_addr())
+        .nnodes(options_.nnodes())
+        .node_rank(options_.node_rank())
+        .dp_size(options_.dp_size())
+        .ep_size(options_.ep_size())
         .enable_flashcomm1(options_.enable_flashcomm1())
         .flashcomm1_min_prefill_tokens(options_.flashcomm1_min_prefill_tokens())
         .enable_mmrs_fusion(options_.enable_mmrs_fusion())
@@ -696,7 +727,7 @@ Master::Master(const Options& options, EngineType type)
           std::make_unique<SpeculativeEngineBase<LLMEngine>>(spec_options);
     }
   } else if (type == EngineType::LLM) {
-    if (options_.task_type() == "embed" || options.task_type() == "mm_embed") {
+    if (options_.task_type() == "embed" || options_.task_type() == "mm_embed") {
       options_.enable_schedule_overlap(false);
       LOG(WARNING) << "Force to disable schedule overlap for embedding model, "
                       "avoiding performance degradation.";
@@ -757,10 +788,10 @@ Master::Master(const Options& options, EngineType type)
   } else if (type == EngineType::DIT) {
     // construct dit engine
     runtime::Options eng_options;
-    eng_options.model_path(options.model_path())
-        .model_id(options.model_id())
+    eng_options.model_path(options_.model_path())
+        .model_id(options_.model_id())
         .devices(devices)
-        .backend(options.backend())
+        .backend(options_.backend())
         .max_tokens_per_batch(options_.max_tokens_per_batch())
         .npu_kernel_backend(options_.npu_kernel_backend())
         .enable_prefix_cache(options_.enable_prefix_cache())
@@ -769,8 +800,8 @@ Master::Master(const Options& options, EngineType type)
         .spawn_worker_path(options_.spawn_worker_path())
         .disable_log_stats(options_.disable_log_stats())
         .max_memory_utilization(options_.max_memory_utilization())
-        .master_node_addr(options.master_node_addr())
-        .nnodes(options.nnodes())
+        .master_node_addr(options_.master_node_addr())
+        .nnodes(options_.nnodes())
         .task_type(options_.task_type())
         .enable_shm(options_.enable_shm())
         .input_shm_size(options_.input_shm_size() * 1024 * 1024)

@@ -16,6 +16,7 @@ cc_library(
 
 # Define the base dependencies
 set(BASE_DEPS
+  :config
   :util
   :multimodal
   :processor_cache

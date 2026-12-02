@@ -535,6 +535,52 @@ WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
       "embedding transfer backend is not configured"});
 }
 
+EmbeddingReceivePreparation WorkerImpl::prepare_embedding_receive(
+    const std::string& /*request_uid*/,
+    const std::string& /*attach_id*/,
+    int64_t /*late_prepare_fence_unix_ms*/,
+    std::vector<EmbeddingReceiveItem> /*items*/) {
+  return {{StatusCode::UNAVAILABLE, "receive pool is unavailable"},
+          {},
+          /*may_hold_allocation=*/false};
+}
+
+std::vector<EmbeddingTargetAck> WorkerImpl::report_embedding_delivery(
+    std::span<const EmbeddingTargetReport> /*reports*/) {
+  return {};
+}
+
+bool WorkerImpl::finish_embedding_receive(
+    const std::string& /*request_uid*/,
+    int64_t /*late_prepare_fence_unix_ms*/,
+    std::span<const uint32_t> /*not_written_mm_item_indices*/) {
+  return false;
+}
+
+bool WorkerImpl::cancel_embedding_request(const std::string& /*uid*/,
+                                          int64_t /*deadline_unix_ms*/) {
+  return false;
+}
+void WorkerImpl::retire_pending_steps() {
+  // The single step thread runs tasks in FIFO order.
+  folly::Promise<folly::Unit> drained;
+  auto steps_retired = drained.getSemiFuture();
+  threadpool_.schedule(
+      [&drained]() mutable { drained.setValue(folly::Unit{}); });
+  std::move(steps_retired).get();
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (last_step_output_.ready_event != nullptr) {
+    CHECK(last_step_output_.ready_event->synchronize())
+        << "failed to retire the last step output";
+  }
+  last_step_output_valid_ = false;
+  last_step_output_ = ForwardOutput();
+  last_step_request_ids_.clear();
+  last_step_sample_sequence_ids_.clear();
+}
+
+void WorkerImpl::attach_received_embeddings(ForwardInput& /*input*/) {}
+
 bool WorkerImpl::has_request_state_cache() const {
   return std::any_of(
       kv_caches_.begin(), kv_caches_.end(), [](const KVCache& cache) {
@@ -1838,6 +1884,10 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
 #else
     processed_input = input.to(device_, dtype_);
 #endif
+    // Ordinary preparation has already decoded packed item identities. Bind
+    // here to avoid a second host unpack and to keep any concatenation on the
+    // prepare stream, covered by the input metadata ready event below.
+    attach_received_embeddings(processed_input);
     if (is_draft_worker) {
       processed_input.json_object_states.clear();
       processed_input.json_object_state_snapshots.clear();
@@ -2344,7 +2394,6 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
-
   folly::Promise<std::optional<ForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,

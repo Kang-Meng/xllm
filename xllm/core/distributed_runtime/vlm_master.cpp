@@ -136,6 +136,7 @@ VLMMaster::VLMMaster(const Options& options)
 
   const bool is_encoder = options_.instance_role() == InstanceRole::ENCODER;
   CHECK(engine_->init(master_status_));
+  const bool is_receive_configured = engine_->can_receive_embeddings();
 
   model_args_ = engine_->model_args();
 
@@ -185,6 +186,9 @@ VLMMaster::VLMMaster(const Options& options)
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .server_idx(options_.server_idx());
   scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
+  if (is_receive_configured) {
+    engine_->set_embedding_report_endpoint(start_embedding_control_server());
+  }
 
   if (options_.enable_service_routing()) {
     // P/D descriptors must use the loaded VLM runtime independently of the
@@ -282,19 +286,11 @@ void VLMMaster::shutdown() {
   engine_.reset();
 }
 
-void VLMMaster::preprocess(MMContentVec media,
-                           std::optional<std::string> prompt,
-                           BinaryPayload payload,
+void VLMMaster::preprocess(PreparedMultimodalInput input,
                            PreprocessCallback callback) {
   preprocess_threadpool_->schedule([this,
-                                    media = std::move(media),
-                                    prompt = std::move(prompt),
-                                    payload = std::move(payload),
+                                    input = std::move(input),
                                     callback = std::move(callback)]() mutable {
-    PreparedMultimodalInput input;
-    input.media = std::move(media);
-    input.prompt = std::move(prompt);
-    input.payload = std::move(payload);
     Status status = request_factory_->preprocess(input);
     if (!status.ok()) {
       callback(std::move(status), {}, {});
@@ -304,12 +300,20 @@ void VLMMaster::preprocess(MMContentVec media,
   });
 }
 
-void VLMMaster::handle_request(std::string prompt,
-                               MMData mm_data,
-                               RequestParams sp,
-                               std::optional<Call*> call,
-                               OutputCallback callback) {
-  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
+std::optional<std::string> VLMMaster::registered_model_revision() const {
+  auto registered =
+      XServiceClient::get_instance()->registered_provider_snapshot();
+  if (!registered) {
+    return std::nullopt;
+  }
+  return registered->first.model().model_revision();
+}
+
+void VLMMaster::enqueue_request(RequestParams sp,
+                                std::optional<Call*> call,
+                                OutputCallback callback,
+                                RequestLatency latency,
+                                RequestFactory create_request) {
   scheduler_->incr_pending_requests(1);
   auto cb = [callback = std::move(callback),
              scheduler = scheduler_.get()](const RequestOutput& output) {
@@ -318,12 +322,19 @@ void VLMMaster::handle_request(std::string prompt,
   };
 
   threadpool_->schedule([this,
-                         prompt = std::move(prompt),
-                         mm_data = std::move(mm_data),
                          sp = std::move(sp),
                          call,
-                         callback = std::move(cb)]() mutable {
-    AUTO_COUNTER(request_handling_latency_seconds_completion);
+                         callback = std::move(cb),
+                         latency,
+                         create_request = std::move(create_request)]() mutable {
+    std::optional<AutoCounter> latency_counter;
+    if (latency == RequestLatency::CHAT) {
+      latency_counter.emplace(COUNTER_request_handling_latency_seconds_chat);
+    } else if (latency == RequestLatency::COMPLETION) {
+      latency_counter.emplace(
+          COUNTER_request_handling_latency_seconds_completion);
+    }
+
     ScopeGuard timing_guard([timing = sp.timing] {
       timing->update_from_finished_request(/*generation_complete=*/false);
     });
@@ -335,16 +346,14 @@ void VLMMaster::handle_request(std::string prompt,
     xllm::ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
 
-    Timer timer;
     // verify the prompt
-    if (!sp.verify_params(callback, bool(sp.multimodal_prompt))) {
+    if (!sp.verify_params(callback)) {
       return;
     }
 
     rate_limit_guard.dismiss();
     // Retain a callback for rejection if the scheduler queue is full.
-    auto request = request_factory_->create_request(
-        std::move(prompt), std::move(mm_data), sp, call, callback);
+    auto request = create_request(sp, callback, call);
     if (!request) {
       return;
     }
@@ -362,6 +371,26 @@ void VLMMaster::handle_request(std::string prompt,
       timing_guard.dismiss();
     }
   });
+}
+
+void VLMMaster::handle_request(std::string prompt,
+                               MMData mm_data,
+                               RequestParams sp,
+                               std::optional<Call*> call,
+                               OutputCallback callback) {
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
+  enqueue_request(
+      std::move(sp),
+      call,
+      std::move(callback),
+      RequestLatency::COMPLETION,
+      [this, prompt = std::move(prompt), mm_data = std::move(mm_data)](
+          const RequestParams& sp,
+          const OutputCallback& callback,
+          std::optional<Call*> call) mutable {
+        return request_factory_->create_request(
+            std::move(prompt), std::move(mm_data), sp, call, callback);
+      });
 }
 
 void VLMMaster::handle_request(std::vector<Message> messages,
@@ -377,62 +406,45 @@ void VLMMaster::handle_request(std::vector<Message> messages,
   }
 
   sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
-  scheduler_->incr_pending_requests(1);
-  auto cb = [callback = std::move(callback),
-             scheduler = scheduler_.get()](const RequestOutput& output) {
-    output.log_request_status();
-    return callback(output);
-  };
+  enqueue_request(std::move(sp),
+                  call,
+                  std::move(callback),
+                  RequestLatency::CHAT,
+                  [this,
+                   messages = std::move(messages),
+                   payload = std::move(payload),
+                   use_prompt_as_is](const RequestParams& sp,
+                                     const OutputCallback& callback,
+                                     std::optional<Call*> call) mutable {
+                    return request_factory_->create_request(std::move(messages),
+                                                            sp,
+                                                            std::move(payload),
+                                                            call,
+                                                            callback,
+                                                            use_prompt_as_is);
+                  });
+}
 
-  threadpool_->schedule([this,
-                         messages = std::move(messages),
-                         sp = std::move(sp),
-                         payload = std::move(payload),
-                         use_prompt_as_is,
-                         call,
-                         callback = std::move(cb)]() mutable {
-    AUTO_COUNTER(request_handling_latency_seconds_chat);
-    ScopeGuard timing_guard([timing = sp.timing] {
-      timing->update_from_finished_request(/*generation_complete=*/false);
-    });
-
-    // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
-
-    // Guard the rate-limit slot acquired at the service entry.
-    xllm::ScopeGuard rate_limit_guard(
-        [this] { get_rate_limiter()->decrease_one_request(); });
-
-    // verify the prompt
-    if (!sp.verify_params(callback, bool(sp.multimodal_prompt))) {
-      return;
-    }
-
-    rate_limit_guard.dismiss();
-    // Retain a callback for rejection if the scheduler queue is full.
-    auto request = request_factory_->create_request(std::move(messages),
-                                                    sp,
-                                                    std::move(payload),
-                                                    call,
-                                                    callback,
-                                                    use_prompt_as_is);
-    if (!request) {
-      return;
-    }
-
-    if (!scheduler_->add_request(request)) {
-      // Set the terminal outcome before the callback. The scope guard repeats
-      // this idempotent update on exit intentionally.
-      Status status(StatusCode::RESOURCE_EXHAUSTED,
-                    "No available resources to schedule request",
-                    FailureReason::TEMPORARY_OVERLOAD);
-      request->record_timing_failure(status);
-      callback(
-          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
-    } else {
-      timing_guard.dismiss();
-    }
-  });
+void VLMMaster::handle_request(PreparedMultimodalInput input,
+                               RequestParams sp,
+                               std::optional<Call*> call,
+                               OutputCallback callback,
+                               bool is_chat) {
+  // Ingress rejects embedding sources this instance cannot receive.
+  CHECK(!has_remote_embeddings(input.embedding_receive) ||
+        engine_->can_receive_embeddings());
+  sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
+  enqueue_request(
+      std::move(sp),
+      call,
+      std::move(callback),
+      is_chat ? RequestLatency::CHAT : RequestLatency::COMPLETION,
+      [this, input = std::move(input)](const RequestParams& sp,
+                                       const OutputCallback& callback,
+                                       std::optional<Call*> call) mutable {
+        return request_factory_->create_request(
+            std::move(input), sp, call, callback);
+      });
 }
 
 void VLMMaster::handle_encoder_request(std::vector<Message> messages,
@@ -442,60 +454,24 @@ void VLMMaster::handle_encoder_request(std::vector<Message> messages,
                                        std::optional<Call*> call,
                                        OutputCallback callback) {
   sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
-  scheduler_->incr_pending_requests(1);
-  threadpool_->schedule([this,
-                         messages = std::move(messages),
-                         mm_item_index,
-                         media_key = std::move(media_key),
-                         sp = std::move(sp),
-                         call,
-                         response = std::move(callback)]() mutable {
-    OutputCallback callback =
-        [response = std::move(response)](const RequestOutput& output) {
-          output.log_request_status();
-          return response(output);
-        };
-    ScopeGuard timing_guard([timing = sp.timing] {
-      timing->update_from_finished_request(/*generation_complete=*/false);
-    });
-
-    // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
-
-    // Guard the rate-limit slot acquired at the service entry.
-    xllm::ScopeGuard rate_limit_guard(
-        [this] { get_rate_limiter()->decrease_one_request(); });
-
-    if (!sp.verify_params(callback)) {
-      return;
-    }
-
-    rate_limit_guard.dismiss();
-    // Retain a callback for rejection if the scheduler queue is full.
-    auto request =
-        request_factory_->create_encoder_request(std::move(messages),
-                                                 mm_item_index,
-                                                 std::move(media_key),
-                                                 sp,
-                                                 call,
-                                                 callback);
-    if (!request) {
-      return;
-    }
-
-    if (!scheduler_->add_request(request)) {
-      // Set the terminal outcome before the callback. The scope guard repeats
-      // this idempotent update on exit intentionally.
-      Status status(StatusCode::RESOURCE_EXHAUSTED,
-                    "No available resources to schedule request",
-                    FailureReason::TEMPORARY_OVERLOAD);
-      request->record_timing_failure(status);
-      callback(
-          {std::move(status), sp.service_request_id, sp.source_xservice_addr});
-    } else {
-      timing_guard.dismiss();
-    }
-  });
+  enqueue_request(
+      std::move(sp),
+      call,
+      std::move(callback),
+      RequestLatency::NONE,
+      [this,
+       messages = std::move(messages),
+       mm_item_index,
+       media_key = std::move(media_key)](const RequestParams& sp,
+                                         const OutputCallback& callback,
+                                         std::optional<Call*> call) mutable {
+        return request_factory_->create_encoder_request(std::move(messages),
+                                                        mm_item_index,
+                                                        std::move(media_key),
+                                                        sp,
+                                                        call,
+                                                        callback);
+      });
 }
 
 void VLMMaster::handle_batch_request(std::vector<std::string> prompts,

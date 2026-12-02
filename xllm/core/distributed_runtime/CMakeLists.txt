@@ -10,6 +10,7 @@ cc_library(
   NAME 
     distributed_runtime
   HDRS
+    embedding_receive_coordinator.h
     embedding_control_service.h
     engine.h
     engine_utils.h
@@ -31,6 +32,7 @@ cc_library(
     comm_channel.h
     shm_channel.h
   SRCS
+    embedding_receive_coordinator.cpp
     embedding_control_service.cpp
     master.cpp
     engine_utils.cpp
@@ -53,12 +55,15 @@ cc_library(
     :api_service
     :request
     :embedding_transfer
+    :embedding_receive_state
     :runtime
     :util
     glog::glog
     brpc
     proto::xllm_proto
     absl::flat_hash_set
+    absl::hash
+    absl::time
     :parallel_state
     $<$<BOOL:${USE_NPU}>:xllm_atb_layers>
     $<$<BOOL:${USE_NPU}>:unified_dlog>
@@ -76,11 +81,13 @@ cc_library(
   DEPS
     :request
     :speculative
+    :embedding_transfer
     absl::strings
     glog::glog
     proto::xllm_proto
     :platform
     :worker_prefetch_session
+    :runtime
 )
 
 cc_library(

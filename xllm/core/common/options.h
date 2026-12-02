@@ -66,6 +66,9 @@ class Options {
 
   PROPERTY(bool, enable_prefix_cache) = true;
 
+  // Embedding receive pool capacity in MiB; 0 disables embedding reception.
+  PROPERTY(int64_t, embedding_receive_pool_size) = 0;
+
   // Embedding send pool capacity in MiB.
   PROPERTY(int64_t, embedding_send_pool_size) = 4096;
 

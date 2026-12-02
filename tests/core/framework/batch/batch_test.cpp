@@ -2347,11 +2347,13 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   image.mutable_state().mutable_mm_item_index() = 3;
   const std::vector<std::optional<EncoderResult>> encoder_results = {
       EncoderResult{.status = {StatusCode::OK, "encoded"},
-                    .tensor = {{4, 8}, torch::kFloat64},
+                    .shape = {4, 8},
+                    .dtype = torch::kFloat64,
                     .mm_item = std::move(image)},
       std::nullopt,
       EncoderResult{.status = {StatusCode::UNKNOWN, "stale incarnation"},
-                    .tensor = {{4, 8}, torch::kFloat32}}};
+                    .shape = {4, 8},
+                    .dtype = torch::kFloat32}};
   for (const auto& result : encoder_results) {
     if (!result) {
       continue;
@@ -2361,8 +2363,11 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
     const auto decoded = proto_to_encoder_result(encoded);
     EXPECT_EQ(decoded.status.code(), result->status.code());
     EXPECT_EQ(decoded.status.message(), result->status.message());
-    EXPECT_EQ(decoded.tensor,
-              result->status.ok() ? result->tensor : EmbeddingTensorSpec{});
+    EXPECT_EQ(decoded.shape,
+              result->status.ok() ? result->shape : std::vector<int64_t>{});
+    EXPECT_EQ(
+        decoded.dtype,
+        result->status.ok() ? result->dtype : torch::ScalarType::Undefined);
   }
   const auto write_output = [&] {
     return writer_manager.raw_output_write(next_tokens,
@@ -2398,8 +2403,8 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   ASSERT_TRUE(round_trip.outputs[0].encoder_result);
   const auto& encoded = *round_trip.outputs[0].encoder_result;
   EXPECT_TRUE(encoded.status.ok());
-  EXPECT_EQ(encoded.tensor.shape, (std::vector<int64_t>{4, 8}));
-  EXPECT_EQ(encoded.tensor.dtype, torch::kFloat64);
+  EXPECT_EQ(encoded.shape, (std::vector<int64_t>{4, 8}));
+  EXPECT_EQ(encoded.dtype, torch::kFloat64);
   ASSERT_TRUE(encoded.mm_item);
   EXPECT_EQ(encoded.mm_item->state().mm_item_index(), 3u);
   const auto decoded_grid =
@@ -2415,8 +2420,9 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
             StatusCode::UNKNOWN);
   EXPECT_EQ(round_trip.outputs[2].encoder_result->status.message(),
             "stale incarnation");
-  EXPECT_EQ(round_trip.outputs[2].encoder_result->tensor,
-            EmbeddingTensorSpec{});
+  EXPECT_TRUE(round_trip.outputs[2].encoder_result->shape.empty());
+  EXPECT_EQ(round_trip.outputs[2].encoder_result->dtype,
+            torch::ScalarType::Undefined);
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 1);
   EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.proposed_tokens, 3);
   EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.accepted_tokens, 4);

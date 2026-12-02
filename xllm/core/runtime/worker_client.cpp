@@ -20,9 +20,11 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "common/metrics.h"
 #include "framework/kv_cache/kv_cache.h"
@@ -31,7 +33,6 @@ limitations under the License.
 #include "util/timer.h"
 
 namespace xllm {
-
 bool WorkerClient::init_model(const std::string& model_weights_path,
                               int32_t random_seed,
                               MasterStatus master_status) {
@@ -198,16 +199,44 @@ folly::SemiFuture<int64_t> WorkerClient::get_active_activation_memory_async() {
   return worker_->get_active_activation_memory_async();
 }
 
-folly::SemiFuture<bool> WorkerClient::init_embedding_resources_async() {
+folly::SemiFuture<EmbeddingReceivePreparation>
+WorkerClient::prepare_embedding_receive_async(
+    const std::string& /*request_uid*/,
+    const std::string& /*attach_id*/,
+    int64_t /*late_prepare_fence_unix_ms*/,
+    const std::vector<EmbeddingReceiveItem>& /*items*/) {
   NOT_IMPLEMENTED();
 }
 
-bool WorkerClient::shutdown_embedding_resources() { NOT_IMPLEMENTED(); }
+folly::SemiFuture<bool> WorkerClient::finish_embedding_receive_async(
+    const std::string& /*request_uid*/,
+    int64_t /*late_prepare_fence_unix_ms*/,
+    const std::vector<uint32_t>& /*not_written_mm_item_indices*/) {
+  NOT_IMPLEMENTED();
+}
+
+folly::SemiFuture<std::vector<EmbeddingTargetAck>>
+WorkerClient::report_embedding_delivery_async(
+    const std::vector<EmbeddingTargetReport>& /*reports*/) {
+  NOT_IMPLEMENTED();
+}
 
 folly::SemiFuture<EmbeddingDeliveryAcceptance>
 WorkerClient::accept_embedding_delivery_async(
     const EmbeddingDeliveryPlan& /*plan*/) {
   NOT_IMPLEMENTED();
 }
+
+folly::SemiFuture<bool> WorkerClient::cancel_embedding_request_async(
+    const std::string& uid,
+    int64_t deadline_unix_ms) {
+  return folly::makeSemiFuture(false);
+}
+
+folly::SemiFuture<bool> WorkerClient::init_embedding_resources_async() {
+  NOT_IMPLEMENTED();
+}
+
+bool WorkerClient::shutdown_embedding_resources() { NOT_IMPLEMENTED(); }
 
 }  // namespace xllm

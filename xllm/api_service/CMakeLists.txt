@@ -63,18 +63,23 @@ cc_library(
     stream_output_parser.cpp
     qwen3_rerank_service_impl.cpp
     embedding_output_builder.cpp
+    mm_service_utils.cpp
   DEPS
     :multimodal_preprocess_service
     :master
+    :runtime
+    :request
     :request_timing
     :chat_template
     :chat_template_base
     :util
+    :multimodal
     :lora
     glog::glog
     proto::xllm_proto
     absl::flat_hash_set
     absl::random_random
+    absl::hash
     :function_call
     :reasoning
     torch
@@ -88,7 +93,7 @@ cc_library(
   DEPS :processors :multimodal proto::xllm_proto brpc
 )
 
-# Typed preparation adds request -> processors to the existing API/master
-# archive cycle. Retain the donor rescan policy for that shared owner; link
-# validation of this extracted graph is still required.
-set_property(TARGET api_service PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
+# The API/master archive cycle reaches batch before the DiT output callbacks
+# can be resolved in request. Rescan the complete cycle for both serving and
+# request-factory tests.
+set_property(TARGET api_service PROPERTY LINK_INTERFACE_MULTIPLICITY 5)

@@ -14,10 +14,12 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
 #include <folly/futures/Future.h>
 
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +37,7 @@ limitations under the License.
 
 namespace xllm {
 
+class Request;
 class WorkerClient;
 
 struct HostTransferDispatch {
@@ -82,10 +85,51 @@ class Engine {
   // return the active activation memory
   virtual std::vector<int64_t> get_active_activation_memory() const = 0;
 
-  // Accepts an encoder delivery plan and answers once the sender may write.
+  // Whether this engine is configured to receive embeddings from remote
+  // encoders. Admission checks this before accepting a request that carries
+  // embedding sources, so it must agree with the receiver the implementation
+  // actually creates. The base engine has no receiver.
+  virtual bool can_receive_embeddings() const { return false; }
+
+  // The scheduler pins the request sequences to the receive DP rank first.
+  // Attaches a state that reports readiness or failure. The spans that bound
+  // prefill per token travel in the request state, so every engine reads the
+  // same granularity the scheduler chose.
+  virtual void start_embedding_receive(Request& /*consumer*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  // Cancels logical readiness. Physical write retirement still requires Report.
+  // True means the cancel was accepted for processing; it does not mean the
+  // session exists. False means the engine is shutting down or has no receiver.
+  virtual bool cancel_embedding_receive(std::string /*uid*/,
+                                        int64_t /*deadline_unix_ms*/) {
+    return false;
+  }
+
+  // Reports that one item missed its delivery deadline. False means the engine
+  // has no receiver or is shutting down.
+  virtual bool notify_embedding_timeout(std::string /*uid*/,
+                                        uint32_t /*mm_item_index*/) {
+    return false;
+  }
+
+  // Applies encoder reports to the embedding receiver. An implementation
+  // without a receiver returns false and does not invoke done.
+  virtual bool report_embedding_delivery_async(
+      std::vector<EmbeddingTargetReport> /*reports*/,
+      std::function<void(std::vector<EmbeddingTargetAck>)> /*done*/) {
+    return false;
+  }
+
   virtual void accept_embedding_delivery_async(
       EmbeddingDeliveryPlan /*plan*/,
       std::function<void(EmbeddingDeliveryAcceptance)> /*done*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  // Encoders send Reports to this disaggregated PD control address.
+  virtual void set_embedding_report_endpoint(std::string /*endpoint*/) {
     NOT_IMPLEMENTED();
   }
 

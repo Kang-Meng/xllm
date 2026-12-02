@@ -29,6 +29,7 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/common/metrics.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/kv_cache/kv_cache.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
@@ -134,8 +135,14 @@ bool MMEmbedVLMWorkerImpl::init_embedding_resources() {
   }
   const int64_t encoder_cache_mib =
       encoder_cache_ ? options_.max_encoder_cache_size() : 0;
+  const auto& mm_config = MultimodalConfig::get_instance();
   embedding_delivery_ = EmbeddingDeliveryManager::create(
-      device_.unwrap(), options_, encoder_cache_mib);
+      device_.unwrap(),
+      options_,
+      EmbeddingDeliveryManager::Options{
+          .max_inflight_deliveries = static_cast<size_t>(
+              mm_config.embedding_delivery_max_inflight_deliveries()),
+          .encoder_cache_mib = encoder_cache_mib});
   return embedding_delivery_ != nullptr;
 }
 
@@ -169,6 +176,13 @@ MMEmbedVLMWorkerImpl::accept_embedding_delivery_async(
 EmbeddingDeliveryManager* MMEmbedVLMWorkerImpl::embedding_delivery() {
   std::lock_guard<std::mutex> lock(embedding_delivery_mutex_);
   return embedding_delivery_.get();
+}
+
+bool MMEmbedVLMWorkerImpl::cancel_embedding_request(const std::string& uid,
+                                                    int64_t deadline_unix_ms) {
+  auto* manager = embedding_delivery();
+  return manager != nullptr &&
+         manager->cancel_embedding_request(uid, deadline_unix_ms);
 }
 
 bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
@@ -243,7 +257,8 @@ std::optional<ForwardOutput> MMEmbedVLMWorkerImpl::step(
       const auto& request_id = request_ids[rows.front()];
       CHECK(!request_id.empty());
       if (driver_) {
-        delivery_ids.emplace_back(request_id, *item_index);
+        delivery_ids.emplace_back(
+            request_id, *item_index, items.front().state().schedule_data().key);
       }
     }
   }

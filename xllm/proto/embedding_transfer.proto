@@ -23,6 +23,9 @@ message EmbeddingDeliveryIdentity {
   string request_uid = 1;
   // Zero-based index of the multimodal item within this request, in input order.
   uint32 mm_item_index = 2;
+  // 16-byte XXH3 content key of the multimodal item. The Worker indexes
+  // received embeddings by (mm_hash, mm_item_index).
+  bytes mm_hash = 3;
 }
 
 message EmbeddingWriteTarget {
@@ -32,20 +35,18 @@ message EmbeddingWriteTarget {
   string endpoint = 4;
 }
 
-message EmbeddingTensorLayout {
-  repeated int64 shape = 1;
-  string datatype = 2;
-}
-
 message EmbeddingDeliveryPlan {
   EmbeddingDeliveryIdentity identity = 1;
   string report_endpoint = 2;
-  // Each target length must equal the source output byte count.
+  // Each target length must equal the source output byte count. The layout
+  // comes from the matching Prepare, so the plan does not repeat it.
   repeated EmbeddingWriteTarget targets = 3;
-  // Required output layout, identical to the one used for Prepare.
-  EmbeddingTensorLayout tensor = 4;
-  // Positive remaining receiver wait at submission, measured on its clock.
-  uint32 remaining_budget_ms = 5;
+  // How much of `request_deadline` is left, measured on the receiver's clock at
+  // submission. The relative form travels across processes safely; the absolute
+  // deadline would depend on both hosts agreeing on time.
+  uint32 remaining_budget_ms = 4;
+  reserved 5;
+  reserved "request_deadline_unix_ms";
 }
 
 enum EmbeddingAcceptCode {
@@ -53,18 +54,16 @@ enum EmbeddingAcceptCode {
   EMBEDDING_ACCEPT_CODE_ACCEPTED = 1;
   // The source never wrote the targets.
   EMBEDDING_ACCEPT_CODE_REJECTED = 2;
-  reserved 3;
-  reserved "EMBEDDING_ACCEPT_CODE_CONFLICT";
   // The outcome is unknown; the source may have written the targets.
-  EMBEDDING_ACCEPT_CODE_UNKNOWN = 4;
+  EMBEDDING_ACCEPT_CODE_UNKNOWN = 3;
 }
 
 // A terminal write state guarantees that no target write remains.
 enum EmbeddingTargetWriteState {
   EMBEDDING_TARGET_WRITE_STATE_UNSPECIFIED = 0;
-  EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED = 2;
-  EMBEDDING_TARGET_WRITE_STATE_FAILED = 3;
-  EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN = 4;
+  EMBEDDING_TARGET_WRITE_STATE_SUCCEEDED = 1;
+  EMBEDDING_TARGET_WRITE_STATE_FAILED = 2;
+  EMBEDDING_TARGET_WRITE_STATE_NOT_WRITTEN = 3;
 }
 
 message AcceptEmbeddingDeliveryRequest {
@@ -81,6 +80,10 @@ message EmbeddingTargetReport {
   EmbeddingTargetWriteState write_state = 2;
   // Global worker rank (index into worker_clients_).
   uint32 rank = 3;
+  // The receiver already owns the deadline it handed out in the plan, so a
+  // Report carries only the write outcome.
+  reserved 4;
+  reserved "writer_deadline_unix_ms";
 }
 
 message ReportEmbeddingDeliveryRequest {
@@ -98,17 +101,28 @@ message ReportEmbeddingDeliveryResponse {
   repeated EmbeddingTargetReportAck acknowledged_targets = 1;
 }
 
-message EmbeddingReceiveTensor {
-  EmbeddingTensorLayout tensor = 1;
-  optional uint32 mm_item_index = 2;
+// One encoder output the receiver must materialize. It carries no layout:
+// columns and dtype belong to the receiving model.
+message EmbeddingReceiveItem {
+  optional uint32 mm_item_index = 1;
+  // 16-byte XXH3 content key of the multimodal item.
+  bytes mm_hash = 2;
+  // Rows of the encoder output. Columns and dtype belong to the receiving
+  // model, so only the row count travels.
+  uint64 rows = 3;
 }
 
 message PrepareEmbeddingReceiveRequest {
-  repeated EmbeddingReceiveTensor tensors = 1;
+  repeated EmbeddingReceiveItem items = 1;
   string request_uid = 2;
-  // Prepare is rejected after this deadline. A Finish that arrives first
-  // fences a late Prepare for this UID until the deadline.
-  int64 prepare_deadline_unix_ms = 3;
+  // The worker rejects this Prepare once the fence deadline has passed, and a
+  // Finish that arrives first keeps rejecting late Prepares for this UID until
+  // the same deadline.
+  int64 late_prepare_fence_unix_ms = 3;
+  // Internal request id carried by the scheduled sequence; lets the worker
+  // attach received embeddings to the exact receive session instead of
+  // matching on content.
+  string attach_id = 4;
 }
 
 enum EmbeddingReceiveCode {
@@ -136,7 +150,9 @@ message FinishEmbeddingReceiveRequest {
   // Items that will never be written: their deliveries were never submitted or
   // were rejected. The worker records them as NOT_WRITTEN without a Report.
   repeated uint32 not_written_mm_item_indices = 2;
-  int64 prepare_deadline_unix_ms = 3;
+  // How long the worker still rejects a late Prepare for this request after it
+  // became unusable, so a dead request never reserves target buffers.
+  int64 late_prepare_fence_unix_ms = 3;
 }
 
 message FinishEmbeddingReceiveResponse {
@@ -144,7 +160,25 @@ message FinishEmbeddingReceiveResponse {
   bool writes_drained = 1;
 }
 
+// Cancels the logical request without making any statement about outstanding
+// writes.
+message AbortEmbeddingReceiveRequest {
+  string request_uid = 1;
+  int64 request_deadline_unix_ms = 3;
+}
+message AbortEmbeddingReceiveResponse {}
+
+// Reports that one source item missed its delivery deadline. The receiver
+// applies it only while that item is still outstanding.
+message NotifyEmbeddingTimeoutRequest {
+  string request_uid = 1;
+  uint32 mm_item_index = 2;
+}
+message NotifyEmbeddingTimeoutResponse {}
+
 service EmbeddingControlService {
+  rpc NotifyEmbeddingTimeout(NotifyEmbeddingTimeoutRequest)
+      returns (NotifyEmbeddingTimeoutResponse);
   rpc ReportEmbeddingDelivery(ReportEmbeddingDeliveryRequest)
       returns (ReportEmbeddingDeliveryResponse);
   rpc AcceptEmbeddingDelivery(AcceptEmbeddingDeliveryRequest)

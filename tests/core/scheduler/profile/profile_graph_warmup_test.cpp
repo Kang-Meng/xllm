@@ -580,13 +580,20 @@ TEST(GraphWarmupTest, RunsEachConfiguredBatchOnlyWhenWarmupIsEnabled) {
   config.enable_graph(true).graph_capture_sizes({3, 4});
   ProfileManager::Options options;
   options.instance_role(InstanceRole::DECODE).max_seqs_per_batch(4);
-  for (bool disabled : {false, true}) {
-    config.disable_graph_warmup(disabled);
-    RecordingProfileEngine engine;
-    ProfileManager profile_manager(&engine, options);
-    const std::vector<int32_t> expected =
-        disabled ? std::vector<int32_t>{} : std::vector<int32_t>{4, 3};
-    EXPECT_EQ(engine.decode_batch_sizes(), expected);
+  for (bool double_buffer : {false, true}) {
+    config.enable_graph_double_buffer(double_buffer);
+    for (bool disabled : {false, true}) {
+      config.disable_graph_warmup(disabled);
+      RecordingProfileEngine engine;
+      ProfileManager profile_manager(&engine, options);
+      std::vector<int32_t> expected;
+      if (!disabled) {
+        expected = Platform::is_npu() && double_buffer
+                       ? std::vector<int32_t>{4, 4, 3, 3}
+                       : std::vector<int32_t>{4, 3};
+      }
+      EXPECT_EQ(engine.decode_batch_sizes(), expected);
+    }
   }
   config = saved;
 }

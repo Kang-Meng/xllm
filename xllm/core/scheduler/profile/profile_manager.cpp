@@ -1019,13 +1019,22 @@ void ProfileManager::warmup_decode_for_graph() {
   // shared graph mempool. Ascending capture forces each larger bucket to grab
   // fresh scratch (the freed smaller blocks cannot satisfy it), which makes the
   // pool grow linearly with the bucket count.
+  // Native ACL replay alternates its persistent input slots. Capture each
+  // bucket in both slots before any live request can use a padded batch.
+  const auto& model_impl = ModelConfig::get_instance().model_impl();
+  const bool warm_both_slots =
+      Platform::is_npu() && !ModelConfig::is_python_model_impl(model_impl) &&
+      ExecutionConfig::get_instance().enable_graph_double_buffer();
   double decode_total_latency = 0.0;
   for (int32_t bucket_index = decode_bucket_count - 1; bucket_index >= 0;
        --bucket_index) {
     const int32_t sequence_batch_size =
         decode_batch_sizes[static_cast<size_t>(bucket_index)];
     std::vector<int32_t> total_length_vec(sequence_batch_size, decode_seq_len);
-    const double decode_latency = run_graph_decode_request(total_length_vec);
+    double decode_latency = run_graph_decode_request(total_length_vec);
+    if (warm_both_slots) {
+      decode_latency += run_graph_decode_request(total_length_vec);
+    }
     decode_total_latency += decode_latency;
     const auto token_bucket = decode_warmup_token_bucket(
         decode_graph_warmup_plan_, sequence_batch_size, options_.dp_size());

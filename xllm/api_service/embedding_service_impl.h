@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+#include <chrono>
 #include <memory>
 
 #include "api_service/api_service_impl.h"
@@ -43,8 +44,19 @@ class EmbeddingServiceImpl final : public APIServiceImpl<EmbeddingCall> {
   LLMMaster* master_ = nullptr;
 };
 
-using EncoderCall =
-    NonStreamCall<proto::EncoderRequest, proto::EncoderResponse>;
+class EncoderCall final
+    : public NonStreamCall<proto::EncoderRequest, proto::EncoderResponse> {
+ public:
+  using NonStreamCall::NonStreamCall;
+  bool is_disconnected() const override {
+    return Clock::now() >= deadline_ || NonStreamCall::is_disconnected();
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point request_deadline() const;
+  const Clock::time_point deadline_ = request_deadline();
+};
 
 using MMEmbeddingCall =
     NonStreamCall<proto::MMEmbeddingRequest, proto::EmbeddingResponse>;

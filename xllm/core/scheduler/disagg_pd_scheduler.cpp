@@ -331,6 +331,8 @@ DisaggPDScheduler::~DisaggPDScheduler() {
     dispatch_thread_->join();
   }
 
+  clear_embedding_admission();
+
   // Keep the registry-owned server alive until its borrowed thread pointer
   // ends.
   if (rpc_server != nullptr) {
@@ -542,6 +544,34 @@ void DisaggPDScheduler::step(const absl::Duration& timeout) {
   }
 }
 
+bool DisaggPDScheduler::overlaps_decode_admission(
+    const Request& request) const {
+  const auto& state = request.state();
+  return !batch_mode_.enable_chunked_prefill &&
+         options_.instance_role() == InstanceRole::PREFILL &&
+         has_remote_embeddings(state.embedding_receive) &&
+         !state.decode_address.empty();
+}
+
+void DisaggPDScheduler::admit_decode_grant(std::shared_ptr<Request> request) {
+  if (overlaps_decode_admission(*request)) {
+    // Retain the grant while E input or ingress space is pending.
+    queue_embedding_admission(std::move(request));
+    return;
+  }
+  request_queue_.write(std::move(request));
+}
+
+bool DisaggPDScheduler::enqueue_input_ready_request(
+    std::shared_ptr<Request> request) {
+  if (overlaps_decode_admission(*request)) {
+    CHECK(!request->state().decode_rpc_address.empty());
+    return request_queue_.write(request);
+  }
+  enqueue_ready_request(std::move(request));
+  return true;
+}
+
 void DisaggPDScheduler::enqueue_ready_request(
     std::shared_ptr<Request> request) {
   dispatch_waiting_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -571,6 +601,11 @@ void DisaggPDScheduler::append_request_queue_metrics(
 
 bool DisaggPDScheduler::discard_cancelled_dispatch_request(
     const std::shared_ptr<Request>& request) {
+  if (has_remote_embeddings(request->state().embedding_receive) &&
+      retire_terminal_input_request(request)) {
+    kv_cache_manager_->deallocate(request.get());
+    return true;
+  }
   request->update_connection_status();
   if (!request->cancelled()) {
     return false;
@@ -932,7 +967,7 @@ void DisaggPDScheduler::dispatch_requests() {
         if (discard_cancelled_dispatch_request(requests[i])) {
           continue;
         }
-        request_queue_.write(requests[i]);
+        admit_decode_grant(requests[i]);
       }
     }
     VLOG(20) << "Prefill Decode allocation request_id="
