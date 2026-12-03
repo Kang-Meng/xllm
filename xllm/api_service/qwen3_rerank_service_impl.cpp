@@ -40,6 +40,18 @@ void Qwen3RerankServiceImpl::process_async_impl(
     call->finish_with_error(status);
     return;
   }
+  if (rpc_request.has_correlation() &&
+      (rpc_request.correlation().request_uid().empty() ||
+       !rpc_request.correlation().has_attempt_seq() ||
+       rpc_request.correlation().request_uid() !=
+           rpc_request.service_request_id() ||
+       rpc_request.routing_prompt_schema() != "rerank-routing-v1" ||
+       rpc_request.routing_prompt_token_ids().empty() ||
+       !rpc_request.routing().decode_name().empty())) {
+    call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                            "Invalid whole-query rerank execution envelope");
+    return;
+  }
   const int64_t num_requests =
       static_cast<int64_t>(rpc_request.documents_size());
   const Status admission =
@@ -65,6 +77,11 @@ void Qwen3RerankServiceImpl::process_async_impl(
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  if (rpc_request.has_correlation()) {
+    request_params.request_id =
+        rpc_request.correlation().request_uid() + "-a" +
+        std::to_string(rpc_request.correlation().attempt_seq());
+  }
   std::vector<RequestParams> sps(documents.size(), request_params);
   auto request_id = request_params.request_id;
 
@@ -81,10 +98,15 @@ void Qwen3RerankServiceImpl::process_async_impl(
     rerank_outputs.reserve(documents.size());
 
     for (size_t i = 0; i < documents.size(); ++i) {
-      if (req_outputs[i].outputs[0].logprobs.has_value()) {
+      if (req_outputs[i].outputs[0].logprobs.has_value() &&
+          !req_outputs[i].outputs[0].logprobs->empty()) {
         auto score = req_outputs[i].outputs[0].logprobs.value()[0].logprob;
         rerank_outputs.emplace_back(i, documents[i], score);
       }
+    }
+    // Every document must be scored before top_n is applied.
+    if (rerank_outputs.size() != documents.size()) {
+      return {};
     }
     return rerank_outputs;
   };
@@ -102,8 +124,8 @@ void Qwen3RerankServiceImpl::process_async_impl(
     return true;
   };
 
-  master_->handle_batch_request(
-      std::move(reqs), std::move(sps), batch_callback);
+  master_->handle_rerank_group(
+      std::move(reqs), std::move(sps), call.get(), batch_callback);
 }
 
 }  // namespace xllm

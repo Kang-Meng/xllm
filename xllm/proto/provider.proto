@@ -98,6 +98,8 @@ enum ApiKind {
   API_KIND_CHAT_COMPLETIONS = 1;
   API_KIND_COMPLETIONS = 2;
   API_KIND_ANTHROPIC_MESSAGES = 3;
+  // One external rerank query, including every ordered document.
+  API_KIND_RERANK = 4;
 }
 
 enum TokenCountQuality {

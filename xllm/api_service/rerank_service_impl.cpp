@@ -29,6 +29,19 @@ limitations under the License.
 namespace xllm {
 
 void RerankContext::finalize() {
+  // Group rejection is a request error, not a missing-score success. Validate
+  // before indexing model outputs, which are empty on preprocessing failure.
+  for (const auto& output : req_outputs) {
+    if (output.status.has_value() && !output.status->ok()) {
+      call->finish_with_error(*output.status);
+      return;
+    }
+    if (output.outputs.empty()) {
+      call->finish_with_error(StatusCode::UNKNOWN,
+                              "Missing rerank item output");
+      return;
+    }
+  }
   auto rerank_outputs = compute_scores(documents, req_outputs);
 
   if (rerank_outputs.empty()) {
@@ -59,12 +72,14 @@ void RerankContext::finalize() {
   int32_t num_prompt_tokens = 0;
   int32_t num_generated_tokens = 0;
   int32_t num_total_tokens = 0;
+  int32_t num_cached_tokens = 0;
   for (const auto& req_output : req_outputs) {
     if (req_output.usage.has_value()) {
       const auto& usage = req_output.usage.value();
       num_prompt_tokens += usage.num_prompt_tokens;
       num_generated_tokens += usage.num_generated_tokens;
       num_total_tokens += usage.num_total_tokens;
+      num_cached_tokens += usage.num_cached_tokens;
     }
   }
   if (num_total_tokens > 0) {
@@ -72,6 +87,8 @@ void RerankContext::finalize() {
     proto_usage->set_prompt_tokens(num_prompt_tokens);
     proto_usage->set_completion_tokens(num_generated_tokens);
     proto_usage->set_total_tokens(num_total_tokens);
+    proto_usage->mutable_prompt_tokens_details()->set_cached_tokens(
+        num_cached_tokens);
   }
 
   call->write_and_finish(response);

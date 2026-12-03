@@ -68,6 +68,13 @@ class LLMMaster : public Master {
                             std::vector<RequestParams> sp,
                             BatchOutputCallback callback);
 
+  // Tokenize and publish a complete rerank group; no member is independently
+  // admitted. The shared callback keeps the HTTP Call alive through completion.
+  void handle_rerank_group(std::vector<std::string> prompts,
+                           std::vector<RequestParams> params,
+                           Call* call,
+                           BatchOutputCallback callback);
+
   // batch chat
   void handle_batch_request(std::vector<std::vector<Message>> conversations,
                             std::vector<RequestParams> sp,

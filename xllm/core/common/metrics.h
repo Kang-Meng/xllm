@@ -73,6 +73,7 @@ inline constexpr char kOfflinePrefill[] = "offline_prefill";
 inline constexpr char kOfflineDecode[] = "offline_decode";
 inline constexpr char kDiTDeferred[] = "dit_deferred";
 inline constexpr char kFixedPrefetched[] = "fixed_prefetched";
+inline constexpr char kRerankGroup[] = "rerank_group";
 }  // namespace scheduler_queue_metric
 
 class AutoCounter final {

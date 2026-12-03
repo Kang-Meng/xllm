@@ -294,6 +294,16 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
 }
 
 ContinuousScheduler::~ContinuousScheduler() {
+  // No producer remains after LLMMaster joins its preprocessing pool.
+  for (auto& group : rerank_groups_) {
+    for (auto& request : group) {
+      response_processor_->process_failed_request(
+          request,
+          {StatusCode::CANCELLED, "Scheduler shut down before rerank"});
+    }
+  }
+  rerank_groups_.clear();
+  rerank_waiting_members_.store(0, std::memory_order_relaxed);
   CHECK_EQ(prefetching_requests_.load(std::memory_order_acquire), 0u)
       << "ContinuousScheduler destroyed with pending prefetch callbacks";
   if (options_.enable_schedule_overlap() && !is_first_step_ &&
@@ -369,6 +379,153 @@ bool ContinuousScheduler::add_request(std::shared_ptr<Request>& request) {
   return true;
 }
 
+Status ContinuousScheduler::add_rerank_group(
+    std::vector<std::shared_ptr<Request>> requests) {
+  // Eager, one-token scoring is the supported atomic contract.
+  // Reject incompatible modes before publication or allocation, never split.
+  if (requests.empty() || options_.enable_disagg_pd() ||
+      options_.dp_size() != 1 || options_.cp_size() != 1 ||
+      options_.num_speculative_tokens() != 0 ||
+      options_.enable_schedule_overlap() ||
+      has_linear_attention_layers(engine_->model_args())) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Atomic rerank requires a standalone, non-overlap, dense scoring "
+            "engine with DP=CP=1 and no speculative decoding"};
+  }
+  size_t tokens = 0;
+  size_t blocks = 0;
+  const size_t block_size = kv_cache_manager_->block_size();
+  for (const auto& request : requests) {
+    if (request->sequences().size() != 1 || request->best_of() != 1 ||
+        request->check_beam_search() || request->state().stream ||
+        request->sequences()[0]
+                ->stopping_checker()
+                ->get_max_generated_tokens() != 1) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Atomic rerank members must be one-shot single sequences"};
+    }
+    const size_t count = request->sequences()[0]->num_tokens();
+    tokens += count;
+    blocks += (count + block_size - 1) / block_size;
+  }
+  if (requests.size() > static_cast<size_t>(options_.max_seqs_per_batch()) ||
+      tokens > static_cast<size_t>(options_.max_tokens_per_batch()) ||
+      blocks >= kv_cache_manager_->num_blocks()) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Rerank group exceeds single-step sequence, token or KV capacity"};
+  }
+  std::lock_guard<std::mutex> lock(rerank_group_mutex_);
+  if (rerank_waiting_members_.load(std::memory_order_relaxed) +
+          requests.size() >
+      request_queue_.capacity()) {
+    return {StatusCode::RESOURCE_EXHAUSTED, "Rerank group queue is full"};
+  }
+  for (const auto& request : requests) {
+    request->record_token_admission();
+    request->state().timing->record_queued();
+  }
+  rerank_waiting_members_ += requests.size();
+  rerank_groups_.emplace_back(std::move(requests));
+  return {};
+}
+
+void ContinuousScheduler::schedule_rerank_group(ScheduleBudget& budget) {
+  ++rerank_step_id_;
+  const size_t max_batch_tokens =
+      static_cast<size_t>(options_.max_tokens_per_batch());
+  size_t scheduled_tokens = 0;
+  for (const size_t count : running_sequences_budgets_) {
+    scheduled_tokens += count;
+  }
+  std::unique_lock<std::mutex> lock(rerank_group_mutex_);
+  while (!rerank_groups_.empty()) {
+    auto& group = rerank_groups_.front();
+    // A disconnected or expired group terminates together, including members
+    // that have not yet been allocated. Bound waiting under ordinary traffic.
+    bool cancelled = false;
+    for (const auto& request : group) {
+      request->update_connection_status();
+      cancelled = cancelled || request->cancelled();
+    }
+    const bool expired =
+        absl::Now() - group.front()->created_time() > kRerankGroupMaxQueueWait;
+    if (cancelled || expired) {
+      auto rejected = std::move(group);
+      rerank_waiting_members_ -= rejected.size();
+      rerank_groups_.pop_front();
+      lock.unlock();
+      for (const auto& request : rejected) {
+        response_processor_->process_failed_request(
+            request,
+            {cancelled ? StatusCode::CANCELLED : StatusCode::RESOURCE_EXHAUSTED,
+             cancelled ? "Rerank group cancelled"
+                       : "Rerank group wait expired"});
+      }
+      lock.lock();
+      continue;
+    }
+    // Ordinary policy selection keeps its original order. Only append a
+    // complete group when its full prompt budget fits; never turn a decode-only
+    // batch into a mixed batch when that execution mode is disabled.
+    size_t group_tokens = 0;
+    for (const auto& request : group) {
+      group_tokens += request->sequences()[0]->num_need_compute_tokens();
+    }
+    if (group_tokens > budget.remaining_token_budget ||
+        group_tokens >
+            max_batch_tokens - std::min(scheduled_tokens, max_batch_tokens) ||
+        group.size() > budget.remaining_seq_budget ||
+        (!running_sequences_.empty() && !last_step_prefill_ &&
+         !resolve_batch_mode(options_).enable_mix_batch)) {
+      break;
+    }
+    const int32_t dp_rank = kv_cache_manager_->select_dp_rank();
+    size_t allocated = 0;
+    for (const auto& request : group) {
+      Sequence* sequence = request->sequences()[0].get();
+      sequence->set_dp_rank(dp_rank);
+      if (!kv_cache_manager_->allocate(sequence, sequence->num_tokens())) {
+        break;
+      }
+      ++allocated;
+    }
+    if (allocated != group.size()) {
+      // A failed allocation cleans up its own blocks. Roll back only members
+      // whose allocations succeeded before keeping the whole group queued.
+      for (size_t index = 0; index < allocated; ++index) {
+        kv_cache_manager_->deallocate(group[index].get());
+      }
+      break;
+    }
+    size_t tokens = 0;
+    size_t item_index = 0;
+    for (const auto& request : group) {
+      Sequence* sequence = request->sequences()[0].get();
+      const size_t count = sequence->num_need_compute_tokens();
+      tokens += count;
+      request->record_first_batched_time();
+      request->mark_first_scheduled(scheduled_timestamp_);
+      request->record_num_prefix_cache_tokens();
+      running_requests_.emplace_back(request);
+      running_sequences_.emplace_back(sequence);
+      running_sequences_budgets_.emplace_back(count);
+      LOG(INFO) << "rerank_group_member group_id="
+                << group.front()->request_id() << " step_id=" << rerank_step_id_
+                << " item_index=" << item_index++
+                << " compute_tokens=" << count;
+    }
+    budget.remaining_token_budget -= tokens;
+    budget.remaining_seq_budget -= group.size();
+    scheduled_tokens += tokens;
+    last_step_prefill_ = true;
+    LOG(INFO) << "rerank_group_scheduled group_id="
+              << group.front()->request_id() << " step_id=" << rerank_step_id_
+              << " items=" << group.size() << " compute_tokens=" << tokens;
+    rerank_waiting_members_ -= group.size();
+    rerank_groups_.pop_front();
+  }
+}
+
 void ContinuousScheduler::enqueue_ready_request(
     std::shared_ptr<Request> request) {
   request_queue_.blockingWrite(std::move(request));
@@ -381,6 +538,9 @@ void ContinuousScheduler::report_request_queue_metrics() {
   request_queue_samples_.emplace_back(
       scheduler_queue_metric::kIngress,
       static_cast<size_t>(std::max<ssize_t>(request_queue_.size(), 0)));
+  request_queue_samples_.emplace_back(
+      scheduler_queue_metric::kRerankGroup,
+      rerank_waiting_members_.load(std::memory_order_relaxed));
   request_queue_samples_.emplace_back(scheduler_queue_metric::kPrefill,
                                       prefill_queue_->size());
   request_queue_samples_.emplace_back(scheduler_queue_metric::kChunk,
@@ -542,6 +702,7 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
 
   // Strategy-driven scheduling
   policy_->schedule(state, budget, finished);
+  schedule_rerank_group(budget);
   policy_->publish_decode_load(state);
 
   // Finalize
@@ -739,7 +900,8 @@ void ContinuousScheduler::step_with_schedule_overlap(
 void ContinuousScheduler::generate() {
   bool batch_empty = false;
   while (num_pending_requests() > 0 || !batch_empty ||
-         request_queue_.size() > 0) {
+         request_queue_.size() > 0 ||
+         rerank_waiting_members_.load(std::memory_order_relaxed) > 0) {
     // build a batch of requests/sequences
     const auto timeout = absl::Milliseconds(50);
     std::vector<Batch> batch = schedule_request(timeout);

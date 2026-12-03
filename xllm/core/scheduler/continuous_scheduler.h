@@ -54,6 +54,7 @@ class RequestPriorityQueue;
 class SchedulerPolicy;
 class LinearPrefixAdmissionPolicy;
 struct SchedulerState;
+struct ScheduleBudget;
 
 struct DecodeRestoreEntry {
   std::shared_ptr<Request> request;
@@ -180,6 +181,9 @@ class ContinuousScheduler : public Scheduler {
 
   bool add_request(std::shared_ptr<Request>& request) override;
 
+  Status add_rerank_group(
+      std::vector<std::shared_ptr<Request>> requests) override;
+
   void step(const absl::Duration& timeout) override;
 
   void generate() override;
@@ -201,6 +205,7 @@ class ContinuousScheduler : public Scheduler {
   uint32_t get_waiting_requests_num() const override {
     return prefill_queue_->size() + chunk_queue_->size() +
            decode_restore_waiting_.size() +
+           rerank_waiting_members_.load(std::memory_order_relaxed) +
            prefetching_requests_.load(std::memory_order_relaxed);
   }
 
@@ -244,6 +249,8 @@ class ContinuousScheduler : public Scheduler {
   bool is_paused() const;
 
  private:
+  static constexpr absl::Duration kRerankGroupMaxQueueWait = absl::Seconds(30);
+
   // Drive the PAUSING -> PAUSED transition from within step(). Returns true if
   // the scheduler is paused (caller should skip normal scheduling).
   bool try_complete_pause();
@@ -259,6 +266,14 @@ class ContinuousScheduler : public Scheduler {
   virtual void append_request_queue_metrics(
       std::vector<std::pair<std::string, size_t>>&) {}
   void clear_mtp_bootstrap(Request* request);
+  // Whole groups stay outside ordinary queues until a complete forward fits.
+  // The mutex protects producer publication; only the scheduler executes them.
+  std::mutex rerank_group_mutex_;
+  std::deque<std::vector<std::shared_ptr<Request>>> rerank_groups_;
+  std::atomic<size_t> rerank_waiting_members_{0};
+  uint64_t rerank_step_id_ = 0;
+  void schedule_rerank_group(ScheduleBudget& budget);
+
   virtual void enqueue_ready_request(std::shared_ptr<Request> request);
   virtual void release_failed_request(const std::shared_ptr<Request>& request) {
   }

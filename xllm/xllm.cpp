@@ -413,6 +413,41 @@ void prepare_terminal_shutdown() {
   exit_without_python_teardown(exit_code);
 }
 
+void validate_rerank_config(const ModelConfig& model_config,
+                            ParallelConfig& parallel_config,
+                            DisaggPDConfig& disagg_pd_config,
+                            SchedulerConfig& scheduler_config,
+                            SpeculativeConfig& speculative_config) {
+  if (!model_config.enable_qwen3_reranker()) {
+    return;
+  }
+
+  CHECK_EQ(parallel_config.dp_size(), 1)
+      << "Qwen3 rerank requires --dp_size=1.";
+  CHECK_EQ(parallel_config.cp_size(), 1)
+      << "Qwen3 rerank requires --cp_size=1.";
+  if (disagg_pd_config.enable_disagg_pd()) {
+    LOG(WARNING) << "Qwen3 rerank requires standalone scheduling; forcing "
+                    "enable_disagg_pd=false.";
+    disagg_pd_config.enable_disagg_pd(false);
+  }
+  if (scheduler_config.enable_schedule_overlap()) {
+    LOG(WARNING) << "Qwen3 rerank requires non-overlap scheduling; forcing "
+                    "enable_schedule_overlap=false.";
+    scheduler_config.enable_schedule_overlap(false);
+  }
+  if (speculative_config.num_speculative_tokens() != 0) {
+    LOG(WARNING) << "Qwen3 rerank does not use speculative decoding; forcing "
+                    "num_speculative_tokens=0.";
+    speculative_config.num_speculative_tokens(0);
+  }
+  if (!speculative_config.draft_model().empty()) {
+    LOG(WARNING) << "Qwen3 rerank does not use a draft model; clearing "
+                    "draft_model.";
+    speculative_config.draft_model("");
+  }
+}
+
 }  // namespace
 
 void validate_config(const std::string& model_type) {
@@ -512,6 +547,11 @@ void validate_config(const std::string& model_type) {
   }
 
   validate_jev_config(model_args);
+  validate_rerank_config(model_config,
+                         parallel_config,
+                         disagg_pd_config,
+                         scheduler_config,
+                         speculative_config);
 
   if (kv_cache_store_config.enable_kvcache_store()) {
     CHECK(kv_cache_config.enable_prefix_cache())

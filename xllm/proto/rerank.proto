@@ -19,6 +19,7 @@ option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
+import "observability.proto";
 
 message RerankRequest {
   string model = 1;
@@ -30,6 +31,19 @@ message RerankRequest {
   optional string user = 6;
 
   optional string service_request_id = 7;
+  // Service-owned whole-query identity; never copied to per-item generation
+  // response routing. The complete score response stays on this HTTP call.
+  RequestCorrelation correlation = 8;
+  RerankRouting routing = 9;
+  optional string source_xservice_addr = 10;
+  repeated int32 routing_prompt_token_ids = 11;
+  string routing_prompt_schema = 12;
+}
+
+message RerankRouting {
+  string prefill_name = 1;
+  string decode_name = 2;
+  string decode_incarnation_id = 3;
 }
 
 message RerankDocument {

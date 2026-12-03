@@ -197,6 +197,109 @@ void LLMMaster::handle_batch_request(std::vector<std::string> prompts,
   }
 }
 
+void LLMMaster::handle_rerank_group(std::vector<std::string> prompts,
+                                    std::vector<RequestParams> params,
+                                    Call* call,
+                                    BatchOutputCallback callback) {
+  CHECK_EQ(prompts.size(), params.size());
+  for (auto& param : params) {
+    if (!param.timing && call != nullptr) {
+      param.timing = call->request_timing();
+    }
+    param.timing = RequestTiming::start_ingress(std::move(param.timing));
+  }
+  scheduler_->incr_pending_requests(prompts.size());
+  threadpool_->schedule([this,
+                         prompts = std::move(prompts),
+                         params = std::move(params),
+                         call,
+                         callback = std::move(callback)]() mutable {
+    const size_t count = prompts.size();
+    size_t slots_owned_by_factory = 0;
+    SCOPE_GUARD([&] {
+      for (size_t index = 0; index < count; ++index) {
+        scheduler_->decr_pending_requests();
+      }
+      for (size_t index = slots_owned_by_factory; index < count; ++index) {
+        get_rate_limiter()->decrease_one_request();
+      }
+    });
+    std::vector<std::shared_ptr<Request>> requests;
+    requests.reserve(count);
+    Status failure;
+    bool admitted = false;
+    ScopeGuard timing_guard([&] {
+      if (!admitted) {
+        for (const auto& param : params) {
+          param.timing->update_from_finished_request(
+              /*generation_complete=*/false);
+        }
+      }
+    });
+    // Factory errors are captured until all-or-nothing submission is decided;
+    // they must not decrement the HTTP aggregator twice for the same member.
+    for (size_t index = 0; index < count; ++index) {
+      params[index].request_id += "-" + std::to_string(index);
+      // The group owns one HTTP score response. Per-item service IDs would
+      // select AsyncResponseProcessor's Generations push path and bypass the
+      // score aggregator when service registration is enabled.
+      params[index].service_request_id.clear();
+      params[index].source_xservice_addr.clear();
+      auto capture_error = [&failure](const RequestOutput& output) {
+        if (output.status.has_value()) {
+          failure = *output.status;
+        }
+        return true;
+      };
+      if (!params[index].verify_params(capture_error)) {
+        break;
+      }
+      ++slots_owned_by_factory;
+      auto preprocessing = std::make_shared<bool>(true);
+      auto preprocessing_error = std::make_shared<Status>();
+      auto request = request_factory_->create(
+          std::move(prompts[index]),
+          std::nullopt,
+          params[index],
+          call,
+          [index, callback, preprocessing, preprocessing_error](
+              const RequestOutput& output) {
+            if (*preprocessing) {
+              if (output.status.has_value()) {
+                *preprocessing_error = *output.status;
+              }
+              return true;
+            }
+            return callback(index, output);
+          });
+      *preprocessing = false;
+      if (request == nullptr) {
+        failure = preprocessing_error->ok()
+                      ? Status(StatusCode::INVALID_ARGUMENT,
+                               "Failed to preprocess complete rerank group")
+                      : *preprocessing_error;
+        break;
+      }
+      requests.emplace_back(std::move(request));
+    }
+    if (requests.size() == count) {
+      failure = scheduler_->add_rerank_group(requests);
+      admitted = failure.ok();
+    }
+    if (!failure.ok() || requests.size() != count) {
+      if (failure.ok()) {
+        failure = {StatusCode::INVALID_ARGUMENT, "Invalid rerank group"};
+      }
+      for (const auto& request : requests) {
+        request->record_timing_failure(failure);
+      }
+      for (size_t index = 0; index < count; ++index) {
+        callback(index, RequestOutput(Status(failure)));
+      }
+    }
+  });
+}
+
 void LLMMaster::handle_batch_request(
     std::vector<std::vector<Message>> conversations,
     std::vector<RequestParams> sps,

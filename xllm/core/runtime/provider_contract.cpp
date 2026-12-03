@@ -41,6 +41,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache/kv_cache_capacity.h"
 #include "core/platform/platform.h"
 #include "core/util/env_var.h"
@@ -845,6 +846,14 @@ collect_native_provider_descriptor_config(
       *error = "Native V2 serving backend is unknown for API features";
     }
     return std::nullopt;
+  }
+
+  if (aggregated && model_config.enable_qwen3_reranker() &&
+      parallel.dp_size() == 1 && parallel.cp_size() == 1 &&
+      !scheduler.enable_schedule_overlap() &&
+      SpeculativeConfig::get_instance().num_speculative_tokens() == 0 &&
+      !has_linear_attention_layers(model_args)) {
+    api_features.emplace_back("rerank_v2_ordered_prompt_v1");
   }
 
   if (*role == proto::ENGINE_ROLE_PREFILL && model_config.backend() == "vlm") {

@@ -526,6 +526,158 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
       "1", "1", "1", std::move(req_state), service_request_id);
 }
 
+// A small chunk budget deliberately cannot hold either full prompt. Atomic
+// rerank must bypass per-sequence chunking while respecting the batch budget.
+TEST(ContinuousSchedulerRerankTest, SchedulesWholePromptsInOneBatch) {
+  ScopedConfigValue<bool> mix_batch(
+      SchedulerConfig::get_instance().enable_mix_batch(), false);
+  LinearPrefixExecutionEngine engine(/*num_blocks=*/32, /*block_size=*/4);
+  auto options = create_scheduler_options(32, 4, 0, 4, 1);
+  options.enable_chunked_prefill(true);
+  options.enable_schedule_overlap(false);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto group = generate_request({9, 13},
+                                {1, 1},
+                                std::nullopt,
+                                std::nullopt,
+                                std::nullopt,
+                                std::nullopt,
+                                64);
+  for (const auto& request : group) {
+    request->state().output_func = [](const RequestOutput&) { return true; };
+  }
+  const Status admission = scheduler.add_rerank_group(group);
+  ASSERT_TRUE(admission.ok()) << admission.message();
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 2u);
+  auto batches = scheduler.prepare();
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_EQ(batches.front().size(), 2u);
+  EXPECT_EQ(scheduler.running_requests(), group);
+  EXPECT_EQ(scheduler.sequence_budgets(), (std::vector<size_t>{9, 13}));
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+  engine.step(batches);
+  // Finished group members are collected together; ordinary requests keep
+  // their existing scheduling path and chunk budget in the following round.
+  auto ordinary = generate_request(
+      {12}, {1}, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 64);
+  ordinary.front()->state().output_func = [](const RequestOutput&) {
+    return true;
+  };
+  ASSERT_TRUE(scheduler.add_request(ordinary.front()));
+  scheduler.prepare();
+  ASSERT_EQ(scheduler.running_requests().size(), 1u);
+  EXPECT_EQ(scheduler.running_requests().front(), ordinary.front());
+  EXPECT_EQ(scheduler.sequence_budgets(), (std::vector<size_t>{4}));
+  scheduler.wait_for_responses();
+}
+
+TEST(ContinuousSchedulerRerankTest, PacksMultipleWholeGroupsWithinBatchLimits) {
+  for (const auto& [max_tokens_per_batch, max_seqs_per_batch] :
+       std::vector<std::pair<int32_t, int32_t>>{{32, 6}, {48, 4}}) {
+    SCOPED_TRACE(max_tokens_per_batch);
+    SCOPED_TRACE(max_seqs_per_batch);
+    ScopedConfigValue<bool> mix_batch(
+        SchedulerConfig::get_instance().enable_mix_batch(), false);
+    LinearPrefixExecutionEngine engine(/*num_blocks=*/32, /*block_size=*/4);
+    auto options =
+        create_scheduler_options(max_tokens_per_batch,
+                                 max_seqs_per_batch,
+                                 /*num_speculative_tokens=*/0,
+                                 /*max_tokens_per_chunk_for_prefill=*/4,
+                                 /*dp_size=*/1);
+    options.enable_chunked_prefill(true);
+    options.enable_schedule_overlap(false);
+    TestContinuousScheduler scheduler(&engine, options);
+
+    std::vector<std::vector<std::shared_ptr<Request>>> groups;
+    groups.reserve(3);
+    for (int32_t index = 0; index < 3; ++index) {
+      auto group = generate_request({8, 8},
+                                    {1, 1},
+                                    std::nullopt,
+                                    std::nullopt,
+                                    std::nullopt,
+                                    std::nullopt,
+                                    64);
+      for (const auto& request : group) {
+        request->state().output_func = [](const RequestOutput&) {
+          return true;
+        };
+      }
+      const Status admission = scheduler.add_rerank_group(group);
+      ASSERT_TRUE(admission.ok()) << admission.message();
+      groups.emplace_back(std::move(group));
+    }
+
+    auto batches = scheduler.prepare();
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches.front().size(), 4u);
+    EXPECT_EQ(scheduler.sequence_budgets(), (std::vector<size_t>{8, 8, 8, 8}));
+    EXPECT_EQ(scheduler.get_waiting_requests_num(), 2u);
+    engine.step(batches);
+
+    batches = scheduler.prepare();
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches.front().size(), 2u);
+    EXPECT_EQ(scheduler.running_requests(), groups.back());
+    EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+    engine.step(batches);
+    scheduler.prepare();
+    scheduler.wait_for_responses();
+  }
+}
+
+TEST(ContinuousSchedulerRerankTest, RejectsOverBudgetWithoutPartialAdmission) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/4);
+  auto options = create_scheduler_options(16, 4, 0, 4, 1);
+  options.enable_schedule_overlap(false);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto group = generate_request({8, 9},
+                                {1, 1},
+                                std::nullopt,
+                                std::nullopt,
+                                std::nullopt,
+                                std::nullopt,
+                                64);
+  EXPECT_FALSE(scheduler.add_rerank_group(group).ok());
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+  EXPECT_TRUE(scheduler.prepare().front().empty());
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+}
+
+TEST(ContinuousSchedulerRerankTest, RollsBackPartialAllocationBeforeRetry) {
+  FakeEngine engine(/*num_blocks=*/5, /*block_size=*/4);
+  auto options = create_scheduler_options(16, 4, 0, 4, 1);
+  options.enable_schedule_overlap(false);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto blocker =
+      generate_request_with_prompt_tokens({1, 2, 3, 4, 5, 6, 7, 8, 9}, 1, 64);
+  blocker->sequences().front()->set_dp_rank(0);
+  auto* pool = engine.block_manager_pool();
+  ASSERT_TRUE(pool->allocate(blocker->sequences().front().get(), 9));
+  const auto used_before = pool->num_used_blocks();
+  auto group = generate_request({4, 4},
+                                {1, 1},
+                                std::nullopt,
+                                std::nullopt,
+                                std::nullopt,
+                                std::nullopt,
+                                64);
+  for (const auto& request : group) {
+    request->state().output_func = [](const RequestOutput&) { return true; };
+  }
+  const Status admission = scheduler.add_rerank_group(group);
+  ASSERT_TRUE(admission.ok()) << admission.message();
+  EXPECT_TRUE(scheduler.prepare().front().empty());
+  EXPECT_EQ(pool->num_used_blocks(), used_before);
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 2u);
+  pool->deallocate(blocker.get());
+  auto batches = scheduler.prepare();
+  EXPECT_EQ(batches.front().size(), 2u);
+  EXPECT_EQ(scheduler.running_requests(), group);
+  EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+}
+
 std::shared_ptr<Request> generate_linear_prefix_request(int32_t suffix,
                                                         int32_t dp_rank = 0) {
   std::vector<int32_t> tokens(24, suffix);

@@ -48,6 +48,14 @@ class Scheduler : public SchedulerBase {
   // add a new request to scheduler.
   virtual bool add_request(std::shared_ptr<Request>& request) = 0;
 
+  // Rerank-only atomic submission. Other scheduler implementations reject it
+  // explicitly rather than silently scheduling members independently.
+  virtual Status add_rerank_group(
+      std::vector<std::shared_ptr<Request>> /*requests*/) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Atomic rerank groups are unsupported by this scheduler"};
+  }
+
   virtual uint32_t get_waiting_requests_num() const = 0;
 
   virtual void get_latency_metrics(std::vector<int64_t>& ttft,
