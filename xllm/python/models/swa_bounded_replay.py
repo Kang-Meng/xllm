@@ -166,6 +166,14 @@ def run_swa_bounded_consumers(
     pre_mix = pre_mix.index_select(0, rows)
     positions = positions.index_select(0, rows)
     input_ids = input_ids.index_select(0, rows)
+    # Preserve slot-map identity across layers so they reuse the SWA ring write plan.
+    row_aligned_slot_maps = {
+        id(slots): slots
+        for layer_slots in dsa.slot_mappings
+        for slots in layer_slots
+        if slots is not None and slots.size(0) == original_rows
+    }
+    compact_slot_maps = {slot_id: slots.index_select(0, rows) for slot_id, slots in row_aligned_slot_maps.items()}
     compact_dsa = replace(
         dsa,
         seq_lens_q=torch.clamp(dsa.seq_lens_q, max=SWA_BOUNDED_QUERY_ROWS),
@@ -173,13 +181,7 @@ def run_swa_bounded_consumers(
         input_positions=positions,
         # SWA maps have one slot per input row. Compressed source planes
         # can have fewer rows (e.g. ratio 2); consumers never rewrite them.
-        slot_mappings=[
-            [
-                slots.index_select(0, rows) if slots is not None and slots.size(0) == original_rows else slots
-                for slots in group
-            ]
-            for group in dsa.slot_mappings
-        ],
+        slot_mappings=[[compact_slot_maps.get(id(slots), slots) for slots in layer] for layer in dsa.slot_mappings],
     )
     shared = context.attention_backend._shared_runtime()
     # The source forward still owns its old query partition at this boundary.

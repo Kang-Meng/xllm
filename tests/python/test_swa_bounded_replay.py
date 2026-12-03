@@ -101,7 +101,11 @@ def test_compaction_preserves_source_cache_and_final_output_slot(
     positions = torch.arange(rows)
     compressed_slots = torch.arange(max(1, rows // 2))
     dsa = _Dsa(
-        torch.tensor([logical_rows]), rows, positions, [[positions, compressed_slots, None]], torch.tensor([4096])
+        torch.tensor([logical_rows]),
+        rows,
+        positions,
+        [[positions, compressed_slots, None], [positions]],
+        torch.tensor([4096]),
     )
     metadata = SimpleNamespace(
         dsa_metadata=dsa,
@@ -137,8 +141,9 @@ def test_compaction_preserves_source_cache_and_final_output_slot(
         assert active.metadata.dp_execution_token_counts == (128, 1)
         assert active.metadata.raw_dp_execution_token_counts == (128, 0)
         assert active.metadata.dsa_metadata.seq_lens is dsa.seq_lens
-        compact_slots = active.metadata.dsa_metadata.slot_mappings[0]
+        compact_slots, other_layer_slots = active.metadata.dsa_metadata.slot_mappings
         torch.testing.assert_close(compact_slots[0], positions[-min(rows, 128) :])
+        assert other_layer_slots[0] is compact_slots[0]
         if rows > 1:
             assert compact_slots[1] is compressed_slots
         assert compact_slots[2] is None
