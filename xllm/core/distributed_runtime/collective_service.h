@@ -15,12 +15,16 @@ limitations under the License.
 
 #pragma once
 
-#include <absl/container/flat_hash_set.h>
 #if defined(USE_NPU)
 #include <hccl/hccl.h>
 #endif
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "common/macros.h"
 #include "worker.pb.h"
@@ -29,7 +33,10 @@ namespace xllm {
 
 class CollectiveService : public proto::Collective {
  public:
-  CollectiveService(int dp_group_num, int total_num, int device_idx);
+  CollectiveService(int dp_group_num,
+                    int total_num,
+                    int device_idx,
+                    int32_t host_cache_dp_size = 0);
   virtual ~CollectiveService() = default;
 
   void Sync(::google::protobuf::RpcController* controller,
@@ -39,6 +46,10 @@ class CollectiveService : public proto::Collective {
 
   // wait all worker connected
   std::unordered_map<int32_t, std::string> wait();
+  std::unordered_map<int32_t, std::string> wait(
+      std::chrono::steady_clock::time_point deadline);
+
+  std::vector<int32_t> host_cache_machines();
 
  private:
   DISALLOW_COPY_AND_ASSIGN(CollectiveService);
@@ -51,12 +62,18 @@ class CollectiveService : public proto::Collective {
 #endif
 
  private:
-  int total_num_ = 0;
+  int32_t total_num_ = 0;
+  int32_t host_cache_dp_size_ = 0;
 #if defined(USE_NPU)
   std::vector<HcclRootInfo> root_infos_;
 #endif
   std::mutex mutex_;
+  std::condition_variable registration_changed_;
   std::unordered_map<int32_t, std::string> addrs_map_;
+  std::unordered_map<int32_t, std::string> host_cache_domains_by_rank_;
+  std::unordered_map<std::string, std::string> host_cache_domains_by_boot_id_;
+  std::vector<int32_t> host_cache_machines_;
+  std::string startup_error_;
 };
 
 }  // namespace xllm

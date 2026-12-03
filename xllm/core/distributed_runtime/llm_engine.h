@@ -76,11 +76,7 @@ class LLMEngine : public Engine {
                       const int32_t dst_dp_rank,
                       const std::vector<KVTransferMapping>& mappings) override;
 
-  uint32_t host_transfer_worker_count() const override {
-    return dp_local_size_;
-  }
-
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
@@ -142,8 +138,7 @@ class LLMEngine : public Engine {
   void setup_workers(const runtime::Options& options);
   bool init_model(MasterStatus master_status = MasterStatus::WAKEUP);
   void init_eplb_manager();
-  KVCacheCapacity estimate_kv_cache_capacity();
-  bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
+  bool initialize_kv_cache();
   std::vector<ForwardInput> prepare_inputs(std::vector<Batch>& batch);
   void process_group_test();
 
@@ -157,7 +152,6 @@ class LLMEngine : public Engine {
   runtime::Options options_;
 
   // dtype
-  torch::ScalarType dtype_;
 
   // quantization args
   QuantArgs quant_args_;
@@ -167,14 +161,9 @@ class LLMEngine : public Engine {
   // access code for both local and remote workers, thereby
   // introducing an additional worker_client abstraction.
   std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
+  std::vector<uint32_t> store_worker_by_dp_;
 
   // config for kv cache
-  int64_t n_local_kv_heads_ = 0;
-  int64_t n_local_q_heads_ = 0;
-  int64_t head_dim_ = 0;
-  int64_t n_local_linear_v_heads_ = 0;
-  int64_t n_local_linear_k_heads_ = 0;
-  LinearAttentionPolicy linear_attention_policy_;
 
   // common frequently used args
   uint32_t dp_size_ = 1;

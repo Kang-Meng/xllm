@@ -27,7 +27,10 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/types.h"
 #include "framework/block/block.h"
+#include "framework/kv_cache/cache_layout_types.h"
 #include "framework/kv_cache/host_cache_plan.h"
+#include "framework/kv_cache/host_cache_plane_layout.h"
+#include "framework/kv_cache/host_cache_shared_arena.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/host_transfer/transfer.h"
@@ -57,6 +60,7 @@ class HierarchyKVCacheTransfer final {
     bool restore_owner = true;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
+    CacheTensorLayoutContext tensor_layout;
     const Stream* producer_stream = nullptr;
     std::string store_key_component;
   };
@@ -70,7 +74,9 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(int32_t, kv_split_size) = 1;
     PROPERTY(int32_t, kv_split_rank) = 0;
     PROPERTY(uint32_t, layers);
-    PROPERTY(double, host_blocks_factor) = 0.0;
+    PROPERTY(double, max_host_memory_utilization) = 0.0;
+    PROPERTY(double, store_memory_utilization) = 0.0;
+    PROPERTY(CacheBlockCounts, host_block_counts);
     PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
     PROPERTY(bool, enable_mla) = false;
@@ -82,6 +88,11 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(std::string, store_local_hostname) = "";
     PROPERTY(std::string, store_namespace) = "";
     PROPERTY(uint32_t, store_worker_id) = 0;
+    PROPERTY(int32_t, host_cache_world_size) = 0;
+    PROPERTY(int32_t, host_cache_local_rank) = 0;
+    PROPERTY(int32_t, host_cache_local_world_size) = 1;
+    PROPERTY(std::string, host_cache_instance_key) = "";
+    PROPERTY(std::vector<int32_t>, host_cache_token_stripe_by_rank) = {};
   };
 
   HierarchyKVCacheTransfer(const Options& options, const torch::Device& device);
@@ -108,6 +119,9 @@ class HierarchyKVCacheTransfer final {
       StoreGetStats* stats);
   std::vector<uint8_t> probe_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
+
+  bool owns_canonical_store() const;
+  CacheBlockCounts host_block_counts() const;
   std::optional<HostKVLoadHandle> take_load_handle(uint64_t batch_id);
   void set_layer_synchronizer(ModelInputParams& params);
   [[nodiscard]] bool supports_block_type(BlockType block_type) const;
@@ -115,6 +129,14 @@ class HierarchyKVCacheTransfer final {
                                          BlockType block_type) const;
 
  private:
+  struct HostPlanePlan {
+    HostCachePlaneLayout layout;
+    std::vector<int64_t> single_block_shape;
+    torch::ScalarType dtype = torch::kUInt8;
+    size_t bytes_per_block = 0;
+    bool local_writer = false;
+  };
+
   struct CacheDomain {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
@@ -124,28 +146,41 @@ class HierarchyKVCacheTransfer final {
     bool restore_owner = true;
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;
+    CacheTensorLayoutContext tensor_layout;
     HostCachePlan host_plan;
     std::map<int32_t, BlockType> group_resources;
+    std::map<int32_t, std::map<KVCacheTensorRole::Value, HostPlanePlan>>
+        canonical_planes;
     std::vector<HostPageAlignedRegion> host_regions;
     std::unique_ptr<HostKVLayout> host_layout;
     const Stream* producer_stream = nullptr;
     std::string store_key_component;
   };
 
-  HostKVLayout create_host_kv_layout(CacheDomain* domain,
-                                     int32_t* next_group_id) const;
+  std::vector<HostKVGroupLayout> plan_host_kv_groups(
+      CacheDomain* domain,
+      int32_t* next_group_id) const;
+  void allocate_host_kv_groups(CacheDomain* domain,
+                               std::vector<HostKVGroupLayout>* groups);
+  void plan_canonical_host_kv_groups(
+      CacheDomain* domain,
+      const std::vector<HostKVGroupLayout>& groups) const;
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info,
       TransferType transfer_type) const;
   const CacheDomain* host_backed_device_domain() const;
 
   uint32_t offload(const std::vector<BlockTransferInfo>& block_transfer_info);
+  uint32_t put_to_store(
+      const std::vector<BlockTransferInfo>& block_transfer_info);
+  bool offload_to_host(const HostKVRequest& request);
   bool load_from_host(HostKVRequest request, const HostKVLoadHandle& handle);
 
   Options options_;
   Device device_;
   std::unique_ptr<ThreadPool> load_threadpool_;
 
+  std::unique_ptr<HostCacheSharedArena> host_cache_arena_;
   std::vector<CacheDomain> cache_domains_;
   bool registration_finalized_ = false;
   bool shutdown_ = false;

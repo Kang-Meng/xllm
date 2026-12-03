@@ -22,7 +22,7 @@ xLLM 将 Device Prefix Cache 扩展为三级缓存：
 
 - **etcd**：注册计算实例并同步服务元数据。
 - **xLLM Service**：路由请求并管理 Fused 或 PD 分离实例。
-- **HierarchyBlockManagerPool**：探测 Device/Host Prefix Cache，生成 G2H、H2D 和 D2H2G 计划，并在异步任务完成后发布或释放 Block。
+- **HierarchyBlockManagerPool**：探测 Device/Host Prefix Cache，生成 G2H、H2D 和 D2H → H2G 计划，并在异步任务完成后发布或释放 Block。
 - **HierarchyKVCacheTransfer**：统一注册主模型与 Draft 模型缓存域，创建 Host Cache，并执行 Host↔Device 拷贝。
 - **KVCacheStore**：将逻辑 Block 映射为一个或多个 Mooncake 对象，执行批量读取、写入和逻辑命中聚合。
 - **xLLM Worker**：持有 Device/Host KV Cache、`HierarchyKVCacheTransfer` 和 `KVCacheStore`，并执行推理。
@@ -44,9 +44,9 @@ xLLM 将 Device Prefix Cache 扩展为三级缓存：
 
 `KV` 是普通/Qwen 等模型的注意力缓存。`SWA`、`C4` 和 `C128` 是 DeepSeek-V4 类压缩缓存的三个独立池：`C4` 和 `C128` 必须完整，`SWA` 只需要覆盖每个可恢复 `C128` 检查点之前的窗口。Decode 侧的 `SWA` Host leaf 仅用于写回，不参与前缀探测或 Host 恢复。
 
-启用线性注意力（GDN/KDA）时，KV 和 recurrent state 使用独立的 Host block 池，两个池分别按 `host_blocks_factor` 扩容。`LINEAR` 的 Host 传输只保存已提交状态：设备上的 Conv 历史只复制前 3 行，SSM 只复制当前 slot 的第一个 checkpoint 行；Prefill 最多保留 `[restore, live]` 两个 rolling slot。`EMBEDDING` 是投机解码的 per-sequence embedding slot，不属于层级 KV transfer，也不会生成 Mooncake Store 对象。
+启用线性注意力（GDN/KDA）时，KV 和 recurrent state 使用独立的 Host block 池。Prefill 每组 Host block 含一个 LINEAR 槽位及一个 chunk 所需的 KV blocks，checkpoint 按逻辑 KV block 对齐。`LINEAR` 的 Host 传输只保存已提交状态：设备上的 Conv 历史只复制前 3 行，SSM 只复制当前 slot 的第一个 checkpoint 行；Prefill 最多保留 `[restore, live]` 两个 rolling slot。`EMBEDDING` 是投机解码的 per-sequence embedding slot，不属于层级 KV transfer，也不会生成 Mooncake Store 对象。
 
-需要注意，当前 `HierarchyKVCacheTransfer` 已支持 `LINEAR` 的 H2D 和 D2H2G 拷贝，但 `HierarchyBlockManagerPool` 的 Mooncake G2H 预取单元仍只完整实现了 `FLAT_KV` 和 `SWA_COMPRESSED`。因此 `FLAT_KV_LINEAR` 可以使用 Host 传输能力以及符合条件的 checkpoint 写回，但不应依赖当前版本的 Store 跨进程前缀预取；LINEAR 的 Store admission 和完整 rolling-state 生命周期仍待补齐。
+`FLAT_KV_LINEAR` 以每个 KV block 作为预取单元，并在对应 checkpoint 可用时一并恢复 recurrent state。KV 决定可复用前缀，checkpoint 命中和写入状态共同决定最后一个可复用的线性状态。无论参与 Worker 数量多少，逻辑命中数都按每个 block 计一次。
 
 ## 统一缓存域与 Store 键
 
@@ -60,14 +60,16 @@ xLLM 将 Device Prefix Cache 扩展为三级缓存：
 
 Store 初始化时会按 `BlockType` 构建索引。每个支持该 `BlockType` 的缓存域都会形成一个独立物理对象。例如，主模型和 Draft 模型都包含 `BlockType::KV` 时，一个逻辑 KV Block 会对应两个 Store 对象；若某个 `BlockType` 只存在于主模型，则只生成主模型对象。
 
-当前对象键使用 `xllm-kv-v3` 命名空间。`model_id` 和 `key_component` 使用长度前缀编码，哈希字段以 128 位二进制值追加。概念上由以下字段组成：
+NPU canonical Host Cache 使用 `xllm-kv-full-host-v1` 命名空间。键包含模型和缓存域标识、BlockType、完整逻辑布局的 schema hash 和逻辑块 hash。TP 分布、机器编号和本机 Host 槽位独立于对象键。
+
+其他后端的逐 Worker Store 路径使用 `xllm-kv-v5`。键包含实际 KV split 拓扑，分片资源的键还包含 TP 坐标。
 
 ```text
-非 MLA：xllm-kv-v3:<model_id>:<key_component>:<tp_size>:<tp_rank>
+非 MLA：xllm-kv-v5:<model_id>:<key_component>:<tp_size>:<tp_rank>
                    :<kv_split_size>:<kv_split_rank>:<block_type>
                    :<schema_hash><block_hash>
 
-MLA：   xllm-kv-v3:<model_id>:<key_component>:mla
+MLA：   xllm-kv-v5:<model_id>:<key_component>:mla
                    :<kv_split_size>:<kv_split_rank>:<block_type>
                    :<schema_hash><block_hash>
 ```
@@ -77,29 +79,29 @@ MLA：   xllm-kv-v3:<model_id>:<key_component>:mla
 - 非 MLA 缓存使用 `tp_size`、`tp_rank`、`kv_split_size`、`kv_split_rank` 和 `block_type` 隔离不同并行拓扑、Rank、KV 分片和缓存类型。这里的 `tp_size`/`tp_rank` 是当前 Store client 使用的有效本地 TP 拓扑，不一定等于全局进程 rank。
 - MLA KV Cache 使用固定的 `mla` 标识，不包含 `tp_size` 或 `tp_rank`；`kv_split_size` 和 `kv_split_rank` 仍然会进入对象键。`kv_split_size=1` 时 KV 未切分，所有 Rank 读取同一个对象且只有 TP Rank 0 写入；启用 KV split 后，每个 KV split rank 读写自己的 Store 对象。
 - `kv_split_size` 是有效的 KV 分片数，`kv_split_rank` 是当前 Worker 所属的分片编号。配置为 `0` 时有效值沿用 `cp_size`；配置为 `1` 时不切分 KV，`kv_split_rank` 固定为 `0`。
-- `schema_hash` 由并行模式、`BlockType` 以及单个 Block 内各 Tensor 的 role、dtype 和除 Host Block 数量之外的 shape 生成。因此只调整 `host_blocks_factor` 不会改变对象键；改变 KV/LINEAR/压缩布局、dtype、role 或单 Block shape 会自动进入新的键空间。
+- `schema_hash` 由并行模式、`BlockType` 以及单个 Block 内各 Tensor 的 role、dtype 和除 Host Block 数量之外的 shape 生成。因此只调整可分配的 Host block 数不会改变对象键；改变 KV/LINEAR/压缩布局、dtype、role 或单 Block shape 会自动进入新的键空间。
 - `block_hash` 是对应逻辑 Block 的 128 位内容哈希；对 `LINEAR` 则对应已提交 recurrent checkpoint 的状态哈希。
 
-Store API 以“逻辑 Block”为上层接口，以“缓存域对象”为物理请求。只有同一 Worker 内该逻辑 Block 对应的**全部物理对象**都读取成功，该 Worker 才会报告命中；随后 `PrefetchResult` 会对本次 DP rank 涉及的本地 Worker group 执行逻辑 AND。该 group 的大小是 `world_size / dp_size`，其中实际包含哪些 TP/CP worker 由后端拓扑决定，不应简单等同于 TP rank。启用 KV split 时，不同 `kv_split_rank` 使用不同对象键，不能混为同一份缓存。最终可发布的 Store 命中必须同时满足“所有缓存域完整”和“所需 Worker group 完整”。
+在 NPU 上启用共享 Host cache 时，同一 DP 的所有 rank 必须位于同一台机器，并共享该机的 Host arena。启动握手在分配 cache 前校验这一约束。同机 DP 共用一个 Block Manager。
+
+- D2H 为每个等价分片选择一个写入 rank；所有参与的 Worker 完成拷贝后，调度器发布 Host block。
+- 本机的 Store owner 读写完整逻辑块。Host 引用持有到写入完成，预取按已确认命中的逻辑块准入。
+- H2D 为每层、每个 role 恢复本 rank 的完整 block。交错的 head 分片通过拷贝流自己的暂存区搬运，前向计算等待对应层的就绪事件。
 
 ### KV split 与 Store
 
-KV split 与 Mooncake Store 可以同时启用。Store 会把每个逻辑 Block 按 `kv_split_size` 和 `kv_split_rank` 映射到独立的对象键，因此不同 KV shard 不会互相覆盖，也不会把一个 shard 的命中误判为完整 KV。Prefill 从 Store 恢复时，只有本次请求所需的 Worker group 和所有注册缓存域都命中，Block 才会挂载到 Host Prefix Cache。
-
-对 MLA 缓存，未切分时仍由 TP Rank 0 负责写入公共对象；切分后各 KV split rank 都会写入自己的对象。对投机解码，主模型和 Draft 模型仍然使用独立的 `key_component`，每个缓存域还会分别按 KV split 拆分，因此缺少任一 Draft shard 都会使对应逻辑 Block 视为未命中。
-
-`kv_split_size` 的可用取值由后端、模型和并行拓扑校验决定。常规 CP 配置下，`K` 应为正数并满足该后端要求（通常为 `cp_size` 的因子）；`0` 表示沿用 `cp_size`，`1` 表示不切分。如果期望不同实例复用同一批 Store 对象，它们必须使用一致的模型身份、缓存布局和有效 split 拓扑；不同 split 拓扑会进入不同键空间，不会交叉命中。
+`kv_split_size=0` 沿用 CP size，`kv_split_size=1` 禁用 token stripe。NPU canonical 对象存储完整逻辑槽，schema 记录槽位大小和 tensor 布局。逐 Worker 路径中不同 KV split rank 使用独立的 Store 键。发布完整逻辑单元需要所需缓存域和目的端均命中。
 
 ## Block 流转
 
-对 `FLAT_KV` 和 `SWA_COMPRESSED`，Fused 实例以及 PD 分离中的 Prefill 实例使用完整的 Mooncake 准入、Host 恢复和写回流程。Decode 也保持 Store 开启，用于自身的 Host/Mooncake 写回；但 Decode 的请求准入仍然只探测 Device Prefix。`FLAT_KV_LINEAR` 当前只保证 Host↔Device 传输和符合条件的 checkpoint 写回，不能套用下图的完整 Store 准入流程。启用投机解码时，下图中的一次逻辑 Block 操作会同时覆盖主模型和 Draft 模型中支持该 `BlockType` 的缓存域。
+融合实例以及 PD 分离中的 Prefill 实例对支持的缓存组合（包括 `FLAT_KV_LINEAR`）使用完整的 Mooncake 准入、Host 恢复和写回流程。Decode 也保持 Store 开启，用于自身的 Host/Mooncake 写回；但 Decode 的请求准入仍然只探测 Device Prefix。启用投机解码时，下图中的一次逻辑 Block 操作会同时覆盖主模型和 Draft 模型中支持该 `BlockType` 的缓存域。
 
 调度侧和执行侧的职责是分开的：
 
 - `HierarchyBlockManagerPool` 维护 `load_block_transfer_infos_` 和 `offload_block_pair_queues_`，负责 Block 所有权、Host 目标 Block 预留，以及完成回调中的 publish/free；它只生成和记录传输计划，不执行物理拷贝。
 - Worker 内的 `HierarchyKVCacheTransfer` 执行真实的 Host↔Device 分层拷贝和 Store get/put，创建 copy stream、event、`LayerSynchronizer`，并保存 `batch_id -> HostKVLoadHandle`。D2H 结果通过 future 返回调度侧，由 BlockManager 汇总后更新 Host Prefix Cache。
 
-写回不是等到请求 `deallocate` 时一次性触发。每轮 Forward 更新 HBM token cursor 后，下一轮 `allocate/grow` 会发布上一轮刚完成的 copy unit，并立即收集新的 D2H2G mapping：普通模型每满一个 KV block 收集一次，DeepSeek-V4 每满一个 `1 SWA + 32 C4 + 1 C128` 复合 unit 收集一次，Qwen3.5/GLM5.3 每满一个 chunked-prefill stride 收集一次。`deallocate` 只收集最后尚未入队的完整 unit 并释放 sequence。
+写回不是等到请求 `deallocate` 时一次性触发。每轮 Forward 更新 HBM token cursor 后，下一轮 `allocate/grow` 会发布上一轮刚完成的 copy unit，并立即收集新的 D2H → H2G mapping：普通模型每满一个 KV block 收集一次，DeepSeek-V4 每满一个 `1 SWA + 32 C4 + 1 C128` 复合 unit 收集一次，Qwen3.5/GLM5.3 每满一个 chunked-prefill stride 收集一次。`deallocate` 只收集最后尚未入队的完整 unit 并释放 sequence。
 
 下图箭头使用实现中的函数名；状态变化、线程关系和数据语义放在 `Note` 中说明。
 
@@ -134,7 +136,7 @@ sequenceDiagram
         BlockMgr->>Engine: LLMEngine::prefetch_from_storage()
         Engine->>Result: PrefetchResult::PrefetchResult()
 
-        par 本次 DP rank 涉及的所有本地 Worker 并行
+        par 本次 DP 所需的各个 Store 读取代表
             Engine->>Remote: RemoteWorker::prefetch_from_storage()
             Remote->>Channel: CommChannel::prefetch_from_storage()
             Channel->>Service: WorkerService::PrefetchFromStorage()
@@ -145,7 +147,7 @@ sequenceDiagram
                 Worker->>Store: KVCacheStore::batch_get_with_status()
                 Store-->>Worker: std::vector<uint8_t>
                 Worker-->>Service: std::vector<uint8_t> logical_hits
-                Service-->>Channel: uint8_t prefix_hit_units (brpc stream)
+                Service-->>Channel: 必需与可选 unit 的命中状态 (brpc stream)
                 Channel->>Result: PrefetchResult::record_batch_result()
                 Result-->>Channel: PrefetchControl
                 Channel-->>Service: PrefetchControl (brpc stream)
@@ -239,21 +241,16 @@ sequenceDiagram
             Engine-->>BlockMgr: vector<SemiFuture<uint32_t>>
             BlockMgr->>BlockMgr: folly::collectAll(...).thenValue()
 
-            par RemoteWorker copy_threadpool_ / Worker executor
+            par 各 Worker 执行 D2H
                 Remote->>Channel: CommChannel::transfer_kv_blocks(infos, promise)
                 Channel->>Service: WorkerService::TransferBlocks()
                 Service->>Worker: WorkerImpl::transfer_kv_blocks(batch_id, infos)
-                Note right of Worker: D2H2G 在 WorkerImpl 的单线程 executor 中<br/>排在上一轮 Forward 之后执行
                 Worker->>Worker: HierarchyKVCacheTransfer::transfer_kv_blocks()
                 Worker->>Worker: HierarchyKVCacheTransfer::offload()
                 Worker->>Worker: HierarchyKVCacheTransfer::offload_to_host()
                 Worker->>Copy: HostKVTransfer::offload(request)
                 Copy->>Copy: BasicHostKVTransfer::offload_impl() / CompactHostKVTransfer::offload_impl()
                 Note over Copy,Cache: HostKVTransfer::offload() 成功返回时<br/>Host tensors 已可供 CPU / Store 访问
-                Worker->>Store: KVCacheStore::batch_put()
-                Store-->>Worker: uint32_t put_count
-                Note right of Store: 未切分 MLA 的非 0 TP rank 在 batch_put() 内跳过；<br/>其他 Worker 写入各自对象或 KV shard
-                Note right of Worker: BatchPut 是 best-effort<br/>部分失败不改变 D2H 成功状态
                 Worker-->>Service: uint32_t block_count
                 Service-->>Channel: TransferStatus.success_cnt
                 Channel-->>Remote: folly::Promise<uint32_t>::setValue()
@@ -262,7 +259,12 @@ sequenceDiagram
             Note right of BlockMgr: 检查 Worker 数量与每个返回的 block count
             BlockMgr->>BlockMgr: CompositeBlockManager::deallocate(device_blocks)
             BlockMgr->>BlockMgr: finalize_host_blocks(copy_ok, ...)
-            Note right of BlockMgr: copy_ok 时先 cache_blocks()；失败不发布<br/>两条路径最终都 deallocate Host 持有引用
+            opt D2H 全部成功且开启 Store
+                BlockMgr->>Engine: 保留 Host block 并下发 H2G
+                Engine->>Remote: 向 Store 写入代表发 TransferBlocks
+                Remote->>Store: KVCacheStore::batch_put()
+                Store-->>BlockMgr: Store 写入结果
+            end
         end
 
         opt sequence 完成或被取消
@@ -288,7 +290,7 @@ sequenceDiagram
 
 - G2H 预取会同时读取主模型和 Draft 模型对象。任一对象缺失时，该逻辑 Block 都按 miss 处理，避免只恢复主模型而让 Draft 状态不完整。
 - H2D 和 D2H 请求会分别生成 `target_mappings` 与 `draft_mappings`，但在同一 `batch_id` 和 Layer Synchronizer 下推进。
-- D2H2G 写回会先把两个缓存域复制到各自 Host Cache，再由同一个 `KVCacheStore` 写入各自键空间。
+- D2H → H2G 写回会先把两个缓存域复制到各自 Host Cache，再由同一个 `KVCacheStore` 写入各自键空间。
 - Draft 键自动包含投机算法和 Draft 来源。更换 Draft 路径会产生新键；若在原路径原地替换权重，应同时更换 `model_id`。
 
 普通非投机推理仍只注册 `main` 缓存域，行为与此前单域 Store 一致。
@@ -331,7 +333,7 @@ sequenceDiagram
         PWorker->>PWorker: HierarchyKVCacheTransfer::prefetch_kv_blocks()
         PWorker->>Store: KVCacheStore::batch_get_with_status()
         Store-->>PWorker: std::vector<uint8_t>
-        PWorker-->>PRemote: uint8_t prefix_hit_units (brpc stream)
+        PWorker-->>PRemote: 必需与可选 unit 的命中状态 (brpc stream)
         PRemote->>PResult: PrefetchResult::record_batch_result()
         PRemote->>PResult: PrefetchResult::mark_worker_ended()
         PResult-->>PBlock: DoneCallback(common_hit_units)
@@ -382,7 +384,7 @@ sequenceDiagram
                 PWorker->>PWorker: load_threadpool_->schedule(load_from_host)
                 Note over PWorker,PCache: HierarchyKVCacheTransfer::load_from_host() 在 load_threadpool_ 中<br/>调用 HostKVTransfer::load()，执行分层 H2D 并记录 events
             end
-            opt 存在上一轮完成的 D2H2G mapping
+            opt 存在上一轮完成的 D2H → H2G mapping
                 PBlock->>PBlock: transfer_offload_blocks()
                 PBlock->>PEngine: LLMEngine::transfer_kv_blocks(dp_rank, infos)
                 PEngine->>PRemote: RemoteWorker::transfer_kv_blocks(infos)
@@ -395,11 +397,15 @@ sequenceDiagram
                 PWorker->>PWorker: HierarchyKVCacheTransfer::offload()
                 PWorker->>PWorker: HierarchyKVCacheTransfer::offload_to_host()
                 Note over PWorker,PCache: HostKVTransfer::offload() 在 Worker 执行分层 D2H
-                PWorker->>Store: KVCacheStore::batch_put()
                 PWorker-->>PRemote: uint32_t block_count
                 PRemote-->>PBlock: folly::Promise<uint32_t>::setValue(block_count)
                 PBlock->>PBlock: CompositeBlockManager::deallocate(device_blocks)
                 PBlock->>PBlock: finalize_host_blocks(copy_ok, ...)
+                opt D2H 全部成功且开启 Store
+                    PBlock->>PEngine: 保留 Host block 并下发 H2G
+                    PEngine->>PWorker: 向 Store 写入代表发 TransferBlocks
+                    PWorker->>Store: KVCacheStore::batch_put()
+                end
             end
 
             PSched->>PEngine: LLMEngine::step(batches)
@@ -483,7 +489,7 @@ sequenceDiagram
 - 编译并安装 [xLLM](/zh/getting_started/quick_start/)。
 - 使用服务路由或 PD 分离时，安装 [xLLM Service](https://github.com/xLLM-AI/xllm-service)。
 - 编译或安装 Mooncake Store 的 `mooncake_master` 和 `mooncake_client`。
-- 预留足够的 Host 内存。`--host_blocks_factor > 1` 才会创建 Host Cache；启用 Mooncake Store 时还必须同时设置 `--enable_prefix_cache=true`，并满足 `--host_blocks_factor > 1`。
+- 为容器设置有限的内存上限并预留足够的 `/dev/shm`。设置 `--max_host_memory_utilization` 为正值启用 Host cache。启用 Mooncake Store 还需设置 `--store_memory_utilization` 为正值和 `--enable_prefix_cache=true`。Store 贡献容量向下取整到整 GiB，至少需要 1 GiB。
 - 使用 DeepSeek-V4 压缩缓存时，Host 容量按 `SWA`、`C4`、`C128` 分别分配；使用线性注意力时，`KV` 和 `LINEAR` 也分别占用 Host block 池。Host 内存不能只按普通 KV block 数估算。
 
 构建 xLLM 和随仓库提供的 Mooncake 二进制时，默认启用 Mooncake etcd 高可用后端：
@@ -495,7 +501,9 @@ cmake --build build/cmake.linux-aarch64-cpython-311 \
   --target mooncake_master mooncake_client -j32
 ```
 
-可直接复用的 HA master、独立 Store client 和 xLLM 参数脚本位于 `scripts/kvcache_store/`。
+当前按利用率预算的 CLI 路径依赖 NPU 共享 arena。MLU 的逐 Worker 传输入口支持进程内调用方显式传入 block 数。
+
+升级时，将启动参数和 JSON 配置中的 `host_blocks_factor` 和 `enable_kvcache_store` 迁移到上述两个内存利用率参数。同一实例的 Engine 和全部 Worker 需同时升级，因为 cache 分配 RPC 和传输类型已变更。新版使用独立的全量 Host Store 命名空间，首次启动后随 block 写入重新预热。
 
 ### 启动最小 Mooncake Store
 
@@ -551,8 +559,8 @@ mooncake_client \
 
 /path/to/xllm \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address="${MOONCAKE_HA_ENTRY}" \
   --store_metadata_server=P2PHANDSHAKE \
@@ -586,8 +594,8 @@ mooncake_client \
   --model=/path/to/model \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -638,8 +646,8 @@ stream 后的本 rank Store 快照，不能直接解释为全局可复用 KV 或
   --instance_role=PREFILL \
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -663,8 +671,8 @@ Decode 使用不同的本地 endpoint 区间开启 Store：
   --instance_role=DECODE \
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -680,7 +688,7 @@ Decode 使用不同的本地 endpoint 区间开启 Store：
 - H2D registration 不等待物理拷贝。Forward 通过 `batch_id` 挂载 `LayerSynchronizer`，并在对应计算层等待；Scheduler 不会收到 H2D-complete 回调。
 - 写回时，Host Prefix 是否发布只取决于所有参与 Worker 的 D2H 是否成功。Mooncake `BatchPut` 是 best-effort；Store 部分写入失败只记录日志，不会使已经成功的 Host copy 失效。
 - `BatchPut` 会先按对象键去重；Mooncake 返回“对象已存在”时视为成功，不覆盖已有对象。同一批次内的重复对象只写一次；一个逻辑 Block 只有在全部缓存域对象已存在或写入成功时才计入 Store 成功数。
-- 当前 Store 键版本为 `xllm-kv-v3`。Host Block 容量不参与 `schema_hash`，但 Tensor role、dtype、单 Block shape、TP 拓扑、`kv_split_size`、`kv_split_rank`、`BlockType` 和缓存域身份都会隔离键空间。键格式扩展后，旧版本生成的 Store 对象不会与当前对象匹配，需要重新写入。
+- Store 键编码缓存布局和缓存域。canonical schema 使用完整逻辑块，排除 Host 块数、机器归属和本机槽位。
 - 权重内容本身不会自动进入对象键。每次主模型或 Draft 模型权重、量化方式或其他可能影响 KV 数值的配置变化时，都应使用新的 `model_id`，并按需轮换或清理旧 Store namespace。
 - PD 场景中，Prefill 和 Decode 都需要开启 Store。两个角色会复用 Worker Rank，并且每个 Worker 会绑定 `base_port + worker_rank`，因此必须使用不重叠的 `store_local_hostname` 基础端口区间。
-- `FLAT_KV_LINEAR` 的 LINEAR 状态目前支持 Host↔Device 的已提交 checkpoint 拷贝，并可对符合条件的 checkpoint 执行 D2H2G；但它不在当前 Store G2H 预取单元路径中。需要跨进程复用 LINEAR 状态时，应先确认对应版本已实现完整的 admission 和 rolling-state 生命周期。
+- `FLAT_KV_LINEAR` 的 Store 预取以 KV block 作为前缀门控，并在对应已提交的 LINEAR checkpoint 存在时恢复该状态。若 checkpoint 缺失，可复用前缀会回退到命中向量和写入状态共同确认的最后一个 checkpoint。

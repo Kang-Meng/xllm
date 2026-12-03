@@ -72,7 +72,7 @@ class BlockManager {
     // leaves are wrapped in ConcurrentBlockManagerImpl when this (or
     // enable_disagg_pd) is set.
     PROPERTY(bool, enable_kvcache_store) = false;
-    // Whether host prefix-cache offload (host_blocks_factor > 1) is enabled.
+    // Whether host prefix-cache offload is enabled.
     // The D2H offload-completion callback frees device/host blocks from a folly
     // executor thread, so leaves are wrapped in ConcurrentBlockManagerImpl when
     // this is set to make those mutations thread-safe against the scheduler.

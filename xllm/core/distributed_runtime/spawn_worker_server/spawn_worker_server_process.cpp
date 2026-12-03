@@ -25,11 +25,14 @@ limitations under the License.
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_protocol.h"
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_server.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/lora/lora_config.h"
 #if defined(USE_NPU)
@@ -191,6 +194,9 @@ int main(int argc, char* argv[]) {
     xllm::KVCacheConfig::get_instance().from_json(worker_config);
     xllm::LoadConfig::get_instance().from_json(worker_config);
     xllm::MultimodalConfig::get_instance().from_json(worker_config);
+    xllm::SchedulerConfig::get_instance().from_json(worker_config);
+    xllm::ServiceConfig::get_instance().from_json(worker_config);
+    xllm::DisaggPDConfig::get_instance().from_json(worker_config);
     xllm::ModelConfig::get_instance().from_json(worker_config);
     xllm::SpeculativeConfig::get_instance().from_json(worker_config);
     xllm::LoRAConfig::get_instance().from_json(worker_config);

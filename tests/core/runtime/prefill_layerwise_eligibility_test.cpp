@@ -220,7 +220,7 @@ TEST(PrefillLayerwiseEligibilityTest, AdmitsIndependentHostAndStoreTiers) {
       .npu_kernel_backend("TORCH")
       .enable_disagg_pd(true)
       .instance_role(InstanceRole::PREFILL)
-      .host_blocks_factor(2.0)
+      .max_host_memory_utilization(0.8)
       .enable_kvcache_store(true);
   PrefillLayerwiseEligibility eligibility =
       build_prefill_layerwise_eligibility(options, "glm_moe_dsa", "python");

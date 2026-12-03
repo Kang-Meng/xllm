@@ -133,7 +133,7 @@ std::unique_ptr<KVCacheImpl> create_host_kv_cache_impl(
   // packed rows.
   CHECK(!create_options.mla_packed_c8())
       << "Host KV cache offload does not support the SFA C8 packed layout; "
-         "set --host_blocks_factor=0 or --kv_cache_dtype=auto.";
+         "set --max_host_memory_utilization=0 or --kv_cache_dtype=auto.";
   CHECK(!kv_cache_shape.has_grouped_cache_layout())
       << "Grouped Host tensors must be constructed from persistent cache "
          "views.";

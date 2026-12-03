@@ -59,7 +59,8 @@ std::optional<size_t> last_decode_step_checkpoint_row(
   if (!crosses_checkpoint(begin, cached_tokens, checkpoint_stride)) {
     return std::nullopt;
   }
-  return accepted_length;
+  const size_t boundary = cached_tokens / checkpoint_stride * checkpoint_stride;
+  return boundary - begin - 1;
 }
 
 LinearStateBlockManager::LinearStateBlockManager(const Options& options)

@@ -89,8 +89,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
 | `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. For the flat KV + LINEAR layout, Store reads use `prefetch_batch_size=1` and `prefetch_valid_blocks_per_batch=1` so each KV block is checked for a LINEAR checkpoint. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
-| `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. |
-| `enable_kvcache_store` | `bool` | `false` | Whether to enable KV Cache Store. |
+| `max_host_memory_utilization` | `double` | `0.0` | Container memory utilization ceiling in [0, 1]. A positive value enables Host cache. |
+| `store_memory_utilization` | `double` | `0.0` | Fraction of the budget beyond base Host cache contributed to Mooncake Store, in [0, 1). A positive value enables Store. |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store protocol, for example `tcp` or `rdma`. |
 | `store_rdma_devices` | `string` | `""` | Comma-separated RDMA HCAs for the embedded xLLM Store client. Empty means Mooncake auto-discovery. |
 | `store_master_server_address` | `string` | `""` | Store master address. Use `IP:Port` in standalone mode or `etcd://IP:Port;IP:Port;...` in etcd-backed HA mode. |

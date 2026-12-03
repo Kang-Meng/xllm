@@ -32,6 +32,10 @@ class DistManager {
     return worker_clients_;
   };
 
+  const std::vector<int32_t>& host_cache_machines() const {
+    return host_cache_machines_;
+  }
+
  private:
   DistManager() = default;
   DISALLOW_COPY_AND_ASSIGN(DistManager);
@@ -57,6 +61,7 @@ class DistManager {
   // For distributed serving
   std::vector<std::unique_ptr<WorkerServer>> servers_;
 
+  std::vector<int32_t> host_cache_machines_;
   std::string server_name_;
 };
 }  // namespace xllm

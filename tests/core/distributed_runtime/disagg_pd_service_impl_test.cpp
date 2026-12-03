@@ -95,7 +95,7 @@ class FakeEngine final : public Engine {
         .enable_prefix_cache(true)
         .enable_disagg_pd(true);
     tokenizer_ = std::make_unique<FakeTokenizer>();
-    block_manager_ = std::make_unique<BlockManagerPool>(options, /*dp_size=*/1);
+    block_manager_ = std::make_unique<BlockManagerPool>(options);
   }
 
   ForwardOutput step(std::vector<Batch>& /*batch*/) override {

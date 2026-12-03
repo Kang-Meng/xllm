@@ -19,11 +19,14 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "framework/config/scheduler_config.h"
+#include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
@@ -90,6 +93,66 @@ bool same_copy_layout(const BlockTypeTensorMap& lhs,
     }
   }
   return true;
+}
+
+std::vector<int64_t> host_role_shape(const torch::Tensor& tensor,
+                                     int64_t blocks,
+                                     size_t layers) {
+  std::vector<int64_t> shape = tensor.sizes().vec();
+  shape[0] = blocks;
+  shape.insert(shape.begin() + 1, static_cast<int64_t>(layers));
+  return shape;
+}
+
+std::vector<int64_t> canonical_role_shape(
+    const torch::Tensor& tensor,
+    KVCacheTensorRole role,
+    const CacheTensorLayoutContext& context,
+    const HostCachePlaneLayout& layout,
+    int32_t token_count) {
+  std::vector<int64_t> shape(tensor.sizes().begin() + 1, tensor.sizes().end());
+  CHECK(!shape.empty());
+  const size_t token_axis = context.head_major_layout ? 1 : 0;
+  if (token_count > 1) {
+    CHECK_LE(shape.at(token_axis),
+             std::numeric_limits<int64_t>::max() / token_count);
+    shape.at(token_axis) *= token_count;
+  }
+  size_t logical_bytes = 0;
+  for (const HostCacheLogicalComponent& component : layout.components) {
+    CHECK_LE(component.bytes,
+             std::numeric_limits<size_t>::max() - logical_bytes);
+    logical_bytes += component.bytes;
+  }
+  const size_t stripe_bytes = tensor[0].nbytes();
+  CHECK_GT(stripe_bytes, 0U);
+  CHECK_LE(stripe_bytes, std::numeric_limits<size_t>::max() / token_count);
+  const size_t local_bytes = stripe_bytes * token_count;
+  CHECK_GE(logical_bytes, local_bytes);
+  if (logical_bytes > local_bytes) {
+    const size_t axis = role == KVCacheTensorRole::CONV  ? shape.size() - 1
+                        : role == KVCacheTensorRole::SSM ? 1
+                                                         : 1 - token_axis;
+    const size_t dimension = static_cast<size_t>(shape.at(axis));
+    CHECK_GT(dimension, 0U);
+    CHECK_EQ(local_bytes % dimension, 0U);
+    const size_t bytes_per_element = local_bytes / dimension;
+    CHECK_EQ(logical_bytes % bytes_per_element, 0U);
+    const size_t logical_dimension = logical_bytes / bytes_per_element;
+    CHECK_LE(logical_dimension,
+             static_cast<size_t>(std::numeric_limits<int64_t>::max()));
+    shape.at(axis) = static_cast<int64_t>(logical_dimension);
+  }
+  return shape;
+}
+
+std::vector<int64_t> full_host_role_shape(
+    const std::vector<int64_t>& block_shape,
+    int64_t blocks,
+    size_t layers) {
+  std::vector<int64_t> shape{blocks, static_cast<int64_t>(layers)};
+  shape.insert(shape.end(), block_shape.begin(), block_shape.end());
+  return shape;
 }
 
 }  // namespace
@@ -162,6 +225,7 @@ HierarchyKVCacheTransfer::CacheHandle HierarchyKVCacheTransfer::register_cache(
   domain.restore_owner = registration.restore_owner;
   domain.kv_cache_shape = std::move(registration.kv_cache_shape);
   domain.create_options = std::move(registration.create_options);
+  domain.tensor_layout = registration.tensor_layout;
   domain.producer_stream = registration.producer_stream;
   domain.store_key_component = std::move(registration.store_key_component);
   const CacheHandle handle = domain.handle;
@@ -174,6 +238,18 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       << "Hierarchy KV cache registration is already finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
   CHECK(!cache_domains_.empty()) << "No KV cache domain is registered.";
+  const bool canonical = !options_.host_cache_token_stripe_by_rank().empty();
+  const bool use_budget = options_.max_host_memory_utilization() > 0.0;
+  const auto& explicit_counts = options_.host_block_counts();
+  CHECK(!use_budget || explicit_counts.empty())
+      << "Specify Host cache capacity or a memory budget.";
+  for (const auto& [type, count] : explicit_counts) {
+    CHECK_GT(count, 0);
+    CHECK_LE(count, std::numeric_limits<int32_t>::max());
+  }
+  CHECK(!use_budget || canonical)
+      << "Host cache memory budgeting requires the NPU shared arena.";
+  size_t store_bytes = 0;
 
   const Stream* producer_stream = cache_domains_.front().producer_stream;
   for (const CacheDomain& domain : cache_domains_) {
@@ -181,7 +257,25 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         << "All KV cache domains must share one producer stream in phase two.";
   }
 
-  if (options_.host_blocks_factor() > 1.0) {
+  if (use_budget || !explicit_counts.empty()) {
+    const int32_t dp_width = options_.kv_split_full_domain_size();
+    const int32_t local_world = options_.host_cache_local_world_size();
+    int32_t local_dp_count = 1;
+    if (canonical) {
+      const int32_t world = options_.host_cache_world_size() == 0
+                                ? local_world
+                                : options_.host_cache_world_size();
+      CHECK_GT(local_world, 0);
+      CHECK_GT(dp_width, 0);
+      CHECK_EQ(world % dp_width, 0);
+      CHECK_EQ(options_.host_cache_token_stripe_by_rank().size(), dp_width);
+      CHECK(!options_.host_cache_instance_key().empty());
+      if (use_budget) {
+        CHECK_EQ(local_world % dp_width, 0)
+            << "Each DP must fit on one machine for shared Host cache.";
+        local_dp_count = local_world / dp_width;
+      }
+    }
     int64_t max_layer_count = 0;
     std::vector<HostKVGroupLayout> combined_groups;
     const HostCachePlan* target_plan = nullptr;
@@ -190,11 +284,16 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         if (domain.role != role) {
           continue;
         }
+        // Decode needs LINEAR checkpoints when publishing to Store so a
+        // Prefill instance can restore the recurrent state of the prefix.
+        const InstanceRole role_for_plan =
+            use_budget && !options_.enable_kvcache_store()
+                ? options_.instance_role()
+                : InstanceRole{InstanceRole::DEFAULT};
         domain.host_plan = build_host_cache_plan(*domain.device_kv_caches,
                                                  domain.kv_cache_shape,
                                                  domain.create_options,
-                                                 options_.host_blocks_factor(),
-                                                 options_.instance_role(),
+                                                 role_for_plan,
                                                  domain.enable_mla,
                                                  target_plan);
         if (role == CacheRole::TARGET) {
@@ -203,15 +302,185 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       }
     }
     int32_t next_group_id = 0;
+    std::vector<std::vector<HostKVGroupLayout>> domain_plans;
+    domain_plans.reserve(cache_domains_.size());
     for (CacheDomain& domain : cache_domains_) {
+      domain_plans.emplace_back(plan_host_kv_groups(&domain, &next_group_id));
+      for (auto& [type, count] : domain.host_plan.block_counts) {
+        if (use_budget) {
+          CHECK_LE(count, std::numeric_limits<int32_t>::max() / local_dp_count);
+          count *= local_dp_count;
+        } else {
+          // A window-only draft uses the target KV slot IDs when there is
+          // no SWA leaf in the target.
+          const BlockType pool =
+              domain.role == CacheRole::DRAFT && type == BlockType::SWA &&
+                      target_plan != nullptr &&
+                      !target_plan->block_counts.contains(BlockType::SWA)
+                  ? BlockType::KV
+                  : type;
+          const auto capacity = explicit_counts.find(pool);
+          CHECK(capacity != explicit_counts.end())
+              << "Missing explicit Host capacity for block type "
+              << static_cast<int32_t>(pool);
+          count = capacity->second;
+        }
+      }
+    }
+#if defined(USE_NPU)
+    if (canonical) {
+      CacheBlockCounts ratios;
+      int64_t base_groups = 0;
+      struct Allocation {
+        CacheDomain* domain = nullptr;
+        BlockType resource = BlockType::KV;
+        int64_t blocks_per_group = 0;
+        size_t bytes_per_block = 0;
+      };
+      std::vector<Allocation> allocations;
+      if (use_budget) {
+        CHECK(target_plan != nullptr);
+        CHECK(target_plan->block_counts.contains(BlockType::KV));
+        const int64_t kv_width =
+            target_plan->block_size * options_.kv_split_size();
+        ratios = host_cache_block_ratios(
+            *target_plan,
+            kv_width,
+            SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill());
+        base_groups = host_cache_base_groups(target_plan->block_counts, ratios);
+      }
+      size_t payload_bytes = 0;
+      std::ostringstream layout_signature;
+      layout_signature << dp_width << ':' << local_dp_count << ':'
+                       << options_.kv_split_size() << ':'
+                       << options_.enable_kvcache_store();
+      for (size_t index = 0; index < domain_plans.size(); ++index) {
+        CacheDomain& domain = cache_domains_[index];
+        plan_canonical_host_kv_groups(&domain, domain_plans[index]);
+        layout_signature << ":domain=" << static_cast<int32_t>(domain.role);
+        for (const HostKVGroupLayout& group : domain_plans[index]) {
+          const BlockType resource = domain.group_resources.at(group.group_id);
+          layout_signature << ":group=" << group.group_id << ','
+                           << static_cast<int32_t>(resource);
+          const int64_t blocks = domain.host_plan.block_counts.at(resource);
+          int64_t blocks_per_group = blocks;
+          if (use_budget) {
+            const BlockType ratio_type =
+                resource == BlockType::SWA && !ratios.contains(BlockType::SWA)
+                    ? BlockType::KV
+                    : resource;
+            blocks_per_group = ratios.at(ratio_type);
+            base_groups =
+                std::max(base_groups, 1 + (blocks - 1) / blocks_per_group);
+          }
+          layout_signature << ',' << blocks_per_group;
+          for (const HostKVLayerLayout& layer : group.layers) {
+            layout_signature << ',' << layer.absolute_layer_id;
+          }
+          for (const auto& [role, plane] :
+               domain.canonical_planes.at(group.group_id)) {
+            allocations.push_back(
+                {&domain, resource, blocks_per_group, plane.bytes_per_block});
+            layout_signature << ":role=" << static_cast<int32_t>(role) << ','
+                             << static_cast<int32_t>(plane.dtype);
+            for (int64_t dim : plane.single_block_shape) {
+              layout_signature << ',' << dim;
+            }
+            for (size_t stripe : plane.layout.stripe_by_rank) {
+              layout_signature << ',' << stripe;
+            }
+            layout_signature << ';';
+            for (size_t writer : plane.layout.writer_by_stripe) {
+              layout_signature << ',' << writer;
+            }
+            for (const auto& component : plane.layout.components) {
+              layout_signature << ":component=" << component.name << ','
+                               << component.bytes;
+            }
+            for (const auto& regions : plane.layout.copies_by_stripe) {
+              layout_signature << ":stripe";
+              for (const HostCacheCopyRegion& region : regions) {
+                layout_signature << ":copy=" << region.host_offset << ','
+                                 << region.device_offset << ',' << region.bytes
+                                 << ',' << region.rows << ','
+                                 << region.host_stride << ','
+                                 << region.write_host;
+              }
+            }
+          }
+        }
+      }
+      const auto bytes_for_groups = [&](int64_t groups) {
+        constexpr size_t kTooLarge = std::numeric_limits<size_t>::max();
+        size_t payload = 0;
+        for (const Allocation& allocation : allocations) {
+          if (groups > std::numeric_limits<int32_t>::max() /
+                           allocation.blocks_per_group) {
+            return kTooLarge;
+          }
+          const size_t blocks =
+              static_cast<size_t>(groups * allocation.blocks_per_group);
+          const size_t aligned = HostCacheSharedArena::allocation_bytes(
+              allocation.bytes_per_block, blocks);
+          if (aligned > kTooLarge - payload) {
+            return kTooLarge;
+          }
+          payload += aligned;
+        }
+        return payload;
+      };
+      int64_t groups = 0;
+      const bool arena_owner = options_.host_cache_local_rank() == 0;
+      if (!use_budget) {
+        payload_bytes = bytes_for_groups(/*groups=*/1);
+      } else if (arena_owner) {
+        const size_t page_size = host_page_size();
+        const size_t base_bytes = bytes_for_groups(base_groups);
+        CHECK_LT(base_bytes, std::numeric_limits<size_t>::max() - page_size);
+        const HostCacheBudget budget =
+            plan_host_cache_budget(options_.max_host_memory_utilization(),
+                                   options_.store_memory_utilization(),
+                                   base_bytes + page_size);
+        groups = host_cache_groups_for_budget(
+            budget.payload_bytes - page_size, base_groups, bytes_for_groups);
+        payload_bytes = bytes_for_groups(groups);
+        store_bytes = budget.store_bytes;
+      }
+      host_cache_arena_ = std::make_unique<HostCacheSharedArena>(
+          options_.host_cache_instance_key() + ":canonical",
+          options_.host_cache_local_rank(),
+          local_world,
+          payload_bytes,
+          std::move(layout_signature).str());
+      if (use_budget) {
+        if (!arena_owner) {
+          groups =
+              host_cache_groups_for_budget(host_cache_arena_->payload_bytes(),
+                                           base_groups,
+                                           bytes_for_groups);
+        }
+        for (const Allocation& allocation : allocations) {
+          allocation.domain->host_plan.block_counts.at(allocation.resource) =
+              groups * allocation.blocks_per_group;
+        }
+      }
+    }
+#endif
+    for (size_t index = 0; index < domain_plans.size(); ++index) {
+      CacheDomain& domain = cache_domains_[index];
+      std::vector<HostKVGroupLayout>& groups = domain_plans[index];
+      allocate_host_kv_groups(&domain, &groups);
+      const int64_t layers =
+          static_cast<int64_t>(domain.device_kv_caches->size());
       domain.host_layout = std::make_unique<HostKVLayout>(
-          create_host_kv_layout(&domain, &next_group_id));
+          layers,
+          std::move(groups),
+          domain.host_backed_device ? torch::Device(torch::kCPU)
+                                    : static_cast<torch::Device>(device_));
       if (domain.host_backed_device) {
         continue;
       }
-      max_layer_count = std::max<int64_t>(
-          max_layer_count,
-          static_cast<int64_t>(domain.device_kv_caches->size()));
+      max_layer_count = std::max(max_layer_count, layers);
       const std::vector<HostKVGroupLayout>& domain_groups =
           domain.host_layout->groups();
       combined_groups.insert(
@@ -221,7 +490,8 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     if (!combined_groups.empty()) {
       HostKVTransferConfig config;
       config.layer_copy_batches = options_.layers_wise_copy_batchs();
-      config.mode = HostKVTransferMode::AUTO;
+      config.mode =
+          canonical ? HostKVTransferMode::BASIC : HostKVTransferMode::AUTO;
       host_kv_transfer_ = create_host_kv_transfer(
           HostKVLayout(max_layer_count, std::move(combined_groups), device_),
           device_,
@@ -230,8 +500,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     }
   }
 
-  if (options_.enable_kvcache_store()) {
-    CHECK(options_.host_blocks_factor() > 1.0)
+  if (options_.enable_kvcache_store() &&
+      (!canonical || options_.host_cache_local_rank() == 0)) {
+    CHECK(use_budget || !explicit_counts.empty())
         << "Mooncake Store requires Host cache capacity.";
     HostCacheStoreIndex store_index;
     for (CacheDomain& domain : cache_domains_) {
@@ -247,15 +518,27 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
           layer_ids.emplace_back(layer.absolute_layer_id);
         }
         const BlockType resource = domain.group_resources.at(group.group_id);
-        resource_groups[resource].emplace_back(
-            HostCacheStoreGroup{std::move(layer_ids), group.host_roles});
+        HostCacheStoreGroup store_group{std::move(layer_ids), group.host_roles};
+        if (canonical) {
+          for (auto& [role, plane] :
+               domain.canonical_planes.at(group.group_id)) {
+            store_group.logical_components.emplace(
+                role, std::move(plane.layout.components));
+          }
+        }
+        resource_groups[resource].emplace_back(std::move(store_group));
       }
       for (auto& [resource, groups] : resource_groups) {
         const bool replicated =
             resource == BlockType::KV && domain.host_plan.kv_tp_replicated;
+        const std::string key_component =
+            canonical
+                ? (domain.role == CacheRole::TARGET ? "target:" : "draft:") +
+                      domain.store_key_component
+                : domain.store_key_component;
         store_index[resource].emplace_back(HostCacheStoreEntry{
             domain.handle,
-            domain.store_key_component,
+            key_component,
             replicated,
             domain.role == CacheRole::TARGET,
             std::move(groups),
@@ -266,6 +549,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     }
 
     KVCacheStoreInitConfig store_config;
+    store_config.global_segment_size = store_bytes;
     const std::string store_local_hostname = make_store_local_hostname(
         options_.store_local_hostname(), options_.store_worker_id());
     store_config.localhost_name = store_local_hostname;
@@ -288,6 +572,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     // mode.
     store_config.cp_index_write_mode = declared_cp_index_write_mode();
     store_config.enable_mla = options_.enable_mla();
+    store_config.canonical = canonical;
     LOG(INFO) << "[Mooncake][StoreEngine] initialize, endpoint="
               << store_local_hostname << ", protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
@@ -316,6 +601,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
               << ", kv_split_rank=" << store_config.kv_split_rank
               << ", enable_mla=" << store_config.enable_mla;
   }
+  for (CacheDomain& domain : cache_domains_) {
+    domain.canonical_planes.clear();
+  }
   registration_finalized_ = true;
   return true;
 }
@@ -337,11 +625,12 @@ void HierarchyKVCacheTransfer::shutdown() {
     domain.host_layout.reset();
     domain.host_regions.clear();
   }
+  host_cache_arena_.reset();
   std::lock_guard<std::mutex> lock(mutex_);
   load_handles_.clear();
 }
 
-HostKVLayout HierarchyKVCacheTransfer::create_host_kv_layout(
+std::vector<HostKVGroupLayout> HierarchyKVCacheTransfer::plan_host_kv_groups(
     CacheDomain* domain,
     int32_t* next_group_id) const {
   CHECK(domain != nullptr);
@@ -355,6 +644,9 @@ HostKVLayout HierarchyKVCacheTransfer::create_host_kv_layout(
     const KVCache& cache = domain->device_kv_caches->at(layer_id);
     for (const BlockType resource :
          {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {
+      if (!domain->host_plan.block_counts.contains(resource)) {
+        continue;
+      }
       BlockTypeTensorMap tensors =
           cache.get_block_type_tensors(resource, /*checkpoint_row=*/0);
       if (tensors.empty()) {
@@ -391,31 +683,185 @@ HostKVLayout HierarchyKVCacheTransfer::create_host_kv_layout(
                             resource});
     }
   }
-  size_t allocation_count = 0;
+  return groups;
+}
+
+void HierarchyKVCacheTransfer::plan_canonical_host_kv_groups(
+    CacheDomain* domain,
+    const std::vector<HostKVGroupLayout>& groups) const {
+  const std::vector<int32_t>& token_stripes =
+      options_.host_cache_token_stripe_by_rank();
   for (const HostKVGroupLayout& group : groups) {
-    allocation_count += group.layers.front().device_roles.size();
-  }
-  domain->host_regions.reserve(allocation_count);
-  for (HostKVGroupLayout& group : groups) {
     const BlockType resource = domain->group_resources.at(group.group_id);
+    const HostKVLayerLayout& layer = group.layers.front();
+    const BlockTypeTensorMap raw =
+        layer.device_cache->get_block_type_tensors(resource, 0);
+    for (const auto& [role, tensor] : layer.device_roles) {
+      const bool indexer = role == KVCacheTensorRole::INDEX ||
+                           role == KVCacheTensorRole::INDEX_SCALE;
+      if (indexer) {
+        CHECK_EQ(declared_cp_index_write_mode(), kCpIndexWriteModeReplicated)
+            << "Sharded indexer is not supported by canonical Host cache.";
+      }
+      const bool split_tokens =
+          !indexer &&
+          (resource == BlockType::KV || resource == BlockType::SWA) &&
+          domain->kv_cache_shape.replicated_block_pages() <= 1;
+      torch::Tensor descriptor_tensor = raw.at(role);
+      CacheTensorLayoutContext context = domain->tensor_layout;
+      if (indexer) {
+        CHECK_EQ(descriptor_tensor.size(0) % tensor.size(0), 0);
+        context.index_pages_per_resource =
+            descriptor_tensor.size(0) / tensor.size(0);
+      }
+      if (resource == BlockType::LINEAR) {
+        descriptor_tensor = descriptor_tensor.narrow(0, 0, 1);
+        if (role == KVCacheTensorRole::SSM) {
+          descriptor_tensor = descriptor_tensor.squeeze(1);
+        }
+        context.linear_ssm_checkpoint_stride = 1;
+      }
+      CHECK_GT(context.tp_size, 0);
+      std::vector<HostCacheRankPlane> ranks;
+      ranks.reserve(token_stripes.size());
+      for (size_t rank = 0; rank < token_stripes.size(); ++rank) {
+        context.tp_rank = static_cast<int32_t>(rank) % context.tp_size;
+        if (context.linear_head_tp_size > 0) {
+          context.linear_head_tp_rank =
+              static_cast<int32_t>(rank) % context.linear_head_tp_size;
+        }
+        KVCacheTensor source{role,
+                             descriptor_tensor,
+                             cache_group_id(resource),
+                             resource == BlockType::LINEAR};
+        std::string error;
+        CHECK(describe_cache_tensor(context, &source, &error))
+            << "Cannot describe Host cache role " << source.role.to_string()
+            << ": " << error;
+        LogicalShardDescriptor& descriptor = source.shard_descriptor.value();
+        if (indexer && context.tp_size == 1) {
+          descriptor.kind = LogicalShardKind::REPLICATED;
+        }
+        if (!indexer && descriptor.kind == LogicalShardKind::REPLICATED &&
+            descriptor.spans.size() == 1 &&
+            descriptor.spans.front().repeat_count == 1 &&
+            descriptor.spans.front().bytes_per_region ==
+                descriptor_tensor[0].nbytes()) {
+          descriptor.spans.front().bytes_per_region = tensor[0].nbytes();
+        }
+        ranks.emplace_back(
+            HostCacheRankPlane{context.tp_rank,
+                               split_tokens ? token_stripes[rank] : 0,
+                               std::move(descriptor)});
+      }
+      const int32_t token_count = split_tokens ? options_.kv_split_size() : 1;
+      HostPlanePlan plane;
+      const size_t packed_rows =
+          role == KVCacheTensorRole::CONV ? tensor.size(1) : 1;
+      plane.layout = plan_host_cache_plane(
+          ranks, tensor[0].nbytes(), token_count, indexer, packed_rows);
+      const size_t dp_width = ranks.size();
+      const size_t global_rank = options_.store_worker_id();
+      if (options_.max_host_memory_utilization() > 0.0) {
+        // Startup registration verified every DP fits on one machine.
+        const size_t rank = global_rank % dp_width;
+        const size_t stripe = plane.layout.stripe_by_rank.at(rank);
+        plane.local_writer = plane.layout.writer_by_stripe.at(stripe) == rank;
+      } else {
+        // Every participating DP must provide this plane's full logical block
+        // on the machine. The uniform rank shapes produce either equivalent
+        // stripes or disjoint head/token ranges for each supported role.
+        const size_t node_width = options_.host_cache_local_world_size();
+        const size_t node_begin = global_rank / node_width * node_width;
+        const size_t node_end = node_begin + node_width;
+        for (size_t dp_begin = node_begin / dp_width * dp_width;
+             dp_begin < node_end;
+             dp_begin += dp_width) {
+          const size_t first = std::max(node_begin, dp_begin) - dp_begin;
+          const size_t end = std::min(node_end, dp_begin + dp_width) - dp_begin;
+          auto writers =
+              select_host_cache_plane_writers(plane.layout, first, end);
+          for (size_t stripe = 0; stripe < writers.size(); ++stripe) {
+            if (writers[stripe] != dp_width) {
+              continue;
+            }
+            const HostCacheRankPlane& missing =
+                ranks[plane.layout.writer_by_stripe[stripe]];
+            const LogicalSpan& span = missing.descriptor.spans.front();
+            LOG(FATAL) << "Host cache node " << node_begin / node_width
+                       << " lacks a complete block for DP "
+                       << dp_begin / dp_width << ", cache group "
+                       << group.group_id << ", role "
+                       << KVCacheTensorRole(role).to_string()
+                       << ", token stripe " << missing.token_stripe
+                       << ", logical range starting at "
+                       << span.logical_offset_bytes << " in "
+                       << span.logical_tensor;
+          }
+          if (dp_begin <= global_rank && global_rank < dp_begin + dp_width) {
+            const size_t rank = global_rank - dp_begin;
+            const size_t stripe = plane.layout.stripe_by_rank.at(rank);
+            plane.local_writer = writers[stripe] == rank;
+          }
+        }
+      }
+      plane.single_block_shape = full_host_role_shape(
+          canonical_role_shape(
+              tensor, role, context, plane.layout, token_count),
+          /*blocks=*/1,
+          group.layers.size());
+      plane.dtype = tensor.scalar_type();
+      plane.bytes_per_block = HostCacheSharedArena::tensor_bytes(
+          plane.single_block_shape, plane.dtype);
+      domain->canonical_planes[group.group_id].emplace(role, std::move(plane));
+    }
+  }
+}
+
+void HierarchyKVCacheTransfer::allocate_host_kv_groups(
+    CacheDomain* domain,
+    std::vector<HostKVGroupLayout>* groups) {
+  if (host_cache_arena_ == nullptr) {
+    size_t allocation_count = 0;
+    for (const HostKVGroupLayout& group : *groups) {
+      allocation_count += group.layers.front().device_roles.size();
+    }
+    domain->host_regions.reserve(allocation_count);
+  }
+  for (HostKVGroupLayout& group : *groups) {
+    const BlockType resource = domain->group_resources.at(group.group_id);
+    const int64_t blocks = domain->host_plan.block_counts.at(resource);
     for (const auto& [role, tensor] : group.layers.front().device_roles) {
-      std::vector<int64_t> shape = tensor.sizes().vec();
-      shape[0] = domain->host_plan.block_counts.at(resource);
-      shape.insert(shape.begin() + 1,
-                   static_cast<int64_t>(group.layers.size()));
       torch::Tensor host_tensor;
-      domain->host_regions.emplace_back();
-      create_host_page_aligned_tensor(shape,
-                                      tensor.scalar_type(),
-                                      &host_tensor,
-                                      &domain->host_regions.back());
+      if (!domain->canonical_planes.empty()) {
+        const HostPlanePlan& plane =
+            domain->canonical_planes.at(group.group_id).at(role);
+        const HostCachePlaneLayout& plan = plane.layout;
+        const size_t rank =
+            options_.store_worker_id() % options_.kv_split_full_domain_size();
+        const size_t local_stripe = plan.stripe_by_rank.at(rank);
+        std::vector<int64_t> shape = plane.single_block_shape;
+        shape.front() = blocks;
+        host_tensor = host_cache_arena_->allocate(shape, plane.dtype);
+        const auto& copies = plan.copies_by_stripe.at(local_stripe);
+        group.role_block_regions.emplace(role, copies);
+        if (!plane.local_writer ||
+            std::none_of(copies.begin(), copies.end(), [](const auto& region) {
+              return region.write_host;
+            })) {
+          group.offload_read_only_roles.insert(role);
+        }
+      } else {
+        domain->host_regions.emplace_back();
+        create_host_page_aligned_tensor(
+            host_role_shape(tensor, blocks, group.layers.size()),
+            tensor.scalar_type(),
+            &host_tensor,
+            &domain->host_regions.back());
+      }
       group.host_roles.emplace(role, std::move(host_tensor));
     }
   }
-  const torch::Device endpoint = domain->host_backed_device
-                                     ? torch::Device(torch::kCPU)
-                                     : static_cast<torch::Device>(device_);
-  return HostKVLayout(num_layers, std::move(groups), endpoint);
 }
 
 const HierarchyKVCacheTransfer::CacheDomain*
@@ -470,8 +916,10 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
   CHECK(!block_transfer_info.empty());
   device_.set_device();
   switch (block_transfer_info.front().transfer_type) {
-    case TransferType::D2H2G:
+    case TransferType::D2H:
       return offload(block_transfer_info);
+    case TransferType::H2G:
+      return put_to_store(block_transfer_info);
     case TransferType::H2D: {
       const bool has_host_backed_device =
           host_backed_device_domain() != nullptr;
@@ -552,6 +1000,21 @@ std::vector<uint8_t> HierarchyKVCacheTransfer::probe_kv_blocks(
   return kv_cache_store_->batch_exist(block_transfer_info);
 }
 
+bool HierarchyKVCacheTransfer::owns_canonical_store() const {
+  return !options_.host_cache_token_stripe_by_rank().empty() &&
+         kv_cache_store_ != nullptr;
+}
+
+CacheBlockCounts HierarchyKVCacheTransfer::host_block_counts() const {
+  CHECK(registration_finalized_);
+  for (const CacheDomain& domain : cache_domains_) {
+    if (domain.role == CacheRole::TARGET) {
+      return domain.host_plan.block_counts;
+    }
+  }
+  return {};
+}
+
 bool HierarchyKVCacheTransfer::supports_block_type(BlockType block_type) const {
   return std::any_of(cache_domains_.begin(),
                      cache_domains_.end(),
@@ -584,8 +1047,8 @@ uint32_t HierarchyKVCacheTransfer::offload(
   if (host_kv_transfer_ == nullptr && host_backed == nullptr) {
     return static_cast<uint32_t>(block_transfer_info.size());
   }
-  HostKVRequest request =
-      make_request(block_transfer_info, TransferType::D2H2G);
+  HostKVRequest request = make_request(
+      block_transfer_info, block_transfer_info.front().transfer_type);
   if (host_backed != nullptr) {
     if (!copy_host_backed_device_blocks(*host_backed->host_layout,
                                         request.target_mappings,
@@ -595,30 +1058,40 @@ uint32_t HierarchyKVCacheTransfer::offload(
     request.target_mappings.clear();
   }
   if ((!request.target_mappings.empty() || !request.draft_mappings.empty()) &&
-      !host_kv_transfer_->offload(request)) {
+      !offload_to_host(request)) {
     LOG(ERROR) << "Offload to Host cache failed.";
     return 0;
   }
-  if (kv_cache_store_ != nullptr) {
-    const uint32_t put_count = kv_cache_store_->batch_put(block_transfer_info);
-    if (put_count != block_transfer_info.size()) {
-      LOG(WARNING) << "Mooncake BatchPut partially failed: " << put_count << "/"
-                   << block_transfer_info.size();
-    }
-    VLOG(1) << "[Mooncake][OffloadPut] worker_rank="
-            << options_.store_worker_id() << ", tp_rank=" << options_.tp_rank()
-            << ", tp_size=" << options_.tp_size()
-            << ", cp_rank=" << options_.cp_rank()
-            << ", cp_size=" << options_.cp_size()
-            << ", kv_split_full_domain_size="
-            << options_.kv_split_full_domain_size()
-            << ", kv_split_size=" << options_.kv_split_size()
-            << ", kv_split_rank=" << options_.kv_split_rank()
-            << ", enable_mla=" << options_.enable_mla()
-            << ", blocks=" << block_transfer_info.size()
-            << ", success=" << put_count;
-  }
   return static_cast<uint32_t>(block_transfer_info.size());
+}
+
+uint32_t HierarchyKVCacheTransfer::put_to_store(
+    const std::vector<BlockTransferInfo>& block_transfer_info) {
+  if (kv_cache_store_ == nullptr) {
+    return 0;
+  }
+  const uint32_t put_count = kv_cache_store_->batch_put(block_transfer_info);
+  if (put_count != block_transfer_info.size()) {
+    LOG(WARNING) << "Mooncake BatchPut partially failed: " << put_count << "/"
+                 << block_transfer_info.size();
+  }
+  VLOG(1) << "[Mooncake][OffloadPut] worker_rank=" << options_.store_worker_id()
+          << ", tp_rank=" << options_.tp_rank()
+          << ", tp_size=" << options_.tp_size()
+          << ", cp_rank=" << options_.cp_rank()
+          << ", cp_size=" << options_.cp_size()
+          << ", kv_split_full_domain_size="
+          << options_.kv_split_full_domain_size()
+          << ", kv_split_size=" << options_.kv_split_size()
+          << ", kv_split_rank=" << options_.kv_split_rank()
+          << ", enable_mla=" << options_.enable_mla()
+          << ", blocks=" << block_transfer_info.size()
+          << ", success=" << put_count;
+  return put_count;
+}
+
+bool HierarchyKVCacheTransfer::offload_to_host(const HostKVRequest& request) {
+  return host_kv_transfer_->offload(request);
 }
 
 bool HierarchyKVCacheTransfer::load_from_host(HostKVRequest request,

@@ -36,6 +36,7 @@ struct MooncakeStoreBackendConfig {
   std::string metadata_server;
   std::string master_server_address;
   int32_t replica_num = 1;
+  size_t global_segment_size = 0;
 };
 
 class MooncakeStoreBackend final : public KVCacheStoreTransport {

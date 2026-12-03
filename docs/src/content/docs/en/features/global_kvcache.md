@@ -22,7 +22,7 @@ The deployment can contain the following components:
 
 - **etcd**: Registers compute instances and synchronizes service metadata.
 - **xLLM Service**: Routes requests and manages fused or disaggregated Prefill/Decode instances.
-- **HierarchyBlockManagerPool**: Probes the device and Host prefix caches, creates G2H, H2D, and D2H2G plans, and publishes or releases blocks after asynchronous work completes.
+- **HierarchyBlockManagerPool**: Probes the device and Host prefix caches, creates G2H, H2D, and D2H → H2G plans, and publishes or releases blocks after asynchronous work completes.
 - **HierarchyKVCacheTransfer**: Registers target and draft cache domains, creates Host caches, and performs Host-to-Device and Device-to-Host copies.
 - **KVCacheStore**: Maps each logical block to one or more Mooncake objects and performs batched reads, writes, and logical-hit aggregation.
 - **xLLM Worker**: Owns the device and Host KV caches, `HierarchyKVCacheTransfer`, and `KVCacheStore`, and executes inference.
@@ -44,9 +44,9 @@ The service-level architecture is shown below:
 
 `KV` is the attention cache used by ordinary and Qwen-family models. `SWA`, `C4`, and `C128` are independent pools in the DeepSeek-V4 compressed-cache layout. `C4` and `C128` must be complete, while `SWA` only needs to cover the window immediately before each restorable `C128` checkpoint. On Decode, the `SWA` Host leaf is write-back-only and does not participate in prefix probing or Host restoration.
 
-With linear attention (GDN/KDA), KV and recurrent state use separate Host block pools, each scaled by `host_blocks_factor`. Host transfer for `LINEAR` stores only committed state: it copies only the first three rows of the device Conv history and the first checkpoint row of the current SSM slot. Prefill retains at most two rolling slots, `[restore, live]`. `EMBEDDING` is a per-sequence speculative-decoding embedding slot; it is not part of hierarchical KV transfer and does not create Mooncake Store objects.
+With linear attention (GDN/KDA), KV and recurrent state use separate Host block pools. Each Prefill Host allocation group contains one LINEAR slot and the KV blocks for one chunk. Checkpoints use the logical KV block grid. Host transfer for `LINEAR` stores only committed state: it copies only the first three rows of the device Conv history and the first checkpoint row of the current SSM slot. Prefill retains at most two rolling slots, `[restore, live]`. `EMBEDDING` is a per-sequence speculative-decoding embedding slot; it is not part of hierarchical KV transfer and does not create Mooncake Store objects.
 
-`HierarchyKVCacheTransfer` currently supports H2D and D2H2G copies for `LINEAR`, but the Mooncake G2H prefetch unit in `HierarchyBlockManagerPool` is fully implemented only for `FLAT_KV` and `SWA_COMPRESSED`. Consequently, `FLAT_KV_LINEAR` can use Host transfer and eligible checkpoint write-back, but should not rely on the current Store path for cross-process prefix prefetch. Full Store admission and rolling-state lifetime management for `LINEAR` remain incomplete.
+`FLAT_KV_LINEAR` uses each KV block as a prefetch unit and includes the matching recurrent checkpoint when one is available. KV determines the reusable prefix, while checkpoint hit and write status select the last reusable linear state. Logical hit counts are reported once per block, independent of the number of participating workers.
 
 ## Unified Cache Domains and Store Keys
 
@@ -60,14 +60,16 @@ With linear attention (GDN/KDA), KV and recurrent state use separate Host block 
 
 During initialization, the Store builds an index by `BlockType`. Every cache domain that supports that `BlockType` produces a separate physical object. For example, when both the target and draft models contain `BlockType::KV`, one logical KV block maps to two Store objects. If a `BlockType` exists only in the target model, only the target object is generated.
 
-The current object-key namespace is `xllm-kv-v3`. `model_id` and `key_component` use length-prefixed encoding, while hash fields are appended as 128-bit binary values. Conceptually, a key contains the following fields:
+NPU canonical Host cache uses the `xllm-kv-full-host-v1` namespace. The key includes the model and cache-domain identities, BlockType, the complete logical layout's schema hash, and the logical block hash. TP placement, machine rank, and physical Host slot are independent of the key.
+
+The per-worker Store path on other backends uses `xllm-kv-v5`. Its keys include the effective KV split topology and, for sharded resources, the TP coordinates.
 
 ```text
-Non-MLA: xllm-kv-v3:<model_id>:<key_component>:<tp_size>:<tp_rank>
+Non-MLA: xllm-kv-v5:<model_id>:<key_component>:<tp_size>:<tp_rank>
                       :<kv_split_size>:<kv_split_rank>:<block_type>
                       :<schema_hash><block_hash>
 
-MLA:     xllm-kv-v3:<model_id>:<key_component>:mla
+MLA:     xllm-kv-v5:<model_id>:<key_component>:mla
                       :<kv_split_size>:<kv_split_rank>:<block_type>
                       :<schema_hash><block_hash>
 ```
@@ -77,29 +79,29 @@ MLA:     xllm-kv-v3:<model_id>:<key_component>:mla
 - Non-MLA caches use `tp_size`, `tp_rank`, `kv_split_size`, `kv_split_rank`, and `block_type` to isolate different parallel topologies, ranks, KV shards, and cache types. Here, `tp_size` and `tp_rank` are the effective local TP topology used by the Store client and do not necessarily equal the global process rank.
 - MLA KV cache uses a fixed `mla` marker and omits `tp_size` and `tp_rank`; `kv_split_size` and `kv_split_rank` remain part of the object key. With `kv_split_size=1`, KV is not sharded, every rank reads the same object, and only TP rank 0 writes it. With KV split enabled, each KV split rank reads and writes its own Store object.
 - `kv_split_size` is the effective number of KV shards, and `kv_split_rank` is the current Worker's shard index. A configured value of `0` inherits `cp_size`; `1` disables KV sharding and fixes `kv_split_rank` to `0`.
-- `schema_hash` is derived from the parallel mode, `BlockType`, and each tensor's role, dtype, and per-block shape, excluding the number of Host blocks. Changing only `host_blocks_factor` therefore does not change object keys. Changes to the KV/LINEAR/compressed layout, dtype, role, or per-block shape automatically select a new key space.
+- `schema_hash` is derived from the parallel mode, `BlockType`, and each tensor's role, dtype, and per-block shape, excluding the number of Host blocks. Changing the number of allocated Host blocks preserves the object keys. Changes to the KV/LINEAR/compressed layout, dtype, role, or per-block shape automatically select a new key space.
 - `block_hash` is the 128-bit content hash of the corresponding logical block. For `LINEAR`, it identifies the committed recurrent checkpoint state.
 
-The Store API exposes logical blocks to its caller and expands them into physical cache-domain requests internally. A worker reports a hit only when **all physical objects** for that logical block are read successfully. `PrefetchResult` then applies a logical AND across the local Worker group involved for the current DP rank. The group size is `world_size / dp_size`; which TP/CP workers it contains depends on the backend topology and must not be reduced to TP rank alone. With KV split enabled, different `kv_split_rank` values use different object keys and cannot be treated as the same cache copy. A Store hit is publishable only when every cache domain and every required Worker are complete.
+With shared Host cache enabled on NPU, all ranks of a DP must run on the same machine and share its Host arena. The registration handshake checks this placement before cache allocation. DPs on the same machine share a block manager.
+
+- On D2H, one writer per equivalent shard populates the Host block. The scheduler publishes the block after all participating workers complete their copies.
+- The machine's Store owner reads or writes the full logical block. Host references stay live until the write completes. Prefetch admission uses the confirmed logical-block hits.
+- On H2D, each consuming rank restores its local block for each layer and role. Interleaved head shards use a stream-owned staging buffer. Forward waits on the corresponding layer-ready event.
 
 ### KV Split and Store
 
-KV split can be enabled together with Mooncake Store. The Store maps every logical block to an independent object key for each `kv_split_size` and `kv_split_rank`, so one KV shard cannot overwrite another or be mistaken for a complete KV hit. During Store restoration on Prefill, a block is mounted into the Host Prefix Cache only when every registered cache domain and every Worker required by the request hit.
-
-For MLA cache, the unsharded configuration still lets only TP rank 0 write the shared object; with sharding enabled, every KV split rank writes its own object. Under speculative decoding, the target and draft models retain separate `key_component` values and each cache domain is further separated by KV split, so a missing draft shard makes the corresponding logical block a miss.
-
-Valid `kv_split_size` values are checked against the backend, model, and parallel topology. In a conventional CP configuration, `K` must be positive and meet the backend constraint, usually by dividing `cp_size`; `0` inherits `cp_size`, and `1` disables KV sharding. Instances that need to reuse the same Store objects must use the same model identity, cache layout, and effective split topology. Different split topologies occupy different key spaces and do not cross-hit.
+A configured `kv_split_size` of `0` inherits CP size and `1` disables token striping. NPU canonical objects store the whole logical slot. Its schema records the slot geometry and tensor layout, so readers need a compatible slot geometry. On the per-worker path, different KV split ranks use separate Store keys. Every required cache domain and destination must report a hit before the scheduler publishes the complete logical unit.
 
 ## Block Lifecycle
 
-For `FLAT_KV` and `SWA_COMPRESSED`, fused instances and the Prefill side of disaggregated PD use the complete Mooncake admission, Host restore, and write-back path. Decode keeps Store enabled for its Host/Mooncake write-back path, while its request-admission path remains Device-prefix-only. `FLAT_KV_LINEAR` currently guarantees only Host-to-Device and Device-to-Host transfer plus eligible checkpoint write-back; the complete Store-admission path in the diagram does not apply to it. With speculative decoding enabled, each logical block operation in the diagram covers every target or draft cache domain that supports its `BlockType`.
+Fused instances and the Prefill side of disaggregated PD use the complete Mooncake admission, Host restore, and write-back path for supported cache combinations, including `FLAT_KV_LINEAR`. Decode keeps Store enabled for its Host/Mooncake write-back path, while its request-admission path remains Device-prefix-only. With speculative decoding enabled, each logical block operation in the diagram covers every target or draft cache domain that supports its `BlockType`.
 
 Scheduling-side and execution-side responsibilities are separate:
 
 - `HierarchyBlockManagerPool` owns `load_block_transfer_infos_` and `offload_block_pair_queues_`, block ownership, Host destination reservation, and publish/free operations in completion callbacks. It generates and records transfer plans but does not perform physical copies.
 - In each Worker, `HierarchyKVCacheTransfer` performs the actual layer-wise Host-to-Device and Device-to-Host copies and Store get/put operations, creates copy streams, events, and `LayerSynchronizer`, and records `batch_id -> HostKVLoadHandle`. D2H results return to the scheduling side through futures, where the BlockManager aggregates them and updates the Host Prefix Cache.
 
-Write-back does not wait until request `deallocate`. After each Forward updates the HBM token cursor, the next `allocate/grow` publishes the copy unit completed by the previous Forward and immediately collects a new D2H2G mapping. Ordinary models collect once per complete KV block; DeepSeek-V4 collects once per `1 SWA + 32 C4 + 1 C128` composite unit; Qwen3.5/GLM5.3 collect once per chunked-prefill stride. `deallocate` only collects the final complete unit that has not yet been queued, then releases the sequence.
+Write-back does not wait until request `deallocate`. After each Forward updates the HBM token cursor, the next `allocate/grow` publishes the copy unit completed by the previous Forward and immediately collects a new D2H → H2G mapping. Ordinary models collect once per complete KV block; DeepSeek-V4 collects once per `1 SWA + 32 C4 + 1 C128` composite unit; Qwen3.5/GLM5.3 collect once per chunked-prefill stride. `deallocate` only collects the final complete unit that has not yet been queued, then releases the sequence.
 
 Arrows in the following diagram use function names from the implementation. State changes, thread relationships, and data semantics are described in `Note` entries.
 
@@ -134,7 +136,7 @@ sequenceDiagram
         BlockMgr->>Engine: LLMEngine::prefetch_from_storage()
         Engine->>Result: PrefetchResult::PrefetchResult()
 
-        par All local Workers involved in this DP rank
+        par Each required Store reader for this DP
             Engine->>Remote: RemoteWorker::prefetch_from_storage()
             Remote->>Channel: CommChannel::prefetch_from_storage()
             Channel->>Service: WorkerService::PrefetchFromStorage()
@@ -145,7 +147,7 @@ sequenceDiagram
                 Worker->>Store: KVCacheStore::batch_get_with_status()
                 Store-->>Worker: std::vector<uint8_t>
                 Worker-->>Service: std::vector<uint8_t> logical_hits
-                Service-->>Channel: uint8_t prefix_hit_units (brpc stream)
+                Service-->>Channel: gated and optional unit hits (brpc stream)
                 Channel->>Result: PrefetchResult::record_batch_result()
                 Result-->>Channel: PrefetchControl
                 Channel-->>Service: PrefetchControl (brpc stream)
@@ -239,21 +241,16 @@ sequenceDiagram
             Engine-->>BlockMgr: vector<SemiFuture<uint32_t>>
             BlockMgr->>BlockMgr: folly::collectAll(...).thenValue()
 
-            par RemoteWorker copy_threadpool_ / Worker executor
+            par D2H on the DP workers
                 Remote->>Channel: CommChannel::transfer_kv_blocks(infos, promise)
                 Channel->>Service: WorkerService::TransferBlocks()
                 Service->>Worker: WorkerImpl::transfer_kv_blocks(batch_id, infos)
-                Note right of Worker: WorkerImpl queues D2H2G on its single-threaded executor<br/>after the preceding Forward
                 Worker->>Worker: HierarchyKVCacheTransfer::transfer_kv_blocks()
                 Worker->>Worker: HierarchyKVCacheTransfer::offload()
                 Worker->>Worker: HierarchyKVCacheTransfer::offload_to_host()
                 Worker->>Copy: HostKVTransfer::offload(request)
                 Copy->>Copy: BasicHostKVTransfer::offload_impl() / CompactHostKVTransfer::offload_impl()
                 Note over Copy,Cache: When HostKVTransfer::offload() succeeds,<br/>Host tensors are safe for CPU and Store access
-                Worker->>Store: KVCacheStore::batch_put()
-                Store-->>Worker: uint32_t put_count
-                Note right of Store: Unsharded MLA skips inside batch_put() on non-zero TP ranks;<br/>other Workers write their own objects or KV shards
-                Note right of Worker: BatchPut is best-effort;<br/>partial failure does not change D2H success
                 Worker-->>Service: uint32_t block_count
                 Service-->>Channel: TransferStatus.success_cnt
                 Channel-->>Remote: folly::Promise<uint32_t>::setValue()
@@ -262,7 +259,12 @@ sequenceDiagram
             Note right of BlockMgr: Validate the Worker count and each returned block count
             BlockMgr->>BlockMgr: CompositeBlockManager::deallocate(device_blocks)
             BlockMgr->>BlockMgr: finalize_host_blocks(copy_ok, ...)
-            Note right of BlockMgr: On copy_ok, call cache_blocks() before release;<br/>both paths eventually deallocate the retained Host references
+            opt Every D2H succeeds and Store is enabled
+                BlockMgr->>Engine: H2G with retained Host blocks
+                Engine->>Remote: TransferBlocks on the Store writer
+                Remote->>Store: KVCacheStore::batch_put()
+                Store-->>BlockMgr: Store write result
+            end
         end
 
         opt Sequence completes or is cancelled
@@ -288,7 +290,7 @@ The unified cache domains have the following behavior:
 
 - G2H prefetch reads both target and draft objects. If any object is missing, the logical block is treated as a miss so xLLM never restores an incomplete draft state.
 - H2D and D2H requests create separate `target_mappings` and `draft_mappings`, but advance under the same `batch_id` and layer synchronizer.
-- D2H2G write-back first copies both cache domains into their Host caches, then writes each domain through the same `KVCacheStore` into its own key space.
+- D2H → H2G write-back first copies both cache domains into their Host caches, then writes each domain through the same `KVCacheStore` into its own key space.
 - Draft keys automatically include the speculative algorithm and draft source. Changing the draft path selects new keys. If weights are replaced in place at the same path, change `model_id` as well.
 
 Normal non-speculative inference still registers only the `main` cache domain and retains the previous single-domain behavior.
@@ -331,7 +333,7 @@ sequenceDiagram
         PWorker->>PWorker: HierarchyKVCacheTransfer::prefetch_kv_blocks()
         PWorker->>Store: KVCacheStore::batch_get_with_status()
         Store-->>PWorker: std::vector<uint8_t>
-        PWorker-->>PRemote: uint8_t prefix_hit_units (brpc stream)
+        PWorker-->>PRemote: gated and optional unit hits (brpc stream)
         PRemote->>PResult: PrefetchResult::record_batch_result()
         PRemote->>PResult: PrefetchResult::mark_worker_ended()
         PResult-->>PBlock: DoneCallback(common_hit_units)
@@ -382,7 +384,7 @@ sequenceDiagram
                 PWorker->>PWorker: load_threadpool_->schedule(load_from_host)
                 Note over PWorker,PCache: HierarchyKVCacheTransfer::load_from_host() calls HostKVTransfer::load()<br/>on load_threadpool_ to perform layer-wise H2D and record events
             end
-            opt D2H2G mappings completed by the previous round exist
+            opt D2H → H2G mappings completed by the previous round exist
                 PBlock->>PBlock: transfer_offload_blocks()
                 PBlock->>PEngine: LLMEngine::transfer_kv_blocks(dp_rank, infos)
                 PEngine->>PRemote: RemoteWorker::transfer_kv_blocks(infos)
@@ -395,11 +397,15 @@ sequenceDiagram
                 PWorker->>PWorker: HierarchyKVCacheTransfer::offload()
                 PWorker->>PWorker: HierarchyKVCacheTransfer::offload_to_host()
                 Note over PWorker,PCache: HostKVTransfer::offload() performs layer-wise D2H on the Worker
-                PWorker->>Store: KVCacheStore::batch_put()
                 PWorker-->>PRemote: uint32_t block_count
                 PRemote-->>PBlock: folly::Promise<uint32_t>::setValue(block_count)
                 PBlock->>PBlock: CompositeBlockManager::deallocate(device_blocks)
                 PBlock->>PBlock: finalize_host_blocks(copy_ok, ...)
+                opt Every D2H succeeds and Store is enabled
+                    PBlock->>PEngine: H2G with retained Host blocks
+                    PEngine->>PWorker: TransferBlocks on the Store writer
+                    PWorker->>Store: KVCacheStore::batch_put()
+                end
             end
 
             PSched->>PEngine: LLMEngine::step(batches)
@@ -483,7 +489,7 @@ The scheduler supports both `PUSH` and `PULL` through `kv_cache_transfer_mode`. 
 - Build and install [xLLM](/en/getting_started/quick_start/).
 - Install [xLLM Service](https://github.com/xLLM-AI/xllm-service) when service routing or disaggregated PD is required.
 - Build or install the Mooncake Store `mooncake_master` and `mooncake_client` binaries.
-- Reserve enough Host memory. `--host_blocks_factor > 1` is required to create Host Cache. Mooncake Store additionally requires `--enable_prefix_cache=true` together with `--host_blocks_factor > 1`.
+- Set a finite container memory limit and reserve enough space in `/dev/shm`. A positive `--max_host_memory_utilization` enables Host cache. Mooncake Store also requires a positive `--store_memory_utilization` and `--enable_prefix_cache=true`. The Store contribution rounds down to whole GiB and must be at least 1 GiB.
 - For DeepSeek-V4 compressed cache, Host capacity is allocated independently for `SWA`, `C4`, and `C128`. With linear attention, `KV` and `LINEAR` also consume separate Host block pools. Do not estimate Host memory from ordinary KV blocks alone.
 
 Mooncake's etcd-backed high availability backends are enabled by default when building xLLM and the bundled Mooncake binaries:
@@ -495,7 +501,9 @@ cmake --build build/cmake.linux-aarch64-cpython-311 \
   --target mooncake_master mooncake_client -j32
 ```
 
-Ready-to-use HA master, independent Store client, and xLLM argument scripts are available under `scripts/kvcache_store/`.
+The utilization-based CLI path currently requires the NPU shared arena. On MLU, the per-worker transfer path accepts explicit block counts from in-process callers.
+
+When upgrading, replace `--host_blocks_factor` and `--enable_kvcache_store` in launch scripts and JSON configuration with the two memory utilization settings. Upgrade the engine and all workers of an instance together. The cache allocation RPC and transfer types changed. The canonical Store namespace starts cold and fills as the new workers publish blocks.
 
 ### Start a Minimal Mooncake Store
 
@@ -551,8 +559,8 @@ mooncake_client \
 
 /path/to/xllm \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address="${MOONCAKE_HA_ENTRY}" \
   --store_metadata_server=P2PHANDSHAKE \
@@ -586,8 +594,8 @@ This step is required for service routing and disaggregated PD, but not for a st
   --model=/path/to/model \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -641,8 +649,8 @@ Use the normal [Disaggregated PD](/en/features/disagg_pd/) flags and enable Stor
   --instance_role=PREFILL \
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -666,8 +674,8 @@ Enable Store on Decode with a different local endpoint range:
   --instance_role=DECODE \
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
-  --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
+  --max_host_memory_utilization=0.8 \
+  --store_memory_utilization=0.2 \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -683,7 +691,7 @@ See the [CLI Reference](/en/cli_reference/) for all `KVCacheStoreConfig` paramet
 - H2D registration does not wait for the physical copy. Forward attaches a `LayerSynchronizer` using `batch_id` and waits at the corresponding layers. The Scheduler receives no H2D-complete callback.
 - Host Prefix publication depends only on successful D2H completion from every participating Worker. Mooncake `BatchPut` is best-effort; a partial Store write failure is logged but does not invalidate an already successful Host copy.
 - `BatchPut` first deduplicates object keys. Mooncake's "object already exists" result counts as success and does not overwrite the existing object. Duplicate objects in one batch are written only once. A logical block counts as a Store success only when every cache-domain object already exists or is written successfully.
-- The current Store key version is `xllm-kv-v3`. Host-block capacity is excluded from `schema_hash`, while tensor role, dtype, per-block shape, TP topology, `kv_split_size`, `kv_split_rank`, `BlockType`, and cache-domain identity isolate the key space. Objects written under older key formats do not match the current format and must be written again.
+- Store keys encode the cache layout and domain. The canonical schema uses the full logical block and excludes Host-block capacity, machine placement, and physical slots.
 - Weight contents are not automatically encoded in object keys. Use a new `model_id` whenever target or draft weights, quantization, or any other setting that can change KV values is updated, and rotate or clean the old Store namespace as needed.
 - In PD, Prefill and Decode both enable Store. They must use disjoint `store_local_hostname` base-port ranges because both roles reuse worker ranks and each worker binds `base_port + worker_rank`.
-- The `LINEAR` state in `FLAT_KV_LINEAR` currently supports committed-checkpoint copies between Host and Device and eligible D2H2G checkpoint write-back, but it is not part of the current Store G2H prefetch-unit path. Before relying on cross-process `LINEAR` reuse, verify that the deployed version implements complete admission and rolling-state lifetime management.
+- `FLAT_KV_LINEAR` Store prefetch uses KV blocks as its prefix gate and restores the corresponding committed linear checkpoint when present. A missing checkpoint limits the reusable prefix to the last checkpoint confirmed by the prefetch hit and write-status vectors.

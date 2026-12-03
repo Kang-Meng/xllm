@@ -22,6 +22,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
 #include <torch/torch.h>
+#include <unistd.h>
 
 #include <algorithm>
 
@@ -86,6 +87,7 @@ limitations under the License.
 #include "platform/cuda_profiler.h"
 #endif
 #include "core/distributed_runtime/master.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #if defined(USE_NPU)
@@ -97,6 +99,7 @@ limitations under the License.
 #include "core/runtime/worker_rendezvous.h"
 #include "framework/constraint/xgrammar_support.h"
 #include "framework/eplb/eplb_utils.h"
+#include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache/layerwise_split_layout.h"
 #include "framework/kv_cache/linear_state_restore.h"
@@ -635,11 +638,11 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         host_group,
         parallel_args_.kv_split_size_effective(),
         parallel_args_.kv_split_rank(),
-        /*load_resident_layer=*/options_.host_blocks_factor() > 1.0);
+        /*load_resident_layer=*/options_.host_cache_enabled());
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
   }
-  if (!target_configures_layerwise || options_.host_blocks_factor() > 1.0) {
+  if (!target_configures_layerwise || options_.host_cache_enabled()) {
     init_hierarchy_kv_cache_transfer(kv_cache_shape, create_options);
   }
 
@@ -788,6 +791,195 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
   DeviceMonitor::get_instance().set_weight_memory(
       device_id, total_memory - available_memory - torch_cache);
   return {available_memory + torch_cache, total_memory};
+}
+
+int64_t WorkerImpl::cache_budget_bytes() {
+  auto [available, total] = estimate_kv_cache_capacity();
+  GAUGE_SET(weight_size_in_kilobytes, (total - available) / 1024);
+  GAUGE_SET(total_memory_size_in_kilobytes, total / 1024);
+  if (options_.max_memory_utilization() < 1.0) {
+    available -=
+        static_cast<int64_t>(total * (1.0 - options_.max_memory_utilization()));
+  }
+  if (options_.max_cache_size() > 0) {
+    available = std::min(available, options_.max_cache_size());
+  }
+  return available - options_.max_encoder_cache_size() * 1024 * 1024;
+}
+
+KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {
+  const ModelArgs& args = context_.get_model_args();
+  const KVCacheConfig& config = KVCacheConfig::get_instance();
+  KVCacheEstimateOptions estimate;
+  estimate.dtype = dtype_;
+  estimate.kv_cache_dtype = options_.kv_cache_dtype();
+  estimate.indexer_cache_dtype = config.indexer_cache_dtype();
+  estimate.cache_size_in_bytes = bytes;
+  estimate.block_size = options_.block_size();
+  estimate.world_size = parallel_args_.world_size() / parallel_args_.dp_size() /
+                        parallel_args_.cp_size();
+  CHECK_GT(estimate.world_size, 0);
+  const int64_t kv_heads = args.n_kv_heads().value_or(args.n_heads());
+  estimate.n_local_kv_heads =
+      std::max<int64_t>(1, kv_heads / estimate.world_size);
+  if (has_linear_attention_layers(args)) {
+    const int64_t head_tp_size = linear_head_tp_size(linear_attention_policy_,
+                                                     estimate.world_size,
+                                                     parallel_args_.cp_size());
+    estimate.n_local_linear_k_heads =
+        std::max<int64_t>(1, args.linear_num_key_heads() / head_tp_size);
+    estimate.n_local_linear_v_heads =
+        std::max<int64_t>(1, args.linear_num_value_heads() / head_tp_size);
+  }
+  estimate.max_seqs_per_batch = options_.max_seqs_per_batch();
+  estimate.max_concurrent_requests =
+      ServiceConfig::get_instance().max_concurrent_requests();
+  estimate.num_speculative_tokens = options_.num_speculative_tokens();
+  estimate.max_tokens_per_batch = options_.max_tokens_per_batch();
+  estimate.max_tokens_per_chunk_for_prefill =
+      options_.max_tokens_per_chunk_for_prefill();
+  estimate.max_linear_state_cache_slots =
+      options_.max_linear_state_cache_slots();
+  estimate.is_draft_engine = options_.is_draft_engine();
+  estimate.enable_chunked_prefill = options_.enable_chunked_prefill();
+  estimate.enable_schedule_overlap = options_.enable_schedule_overlap();
+  estimate.enable_prefix_cache = options_.enable_prefix_cache();
+  estimate.enable_disagg_pd = options_.enable_disagg_pd();
+  estimate.instance_role = options_.instance_role();
+  estimate.dp_size = parallel_args_.dp_size();
+  estimate.enable_dp_fair_token_budget =
+      SchedulerConfig::get_instance().enable_dp_fair_token_budget();
+  if (!estimate.is_draft_engine) {
+    estimate.layerwise_split_size =
+        ParallelConfig::get_instance().layerwise_split_size();
+    if (options_.backend() == "llm") {
+      estimate.prefill_layerwise_num_buffers =
+          config.prefill_layerwise_num_buffers();
+      estimate.prefill_layerwise_host_memory_bytes =
+          config.prefill_layerwise_host_memory_bytes();
+      if (estimate.prefill_layerwise_num_buffers > 0) {
+        CHECK_LE(estimate.prefill_layerwise_num_buffers, args.n_layers());
+        const auto eligibility = build_prefill_layerwise_eligibility(
+            options_,
+            args.model_type(),
+            ModelConfig::get_instance().model_impl());
+        CHECK(eligibility.supported()) << eligibility.error().value();
+      }
+    }
+  }
+  return estimate;
+}
+
+KVCacheCapacity WorkerImpl::profile_cache_capacity() {
+  return estimate_model_cache_capacity(
+      cache_estimate_options(cache_budget_bytes()));
+}
+
+KVCacheCapacity WorkerImpl::estimate_model_cache_capacity(
+    const KVCacheEstimateOptions& estimate) const {
+  const ModelArgs& args = context_.get_model_args();
+  KVCacheCapacity capacity = ::xllm::estimate_kv_cache_capacity(args, estimate);
+  const KVCacheConfig& config = KVCacheConfig::get_instance();
+  if (!options_.is_draft_engine() && config.decode_dsa_host_memory_gb() > 0) {
+#if defined(USE_NPU)
+    const auto& parallel = ParallelConfig::get_instance();
+    CHECK(options_.instance_role() == InstanceRole::DECODE &&
+          options_.enable_disagg_pd() &&
+          options_.kv_cache_transfer_mode() == "PUSH")
+        << "Decode DSA Host KV requires a Decode rank using PD PUSH: role="
+        << options_.instance_role().to_string()
+        << ", enable_disagg_pd=" << options_.enable_disagg_pd()
+        << ", transfer_mode=" << options_.kv_cache_transfer_mode();
+    const std::string& model_impl = ModelConfig::get_instance().model_impl();
+    CHECK(ModelConfig::is_python_model_impl(model_impl) &&
+          args.model_type() == "glm_moe_dsa" && args.kv_lora_rank() == 512 &&
+          args.qk_rope_head_dim() == 64 && args.index_kpool() == 1 &&
+          !args.index_kpool_compress() && dtype_ == torch::kBFloat16 &&
+          options_.kv_cache_dtype() == "auto" && options_.block_size() == 128)
+        << "Decode DSA Host KV requires Python glm_moe_dsa BF16 page128: "
+           "model_impl="
+        << model_impl << ", model_type=" << args.model_type()
+        << ", dtype=" << dtype_
+        << ", kv_cache_dtype=" << options_.kv_cache_dtype()
+        << ", block_size=" << options_.block_size();
+    CHECK(options_.cp_size() == 1 && parallel.kv_split_size_effective() == 1 &&
+          parallel.layerwise_split_size() == 1)
+        << "Decode DSA Host KV requires unsharded Decode KV: cp_size="
+        << options_.cp_size()
+        << ", kv_split=" << parallel.kv_split_size_effective()
+        << ", layerwise_split=" << parallel.layerwise_split_size();
+    CHECK(!options_.enable_sleep_mode() && !options_.cache_store_enabled() &&
+          !options_.host_cache_enabled() &&
+          estimate.prefill_layerwise_num_buffers == 0)
+        << "Decode DSA Host KV conflicts with sleep mode or another Host KV "
+           "tier: enable_sleep_mode="
+        << options_.enable_sleep_mode()
+        << ", enable_kvcache_store=" << options_.cache_store_enabled()
+        << ", hierarchical_host_cache=" << options_.host_cache_enabled()
+        << ", prefill_layerwise_num_buffers="
+        << estimate.prefill_layerwise_num_buffers;
+    CHECK(options_.num_speculative_tokens() == 0 ||
+          SpeculativeConfig::draft_manages_own_kv_shape(
+              options_.speculative_algorithm()))
+        << "Decode DSA Host KV requires an independent draft KV layout.";
+    apply_decode_dsa_host_budget(
+        capacity,
+        config.decode_dsa_host_memory_bytes(),
+        runtime::get_dsa_decode_selection_rows(options_));
+#else
+    LOG(FATAL) << "Decode DSA Host KV requires an NPU build.";
+#endif
+  }
+  return capacity;
+}
+
+KVCacheShape WorkerImpl::make_cache_shape(
+    const KVCacheCapacity& capacity) const {
+  const int64_t tp_size = parallel_args_.world_size() /
+                          parallel_args_.dp_size() / parallel_args_.cp_size();
+  return KVCacheShape(
+      capacity,
+      context_.get_model_args(),
+      tp_size,
+      linear_head_tp_size(
+          linear_attention_policy_, tp_size, parallel_args_.cp_size()));
+}
+
+CacheBlockCounts WorkerImpl::allocated_hbm_blocks(
+    const KVCacheShape& shape) const {
+  CacheBlockCounts counts;
+  const auto add = [&](BlockType type, int64_t count) {
+    if (count > 0) {
+      const auto [it, inserted] = counts.try_emplace(type, count);
+      CHECK(inserted || it->second == count);
+    }
+  };
+  for (const KVCache& cache : kv_caches_) {
+    for (const auto& [role, tensor] :
+         cache.get_block_type_tensors(BlockType::KV)) {
+      const int64_t pages =
+          shape.has_grouped_cache_layout()
+              ? 1
+              : physical_rows_per_resource(role,
+                                           shape.replicated_block_pages(),
+                                           /*ssm_checkpoint_stride=*/1);
+      CHECK_EQ(tensor.size(0) % pages, 0);
+      add(BlockType::KV, tensor.size(0) / pages);
+    }
+    const auto swa = cache.get_swa_cache();
+    if (swa.defined() && swa.numel() > 0) {
+      add(BlockType::SWA, swa.size(0));
+    }
+    const auto conv = cache.get_conv_cache();
+    if (conv.defined() && conv.numel() > 0) {
+      add(BlockType::LINEAR, conv.size(0));
+    }
+    const auto tail = cache.get_kpool_tail();
+    if (tail.defined() && tail.numel() > 0) {
+      add(BlockType::LINEAR, tail.size(0));
+    }
+  }
+  return counts;
 }
 
 void WorkerImpl::process_group_test() {
@@ -2696,29 +2888,103 @@ void WorkerImpl::lazy_load_model(std::unique_ptr<ModelLoader> loader) {
   model_->lazy_load_model(std::move(loader));
 }
 
-folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        const bool success = this->allocate_kv_cache(kv_cache_shape);
-        promise.setValue(success);
-      });
-  return future;
+CacheBlockCounts WorkerImpl::probe_cache_capacity() {
+  std::lock_guard<std::mutex> lock(cache_initialization_mutex_);
+  device_.set_device();
+  profiled_cache_capacity_ = profile_cache_capacity();
+  const int64_t budget = profiled_cache_capacity_->cache_size_in_bytes();
+  if (budget > 0) {
+    GAUGE_SET(total_kv_cache_size_in_kilobytes, budget / 1024);
+    auto& monitor = DeviceMonitor::get_instance();
+    monitor.set_total_kv_cache_memory(device_.index(), budget);
+    monitor.set_total_activation_memory(device_.index());
+  }
+  CacheBlockCounts counts = profiled_cache_capacity_->block_counts();
+  if (options_.num_speculative_tokens() > 0 &&
+      !SpeculativeConfig::is_suffix_algorithm(
+          options_.speculative_algorithm())) {
+    const KVCacheCapacity& capacity = *profiled_cache_capacity_;
+    const int64_t embedding_blocks =
+        capacity.swa_count() > 0 ? capacity.swa_count() : capacity.n_blocks();
+    counts.emplace(BlockType::EMBEDDING, embedding_blocks);
+  }
+  return counts;
 }
 
-folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        const bool success =
-            this->allocate_kv_cache_with_transfer(kv_cache_shape);
-        promise.setValue(success);
-      });
-  return future;
+CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
+  std::lock_guard<std::mutex> lock(cache_initialization_mutex_);
+  device_.set_device();
+  if (!profiled_cache_capacity_.has_value()) {
+    return {};
+  }
+  KVCacheCapacity capacity = *profiled_cache_capacity_;
+  CacheBlockCounts cache_blocks = hbm;
+  cache_blocks.erase(BlockType::EMBEDDING);
+  if (!capacity.set_block_counts(cache_blocks)) {
+    return {};
+  }
+  const auto embedding = hbm.find(BlockType::EMBEDDING);
+  if (embedding != hbm.end() &&
+      embedding->second != (capacity.swa_count() > 0 ? capacity.swa_count()
+                                                     : capacity.n_blocks())) {
+    return {};
+  }
+  const WorkerImpl& owner = cache_layout_worker();
+  const KVCacheShape shape = owner.make_cache_shape(capacity);
+  const ModelArgs& args = owner.context_.get_model_args();
+  const int32_t kv_split = parallel_args_.kv_split_size_effective();
+  if (shape.has_grouped_cache_layout()) {
+    CHECK_EQ(kv_split, 1) << "DSV4 grouped cache does not support KV split.";
+  }
+  const auto offload_error = validate_host_cache_options({
+      .enable_host_cache = options_.host_cache_enabled(),
+      .supports_host_kv_offload = Platform::supports_host_kv_offload(),
+      .enable_prefix_cache = options_.enable_prefix_cache(),
+      .enable_disagg_pd = options_.enable_disagg_pd(),
+      .enable_kvcache_store = options_.cache_store_enabled(),
+      .instance_role = options_.instance_role(),
+      .has_key_cache_shape =
+          shape.has_key_cache_shape() && capacity.has_kv_cache(),
+      .has_grouped_cache_layout = shape.has_grouped_cache_layout(),
+      .supports_grouped_cache_offload =
+          util::is_deepseek_v4_model_type(args.model_type()),
+      .has_conv_cache_shape = shape.has_conv_cache_shape(),
+      .has_ssm_cache_shape = shape.has_ssm_cache_shape(),
+      .kv_cache_dtype = options_.kv_cache_dtype(),
+      .indexer_cache_dtype =
+          KVCacheConfig::get_instance().indexer_cache_dtype(),
+      .model_type = args.model_type(),
+      .is_npu_platform = Platform::is_npu(),
+      .needs_transfer_folding =
+          (Platform::requires_dsa_indexer_cache_replication() &&
+           kv_split > 1) ||
+          SpeculativeConfig::draft_replicated_block_pages(
+              options_.speculative_algorithm(), kv_split) > 1,
+  });
+  if (offload_error.has_value()) {
+    LOG(ERROR) << *offload_error;
+    return {};
+  }
+  const InstanceRole role = options_.instance_role();
+  const bool with_transfer =
+      options_.enable_disagg_pd() &&
+      (role == InstanceRole::PREFILL || role == InstanceRole::DECODE);
+  allocating_profiled_cache_ = true;
+  const bool success = with_transfer ? allocate_kv_cache_with_transfer(shape)
+                                     : allocate_kv_cache(shape);
+  allocating_profiled_cache_ = false;
+  CacheAllocation result;
+  result.ok = success;
+  if (success) {
+    result.hbm = owner.allocated_hbm_blocks(shape);
+    const CacheBlockCounts embedding_blocks = allocated_embedding_blocks();
+    result.hbm.insert(embedding_blocks.begin(), embedding_blocks.end());
+    const auto transfer = owner.get_hierarchy_kv_cache_transfer();
+    if (transfer != nullptr) {
+      result.host = transfer->host_block_counts();
+    }
+  }
+  return result;
 }
 
 folly::SemiFuture<bool> WorkerImpl::pull_kv_blocks_async(
@@ -2754,7 +3020,7 @@ uint32_t WorkerImpl::transfer_kv_blocks(
 
 std::shared_ptr<HierarchyKVCacheTransfer>
 WorkerImpl::create_hierarchy_kv_cache_transfer() {
-  CHECK_GT(options_.host_blocks_factor(), 1.0)
+  CHECK(options_.host_cache_enabled())
       << "Hierarchy KV cache transfer requires Host cache blocks.";
   CHECK_GT(options_.dp_size(), 0u);
   CHECK_EQ(options_.world_size() % options_.dp_size(), 0u);
@@ -2772,6 +3038,54 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
   const int32_t worker_rank = parallel_args.rank();
   CHECK_GE(worker_rank, 0);
   const uint32_t worker_id = static_cast<uint32_t>(worker_rank);
+  std::vector<int32_t> token_stripes;
+  std::string host_cache_instance_key;
+#if defined(USE_NPU)
+  const int32_t host_cache_local_world_size =
+      parallel_args.host_cache_local_world_size_;
+  const int32_t host_cache_local_rank = parallel_args.host_cache_local_rank_;
+  CHECK_GT(host_cache_local_world_size, 0);
+  CHECK_GE(host_cache_local_rank, 0);
+  CHECK_LT(host_cache_local_rank, host_cache_local_world_size);
+  {
+    const int32_t split_size = parallel_args.kv_split_size_effective();
+    CHECK_GT(split_size, 0);
+    CHECK_EQ(dp_local_size % split_size, 0U);
+    token_stripes.resize(dp_local_size);
+    const bool adjacent_dcp = parallel_args.cp_size() == 1 &&
+                              (parallel_args.dcp_topology_.has_value() ||
+                               parallel_args.dcp_group_ != nullptr);
+    for (uint32_t rank = 0; rank < dp_local_size; ++rank) {
+      token_stripes[rank] = adjacent_dcp ? rank % split_size
+                                         : rank / (dp_local_size / split_size);
+    }
+    CHECK_EQ(token_stripes.at(worker_id % dp_local_size),
+             parallel_args.kv_split_rank());
+  }
+  const std::string launch_address = options_.master_node_addr().value_or("");
+  CHECK(!launch_address.empty())
+      << "Shared Host cache requires the instance's launch address.";
+  host_cache_instance_key = options_.model_id() + ":" + launch_address;
+  if (!options_.host_block_counts().empty()) {
+    // Explicit-capacity callers can place independent arenas in one process.
+    host_cache_instance_key += ":node=" + std::to_string(options_.node_rank());
+  }
+#else
+  CHECK_GT(options_.nnodes(), 0);
+  CHECK_EQ(options_.world_size() % options_.nnodes(), 0);
+  const int32_t host_cache_local_world_size =
+      static_cast<int32_t>(options_.world_size() / options_.nnodes());
+  CHECK_GT(host_cache_local_world_size, 0);
+  const int32_t host_cache_local_rank =
+      worker_rank % host_cache_local_world_size;
+  if (host_cache_local_world_size > 1) {
+    char hostname[256] = {};
+    CHECK_EQ(gethostname(hostname, sizeof(hostname) - 1), 0)
+        << "Failed to get hostname for shared host cache.";
+    host_cache_instance_key = options_.model_id() + ":" + hostname + ":" +
+                              options_.store_master_server_address();
+  }
+#endif
   HierarchyKVCacheTransfer::Options transfer_options;
   transfer_options.tp_rank(worker_id % tp_size)
       .tp_size(tp_size)
@@ -2781,18 +3095,25 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
       .kv_split_size(parallel_args.kv_split_size_effective())
       .kv_split_rank(parallel_args.kv_split_rank())
       .layers(context_.get_model_args().n_layers())
-      .host_blocks_factor(options_.host_blocks_factor())
+      .max_host_memory_utilization(options_.max_host_memory_utilization())
+      .store_memory_utilization(options_.store_memory_utilization())
+      .host_block_counts(options_.host_block_counts())
       .instance_role(options_.instance_role())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
       .enable_mla(options_.enable_mla())
-      .enable_kvcache_store(options_.enable_kvcache_store())
+      .enable_kvcache_store(options_.cache_store_enabled())
       .store_protocol(options_.store_protocol())
       .store_rdma_devices(options_.store_rdma_devices())
       .store_master_server_address(options_.store_master_server_address())
       .store_metadata_server(options_.store_metadata_server())
       .store_local_hostname(options_.store_local_hostname())
       .store_namespace(options_.model_id())
-      .store_worker_id(worker_id);
+      .store_worker_id(worker_id)
+      .host_cache_world_size(options_.world_size())
+      .host_cache_local_rank(host_cache_local_rank)
+      .host_cache_local_world_size(host_cache_local_world_size)
+      .host_cache_token_stripe_by_rank(std::move(token_stripes))
+      .host_cache_instance_key(std::move(host_cache_instance_key));
   return std::make_shared<HierarchyKVCacheTransfer>(transfer_options, device_);
 }
 
@@ -2832,6 +3153,13 @@ void WorkerImpl::register_hierarchy_kv_cache(
       hierarchy_kv_cache_transfer_context_->kv_cache_shape;
   registration.create_options =
       hierarchy_kv_cache_transfer_context_->create_options;
+  registration.tensor_layout =
+      make_cache_tensor_layout_context(parallel_args_,
+                                       context_.get_model_args(),
+                                       options_.block_size(),
+                                       linear_attention_policy_);
+  apply_cache_shape_layout(registration.kv_cache_shape,
+                           &registration.tensor_layout);
   registration.producer_stream = producer_stream;
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
   if (registration.store_key_component.empty()) {
@@ -2896,27 +3224,6 @@ int64_t WorkerImpl::get_active_activation_memory() {
       .active_activation_memory;
 }
 
-// hierarchy temporarily disabled during the block-manager refactor
-// void WorkerImpl::init_hierarchy_kv_cache_transfer() {
-//   if (options_.host_blocks_factor() > 1 || options_.enable_kvcache_store()) {
-//     HierarchyKVCacheTransfer::Options transfer_options;
-//     transfer_options
-//         .tp_rank(options_.dp_size() > 1
-//                      ? options_.node_rank() % options_.dp_size()
-//                      : options_.node_rank())
-//         .layers(context_.get_model_args().n_layers())
-//         .host_blocks_factor(options_.host_blocks_factor())
-//         .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-//         .enable_kvcache_store(options_.enable_kvcache_store())
-//         .store_protocol(options_.store_protocol())
-//         .store_master_server_address(options_.store_master_server_address())
-//         .store_metadata_server(options_.store_metadata_server())
-//         .store_local_hostname(options_.store_local_hostname());
-//     hierarchy_kv_cache_transfer_ =
-//     std::make_unique<HierarchyKVCacheTransfer>(
-//         transfer_options, device_, &kv_caches_);
-//   }
-// }
 void WorkerImpl::init_hierarchy_kv_cache_transfer(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& kv_cache_create_options) {
@@ -2924,11 +3231,11 @@ void WorkerImpl::init_hierarchy_kv_cache_transfer(
       << "Hierarchy KV cache transfer context is already initialized.";
   hierarchy_kv_cache_transfer_context_.emplace(
       HierarchyKVCacheTransferContext{kv_cache_shape, kv_cache_create_options});
-  if (options_.enable_kvcache_store()) {
-    CHECK_GT(options_.host_blocks_factor(), 1.0)
+  if (options_.cache_store_enabled()) {
+    CHECK(options_.host_cache_enabled())
         << "KV cache Store requires Host cache blocks.";
   }
-  if (options_.host_blocks_factor() <= 1.0) {
+  if (!options_.host_cache_enabled()) {
     return;
   }
 

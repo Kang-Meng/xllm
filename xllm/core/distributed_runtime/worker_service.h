@@ -66,9 +66,14 @@ class WorkerService : public proto::DistributeWorker {
                            proto::DeviceMemory* response,
                            ::google::protobuf::Closure* done) override;
 
+  void ProfileCacheCapacity(::google::protobuf::RpcController* controller,
+                            const proto::Empty* request,
+                            proto::CacheBlockCounts* response,
+                            ::google::protobuf::Closure* done) override;
+
   void AllocateKVCache(::google::protobuf::RpcController* controller,
                        const proto::AllocateKVCacheRequest* request,
-                       proto::Status* response,
+                       proto::AllocateKVCacheResponse* response,
                        ::google::protobuf::Closure* done) override;
 
   // Preserve the wire method for workers started by pre-upgrade masters.
@@ -76,12 +81,6 @@ class WorkerService : public proto::DistributeWorker {
       ::google::protobuf::RpcController* controller,
       const proto::SpeculativeValidateTimePredictor* request,
       proto::Status* response,
-      ::google::protobuf::Closure* done) override;
-
-  void AllocateKVCacheWithTransfer(
-      ::google::protobuf::RpcController* controller,
-      const proto::AllocateKVCacheRequest* req,
-      proto::Status* resp,
       ::google::protobuf::Closure* done) override;
 
   void PullKVCache(::google::protobuf::RpcController* controller,

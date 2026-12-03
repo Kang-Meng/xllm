@@ -70,6 +70,8 @@ class EmbeddingCache final {
 
   ~EmbeddingCache() = default;
 
+  size_t capacity() const { return decode_tails_.size(); }
+
   // disable copy, move and assign
   DISALLOW_COPY_AND_ASSIGN(EmbeddingCache);
 

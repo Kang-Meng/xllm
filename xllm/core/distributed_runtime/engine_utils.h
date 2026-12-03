@@ -18,23 +18,52 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "framework/block/block_manager_pool.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
-#include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/model_args.h"
 
 namespace xllm {
 
+class DistManager;
 class Engine;
+struct HostTransferDispatch;
 class WorkerClient;
 
 namespace runtime {
 class Options;
 struct DecodeGraphWarmupConfig;
 }  // namespace runtime
+
+CacheBlockCounts profile_worker_cache(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers);
+
+bool allocate_worker_cache(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers,
+    const CacheBlockCounts& hbm,
+    std::vector<CacheBlockCounts>* host_by_rank);
+
+std::vector<uint32_t> build_store_worker_by_dp(const runtime::Options& options,
+                                               uint32_t worker_count,
+                                               const DistManager* dist_manager);
+
+std::vector<uint32_t> host_cache_store_workers(
+    uint32_t dp_size,
+    std::span<const int32_t> machine_by_rank);
+
+void configure_device_block_manager(BlockManagerPool::Options& block_options,
+                                    const runtime::Options& runtime_options,
+                                    const ModelArgs& args,
+                                    const CacheBlockCounts& hbm);
+std::unique_ptr<KVCacheManager> make_cache_manager(
+    BlockManagerPool::Options block_options,
+    Engine* engine,
+    std::span<const uint32_t> store_worker_by_dp,
+    const std::vector<CacheBlockCounts>& host_by_rank);
 
 // Builds draft options from the target options. On the controller
 // (node_rank == 0), MLU block-diffusion drafts with CP > 1 merge CP into TP,
@@ -60,16 +89,25 @@ runtime::DecodeGraphWarmupConfig build_decode_graph_warmup_config(
 // Extracted from LLMEngine's inline KV-block-manager configuration and shared
 // by both LLMEngine and VLMEngine (a past VLM-side omission of this block
 // caused exactly that drift). No-op for non-DSV4 model types.
-void configure_dsv4_block_manager_options(const ModelArgs& args,
-                                          BlockManagerPool::Options& options,
-                                          const KVCacheCapacity& kv_cache_cap,
-                                          int32_t max_tokens_per_batch);
-
-// Full DP-local worker group, checked against the actual client count.
 std::vector<uint32_t> dp_group_worker_indices(uint32_t dp_rank,
                                               uint32_t dp_size,
                                               uint32_t local_worker_count,
                                               size_t worker_count);
+
+std::vector<uint32_t> storage_worker_indices(
+    uint32_t dp_rank,
+    uint32_t dp_size,
+    uint32_t dp_width,
+    size_t worker_count,
+    std::span<const uint32_t> store_worker_by_dp);
+
+HostTransferDispatch dispatch_host_transfer(
+    const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
+    uint32_t dp_rank,
+    uint32_t dp_size,
+    uint32_t dp_width,
+    std::span<const uint32_t> store_worker_by_dp,
+    const std::vector<BlockTransferInfo>& transfers);
 
 // Shares request validation, timeout (0 means no deadline), result aggregation,
 // and local worker ordinals between text and multimodal engines.
@@ -85,21 +123,5 @@ void dispatch_storage_prefetch(
 // Logical block-manager width for kv-split caches; tensor allocation keeps
 // its physical width. Shared by text and multimodal engine setup.
 int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size);
-
-HostCacheValidationOptions build_host_cache_validation_options(
-    const runtime::Options& options,
-    const ModelArgs& args,
-    const KVCacheShape& kv_cache_shape,
-    const KVCacheCapacity& kv_cache_cap,
-    int32_t kv_split_size_eff);
-
-// Keeps caller-prepared flat capacities and the MTP-draft policy.
-std::unique_ptr<KVCacheManager> create_kv_cache_manager(
-    BlockManagerPool::Options& block_options,
-    const runtime::Options& runtime_options,
-    const KVCacheCapacity& kv_cache_cap,
-    bool has_gdn_state,
-    Engine* engine,
-    uint32_t dp_size);
 
 }  // namespace xllm

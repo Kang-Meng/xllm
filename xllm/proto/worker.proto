@@ -47,23 +47,23 @@ message DeviceMemory {
   int64 total_memory = 2;
 }
 
-message KVCacheShape {
-  repeated int64 key_cache_shape = 1;
-  repeated int64 value_cache_shape = 2;
-  repeated int64 index_cache_shape = 3;
-  repeated int64 conv_cache_shape = 4;
-  repeated int64 ssm_cache_shape = 5;
-  repeated int64 index_cache_scale_shape = 6;
-  // Capability metadata used by workers to validate transfer/backend support.
-  bool grouped_cache_layout = 7;
-  int32 kpool_layout = 8;
-  repeated int64 kpool_tail_shape = 9;
-  reserved 10;  // never assigned; kpool_cache_shape was field 8 on an unmerged branch
-  bool uses_decode_dsa_host_kv = 11;
+message CacheBlockCount {
+  BlockType block_type = 1;
+  int64 count = 2;
+}
+
+message CacheBlockCounts {
+  repeated CacheBlockCount blocks = 1;
 }
 
 message AllocateKVCacheRequest {
-  KVCacheShape kv_cache_shape = 1;
+  CacheBlockCounts hbm = 1;
+}
+
+message AllocateKVCacheResponse {
+  bool ok = 1;
+  CacheBlockCounts hbm = 2;
+  CacheBlockCounts host = 3;
 }
 
 message SpeculativeValidateTimePredictor {
@@ -123,9 +123,8 @@ message PullKVCacheRequest {
 enum TransferType {
   G2H = 0;
   H2D = 1;
-  D2G = 2;
-  G2D = 3;
-  D2H2G = 4;
+  D2H = 2;
+  H2G = 3;
 }
 
 // Mirrors xllm::BlockType (framework/block/block.h) in declaration order so
@@ -422,10 +421,10 @@ service DistributeWorker {
   rpc InitModel (InitModelRequest) returns (Status);
   rpc ProcessGroupTest (Empty) returns (Status);
   rpc ProfileDeviceMemory (Empty) returns (DeviceMemory);
-  rpc AllocateKVCache (AllocateKVCacheRequest) returns (Status);
+  rpc ProfileCacheCapacity (Empty) returns (CacheBlockCounts);
+  rpc AllocateKVCache (AllocateKVCacheRequest) returns (AllocateKVCacheResponse);
   rpc SetSpeculativeValidateTimePredictor(SpeculativeValidateTimePredictor)
       returns (Status) {}
-  rpc AllocateKVCacheWithTransfer(AllocateKVCacheRequest) returns (Status) {}
   rpc PullKVCache(PullKVCacheRequest) returns (Status) {}
   rpc GetCacheInfo(Empty) returns (CacheInfo) {}
   rpc LinkCluster(ClusterInfo) returns (Status) {}

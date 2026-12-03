@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <chrono>
 #include <limits>
+#include <thread>
 
 #include "comm_channel.h"
 #include "common/health_check_manager.h"
@@ -26,6 +28,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/parallel_state/process_group.h"
+#include "platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "platform/numa_utils.h"
 #endif
@@ -176,7 +179,11 @@ void DistManager::setup_multi_node_workers(
   }
 
   CHECK_GE(options.nnodes(), 1) << "At least one node is required";
-  CHECK_GE(options.node_rank(), 0) << "Node rank must >= 0.";
+  CHECK_GE(options.node_rank(), 0);
+  CHECK_LT(options.node_rank(), options.nnodes());
+  const auto startup_deadline =
+      std::chrono::steady_clock::now() +
+      ServiceConfig::get_instance().worker_startup_timeout();
   const int32_t each_node_ranks = static_cast<int32_t>(devices.size());
   const int32_t world_size = each_node_ranks * options.nnodes();
   const int32_t base_rank = options.node_rank() * each_node_ranks;
@@ -291,7 +298,10 @@ void DistManager::setup_multi_node_workers(
     // create collective server to sync all workers.
     std::shared_ptr<CollectiveService> collective_service =
         std::make_shared<CollectiveService>(
-            dp_local_process_group_num, world_size, devices[0].index());
+            dp_local_process_group_num,
+            world_size,
+            devices[0].index(),
+            Platform::is_npu() && options.host_cache_enabled() ? dp_size : 0);
     XllmServer* collective_server =
         ServerRegistry::get_instance().register_server(server_name_);
     if (!collective_server->start(
@@ -301,7 +311,8 @@ void DistManager::setup_multi_node_workers(
       return;
     }
 
-    auto worker_addrs_map = collective_service->wait();
+    auto worker_addrs_map = collective_service->wait(startup_deadline);
+    host_cache_machines_ = collective_service->host_cache_machines();
 
     // check if all workers connected
     // and then create worker clients
@@ -351,6 +362,9 @@ void DistManager::setup_multi_node_workers(
 
   for (int idx = 0; idx < dones.size(); ++idx) {
     while (!dones[idx].load()) {
+      CHECK(std::chrono::steady_clock::now() < startup_deadline)
+          << "Worker startup timed out after registration for global rank "
+          << base_rank + idx;
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
   }

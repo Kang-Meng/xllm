@@ -42,7 +42,6 @@ limitations under the License.
 #include "framework/parallel_state/process_group.h"
 #include "layers/common/kv_shard_batch_metadata.h"
 #include "platform/platform.h"
-#include "worker.pb.h"
 
 namespace xllm {
 
@@ -107,11 +106,11 @@ class HostPoolProcessGroup final : public ProcessGroup {
 
 TEST(CacheLayoutBuilderTest,
      PrefillPreparationRejectsEveryRankAndPreservesHostHistory) {
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : {4, 2, 1, 8}) {
-    proto_shape.add_key_cache_shape(dim);
+    dimensions.key_cache_shape.emplace_back(dim);
   }
-  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  const KVCacheShape shape = KVCacheShape(std::move(dimensions));
   KVCacheCreateOptions options;
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
@@ -197,18 +196,18 @@ TEST(CacheLayoutBuilderTest,
   // independent-buffer control. Layer 0 stays resident in every layout.
   for (int32_t buffers : {1, 2, 5}) {
     const int32_t shared_buffers = std::min(buffers, 4);
-    proto::KVCacheShape proto_shape;
+    KVCacheShapeDimensions dimensions;
     for (int64_t dim : {6, 4, 1, 8}) {
-      proto_shape.add_key_cache_shape(dim);
-      proto_shape.add_value_cache_shape(dim);
+      dimensions.key_cache_shape.emplace_back(dim);
+      dimensions.value_cache_shape.emplace_back(dim);
     }
     for (int64_t dim : {6, 4, 1, 4}) {
-      proto_shape.add_index_cache_shape(dim);
+      dimensions.index_cache_shape.emplace_back(dim);
     }
     for (int64_t dim : {6, 4, 1, 1}) {
-      proto_shape.add_index_cache_scale_shape(dim);
+      dimensions.index_cache_scale_shape.emplace_back(dim);
     }
-    const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+    const KVCacheShape shape = KVCacheShape(std::move(dimensions));
     KVCacheCreateOptions options;
     options.device(torch::Device(torch::kCPU))
         .dtype(torch::kFloat32)
@@ -404,18 +403,10 @@ TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
     EXPECT_EQ(capacity.block_size(),
               dsv4_kv_block_size(!is_v41 && Platform::is_npu()));
     const KVCacheShape shape(capacity, args, /*world_size=*/1);
-    proto::KVCacheShape serialized;
-    shape.to_proto(&serialized);
-    const KVCacheShape worker_shape = KVCacheShape::from_proto(serialized);
-    EXPECT_TRUE(worker_shape.has_grouped_cache_layout());
+    EXPECT_TRUE(shape.has_grouped_cache_layout());
     EXPECT_EQ(
-        worker_shape.key_cache_shape(),
+        shape.key_cache_shape(),
         (std::vector<int64_t>{capacity.swa_count(), capacity.n_blocks()}));
-    if (!is_v41) {
-      proto::KVCacheShape legacy = serialized;
-      legacy.add_key_cache_shape(capacity.n_blocks());
-      EXPECT_DEATH(KVCacheShape::from_proto(legacy), "Grouped cache requires ");
-    }
     KVCacheCreateOptions create;
     create.device(torch::Device(torch::kCPU))
         .dtype(estimate.dtype)
@@ -428,26 +419,18 @@ TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
         .compress_ratios(args.compress_ratios())
         .kv_source_layer_ids(args.kv_source_layer_ids());
     std::vector<KVCache> caches;
-    allocate_kv_caches(caches, worker_shape, create);
-    const HostCachePlan host_plan =
-        build_host_cache_plan(caches,
-                              shape,
-                              create,
-                              /*host_blocks_factor=*/2.0,
-                              InstanceRole::PREFILL,
-                              /*enable_mla=*/true);
+    allocate_kv_caches(caches, shape, create);
+    const HostCachePlan host_plan = build_host_cache_plan(caches,
+                                                          shape,
+                                                          create,
+                                                          InstanceRole::PREFILL,
+                                                          /*enable_mla=*/true);
     EXPECT_EQ(host_plan.block_size, capacity.block_size());
     EXPECT_EQ(host_plan.window_size, args.window_size());
     EXPECT_EQ(host_plan.window_block_size, dsv4_swa_block_size());
     EXPECT_FALSE(host_plan.kv_tp_replicated);
-    EXPECT_EQ(host_plan.block_counts.at(BlockType::KV),
-              capacity.n_blocks() * 2);
-    EXPECT_EQ(host_plan.block_counts.at(BlockType::SWA),
-              dsv4_host_swa_block_count(capacity.n_blocks(),
-                                        2.0,
-                                        args.window_size(),
-                                        dsv4_swa_block_size(),
-                                        capacity.block_size()));
+    EXPECT_EQ(host_plan.block_counts.at(BlockType::KV), capacity.n_blocks());
+    EXPECT_EQ(host_plan.block_counts.at(BlockType::SWA), capacity.swa_count());
     int64_t allocated_bytes = 0;
     int64_t kv_block_bytes = 0;
     for (const KVCache& cache : caches) {
@@ -531,8 +514,6 @@ TEST(CacheLayoutBuilderTest, SharedKvCountMatchesActualDraftAllocation) {
     auto allocate = [&](const KVCacheCapacity& capacity,
                         const ModelArgs& args) {
       const KVCacheShape shape(capacity, args, /*world_size=*/1);
-      proto::KVCacheShape serialized;
-      shape.to_proto(&serialized);
       KVCacheCreateOptions create;
       create.device(torch::Device(torch::kCPU))
           .dtype(estimate.dtype)
@@ -544,7 +525,7 @@ TEST(CacheLayoutBuilderTest, SharedKvCountMatchesActualDraftAllocation) {
           .window_size(args.window_size())
           .compress_ratios(args.compress_ratios());
       std::vector<KVCache> caches;
-      allocate_kv_caches(caches, KVCacheShape::from_proto(serialized), create);
+      allocate_kv_caches(caches, shape, create);
       bool found_kv = false;
       for (const KVCache& cache : caches) {
         for (const KVCacheTensor& owner : cache.get_cache_tensors()) {
@@ -572,7 +553,7 @@ TEST(CacheLayoutBuilderTest, SharedKvCountMatchesActualDraftAllocation) {
   }
 }
 
-TEST(CacheLayoutBuilderTest, DraftSwaFollowsTargetSwaOrKvCount) {
+TEST(CacheLayoutBuilderTest, DraftReportsItsOwnBaseSwaCapacity) {
   auto make_dsv4_cache = [](int64_t kv_blocks, int64_t swa_blocks) {
     DeepSeekV4KVCacheTensors tensors;
     tensors.key_cache = torch::zeros({kv_blocks, 2, 1, 8});
@@ -587,7 +568,6 @@ TEST(CacheLayoutBuilderTest, DraftSwaFollowsTargetSwaOrKvCount) {
   const HostCachePlan target = build_host_cache_plan(target_caches,
                                                      KVCacheShape{},
                                                      options,
-                                                     /*host_blocks_factor=*/1.0,
                                                      InstanceRole::PREFILL,
                                                      /*enable_mla=*/false);
   ASSERT_EQ(target.block_counts.at(BlockType::SWA), 6);
@@ -599,12 +579,10 @@ TEST(CacheLayoutBuilderTest, DraftSwaFollowsTargetSwaOrKvCount) {
       build_host_cache_plan(draft_caches,
                             KVCacheShape{},
                             options,
-                            /*host_blocks_factor=*/1.0,
                             InstanceRole::PREFILL,
                             /*enable_mla=*/false,
                             &target);
-  EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::SWA),
-            target.block_counts.at(BlockType::SWA));
+  EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::SWA), 3);
   EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::KV), 8);
 
   std::vector<KVCache> kv_only_caches;
@@ -614,7 +592,6 @@ TEST(CacheLayoutBuilderTest, DraftSwaFollowsTargetSwaOrKvCount) {
       build_host_cache_plan(kv_only_caches,
                             KVCacheShape{},
                             options,
-                            /*host_blocks_factor=*/1.0,
                             InstanceRole::PREFILL,
                             /*enable_mla=*/false);
   ASSERT_EQ(kv_only_target.block_counts.count(BlockType::SWA), 0u);
@@ -623,12 +600,10 @@ TEST(CacheLayoutBuilderTest, DraftSwaFollowsTargetSwaOrKvCount) {
       build_host_cache_plan(draft_caches,
                             KVCacheShape{},
                             options,
-                            /*host_blocks_factor=*/1.0,
                             InstanceRole::PREFILL,
                             /*enable_mla=*/false,
                             &kv_only_target);
-  EXPECT_EQ(draft_without_target_swa.block_counts.at(BlockType::SWA),
-            kv_only_target.block_counts.at(BlockType::KV));
+  EXPECT_EQ(draft_without_target_swa.block_counts.at(BlockType::SWA), 3);
 }
 
 TEST(CacheLayoutBuilderTest, DraftKvRequiresCompatibleLogicalBlocks) {
@@ -640,13 +615,11 @@ TEST(CacheLayoutBuilderTest, DraftKvRequiresCompatibleLogicalBlocks) {
   const HostCachePlan target = build_host_cache_plan(caches,
                                                      KVCacheShape{},
                                                      options,
-                                                     /*host_blocks_factor=*/2.0,
                                                      InstanceRole::PREFILL,
                                                      /*enable_mla=*/false);
   const HostCachePlan draft = build_host_cache_plan(caches,
                                                     KVCacheShape{},
                                                     options,
-                                                    /*host_blocks_factor=*/2.0,
                                                     InstanceRole::PREFILL,
                                                     /*enable_mla=*/false,
                                                     &target);
@@ -655,7 +628,6 @@ TEST(CacheLayoutBuilderTest, DraftKvRequiresCompatibleLogicalBlocks) {
   EXPECT_DEATH(build_host_cache_plan(caches,
                                      KVCacheShape{},
                                      options,
-                                     /*host_blocks_factor=*/2.0,
                                      InstanceRole::PREFILL,
                                      /*enable_mla=*/false,
                                      &target),
@@ -665,7 +637,6 @@ TEST(CacheLayoutBuilderTest, DraftKvRequiresCompatibleLogicalBlocks) {
   EXPECT_DEATH(build_host_cache_plan(caches,
                                      KVCacheShape{},
                                      options,
-                                     /*host_blocks_factor=*/2.0,
                                      InstanceRole::PREFILL,
                                      /*enable_mla=*/false,
                                      &target),
@@ -761,18 +732,18 @@ TEST(CacheLayoutBuilderTest, DescribesTokenMajorGqaHeads) {
 }
 
 TEST(CacheLayoutBuilderTest, PrefillHostPoolSharesHistoryAcrossBatches) {
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : {2, 2, 1, 8}) {
-    proto_shape.add_key_cache_shape(dim);
-    proto_shape.add_value_cache_shape(dim);
+    dimensions.key_cache_shape.emplace_back(dim);
+    dimensions.value_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : {2, 2, 1, 4}) {
-    proto_shape.add_index_cache_shape(dim);
+    dimensions.index_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : {2, 2, 1, 1}) {
-    proto_shape.add_index_cache_scale_shape(dim);
+    dimensions.index_cache_scale_shape.emplace_back(dim);
   }
-  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  const KVCacheShape shape = KVCacheShape(std::move(dimensions));
   KVCacheCreateOptions options;
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
@@ -899,12 +870,8 @@ class PrefillRestoreSynchronizer final : public LayerSynchronizer {
 
 TEST(CacheLayoutBuilderTest, PrefillRestoresLogicalDeviceFromIndependentHost) {
   const torch::Device cpu(torch::kCPU);
-  proto::KVCacheShape proto_shape;
-  for (int64_t dim : {2, 2, 1, 8}) {
-    proto_shape.add_key_cache_shape(dim);
-    proto_shape.add_value_cache_shape(dim);
-  }
-  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  const KVCacheShape shape(KVCacheShapeDimensions{
+      .key_cache_shape = {2, 2, 1, 8}, .value_cache_shape = {2, 2, 1, 8}});
   KVCacheCreateOptions options;
   options.device(cpu).dtype(torch::kFloat32).num_layers(2).block_size(2);
   std::vector<KVCache> caches;
@@ -960,6 +927,31 @@ TEST(CacheLayoutBuilderTest, PrefillRestoresLogicalDeviceFromIndependentHost) {
   EXPECT_TRUE(untouched_key.eq(25).all().item<bool>());
 }
 
+TEST(CacheLayoutBuilderTest, HostBackedCopyRespectsSharedHostBlockRegions) {
+  constexpr auto kKey = KVCacheTensorRole::KEY;
+  constexpr auto kValue = KVCacheTensorRole::VALUE;
+  auto key = torch::tensor({{1, 2}, {0, 0}}, torch::kUInt8);
+  auto value = torch::zeros_like(key);
+  auto host_key = torch::zeros({1, 1, 4}, torch::kUInt8);
+  auto host_value = torch::full_like(host_key, 9);
+  HostKVGroupLayout group{0};
+  group.host_roles = {{kKey, host_key}, {kValue, host_value}};
+  group.layers.emplace_back(
+      HostKVLayerLayout{0, 0, {{kKey, key}, {kValue, value}}});
+  group.role_block_regions[kKey] = {{1, 0, 1, true, 2, 2}};
+  group.role_block_regions[kValue] = group.role_block_regions[kKey];
+  group.offload_read_only_roles.insert(kValue);
+  const HostKVLayout layout(1, {std::move(group)}, torch::kCPU);
+
+  ASSERT_TRUE(copy_host_backed_device_blocks(layout, {{0, 0, 0}}, false));
+  EXPECT_TRUE(
+      host_key.flatten().equal(torch::tensor({0, 1, 0, 2}, torch::kUInt8)));
+  EXPECT_TRUE(host_value.eq(9).all().item<bool>());
+  ASSERT_TRUE(copy_host_backed_device_blocks(layout, {{0, 0, 1}}, true));
+  EXPECT_TRUE(key[1].equal(key[0]));
+  EXPECT_TRUE(value[1].eq(9).all().item<bool>());
+}
+
 template <int32_t kKvSplitSize>
 void check_prefill_split_sharing_and_index_copies() {
   SCOPED_TRACE(kKvSplitSize);
@@ -975,18 +967,12 @@ void check_prefill_split_sharing_and_index_copies() {
   parallel.kv_split_size(kKvSplitSize);
 
   constexpr int32_t kPhysicalBlockSize = 2;
-  proto::KVCacheShape proto_shape;
-  for (int64_t dim : {2, kPhysicalBlockSize, 1, 8}) {
-    proto_shape.add_key_cache_shape(dim);
-    proto_shape.add_value_cache_shape(dim);
-  }
-  for (int64_t dim : {2 * kKvSplitSize, kPhysicalBlockSize, 1, 4}) {
-    proto_shape.add_index_cache_shape(dim);
-  }
-  for (int64_t dim : {2 * kKvSplitSize, kPhysicalBlockSize, 1}) {
-    proto_shape.add_index_cache_scale_shape(dim);
-  }
-  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  const KVCacheShape shape(KVCacheShapeDimensions{
+      .key_cache_shape = {2, kPhysicalBlockSize, 1, 8},
+      .value_cache_shape = {2, kPhysicalBlockSize, 1, 8},
+      .index_cache_shape = {2 * kKvSplitSize, kPhysicalBlockSize, 1, 4},
+      .index_cache_scale_shape = {2 * kKvSplitSize, kPhysicalBlockSize, 1},
+  });
   KVCacheCreateOptions options;
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
@@ -1334,11 +1320,11 @@ TEST(KVShardLayoutTest, MapsTokensAndSlots) {
 
 TEST(CacheLayoutBuilderTest, DescribesHeterogeneousKvShapes) {
   CacheTensorLayoutContext context;
-  proto::KVCacheShape serialized;
-  serialized.set_grouped_cache_layout(true);
-  serialized.add_key_cache_shape(4);
-  serialized.add_key_cache_shape(4);
-  apply_cache_shape_layout(KVCacheShape::from_proto(serialized), &context);
+  const KVCacheShape shape(KVCacheShapeDimensions{
+      .key_cache_shape = {4, 4},
+      .grouped_cache_layout = true,
+  });
+  apply_cache_shape_layout(shape, &context);
   context.block_token_capacity = 128;
   context.kv_head_count = 1;
   context.index_block_capacity = 4;

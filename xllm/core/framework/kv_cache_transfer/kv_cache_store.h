@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -23,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
+#include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache_transfer/kv_cache_store_transport.h"
 #include "framework/kv_cache_transfer/kv_transfer_types.h"
@@ -36,6 +38,8 @@ namespace xllm {
 struct HostCacheStoreGroup {
   std::vector<int64_t> layer_ids;
   BlockTypeTensorMap tensors;
+  std::map<KVCacheTensorRole::Value, std::vector<HostCacheLogicalComponent>>
+      logical_components{};
 };
 
 struct HostCacheStoreEntry {
@@ -73,6 +77,7 @@ struct KVCacheStoreInitConfig {
   std::string master_server_address;
   std::string model_id;
   int32_t replica_num = 1;
+  size_t global_segment_size = 0;
   uint32_t tp_rank = 0;
   uint32_t tp_size = 1;
   int32_t cp_rank = 0;
@@ -88,6 +93,7 @@ struct KVCacheStoreInitConfig {
   // keys the same space as the majority (replicated) writers.
   int32_t cp_index_write_mode = kCpIndexWriteModeReplicated;
   bool enable_mla = false;
+  bool canonical = false;
 };
 
 class KVCacheStore final {
@@ -129,6 +135,8 @@ class KVCacheStore final {
     int64_t source_layer_id = -1;
     KVCacheTensorRole::Value role = KVCacheTensorRole::KEY;
     torch::Tensor tensor;
+    std::vector<HostCacheLogicalComponent> logical_components;
+    std::vector<int64_t> layer_ids;
   };
 
   struct StoreEntry {
@@ -137,7 +145,7 @@ class KVCacheStore final {
     std::string schema_hash;
     BlockType block_type = BlockType::KV;
     std::string key_prefix;
-    std::vector<torch::Tensor> block_tensors;
+    std::vector<StorePlane> planes;
     // Complete contiguous allocations backing possibly strided layer views.
     std::vector<torch::Tensor> registration_tensors;
     bool is_put_owner = true;

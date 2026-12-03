@@ -38,10 +38,6 @@ bool WorkerClient::init_model(const std::string& model_weights_path,
   return worker_->init_model(model_weights_path, random_seed, master_status);
 }
 
-bool WorkerClient::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  return worker_->allocate_kv_cache(kv_cache_shape);
-}
-
 void WorkerClient::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
                                   uint16_t& port) {
@@ -111,14 +107,12 @@ folly::SemiFuture<bool> WorkerClient::init_model_async(
       model_weights_path, random_seed, master_status);
 }
 
-folly::SemiFuture<bool> WorkerClient::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
-  return worker_->allocate_kv_cache_async(kv_cache_shape);
+CacheBlockCounts WorkerClient::probe_cache_capacity() {
+  return worker_->probe_cache_capacity();
 }
 
-folly::SemiFuture<bool> WorkerClient::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
-  return worker_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
+CacheAllocation WorkerClient::allocate_kv_cache(const CacheBlockCounts& hbm) {
+  return worker_->allocate_kv_cache(hbm);
 }
 
 folly::SemiFuture<bool> WorkerClient::pull_kv_blocks_async(

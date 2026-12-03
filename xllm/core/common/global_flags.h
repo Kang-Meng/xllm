@@ -258,8 +258,6 @@ DECLARE_uint32(prefetch_valid_blocks_per_batch);
 
 DECLARE_uint32(layers_wise_copy_batchs);
 
-DECLARE_double(host_blocks_factor);
-
 DECLARE_bool(enable_kvcache_store);
 
 DECLARE_string(store_protocol);

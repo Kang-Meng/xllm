@@ -18,14 +18,31 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <map>
 
 #include "common/macros.h"
+#include "framework/block/block.h"
 #include "framework/kv_cache/cache_layout_types.h"
 
 namespace xllm {
 
+namespace proto {
+class CacheBlockCounts;
+}
+
+using CacheBlockCounts = std::map<BlockType, int64_t>;
+
+struct CacheAllocation final {
+  bool ok = false;
+  CacheBlockCounts hbm;
+  CacheBlockCounts host;
+};
+
 class KVCacheCapacity final {
  public:
+  CacheBlockCounts block_counts() const;
+  bool set_block_counts(const CacheBlockCounts& counts);
+
   KVCacheCapacity& index_cache_sizes(int64_t slot_size, int64_t block_size) {
     CHECK_GE(slot_size, 0) << "Index cache slot size must be non-negative.";
     CHECK_GE(block_size, 0) << "Index cache block size must be non-negative.";
@@ -95,5 +112,10 @@ class KVCacheCapacity final {
   int64_t index_slot_size_ = 0;
   int64_t index_block_size_ = 0;
 };
+
+void cache_block_counts_to_proto(const CacheBlockCounts& counts,
+                                 proto::CacheBlockCounts* message);
+bool cache_block_counts_from_proto(const proto::CacheBlockCounts& message,
+                                   CacheBlockCounts* counts);
 
 }  // namespace xllm

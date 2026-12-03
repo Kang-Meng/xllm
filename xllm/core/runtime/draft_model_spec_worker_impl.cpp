@@ -268,6 +268,12 @@ KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
 KVCacheShape DraftModelSpecWorkerImpl::build_draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape,
     int64_t draft_world_size) const {
+  if (allocating_profiled_cache_ && profiled_draft_capacity_.has_value() &&
+      target_kv_cache_shape.has_grouped_cache_layout()) {
+    KVCacheCapacity capacity = *profiled_draft_capacity_;
+    capacity.n_blocks(target_kv_cache_shape.key_cache_shape().at(1));
+    return draft_impl_->make_cache_shape(capacity);
+  }
   if (draft_world_size <= 0 &&
       !target_kv_cache_shape.has_grouped_cache_layout()) {
     draft_world_size =
@@ -280,6 +286,91 @@ KVCacheShape DraftModelSpecWorkerImpl::build_draft_kv_cache_shape(
       draft_world_size,
       options_.kv_cache_dtype(),
       draft_replicated_block_pages());
+}
+
+KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
+  const int64_t budget = impl_->cache_budget_bytes();
+  const ModelArgs& target_args = impl_->context_.get_model_args();
+  const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
+  KVCacheEstimateOptions target_options = impl_->cache_estimate_options(budget);
+  // The draft budget is part of the same device allocation.
+  KVCacheEstimateOptions draft_options =
+      draft_impl_->cache_estimate_options(budget);
+  draft_options.is_draft_engine = true;
+  draft_options.layerwise_split_size = 1;
+  draft_options.prefill_layerwise_num_buffers = 0;
+  draft_options.prefill_layerwise_host_memory_bytes = 0;
+  if (options_.enable_mtp_draft_body_tp1()) {
+    draft_options.world_size = 1;
+    draft_options.n_local_kv_heads =
+        draft_args.n_kv_heads().value_or(draft_args.n_heads());
+    draft_options.n_local_linear_k_heads = draft_args.linear_num_key_heads();
+    draft_options.n_local_linear_v_heads = draft_args.linear_num_value_heads();
+  }
+  if (util::is_deepseek_v4_model_type(target_args.model_type())) {
+    target_options.draft_model_args = &draft_args;
+    target_options.draft_options = &draft_options;
+  }
+  KVCacheCapacity target = impl_->estimate_model_cache_capacity(target_options);
+  KVCacheCapacity draft =
+      ::xllm::estimate_kv_cache_capacity(draft_args, draft_options);
+  if (target_options.prefill_layerwise_num_buffers > 0) {
+    const PrefillLayerwiseSpecPlan plan = prefill_layerwise_blocks_with_draft(
+        target_args,
+        target,
+        draft,
+        target_options.prefill_layerwise_num_buffers,
+        draft_replicated_block_pages(),
+        options_.enable_mtp_draft_body_tp1(),
+        SpeculativeConfig::draft_manages_own_kv_shape(
+            options_.speculative_algorithm()));
+    CHECK_GT(plan.n_blocks, 0);
+    target.n_blocks(plan.n_blocks).cache_size_in_bytes(plan.budget_bytes);
+  } else if (target.swa_count() > 0 || draft.swa_count() > 0) {
+    // The grouped estimator above includes both domains' SWA reserves.
+  } else if (target.kpool_tail_slot_size() > 0 &&
+             draft.kpool_tail_slot_size() > 0) {
+    SharedKPoolPlan plan = plan_shared_kpool(target, draft, draft_args);
+    target = std::move(plan.target);
+    draft = std::move(plan.draft);
+  } else {
+    const SpeculativeFullAttentionBlockCost costs =
+        estimate_speculative_full_attention_block_cost(
+            target,
+            draft,
+            options_.enable_mtp_draft_body_tp1(),
+            SpeculativeConfig::draft_manages_own_kv_shape(
+                options_.speculative_algorithm()));
+    const int64_t remaining = budget - target.linear_cache_size_in_bytes() -
+                              target.decode_dsa_selection_bytes();
+    const int64_t draft_bytes = draft_replicated_block_pages() *
+                                costs.draft_full_attention_block_size_in_bytes;
+    const int64_t block_bytes =
+        costs.target_full_attention_block_size_in_bytes + draft_bytes;
+    CHECK_GT(remaining, 0);
+    CHECK_GT(block_bytes, 0);
+    const int64_t blocks = target_options.layerwise_split_size > 1
+                               ? estimate_layerwise_split_block_count(
+                                     target_args,
+                                     target_options.layerwise_split_size,
+                                     target,
+                                     remaining,
+                                     draft_bytes)
+                               : remaining / block_bytes;
+    CHECK_GT(blocks, 0);
+    const int64_t host_limit = target.decode_dsa_host_block_limit();
+    target.n_blocks(host_limit > 0 ? std::min(blocks, host_limit) : blocks);
+  }
+  profiled_draft_capacity_ = std::move(draft);
+  return target;
+}
+
+CacheBlockCounts DraftModelSpecWorkerImpl::allocated_embedding_blocks() const {
+  if (embedding_cache_ == nullptr) {
+    return {};
+  }
+  return {{BlockType::EMBEDDING,
+           static_cast<int64_t>(embedding_cache_->capacity())}};
 }
 
 std::tuple<int64_t, int64_t>
@@ -320,7 +411,7 @@ DraftModelSpecWorkerImpl::estimate_kv_cache_capacity() {
 }
 
 void DraftModelSpecWorkerImpl::prepare_hierarchy_kv_cache_transfers() {
-  if (options_.host_blocks_factor() <= 1.0) {
+  if (!options_.host_cache_enabled()) {
     return;
   }
 
@@ -369,7 +460,7 @@ void DraftModelSpecWorkerImpl::prepare_hierarchy_kv_cache_transfers() {
 }
 
 void DraftModelSpecWorkerImpl::finalize_hierarchy_kv_cache_transfers() {
-  if (options_.host_blocks_factor() <= 1.0) {
+  if (!options_.host_cache_enabled()) {
     return;
   }
 

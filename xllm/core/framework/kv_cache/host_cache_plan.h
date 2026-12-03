@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -33,10 +34,27 @@ struct HostCachePlan {
   bool kv_tp_replicated = false;
 };
 
+struct HostCacheBudget {
+  size_t payload_bytes = 0;
+  size_t store_bytes = 0;
+};
+
+CacheBlockCounts host_cache_block_ratios(const HostCachePlan& target,
+                                         int64_t kv_width,
+                                         int64_t prefill_chunk);
+int64_t host_cache_base_groups(const CacheBlockCounts& base,
+                               const CacheBlockCounts& ratios);
+int64_t host_cache_groups_for_budget(
+    size_t budget,
+    int64_t base_groups,
+    const std::function<size_t(int64_t)>& bytes_for_groups);
+HostCacheBudget plan_host_cache_budget(double host_utilization,
+                                       double store_utilization,
+                                       size_t base_bytes);
+
 HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
                                     const KVCacheShape& shape,
                                     const KVCacheCreateOptions& options,
-                                    double host_blocks_factor,
                                     InstanceRole instance_role,
                                     bool enable_mla,
                                     const HostCachePlan* target_plan = nullptr);

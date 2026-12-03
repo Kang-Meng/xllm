@@ -25,10 +25,6 @@ limitations under the License.
 
 namespace xllm {
 
-namespace proto {
-class KVCacheShape;
-}
-
 // SFA C8 packed-row constants. One physical row per token holds
 // [int8 nope | bf16 rope | fp32 per-tile scale]; kernel fixes tile=128 and
 // dequant scale as fp32. Shared by kv_cache_shape.cpp, kv_cache_estimation.cpp,
@@ -37,6 +33,18 @@ struct MlaPackedC8Layout {
   static constexpr int64_t kTileSize = 128;         // fixed by kernel
   static constexpr int64_t kRopeElementBytes = 2;   // bf16
   static constexpr int64_t kScaleElementBytes = 4;  // fp32
+};
+
+struct KVCacheShapeDimensions final {
+  std::vector<int64_t> key_cache_shape;
+  std::vector<int64_t> value_cache_shape;
+  std::vector<int64_t> index_cache_shape;
+  std::vector<int64_t> index_cache_scale_shape;
+  std::vector<int64_t> conv_cache_shape;
+  std::vector<int64_t> ssm_cache_shape;
+  std::vector<int64_t> kpool_tail_shape;
+  KPoolCacheLayout kpool_layout = KPoolCacheLayout::PACKED;
+  bool grouped_cache_layout = false;
 };
 
 class KVCacheShape final {
@@ -78,8 +86,7 @@ class KVCacheShape final {
 
   void print_shapes() const;
 
-  void to_proto(proto::KVCacheShape* proto_shape) const;
-  static KVCacheShape from_proto(const proto::KVCacheShape& proto_shape);
+  explicit KVCacheShape(KVCacheShapeDimensions dimensions);
 
  private:
   enum class ShapeKind : int8_t {

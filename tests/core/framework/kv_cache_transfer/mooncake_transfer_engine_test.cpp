@@ -1051,14 +1051,14 @@ ModelArgs make_npu_round_trip_model_args() {
 }
 
 KVCacheShape make_npu_round_trip_cache_shape() {
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : {2, 1024, 384}) {
-    proto_shape.add_conv_cache_shape(dim);
+    dimensions.conv_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : {2, 1, 128, 384}) {
-    proto_shape.add_ssm_cache_shape(dim);
+    dimensions.ssm_cache_shape.emplace_back(dim);
   }
-  return KVCacheShape::from_proto(proto_shape);
+  return KVCacheShape(std::move(dimensions));
 }
 
 void fill_mixed_transfer_block(NpuMixedTransferCaches* tensors,
@@ -1195,18 +1195,18 @@ int run_npu_round_trip_peer(int command_fd,
 
 #if defined(USE_MLU)
 KVCacheShape make_indexer_int8_transfer_shape() {
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : std::vector<int64_t>{2, 1, 1, 16}) {
-    proto_shape.add_key_cache_shape(dim);
-    proto_shape.add_value_cache_shape(dim);
+    dimensions.key_cache_shape.emplace_back(dim);
+    dimensions.value_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : std::vector<int64_t>{2, 96, 1, 8}) {
-    proto_shape.add_index_cache_shape(dim);
+    dimensions.index_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : std::vector<int64_t>{2, 96, 1}) {
-    proto_shape.add_index_cache_scale_shape(dim);
+    dimensions.index_cache_scale_shape.emplace_back(dim);
   }
-  return KVCacheShape::from_proto(proto_shape);
+  return KVCacheShape(std::move(dimensions));
 }
 
 std::vector<KVCache> make_mixed_transfer_caches(const torch::Device& device) {
@@ -1811,14 +1811,14 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                   /*block_token_capacity=*/128,
                                   /*is_spec_draft=*/false);
 
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : {2, 1, 6}) {
-    proto_shape.add_conv_cache_shape(dim);
+    dimensions.conv_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : {6, 2, 1, 1}) {
-    proto_shape.add_ssm_cache_shape(dim);
+    dimensions.ssm_cache_shape.emplace_back(dim);
   }
-  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  const KVCacheShape shape = KVCacheShape(std::move(dimensions));
   std::vector<KVCache> caches;
   caches.emplace_back(LinearAttentionKVCacheTensors{
       torch::zeros({2, 1, 6}), torch::zeros({6, 2, 1, 1})});
@@ -2486,14 +2486,14 @@ TEST(MooncakeKVCacheTransferDefaultTest,
       .linear_num_value_heads(4)
       .linear_key_head_dim(2)
       .linear_value_head_dim(2);
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : {4, 3, 12}) {
-    proto_shape.add_conv_cache_shape(dim);
+    dimensions.conv_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : {12, 2, 2, 2}) {
-    proto_shape.add_ssm_cache_shape(dim);
+    dimensions.ssm_cache_shape.emplace_back(dim);
   }
-  const KVCacheShape shape = KVCacheShape::from_proto(proto_shape);
+  const KVCacheShape shape = KVCacheShape(std::move(dimensions));
   std::vector<KVCache> main_caches;
   std::vector<KVCache> draft_caches;
   const int64_t index_pages = indexer_pages_per_block();
@@ -3845,15 +3845,15 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   std::vector<KVCache> caches;
   caches.emplace_back(indexed);
   caches.emplace_back(recurrent);
-  proto::KVCacheShape proto_shape;
+  KVCacheShapeDimensions dimensions;
   for (int64_t dim : recurrent.conv_cache.sizes()) {
-    proto_shape.add_conv_cache_shape(dim);
+    dimensions.conv_cache_shape.emplace_back(dim);
   }
   for (int64_t dim : recurrent.ssm_cache.sizes()) {
-    proto_shape.add_ssm_cache_shape(dim);
+    dimensions.ssm_cache_shape.emplace_back(dim);
   }
   transfer.register_kv_cache(
-      caches, KVCacheShape::from_proto(proto_shape), torch::kBFloat16);
+      caches, KVCacheShape(std::move(dimensions)), torch::kBFloat16);
 
   std::vector<torch::Tensor> actual;
   std::vector<torch::Tensor> expected;

@@ -49,6 +49,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
+#include "platform/platform.h"
 #include "tests/core/framework/block/mm_test_utils.h"
 
 namespace xllm {
@@ -59,7 +60,7 @@ namespace xllm {
 // engine during allocate / transfer paths, not at build time.
 class HierarchyPoolTestPeer final {
  public:
-  static const std::vector<std::unique_ptr<CompositeBlockManager>>&
+  static const std::vector<std::shared_ptr<CompositeBlockManager>>&
   host_block_managers(const HierarchyBlockManagerPool& pool) {
     return pool.host_block_managers_;
   }
@@ -217,23 +218,26 @@ class HostOffloadStoreResultEngine final : public Engine {
   std::vector<int64_t> get_active_activation_memory() const override {
     return {0};
   }
-  uint32_t host_transfer_worker_count() const override { return 1; }
 
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
       const std::vector<BlockTransferInfo>& infos) override {
+    uint32_t completed = 0;
     for (const BlockTransferInfo& info : infos) {
-      if (info.block_type == BlockType::LINEAR) {
+      const bool put = info.transfer_type == TransferType::H2G;
+      if (put && info.block_type == BlockType::LINEAR) {
         ++linear_store_attempts_;
         if (store_available_) {
           ++linear_store_successes_;
         }
       }
+      if (!put || store_available_) {
+        ++completed;
+      }
     }
     std::vector<folly::SemiFuture<uint32_t>> results;
-    results.emplace_back(
-        folly::makeSemiFuture(static_cast<uint32_t>(infos.size())));
-    return results;
+    results.emplace_back(folly::makeSemiFuture(completed));
+    return {1, std::move(results)};
   }
 
   void set_store_available() { store_available_ = true; }
@@ -367,16 +371,14 @@ class FakePrefetchEngine final : public Engine {
     for (size_t index = 0; index < worker_count_; ++index) {
       if (!workers_ended_[index]) {
         workers_ended_[index] = true;
-        result_->mark_worker_ended(index, /*worker_ok=*/false);
+        // The fake only executes batches through the explicit finish methods.
+        result_->mark_worker_ended(
+            index, /*worker_ok=*/false, /*may_have_started=*/false);
       }
     }
     // Transport completion also releases its stop predicate's Request alias.
     // Otherwise a fixture would keep Host blocks pinned after all workers end.
     result_.reset();
-  }
-
-  uint32_t host_transfer_worker_count() const override {
-    return static_cast<uint32_t>(worker_count_);
   }
 
   void transfer_kv_blocks(
@@ -390,17 +392,21 @@ class FakePrefetchEngine final : public Engine {
     loads_.emplace_back(std::move(capture));
   }
 
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  HostTransferDispatch transfer_kv_blocks(
       uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& infos) override {
-    offloads_.emplace_back();
-    CapturedTransfer& capture = offloads_.back();
+    CHECK(!infos.empty());
+    const bool put = infos.front().transfer_type == TransferType::H2G;
+    auto& captures = put ? puts_ : offloads_;
+    CapturedTransfer& capture = captures.emplace_back();
     capture.dp_rank = dp_rank;
     capture.infos = infos;
-    const size_t result_count = offload_result_count_.value_or(worker_count_);
+    const size_t targets = put && Platform::is_npu() ? 1 : worker_count_;
+    const size_t result_count =
+        put ? targets : offload_result_count_.value_or(targets);
     std::vector<folly::SemiFuture<uint32_t>> futures;
     futures.reserve(result_count);
-    if (automatic_offload_) {
+    if (put ? !hold_puts_ : automatic_offload_) {
       for (size_t index = 0; index < result_count; ++index) {
         futures.emplace_back(
             folly::makeSemiFuture(static_cast<uint32_t>(infos.size())));
@@ -412,12 +418,22 @@ class FakePrefetchEngine final : public Engine {
         futures.emplace_back(promise.getSemiFuture());
       }
     }
-    return futures;
+    return {targets, std::move(futures)};
   }
 
   void hold_offloads(size_t result_count) {
     automatic_offload_ = false;
     offload_result_count_ = result_count;
+  }
+
+  void hold_puts() { hold_puts_ = true; }
+
+  void finish_put(size_t capture_index, uint32_t copied) {
+    CapturedTransfer& capture = puts_.at(capture_index);
+    for (size_t worker = 0; worker < capture.promises.size(); ++worker) {
+      capture.completed[worker] = 1;
+      capture.promises[worker].setValue(copied);
+    }
   }
 
   void finish_offload_worker(size_t capture_index,
@@ -446,13 +462,20 @@ class FakePrefetchEngine final : public Engine {
         }
       }
     }
+    for (size_t capture = 0; capture < puts_.size(); ++capture) {
+      if (!puts_[capture].completed.empty() && !puts_[capture].completed[0]) {
+        finish_put(capture, /*copied=*/0);
+      }
+    }
   }
 
   std::vector<CapturedTransfer> loads_;
   std::vector<CapturedTransfer> offloads_;
+  std::vector<CapturedTransfer> puts_;
 
  private:
   bool automatic_offload_ = true;
+  bool hold_puts_ = false;
   std::optional<size_t> offload_result_count_;
   size_t worker_count_ = 0;
   int64_t timeout_ms_ = -1;
@@ -649,7 +672,7 @@ TEST(HierarchyBlockManagerPoolTest, V41TokenGroupsOffloadAndRestoreCommonUnit) {
     SCOPED_TRACE(block_size);
     const size_t unit = block_size;
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(make_v41_options(block_size), &engine, 1);
+    HierarchyBlockManagerPool pool(make_v41_options(block_size), &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     const std::vector<int32_t> tokens(unit + 1, 83);
@@ -687,7 +710,7 @@ TEST(HierarchyBlockManagerPoolTest,
     auto options = make_v41_options(unit);
     options.hasher_type(BlockHasherType::MM);
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
 
@@ -727,7 +750,7 @@ TEST(HierarchyBlockManagerPoolTest, V41NarrowWindowOffloadKeepsOnlyPromptTail) {
   auto options = make_v41_options();
   options.swa_block_size(128).sliding_window_size(128).swa_blocks_per_seq(1);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(641, 87);
@@ -765,7 +788,7 @@ TEST(HierarchyBlockManagerPoolTest, V41DSparkOffloadsOnlyCommittedCheckpoints) {
         .sliding_window_size(128)
         .swa_blocks_per_seq(1);
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     Sequence source = make_test_sequence(0, std::vector<int32_t>(519, 31));
@@ -785,7 +808,7 @@ TEST(HierarchyBlockManagerPoolTest,
   auto options = make_typed_cache_options();
   options.enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(2 * kUnitTokens + 1, 83);
@@ -835,7 +858,7 @@ TEST(HierarchyBlockManagerPoolTest,
      LoadDoesNotAdvanceWithoutAllKvDestinations) {
   auto options = make_flat_kv_options();
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const size_t stride = static_cast<size_t>(options.block_size());
@@ -866,7 +889,7 @@ TEST(HierarchyBlockManagerPoolTest,
      ReleasesUnusedHostSlotsOnLoadAndRestoreSourcesOnOffload) {
   auto options = make_flat_kv_options();
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const size_t stride = static_cast<size_t>(options.block_size());
@@ -911,7 +934,7 @@ TEST(HierarchyBlockManagerPoolTest,
 TEST(HierarchyBlockManagerPoolTest, OffloadUsesCacheCursorWithEmptyHostSlots) {
   auto options = make_flat_kv_options();
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const size_t stride = static_cast<size_t>(options.block_size());
@@ -941,7 +964,7 @@ TEST(HierarchyBlockManagerPoolTest, FlatKvRestoreBudgetRemainsBlockLinear) {
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(1025, 23);
@@ -983,7 +1006,7 @@ TEST(HierarchyBlockManagerPoolTest,
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(1025, 67);
@@ -1002,11 +1025,44 @@ TEST(HierarchyBlockManagerPoolTest,
   pool.transfer_blocks();
 }
 
+TEST(HierarchyBlockManagerPoolTest, DecodeRetainsItsLivePartialKvBlock) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true)
+      .enable_disagg_pd(true)
+      .instance_is_decode(true)
+      .enable_schedule_overlap(true);
+  FakePrefetchEngine engine(2);
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  Sequence sequence = make_test_sequence(
+      0, std::vector<int32_t>(40, 23), /*enable_schedule_overlap=*/true);
+  ASSERT_TRUE(pool.try_allocate(&sequence));
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 1u);
+  const int32_t prompt_block_id =
+      sequence.kv_state().blocks(BlockType::KV)[0].id();
+  sequence.append_token(-1);
+  sequence.update_last_step_token(Token(24));
+
+  const auto point = pool.select_host_cache_restore(&sequence, 0);
+  ASSERT_EQ(point.restore_target_tokens, 40u);
+  ASSERT_EQ(point.copy_units, 0u);
+  pool.trim_host_cache(&sequence, point);
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 1u);
+  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::KV)[0].id(), prompt_block_id);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 40u);
+  dispatch_loads(pool, sequence);
+  EXPECT_TRUE(engine.loads_.empty());
+  pool.deallocate(&sequence);
+  pool.transfer_blocks();
+}
+
 TEST(HierarchyBlockManagerPoolTest, FailedHbmAllocationDoesNotQueueH2d) {
   auto options = make_flat_kv_options();
   options.num_blocks(8).enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(1025, 23);
@@ -1041,7 +1097,7 @@ TEST(HierarchyBlockManagerPoolTest, HostKvShortageDoesNotAdvanceOffload) {
   auto options = make_flat_kv_options();
   options.host_num_blocks(3).enable_prefix_cache(false);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const auto before = pool.num_free_blocks();
@@ -1071,7 +1127,7 @@ TEST(HierarchyBlockManagerPoolTest, HostOffloadFailureDoesNotRejectHbmGrowth) {
   auto options = make_flat_kv_options();
   options.host_num_blocks(8).enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(1537, 45);
@@ -1113,7 +1169,7 @@ TEST(HierarchyBlockManagerPoolTest,
   auto options = make_flat_kv_options();
   options.num_blocks(13);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence source = make_test_sequence(0, std::vector<int32_t>(1537, 47));
@@ -1141,7 +1197,7 @@ TEST(HierarchyBlockManagerPoolTest, LastRequestDeallocateDropsFailedGrowth) {
   auto options = make_flat_kv_options();
   options.num_blocks(10).host_num_blocks(32);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const auto free_before = pool.num_free_blocks();
@@ -1173,14 +1229,13 @@ struct OffloadOutcome {
 class HostOffloadCompletionTest
     : public ::testing::TestWithParam<OffloadOutcome> {};
 
-TEST_P(HostOffloadCompletionTest,
-       PublishesOnlyCompleteCopiesAfterAllWorkersEnd) {
-  const auto& outcome = GetParam();
+void exercise_offload_completion(const OffloadOutcome& outcome) {
   FakePrefetchEngine engine(8);
   engine.hold_offloads(outcome.result_count);
+  engine.hold_puts();
   auto options = make_flat_kv_options();
-  options.host_num_blocks(3);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  options.host_num_blocks(3).enable_kvcache_store(true);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain = folly::makeGuard([&engine]() { engine.drain_offloads(); });
@@ -1200,6 +1255,7 @@ TEST_P(HostOffloadCompletionTest,
   pool.reset_prefix_cache();
   Sequence pressure = make_test_sequence(1, std::vector<int32_t>(257, 91));
   for (size_t worker = 0; worker < outcome.result_count; ++worker) {
+    EXPECT_TRUE(engine.puts_.empty());
     EXPECT_TRUE(pool.has_pending_async_block_release());
     EXPECT_EQ(pool.num_free_blocks().front(), free_before - 1);
     EXPECT_EQ(host.num_free_blocks(), host_free_before - 1);
@@ -1208,6 +1264,27 @@ TEST_P(HostOffloadCompletionTest,
     } else {
       engine.finish_offload_worker(0, worker);
     }
+  }
+  if (outcome.publish) {
+    ASSERT_EQ(engine.puts_.size(), 1u);
+    ASSERT_EQ(engine.puts_.front().infos.size(), 1u);
+    const auto& copy = engine.offloads_.front().infos.front();
+    const auto& put = engine.puts_.front().infos.front();
+    EXPECT_EQ(copy.transfer_type, TransferType::D2H);
+    EXPECT_EQ(put.transfer_type, TransferType::H2G);
+    EXPECT_EQ(put.dst_block_id, copy.dst_block_id);
+    EXPECT_EQ(XXH3Key(put.hash_key), XXH3Key(copy.hash_key));
+    EXPECT_TRUE(pool.has_pending_async_block_release());
+    ASSERT_TRUE(pool.allocate(&pressure, 256));
+    pressure.kv_state().set_kv_cache_tokens_num(256);
+    ASSERT_TRUE(pool.allocate(&pressure, 257));
+    EXPECT_EQ(pressure.host_kv_state().kv_cache_tokens_num(), 0u);
+    EXPECT_EQ(host.num_free_blocks(), host_free_before - 1);
+    pool.deallocate(&pressure);
+    engine.finish_put(/*capture_index=*/0, /*copied=*/0);
+    EXPECT_EQ(engine.puts_.size(), 1u);
+  } else {
+    EXPECT_TRUE(engine.puts_.empty());
   }
   EXPECT_FALSE(pool.has_pending_async_block_release());
   pool.BlockManagerPool::reset_prefix_cache();
@@ -1219,6 +1296,17 @@ TEST_P(HostOffloadCompletionTest,
   pool.deallocate(&restored);
   ASSERT_TRUE(pool.allocate(&pressure, 256));
   pool.deallocate(&pressure);
+}
+
+TEST_P(HostOffloadCompletionTest,
+       PublishesOnlyCompleteCopiesAfterAllWorkersEnd) {
+  const auto& outcome = GetParam();
+  if (outcome.exception || outcome.result_count != 8) {
+    EXPECT_DEATH(exercise_offload_completion(outcome),
+                 "D2H (completion unknown|missing worker acknowledgement)");
+    return;
+  }
+  exercise_offload_completion(outcome);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1234,7 +1322,7 @@ class TypedHostOffloadTest : public ::testing::TestWithParam<bool> {};
 TEST_P(TypedHostOffloadTest, PreservesTypedReservationsUntilAllCopiesEnd) {
   FakePrefetchEngine engine(8);
   engine.hold_offloads(8);
-  HierarchyBlockManagerPool pool(make_typed_cache_options(), &engine, 1);
+  HierarchyBlockManagerPool pool(make_typed_cache_options(), &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain = folly::makeGuard([&engine]() { engine.drain_offloads(); });
@@ -1284,7 +1372,7 @@ TEST(HierarchyBlockManagerPoolTest, D2hUsesSequenceDpRank) {
   auto options = make_flat_kv_options();
   options.block_size(32);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 2);
+  HierarchyBlockManagerPool pool(options.dp_size(2), &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence source = make_test_sequence(0, std::vector<int32_t>(97, 83));
@@ -1304,11 +1392,43 @@ TEST(HierarchyBlockManagerPoolTest, D2hUsesSequenceDpRank) {
   pool.deallocate(&source);
   pool.transfer_blocks();
 }
+
+TEST(HierarchyBlockManagerPoolTest, ReusesHostPrefixAcrossNonAdjacentLocalDps) {
+  auto options = make_flat_kv_options();
+  options.block_size(32).enable_kvcache_store(true);
+  FakePrefetchEngine engine(2);
+  options.host_owner_by_dp({0, 1, 0});
+  HierarchyBlockManagerPool pool(options.dp_size(3), &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  const std::vector<int32_t> tokens(129, 83);
+  publish_host_prefix(pool, engine, tokens, /*dp_rank=*/0);
+  const size_t store_requests = engine.request_count();
+
+  auto request = make_test_request(tokens);
+  Sequence* sequence = request->sequences().front().get();
+  sequence->set_dp_rank(2);
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  auto drain = folly::makeGuard([&engine]() { engine.drain_workers(); });
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(engine.request_count(), store_requests);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 128u);
+  pool.deallocate(sequence);
+
+  Sequence other_machine = make_test_sequence(1, tokens);
+  other_machine.set_dp_rank(1);
+  pool.allocate_shared(&other_machine);
+  EXPECT_EQ(other_machine.host_kv_state().kv_cache_tokens_num(), 0u);
+  pool.deallocate(&other_machine);
+}
+
 TEST(HierarchyBlockManagerPoolTest, H2dUsesSequenceDpRank) {
   auto options = make_flat_kv_options();
   options.block_size(32).enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 2);
+  HierarchyBlockManagerPool pool(options.dp_size(2), &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(129, 83);
@@ -1334,7 +1454,7 @@ TEST(HierarchyBlockManagerPoolTest, Dsv4PrefillWritesKvBeforeSwaPromptTail) {
     auto options = make_typed_cache_options();
     options.enable_kvcache_store(true);
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     const size_t completed_tokens = units * kUnitTokens;
@@ -1369,7 +1489,7 @@ TEST(HierarchyBlockManagerPoolTest, SwaBatchShortageDoesNotBlockKvOffload) {
   auto options = make_v41_options(kBaseBlockSize);
   options.host_num_blocks_by_type({{BlockType::SWA, 2}, {BlockType::KV, 8}});
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const auto& host_swa =
@@ -1396,7 +1516,7 @@ TEST(HierarchyBlockManagerPoolTest, Dsv4OffloadWaitsForCompleteC128Unit) {
     auto options = make_typed_cache_options();
     options.enable_kvcache_store(true);
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     Sequence source =
@@ -1430,7 +1550,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .max_tokens_per_batch(kUnitTokens)
       .host_num_blocks_by_type({{BlockType::SWA, 34}, {BlockType::KV, 3}});
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence source =
@@ -1457,7 +1577,7 @@ TEST(HierarchyBlockManagerPoolTest,
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const std::vector<int32_t> tokens(513, 89);
@@ -1501,7 +1621,7 @@ TEST(HierarchyBlockManagerPoolTest,
         .hasher_type(BlockHasherType::MTP_TEXT)
         .enable_kvcache_store(true);
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     const std::vector<int32_t> tokens(kPromptTokens, 41);
@@ -1593,7 +1713,7 @@ TEST(HierarchyBlockManagerPoolTest,
   auto options = make_flat_kv_options();
   options.host_num_blocks(5).enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto request = make_test_request(std::vector<int32_t>(513, 83));
@@ -1618,27 +1738,29 @@ TEST(HierarchyBlockManagerPoolTest,
 }
 
 TEST(HierarchyBlockManagerPoolTest,
-     FailedStoragePrefetchDoesNotPublishHostPrefix) {
+     StopsBeforeReusingSlotsOnUnconfirmedStoreWrite) {
   auto options = make_flat_kv_options();
   options.host_num_blocks(5).enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto request = make_test_request(std::vector<int32_t>(513, 83));
   bool done = false;
   pool.prefetch_from_storage(
       request, [&done](std::shared_ptr<Request>) { done = true; });
-  auto drain = folly::makeGuard([&engine]() { engine.drain_workers(); });
   ASSERT_NE(engine.result(), nullptr);
-  engine.finish_worker(0, 2, /*worker_ok=*/false);
-  EXPECT_FALSE(done);
+  EXPECT_DEATH(
+      {
+        engine.result()->mark_worker_ended(0, /*worker_ok=*/false);
+        engine.finish_worker(1, 2);
+      },
+      "G2H completion unknown");
+  // The parent can still acknowledge and release the same reservations.
+  engine.finish_worker(0, 2);
   engine.finish_worker(1, 2);
   EXPECT_TRUE(done);
-  EXPECT_FALSE(request->sequences().front()->host_kv_state().has_any_blocks());
-  const size_t calls = engine.request_count();
-  publish_host_prefix(pool, engine, std::vector<int32_t>(513, 83));
-  EXPECT_EQ(engine.request_count(), calls + 1);
+  pool.deallocate(request->sequences().front().get());
 }
 
 TEST(HierarchyBlockManagerPoolTest,
@@ -1646,7 +1768,7 @@ TEST(HierarchyBlockManagerPoolTest,
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto request = make_test_request(std::vector<int32_t>(513, 83), 2);
@@ -1684,7 +1806,7 @@ TEST(HierarchyBlockManagerPoolTest,
         .host_num_blocks_by_type(
             {{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     const std::vector<int32_t> shorter_tokens(9, 19);
@@ -1778,7 +1900,7 @@ TEST(HierarchyBlockManagerPoolTest, TryAllocateMirrorsHbmWithHostPlaceholders) {
   auto options = make_typed_cache_options();
   options.instance_is_decode(true).enable_disagg_pd(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence sequence =
@@ -1807,7 +1929,7 @@ TEST(HierarchyBlockManagerPoolTest, TryAllocateDoesNotRequireHostCapacity) {
   auto options = make_typed_cache_options();
   options.instance_is_decode(true).enable_disagg_pd(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   const auto& leaves = HierarchyPoolTestPeer::host_leaves(pool);
@@ -1858,7 +1980,7 @@ TEST(HierarchyBlockManagerPoolTest, V41StorePrefetchGatesBothTokenGroups) {
       .prefetch_batch_size(2)
       .host_num_blocks_by_type({{BlockType::SWA, 128}, {BlockType::KV, 128}});
   FakePrefetchEngine engine(/*worker_count=*/1);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -1908,7 +2030,7 @@ TEST(HierarchyBlockManagerPoolTest, V41StorePrefetchFitsCheckpointSwaCapacity) {
       // Two physical SWA checkpoints plus the leaf's reserved padding block.
       .host_num_blocks_by_type({{BlockType::SWA, 3}, {BlockType::KV, 128}});
   FakePrefetchEngine engine(/*worker_count=*/1);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -1960,7 +2082,7 @@ TEST(HierarchyBlockManagerPoolTest,
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
                             /*batch_size=*/64);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2011,7 +2133,7 @@ TEST(HierarchyBlockManagerPoolTest, Dsv4PrefetchClampsWindowToCheckpoint) {
       .enable_kvcache_store(true)
       .prefetch_batch_size(2);
   FakePrefetchEngine engine(1, -1, 2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2173,7 +2295,7 @@ TEST(PrefetchResultTest, OptionalMissDoesNotStopGatePrefix) {
   EXPECT_EQ(summary.non_gated_hits, (std::vector<uint8_t>{0, 0}));
 }
 
-TEST(PrefetchResultTest, LogicalHitsAreSummedAcrossWorkers) {
+TEST(PrefetchResultTest, IntersectsReplicaHitsAndTracksPartialWrites) {
   StoragePrefetchRequest request;
   for (size_t unit_index = 0; unit_index < 2; ++unit_index) {
     PrefetchUnit unit;
@@ -2213,12 +2335,13 @@ TEST(PrefetchResultTest, LogicalHitsAreSummedAcrossWorkers) {
           .has_value());
   result.mark_worker_ended(1, /*worker_ok=*/true);
 
-  EXPECT_EQ(summary.rank_count, 2u);
-  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{2, 2}));
-  EXPECT_EQ(summary.non_gated_hits, (std::vector<uint8_t>{1, 1}));
+  EXPECT_EQ(summary.rank_count, 1u);
+  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1, 1}));
+  EXPECT_EQ(summary.non_gated_hits, (std::vector<uint8_t>{0, 0}));
+  EXPECT_EQ(summary.non_gated_writes, (std::vector<uint8_t>{1, 1}));
 }
 
-TEST(PrefetchResultTest, WorkerFailureMarksSummaryUnsuccessful) {
+TEST(PrefetchResultTest, FailureAfterFinalBatchRetainsConfirmedHit) {
   StoragePrefetchRequest request;
   BlockTransferInfo info(/*src_block_id=*/-1, /*dst_block_id=*/0);
   info.transfer_type = TransferType::G2H;
@@ -2241,7 +2364,31 @@ TEST(PrefetchResultTest, WorkerFailureMarksSummaryUnsuccessful) {
                   .has_value());
   result.mark_worker_ended(0, /*worker_ok=*/false);
 
-  EXPECT_TRUE(summary.gated_hits.empty());
+  EXPECT_EQ(summary.stop_reason, PrefetchStopReason::WORKER_FAILED);
+  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1}));
+  EXPECT_FALSE(summary.unconfirmed_writes);
+}
+
+TEST(PrefetchResultTest, CloseDuringNextBatchReportsUnconfirmedWrites) {
+  StoragePrefetchRequest request;
+  for (int32_t slot : {1, 2}) {
+    PrefetchUnit unit;
+    unit.gated_blocks.emplace_back(/*src_block_id=*/-1, slot);
+    request.units.emplace_back(std::move(unit));
+  }
+  PrefetchSummary summary;
+  PrefetchResult result(
+      /*worker_count=*/1,
+      request,
+      /*batch_size=*/1,
+      /*timeout_ms=*/-1,
+      [] { return false; },
+      [&summary](PrefetchSummary value) { summary = std::move(value); });
+  EXPECT_EQ(result.record_batch_result(0, {1}, {1}), PrefetchControl::CONTINUE);
+  result.mark_worker_ended(0);
+  EXPECT_EQ(summary.stop_reason, PrefetchStopReason::WORKER_FAILED);
+  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1, 0}));
+  EXPECT_TRUE(summary.unconfirmed_writes);
 }
 
 TEST(StoragePrefetchRequestTest, SwaMissPreservesCompressedGatePrefix) {
@@ -2328,7 +2475,6 @@ TEST(PrefetchResultTest, StopsAfterCancellationOrTimeout) {
       /*timeout_ms=*/1,
       [] { return false; },
       [](PrefetchSummary /*summary*/) {});
-  EXPECT_EQ(timed_out_result.stream_idle_timeout_ms(), 1);
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   control = timed_out_result.record_batch_result(
       /*worker_index=*/0, /*prefix_hit_units=*/2);
@@ -2341,7 +2487,7 @@ TEST(HierarchyBlockManagerPoolTest,
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true).prefetch_batch_size(2);
   FakePrefetchEngine engine(/*worker_count=*/2, /*timeout_ms=*/1);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2398,7 +2544,7 @@ TEST(HierarchyBlockManagerPoolTest,
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_kvcache_store(true).prefetch_batch_size(2);
   FakePrefetchEngine engine(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2457,7 +2603,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .prefetch_batch_size(2)
       .host_num_blocks_by_type({{BlockType::SWA, 129}, {BlockType::KV, 2}});
   FakePrefetchEngine engine(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2500,7 +2646,7 @@ TEST(HierarchyBlockManagerPoolTest,
   BlockManagerPool::Options options = make_typed_cache_options();
   options.enable_kvcache_store(true).prefetch_batch_size(2);
   FakePrefetchEngine engine(/*worker_count=*/2);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2556,7 +2702,7 @@ TEST(HierarchyBlockManagerPoolTest,
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
                             /*batch_size=*/8);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto drain_callbacks = folly::makeGuard([&engine]() {
@@ -2636,7 +2782,7 @@ TEST(HierarchyBlockManagerPoolTest, PrefetchLogsHostHitBeforeStoreGet) {
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
                             /*batch_size=*/64);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   std::shared_ptr<Request> request =
       make_test_request(std::vector<int32_t>(kPromptTokens, 19));
   Sequence* sequence = request->sequences().front().get();
@@ -2706,6 +2852,67 @@ std::vector<Block> exhaust_free_blocks(BlockManager* leaf, size_t keep_free) {
 }  // namespace
 
 TEST(HierarchyBlockManagerPoolTest,
+     RestoredLinearCheckpointIsNotOffloadedBackToHost) {
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.enable_linear_state(true)
+      .linear_state_num_slots(8)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 8}})
+      .enable_kvcache_store(true)
+      .prefetch_batch_size(2)
+      .prefetch_valid_blocks_per_batch(2);
+  FakePrefetchEngine engine(/*worker_count=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+
+  const size_t prefix_tokens = 2 * options.block_size();
+  std::shared_ptr<Request> request =
+      make_test_request(std::vector<int32_t>(prefix_tokens + 1, 17));
+  Sequence* sequence = request->sequences().front().get();
+  bool completed = false;
+  auto cleanup = folly::makeGuard([&pool, &engine, sequence]() {
+    engine.drain_workers();
+    pool.deallocate(sequence);
+  });
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  ASSERT_NE(engine.result(), nullptr);
+  ASSERT_EQ(engine.request().units.size(), 2u);
+
+  // Another request may publish the same checkpoint while Store is reading.
+  // In that case the existing cache entry keeps its slot and this restore
+  // consumes the private slot allocated for the read.
+  BlockManager& linear =
+      *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::LINEAR).leaf;
+  {
+    std::vector<Block> published = linear.allocate(1);
+    ASSERT_EQ(published.size(), 1u);
+    published.front().set_hash_value(
+        sequence->block_hashes(options.block_size()).back().data);
+    linear.cache(published);
+  }
+  engine.finish_worker_with_logical_hits(
+      /*worker_index=*/0, /*logical_hits=*/{1, 1, 1, 1});
+  ASSERT_TRUE(completed);
+  ASSERT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), prefix_tokens);
+  const Slice<Block> restored_linear =
+      sequence->host_kv_state().blocks(BlockType::LINEAR);
+  ASSERT_EQ(restored_linear.size(), 1u);
+  ASSERT_FALSE(restored_linear.front().is_shared());
+
+  ASSERT_TRUE(pool.allocate(sequence, sequence->num_tokens()));
+  dispatch_loads(pool, *sequence);
+  ASSERT_EQ(engine.loads_.size(), 1u);
+  EXPECT_EQ(std::count_if(engine.loads_.front().infos.begin(),
+                          engine.loads_.front().infos.end(),
+                          [](const BlockTransferInfo& info) {
+                            return info.block_type == BlockType::LINEAR;
+                          }),
+            1);
+  EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 0u);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
      LinearStorePrefetchDoesNotRepeatMatchedPartialUnit) {
   constexpr int32_t kChunkStride = 2048;
   constexpr int32_t kKvBlockSize = 128;
@@ -2733,7 +2940,7 @@ TEST(HierarchyBlockManagerPoolTest,
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
                             /*batch_size=*/2);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   const auto& host = HierarchyPoolTestPeer::host_leaves(pool);
   const std::vector<int32_t> cached_tokens(kMatchedTailTokens, 17);
   seed_host_prefix(host.at(BlockType::KV).leaf.get(), cached_tokens);
@@ -2800,7 +3007,7 @@ TEST_P(LinearTailHostPrefetchTest,
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 80}})
       .enable_kvcache_store(true);
   FakePrefetchEngine engine(/*worker_count=*/1);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   const auto& host = HierarchyPoolTestPeer::host_leaves(pool);
   BlockManager* linear_leaf = host.at(BlockType::LINEAR).leaf.get();
   const std::vector<int32_t> tokens(test_case.prompt_tokens, 7);
@@ -2925,7 +3132,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .enable_kvcache_store(true)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
   HostOffloadStoreResultEngine engine;
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   BlockManager& host_linear =
       *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::LINEAR).leaf;
   Sequence first = make_test_sequence(/*index=*/0, tokens);
@@ -2968,7 +3175,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .enable_kvcache_store(true);
   FakePrefetchEngine engine(
       /*worker_count=*/1, /*timeout_ms=*/-1, /*batch_size=*/1);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   std::shared_ptr<Request> request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
   const auto cleanup = folly::makeGuard([&pool, &engine, sequence] {
@@ -3051,7 +3258,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .num_speculative_tokens(1)
       .num_embedding_blocks(64)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
-  HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, /*engine=*/nullptr);
   Sequence sequence = make_test_sequence(
       /*index=*/0,
       std::vector<int32_t>(kPromptTokens, 19),
@@ -3115,7 +3322,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .num_speculative_tokens(1)
       .num_embedding_blocks(64)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
-  HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, /*engine=*/nullptr);
   Sequence sequence = make_test_sequence(
       /*index=*/0,
       std::vector<int32_t>(kPromptTokens, 19),
@@ -3224,7 +3431,7 @@ TEST(HierarchyBlockManagerPoolTest, PrefillOffloadsOnlyTailLinearCheckpoint) {
       .enable_linear_state(true)
       .linear_state_num_slots(16)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 16}});
-  HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, /*engine=*/nullptr);
   Sequence sequence =
       make_test_sequence(/*index=*/0, std::vector<int32_t>(kPromptTokens, 7));
   const auto cleanup = folly::makeGuard([&pool, &sequence] {
@@ -3287,8 +3494,7 @@ TEST(HierarchyBlockManagerPoolTest,
         .num_speculative_tokens(kAcceptedLength)
         .enable_schedule_overlap(overlap);
     HierarchyBlockManagerPool pool(options,
-                                   /*engine=*/nullptr,
-                                   /*dp_size=*/1);
+                                   /*engine=*/nullptr);
     CompositeBlockManager* device =
         HierarchyPoolTestPeer::device_composite(pool);
     const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
@@ -3441,8 +3647,7 @@ TEST(HierarchyBlockManagerPoolTest, DecodeLinearCheckpointWindowFollowsCursor) {
       kPrefillChunkSize;
 
   HierarchyBlockManagerPool pool(options,
-                                 /*engine=*/nullptr,
-                                 /*dp_size=*/1);
+                                 /*engine=*/nullptr);
 
   auto linear_ids = [](const KVCacheState& state) {
     const Slice<Block> blocks = state.blocks(BlockType::LINEAR);
@@ -3541,8 +3746,7 @@ TEST(HierarchyBlockManagerPoolTest, DecodeLinearCheckpointWindowFollowsCursor) {
   // overlap from its options, not from the sequence.
   options.enable_schedule_overlap(true);
   HierarchyBlockManagerPool overlap_pool(options,
-                                         /*engine=*/nullptr,
-                                         /*dp_size=*/1);
+                                         /*engine=*/nullptr);
   Sequence overlap_on = make_test_sequence(
       /*index=*/1,
       std::vector<int32_t>(10, 203),
@@ -3636,7 +3840,7 @@ TEST(HierarchyBlockManagerPoolTest,
         .num_embedding_blocks(64)
         .num_speculative_tokens(1)
         .enable_schedule_overlap(true);
-    HierarchyBlockManagerPool pool(options, /*engine=*/nullptr, /*dp_size=*/1);
+    HierarchyBlockManagerPool pool(options, /*engine=*/nullptr);
     BlockManager* host_leaf = HierarchyPoolTestPeer::host_leaves(pool)
                                   .at(BlockType::LINEAR)
                                   .leaf.get();
@@ -3708,9 +3912,9 @@ TEST(HierarchyBlockManagerPoolTest,
     const std::optional<size_t> checkpoint_row =
         last_decode_step_checkpoint_row(sequence, kCheckpointStride);
     ASSERT_TRUE(checkpoint_row.has_value());
-    // begin = hbm cached tokens - accepted_length - 1. The row is the
-    // accepted offset of the token that crossed the boundary.
-    EXPECT_EQ(checkpoint_row.value(), kAcceptedLength);
+    // The checkpoint must describe the hashed prefix ending at token 8,
+    // even when verification commits tokens beyond that boundary.
+    EXPECT_EQ(checkpoint_row.value(), kAcceptedLength - (hbm_tokens - 8));
     EXPECT_TRUE(
         last_decode_step_crosses_checkpoint(sequence, kCheckpointStride));
   }
@@ -3724,7 +3928,7 @@ TEST(HierarchyBlockManagerPoolTest,
   sequence.kv_state().set_kv_cache_tokens_num(2049);
   EXPECT_EQ(
       last_decode_step_checkpoint_row(sequence, /*checkpoint_stride=*/512),
-      kAcceptedLength);
+      kAcceptedLength - 1);
 }
 
 TEST(LinearPrefetchSelectionTest, KeepsLatestUnwrittenFullHit) {
@@ -3867,13 +4071,11 @@ TEST(LinearPrefetchSelectionTest, InvalidPastKvPrefixDoesNotOverwrite) {
 
 TEST(HierarchyBlockManagerPoolTest,
      DecodeLinearOffloadUsesCanonicalMtpCheckpointHash) {
-  // Prefix cache is off, so HBM LINEAR uses max(KV block, chunk). Host LINEAR
-  // keeps prefix cache and uses the KV block. Pin the chunk to the KV block
-  // so both tiers share this checkpoint grid.
-  constexpr int32_t kPrefillChunkSize = 4;
+  // Decode checkpoints on a chunk boundary, keyed by its final KV block.
+  constexpr int32_t kPrefillChunkSize = 16;
   constexpr int32_t kKvBlockSize = 4;
   // One accepted draft token. The completed span is
-  // [cached - accepted - 1, cached) and crosses the KV block at 12.
+  // [cached - accepted - 1, cached) and ends at the chunk boundary at 16.
   constexpr size_t kAcceptedLength = 1;
   BlockManagerPool::Options options = make_flat_kv_options();
   options.enable_linear_state(true)
@@ -3899,32 +4101,31 @@ TEST(HierarchyBlockManagerPoolTest,
       kPrefillChunkSize;
 
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence sequence =
-      make_test_sequence(/*index=*/0, std::vector<int32_t>(9, 103));
+      make_test_sequence(/*index=*/0, std::vector<int32_t>(13, 103));
   const auto cleanup = folly::makeGuard([&pool, &sequence] {
     pool.deallocate(&sequence);
     pool.transfer_blocks();
   });
-  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/9));
-  // Cover the prompt before appending. A second prefill allocate would move
-  // the host front into an offload pair and leave that slot invalid.
+  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/13));
   sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
   ASSERT_EQ(sequence.stage(), SequenceStage::DECODE);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
 
   // append_token records the index before the increment. Three generated
-  // tokens leave the cursor at 11. The next speculative step reaches 13 and
-  // crosses 12, while [10, 11) does not, so the window grows and stays.
+  // tokens leave the cursor at 15. The next speculative step can cross 16,
+  // so the HBM window needs two slots.
   sequence.append_token(104);
   sequence.append_token(105);
   sequence.append_token(106);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 11u);
+  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 15u);
   sequence.set_accepted_length(0);
   ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
   pool.transfer_blocks();
+  EXPECT_EQ(transfer_count(engine, BlockType::KV), 3u);
   EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 0u);
 
   const Slice<Block> hbm_before = sequence.kv_state().blocks(BlockType::LINEAR);
@@ -3941,7 +4142,7 @@ TEST(HierarchyBlockManagerPoolTest,
   // pins it, so allocation must keep it as the read slot and use the other
   // slot for the next write.
   sequence.append_token(107);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 12u);
+  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 16u);
   sequence.set_accepted_length(kAcceptedLength);
   ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
   // Overlap retains completed KV blocks after collect has queued the pair.
@@ -3963,7 +4164,8 @@ TEST(HierarchyBlockManagerPoolTest,
       });
   ASSERT_NE(checkpoint_kv, infos.end());
   EXPECT_EQ(XXH3Key(checkpoint_kv->hash_key),
-            sequence.block_hashes(kKvBlockSize)[2]);
+            sequence.block_hashes(
+                kKvBlockSize)[kPrefillChunkSize / kKvBlockSize - 1]);
   const auto linear = std::find_if(
       infos.begin(), infos.end(), [](const BlockTransferInfo& info) {
         return info.block_type == BlockType::LINEAR;
@@ -3972,7 +4174,9 @@ TEST(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(linear->src_block_id, hbm_live_id);
   EXPECT_GT(linear->dst_block_id, 0);
   EXPECT_EQ(linear->checkpoint_row, kAcceptedLength);
-  EXPECT_EQ(XXH3Key(linear->hash_key), sequence.block_hashes(kKvBlockSize)[2]);
+  EXPECT_EQ(XXH3Key(linear->hash_key),
+            sequence.block_hashes(
+                kKvBlockSize)[kPrefillChunkSize / kKvBlockSize - 1]);
 
   SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
       original_chunk_stride;
@@ -4003,7 +4207,7 @@ TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
       kBlockSize;
 
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   const auto shutdown =
       folly::makeGuard([&pool, &engine] { shutdown_pool(pool, engine); });
   Sequence sequence =
@@ -4059,7 +4263,7 @@ TEST(HierarchyBlockManagerPoolTest, FlatKvDecodeOffloadsFullBlockOnDeallocate) {
   auto options = make_flat_kv_options();
   options.instance_is_decode(true).enable_disagg_pd(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence sequence =
@@ -4088,7 +4292,7 @@ TEST(HierarchyBlockManagerPoolTest, V41DecodeOffloadsCommittedTokenUnit) {
   auto options = make_v41_options();
   options.instance_is_decode(true).enable_disagg_pd(true).swa_blocks_per_seq(2);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto request = make_test_request(std::vector<int32_t>(kUnit, 83),
@@ -4129,7 +4333,7 @@ TEST(HierarchyBlockManagerPoolTest, DecodeChunkUsesPerLeafHashStride) {
       .instance_is_decode(true)
       .enable_disagg_pd(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   auto request =
@@ -4188,7 +4392,7 @@ TEST(HierarchyBlockManagerPoolTest,
         .enable_disagg_pd(enable_disagg_pd)
         .swa_blocks_per_seq(2);
     FakePrefetchEngine engine(2);
-    HierarchyBlockManagerPool pool(options, &engine, 1);
+    HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
     auto request = make_test_request(
@@ -4231,7 +4435,7 @@ TEST(HierarchyBlockManagerPoolTest, EmptyHostConfigurationRejectsAllocation) {
   auto options = make_flat_kv_options();
   options.host_num_blocks(0).host_num_blocks_by_type({});
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   Sequence source = make_test_sequence(0, std::vector<int32_t>(257, 23));
@@ -4242,7 +4446,7 @@ TEST(HierarchyBlockManagerPoolTest, ExistingHostBlocksSkipPrefixRematch) {
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
   publish_host_prefix(pool, engine, std::vector<int32_t>(129, 43));
@@ -4264,7 +4468,7 @@ TEST(HierarchyBlockManagerPoolTest,
   constexpr size_t kBlockSize = 256;
   const auto options = make_v41_options(kBlockSize);
   FakePrefetchEngine engine(2);
-  HierarchyBlockManagerPool pool(options, &engine, 1);
+  HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
 

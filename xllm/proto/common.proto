@@ -172,6 +172,7 @@ message AddressInfo {
   // the ip address of worker process.
   string address = 1;
   int32 global_rank = 2;
+  string host_cache_shm_domain = 3;
 }
 
 message CommUniqueId {
@@ -180,6 +181,8 @@ message CommUniqueId {
 
 message CommUniqueIdList {
   repeated CommUniqueId comm_unique_ids = 1;
+  bool host_cache_topology_ready = 2;
+  string startup_error = 3;
 }
 
 enum MasterStatus {

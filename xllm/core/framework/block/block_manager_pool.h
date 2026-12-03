@@ -36,11 +36,15 @@ class BlockManagerPool : public KVCacheManager {
   using HostBlockCounts = std::map<BlockType, uint32_t>;
 
   struct Options {
+    PROPERTY(int32_t, dp_size) = 1;
     PROPERTY(uint32_t, num_blocks) = 0;
     PROPERTY(uint32_t, host_num_blocks) = 0;
     // Host prefix-cache capacity keyed by the cache block type. Empty keeps the
     // legacy flat-KV behavior and uses host_num_blocks for BlockType::KV.
     PROPERTY(HostBlockCounts, host_num_blocks_by_type) = {};
+    // DP ranks on the same machine can share one Host cache owner.
+    PROPERTY(std::vector<int32_t>, host_owner_by_dp) = {};
+    PROPERTY(std::vector<HostBlockCounts>, host_counts_by_owner) = {};
     PROPERTY(int32_t, block_size) = 0;
     // SWA has an independent block size.
     PROPERTY(int32_t, swa_block_size) = 0;
@@ -55,7 +59,7 @@ class BlockManagerPool : public KVCacheManager {
     // Valid LINEAR blocks placed in one prefetch batch. Forwarded only to the
     // host LINEAR leaf.
     PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
-    // Host prefix-cache offload (host_blocks_factor > 1). Wraps composite
+    // Host prefix-cache offload. Wraps composite
     // leaves in ConcurrentBlockManagerImpl so the async D2H offload callback
     // can free blocks off-thread safely.
     PROPERTY(bool, enable_host_offload) = false;
@@ -90,7 +94,7 @@ class BlockManagerPool : public KVCacheManager {
     PROPERTY(bool, enable_schedule_overlap) = false;
   };
 
-  explicit BlockManagerPool(const Options& options, int32_t dp_size = 1);
+  explicit BlockManagerPool(Options options);
 
   ~BlockManagerPool() override;
 

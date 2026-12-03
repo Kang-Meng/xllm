@@ -197,7 +197,7 @@ TEST(EngineHostRestoreTest, SubmitsInParallelAndWaitsForEveryAck) {
   auto slow_worker = std::make_shared<RestoreAckWorker>(slow_ack.get_future());
   auto fast_worker = std::make_shared<RestoreAckWorker>();
   runtime::Options options;
-  options.world_size(2).dp_size(1).cp_size(1).host_blocks_factor(2.0);
+  options.world_size(2).dp_size(1).cp_size(1).max_host_memory_utilization(0.8);
   ClientEngine engine(std::move(options), {slow_worker, fast_worker});
   BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
   info.transfer_type = TransferType::H2D;
@@ -227,7 +227,8 @@ TEST(EngineHostRestoreTest, RegistrationWaitHasItsOwnDeadline) {
         auto worker = std::make_shared<RestoreAckWorker>(std::async(
             std::launch::async, [] { std::this_thread::sleep_for(2s); }));
         runtime::Options options;
-        options.world_size(1).dp_size(1).cp_size(1).host_blocks_factor(2.0);
+        options.world_size(1).dp_size(1).cp_size(1).max_host_memory_utilization(
+            0.8);
         ClientEngine engine(std::move(options), {worker});
         BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
         info.transfer_type = TransferType::H2D;
@@ -262,16 +263,17 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
   options.world_size(static_cast<int32_t>(topology.workers_))
       .dp_size(static_cast<int32_t>(topology.dp_))
       .cp_size(static_cast<int32_t>(topology.cp_))
-      .host_blocks_factor(2.0);
+      .max_host_memory_utilization(0.8);
+  options.nnodes(topology.dp_);
   ClientEngine engine(std::move(options), std::move(clients));
-  EXPECT_EQ(engine.host_transfer_worker_count(), topology.expected_.size());
   BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
-  info.transfer_type = TransferType::D2H2G;
+  info.transfer_type = TransferType::D2H;
   info.block_type = BlockType::KV;
   std::fill(std::begin(info.hash_key), std::end(info.hash_key), 42);
   auto futures = engine.transfer_kv_blocks(topology.rank_, {info});
-  EXPECT_EQ(futures.size(), topology.expected_.size());
-  for (auto& future : futures) {
+  EXPECT_EQ(futures.target_count, topology.expected_.size());
+  EXPECT_EQ(futures.replies.size(), topology.expected_.size());
+  for (auto& future : futures.replies) {
     EXPECT_EQ(std::move(future).get(), 1U);
   }
   info.transfer_type = TransferType::H2D;
@@ -290,7 +292,7 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
       ASSERT_EQ(worker.offload_infos_.size(), 1U);
       EXPECT_EQ(worker.offload_infos_[0].src_block_id, 3);
       EXPECT_EQ(worker.offload_infos_[0].dst_block_id, 7);
-      EXPECT_EQ(worker.offload_infos_[0].transfer_type, TransferType::D2H2G);
+      EXPECT_EQ(worker.offload_infos_[0].transfer_type, TransferType::D2H);
     }
     if (worker.load_count_ == 0) {
       continue;
@@ -308,9 +310,28 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
   }
   EXPECT_EQ(offloaded, topology.expected_);
   EXPECT_EQ(loaded, topology.expected_);
+
+  info.transfer_type = TransferType::H2G;
+  const std::vector<uint32_t> store_workers =
+      Platform::is_npu() ? std::vector<uint32_t>{topology.expected_.front()}
+                         : topology.expected_;
+  auto puts = engine.transfer_kv_blocks(topology.rank_, {info});
+  EXPECT_EQ(puts.target_count, store_workers.size());
+  ASSERT_EQ(puts.replies.size(), store_workers.size());
+  for (auto& put : puts.replies) {
+    EXPECT_EQ(std::move(put).get(), 1U);
+  }
+  for (uint32_t rank : topology.expected_) {
+    const bool puts_to_store =
+        std::find(store_workers.begin(), store_workers.end(), rank) !=
+        store_workers.end();
+    EXPECT_EQ(workers[rank]->offload_count_, puts_to_store ? 2U : 1U);
+    EXPECT_EQ(workers[rank]->offload_infos_.front().transfer_type,
+              puts_to_store ? TransferType::H2G : TransferType::D2H);
+  }
 }
 
-TEST_P(EngineHostTransferTest, PrefetchWaitsForEveryShardAndStopsAtFirstMiss) {
+TEST_P(EngineHostTransferTest, PrefetchIntersectsStoreReadersAtFirstMiss) {
   const auto& topology = GetParam();
   std::vector<std::shared_ptr<WorkerClient>> clients;
   std::vector<std::shared_ptr<RecordingWorker>> workers;
@@ -326,7 +347,9 @@ TEST_P(EngineHostTransferTest, PrefetchWaitsForEveryShardAndStopsAtFirstMiss) {
       .dp_size(static_cast<int32_t>(topology.dp_))
       .cp_size(static_cast<int32_t>(topology.cp_))
       .prefetch_timeout(0)
-      .prefetch_batch_size(5);
+      .prefetch_batch_size(5)
+      .max_host_memory_utilization(0.8);
+  options.nnodes(topology.dp_);
   ClientEngine engine(std::move(options), std::move(clients));
   auto request = std::make_shared<StoragePrefetchRequest>();
   for (int32_t i = 0; i < 5; ++i) {
@@ -357,15 +380,17 @@ TEST_P(EngineHostTransferTest, PrefetchWaitsForEveryShardAndStopsAtFirstMiss) {
       prefetched.emplace_back(i);
     }
   }
-  ASSERT_EQ(prefetched, topology.expected_);
-  for (size_t i = 0; i < topology.expected_.size(); ++i) {
-    const auto& worker = *workers[topology.expected_[i]];
-    EXPECT_EQ(worker.prefetch_request_, request);
+  const std::vector<uint32_t> expected =
+      Platform::is_npu() ? std::vector<uint32_t>{topology.expected_.front()}
+                         : topology.expected_;
+  ASSERT_EQ(prefetched, expected);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const auto& worker = *workers[expected[i]];
+    ASSERT_EQ(worker.prefetch_request_->unit_count(), request->unit_count());
     EXPECT_EQ(worker.prefetch_index_, i);
-    EXPECT_EQ(worker.prefetch_result_->worker_count(),
-              topology.expected_.size());
+    EXPECT_EQ(worker.prefetch_result_->worker_count(), expected.size());
     EXPECT_EQ(callbacks, 0U);
-    const bool last = i + 1 == topology.expected_.size();
+    const bool last = i + 1 == expected.size();
     const std::vector<uint8_t> gated_hits =
         last ? std::vector<uint8_t>{1, 1, 1, 0, 1}
              : std::vector<uint8_t>{1, 1, 1, 1, 1};
@@ -473,7 +498,7 @@ TEST_P(EngineWarmupInputTest, MarksEmptyDpOnlyForStaticKernelWarmup) {
   pool_options.num_blocks_ = 32;
   pool_options.block_size_ = 4;
   pool_options.max_seqs_per_batch_ = 4;
-  BlockManagerPool pool(pool_options, /*dp_size=*/2);
+  BlockManagerPool pool(pool_options.dp_size(2));
   auto request = make_overlap_step_request(warmup);
   Sequence* sequence = request->sequences().front().get();
   ASSERT_TRUE(pool.try_allocate(sequence));
@@ -513,7 +538,7 @@ TEST(LLMEngineOverlapOwnershipTest, CpDispatchPreservesBatchPinsUntilRelease) {
   pool_options.num_blocks_ = 32;
   pool_options.block_size_ = 4;
   pool_options.max_seqs_per_batch_ = 1024;
-  BlockManagerPool pool(pool_options, /*dp_size=*/1);
+  BlockManagerPool pool(pool_options);
   auto request = make_overlap_step_request();
   Sequence* sequence = request->sequences().front().get();
   ASSERT_TRUE(pool.try_allocate(sequence));

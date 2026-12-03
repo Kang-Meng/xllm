@@ -146,15 +146,14 @@ class FakeEngine final : public Engine {
           .layer_types({"linear_attention"});
     }
     tokenizer_ = std::make_unique<FakeTokenizer>();
-    block_manager_ =
-        std::make_unique<block_test::TestBlockManagerPool>(options, dp_size);
+    block_manager_ = std::make_unique<block_test::TestBlockManagerPool>(
+        options.dp_size(dp_size));
   }
 
   explicit FakeEngine(const BlockManagerPool::Options& options)
       : tokenizer_(std::make_unique<FakeTokenizer>()),
-        block_manager_(std::make_unique<block_test::TestBlockManagerPool>(
-            options,
-            /*dp_size=*/1)) {}
+        block_manager_(
+            std::make_unique<block_test::TestBlockManagerPool>(options)) {}
 
   void replace_block_manager(std::unique_ptr<BlockManagerPool> manager) {
     block_manager_ = std::move(manager);

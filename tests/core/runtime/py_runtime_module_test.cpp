@@ -254,7 +254,7 @@ TEST_F(PyRuntimeModuleTest, RegistersWeightLoaderAndReadsStateDict) {
 
 TEST_F(PyRuntimeModuleTest, PythonExecutorKeepsReplicatedDraftKvUnsharded) {
   py::gil_scoped_acquire gil;
-  py::module_::import("torch");
+  py::module_::import("xllm.python._npu_bootstrap");
   ensure_xllm_runtime_module();
   py::dict globals;
   globals["initialize_runtime"] = py::cpp_function(&ensure_python_interpreter);

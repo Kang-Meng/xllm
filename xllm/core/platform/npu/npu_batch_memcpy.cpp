@@ -81,14 +81,19 @@ bool NPUBatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
   const size_t count = src_tensors.size();
 
   c10::StreamGuard guard = stream->set_stream_guard();
+  if (!asynchronous) {
+    // aclrtMemcpyBatch has no stream argument. Its first read or write must
+    // follow any producer event or prior copy queued on the caller's stream.
+    CHECK_EQ(stream->synchronize(), 0)
+        << "Cannot establish NPU stream readiness before synchronous copy.";
+  }
 
   aclrtMemcpyBatchAttr attrs[1] = {attr};
   size_t attrs_indexes[1] = {0};
 
   // aclrtMemcpyBatch caps a single call at kMaxBatchCopyCount descriptors, so a
   // large transfer (e.g. a many-block prefix reload) is split into fixed-size
-  // chunks issued onto the same stream in order. Synchronous copies drain once
-  // at the end; submit-only callers own the completion/lifetime fence.
+  // chunks. Submit-only callers own the completion/lifetime fence.
   std::vector<void*> srcs;
   std::vector<void*> dsts;
   std::vector<size_t> sizes;
@@ -142,15 +147,6 @@ bool NPUBatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
           << "Cannot drain a failed NPU batch copy; DMA lifetime is unknown.";
       return false;
     }
-  }
-
-  if (!asynchronous) {
-    // A synchronous caller returns its source/destination buffers to normal
-    // ownership immediately. If completion cannot be established, an in-flight
-    // DMA may still touch them, so this cannot be reported as a request error.
-    CHECK_EQ(stream->synchronize(), 0)
-        << "Cannot establish synchronous NPU copy completion; DMA lifetime is "
-           "unknown.";
   }
 
   return true;

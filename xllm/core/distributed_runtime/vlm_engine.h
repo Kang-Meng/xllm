@@ -72,11 +72,7 @@ class VLMEngine : public Engine {
                       const int32_t dst_dp_rank,
                       const std::vector<KVTransferMapping>& mappings) override;
 
-  uint32_t host_transfer_worker_count() const override {
-    return dp_local_size_;
-  }
-
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
@@ -109,23 +105,11 @@ class VLMEngine : public Engine {
 
   // P2P link for weight transfer - each worker links to one remote addr
  private:
-  friend class VLMEngineCacheTestPeer;
-
-  // VLM physical-layout guard before common cache-pool setup.
-  static std::unique_ptr<KVCacheManager> make_kv_cache_manager(
-      BlockManagerPool::Options& block_options,
-      const runtime::Options& runtime_options,
-      const KVCacheCapacity& kv_cache_cap,
-      bool has_gdn_state,
-      Engine* engine,
-      uint32_t dp_size);
-
   template <typename TargetEngine>
   friend class SpeculativeEngineBase;
   bool init_model(MasterStatus master_status);
   bool init_embedding_resources();
-  KVCacheCapacity estimate_kv_cache_capacity();
-  bool allocate_kv_cache(const KVCacheCapacity& kv_cache_cap);
+  bool initialize_kv_cache();
   std::vector<PreparedForwardInput> prepare_inputs(std::vector<Batch>& batch);
   void execute_batch(std::vector<Batch>& batch,
                      std::vector<PreparedForwardInput> prepared_inputs);
@@ -140,7 +124,6 @@ class VLMEngine : public Engine {
   runtime::Options options_;
 
   // dtype
-  torch::ScalarType dtype_;
 
   // quantization args
   QuantArgs quant_args_;
@@ -150,6 +133,7 @@ class VLMEngine : public Engine {
 
   // a list of workers, with each worker handling a partial of model
   std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
+  std::vector<uint32_t> store_worker_by_dp_;
 
   // common frequently used args
   uint32_t dp_size_;
@@ -168,10 +152,6 @@ class VLMEngine : public Engine {
   std::unique_ptr<ThreadPool> threadpool_ = nullptr;
 
   // config for kv cache
-  int64_t n_local_kv_heads_ = 0;
-  int64_t n_local_linear_v_heads_ = 0;
-  int64_t n_local_linear_k_heads_ = 0;
-  int64_t head_dim_ = 0;
 };
 
 }  // namespace xllm

@@ -401,12 +401,10 @@ struct AttentionInput {
 };
 
 enum class TransferType : uint8_t {
-  G2H = 0,    // global memory(KVCache store) to host memory(DRAM)
-  H2D = 1,    // host memory(DRAM) to device memory(HBM)
-  D2G = 2,    // device memory(HBM) to global memory(KVCache store)
-  G2D = 3,    // global memory(KVCache store) to device memory(HBM)
-  D2H2G = 4,  // device memory(HBM) to host memory(DRAM) to global
-              // memory(KVCache store)
+  G2H = 0,  // global memory(KVCache store) to host memory(DRAM)
+  H2D = 1,  // host memory(DRAM) to device memory(HBM)
+  D2H = 2,
+  H2G = 3,
 };
 
 struct BlockTransferInfo {

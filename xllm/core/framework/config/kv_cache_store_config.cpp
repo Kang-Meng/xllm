@@ -23,11 +23,10 @@ limitations under the License.
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/execution_config.h"
 
-DEFINE_uint32(
-    prefetch_timeout,
-    120000,
-    "Stop KV cache Store prefetch after this timeout in milliseconds; "
-    "stalled prefetch streams are closed.");
+DEFINE_uint32(prefetch_timeout,
+              120000,
+              "Stop submitting Store prefetch batches after this timeout in "
+              "milliseconds.");
 
 DEFINE_uint32(prefetch_batch_size,
               2,
@@ -44,12 +43,13 @@ DEFINE_uint32(layers_wise_copy_batchs,
               "Layer wise H2D copy batches. Graph mode waits for every copy "
               "before replay and initializes this to 1.");
 
-DEFINE_double(host_blocks_factor,
+DEFINE_double(max_host_memory_utilization,
               0.0,
-              "Host block factor, e.g. host block num = host_blocks_factor * "
-              "hbm block num.");
-
-DEFINE_bool(enable_kvcache_store, false, "Whether to use kvcache store.");
+              "Maximum container memory utilization for Host cache and Store.");
+DEFINE_double(
+    store_memory_utilization,
+    0.0,
+    "Fraction of the remaining Host cache budget contributed to Store.");
 
 DEFINE_string(store_protocol,
               "tcp",
@@ -132,8 +132,8 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefetch_valid_blocks_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(layers_wise_copy_batchs);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(host_blocks_factor);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kvcache_store);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(max_host_memory_utilization);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(store_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_master_server_address);
@@ -147,8 +147,8 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefetch_valid_blocks_per_batch);
   XLLM_CONFIG_ASSIGN_FROM_JSON(layers_wise_copy_batchs);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(host_blocks_factor);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kvcache_store);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(max_host_memory_utilization);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(store_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_master_server_address);
@@ -169,9 +169,9 @@ void KVCacheStoreConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, layers_wise_copy_batchs);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, host_blocks_factor);
+      config_json, default_config, max_host_memory_utilization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_kvcache_store);
+      config_json, default_config, store_memory_utilization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, store_protocol);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -198,6 +198,13 @@ void KVCacheStoreConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK_GE(max_host_memory_utilization(), 0.0);
+  CHECK_LE(max_host_memory_utilization(), 1.0);
+  CHECK_GE(store_memory_utilization(), 0.0);
+  CHECK_LT(store_memory_utilization(), 1.0);
+  CHECK(store_memory_utilization() == 0.0 ||
+        max_host_memory_utilization() > 0.0)
+      << "Store requires Host cache memory.";
 }
 
 }  // namespace xllm

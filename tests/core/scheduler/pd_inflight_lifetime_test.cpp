@@ -79,7 +79,7 @@ class DeferredWriteEngine final : public Engine {
         .enable_disagg_pd(true)
         .instance_is_decode(true)
         .enable_prefix_cache(prefix_cache);
-    kv_cache_manager_ = std::make_unique<BlockManagerPool>(options, 1);
+    kv_cache_manager_ = std::make_unique<BlockManagerPool>(options);
     tokenizer_ = std::make_unique<FakeTokenizer>();
   }
 

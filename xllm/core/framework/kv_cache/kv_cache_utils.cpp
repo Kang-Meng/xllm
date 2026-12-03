@@ -610,88 +610,14 @@ HostPageAlignedRegion::~HostPageAlignedRegion() {
 #endif
 }
 
-int64_t scale_host_block_count(int64_t block_count, double host_blocks_factor) {
-  CHECK_GT(block_count, 0) << "block_count must be positive.";
-  CHECK(std::isfinite(host_blocks_factor))
-      << "host_blocks_factor must be finite.";
-  CHECK_GE(host_blocks_factor, 0.0)
-      << "host_blocks_factor must be non-negative.";
-  const double factor = std::max(host_blocks_factor, 1.0);
-  const long double scaled_block_count =
-      static_cast<long double>(block_count) * static_cast<long double>(factor);
-  CHECK_LE(scaled_block_count,
-           static_cast<long double>(std::numeric_limits<int64_t>::max()))
-      << "scaled host block count exceeds the int64 limit.";
-  return std::max<int64_t>(block_count,
-                           static_cast<int64_t>(scaled_block_count));
-}
-
-int64_t prefill_host_linear_block_count(int64_t host_kv_block_count,
-                                        int64_t kv_block_size,
-                                        int64_t chunk_size) {
-  CHECK_GT(host_kv_block_count, 0) << "host KV block count must be positive.";
-  CHECK_GT(kv_block_size, 0) << "KV block size must be positive.";
-  CHECK_GT(chunk_size, 0)
-      << "max_tokens_per_chunk_for_prefill must be positive to size the "
-         "prefill Host linear pool.";
-  CHECK_LE(host_kv_block_count,
-           std::numeric_limits<int64_t>::max() / kv_block_size)
-      << "Host KV token capacity exceeds the int64 limit.";
-  const int64_t host_token_capacity = host_kv_block_count * kv_block_size;
-  const int64_t linear_blocks = host_token_capacity / chunk_size;
-  CHECK_GT(linear_blocks, 1)
-      << "prefill Host linear pool needs more than one slot; host KV holds "
-      << host_token_capacity << " tokens and chunk size is " << chunk_size;
-  return linear_blocks;
-}
-
-int64_t dsv4_host_swa_block_count(int64_t checkpoint_block_count,
-                                  double host_blocks_factor,
-                                  int64_t window_size,
-                                  int64_t block_size,
-                                  int64_t cache_unit_size) {
-  CHECK_GT(cache_unit_size, 0);
-  const int64_t unit_size = cache_unit_size;
-  CHECK_GT(block_size, 0);
-  CHECK_EQ(unit_size % block_size, 0);
-  const int64_t window_blocks = get_swa_blocks_per_seq(window_size, block_size);
-  const int64_t blocks_per_unit = unit_size / block_size;
-  const int64_t blocks_per_checkpoint =
-      std::min(window_blocks, blocks_per_unit);
-  const int64_t host_checkpoint_blocks =
-      scale_host_block_count(checkpoint_block_count, host_blocks_factor);
-  CHECK_LE(host_checkpoint_blocks,
-           std::numeric_limits<int64_t>::max() / blocks_per_checkpoint);
-  return host_checkpoint_blocks * blocks_per_checkpoint;
-}
-
 std::optional<std::string> validate_host_cache_options(
     const HostCacheValidationOptions& options) {
-  if (!std::isfinite(options.host_blocks_factor) ||
-      options.host_blocks_factor < 0.0) {
-    std::ostringstream error;
-    error << "Invalid host prefix-cache offload configuration "
-          << "(host_blocks_factor=" << options.host_blocks_factor
-          << "): --host_blocks_factor must be finite and non-negative.";
-    return error.str();
-  }
-
-  if (options.host_blocks_factor <= 1.0) {
+  if (!options.enable_host_cache) {
     return std::nullopt;
   }
 
   std::vector<std::string> violations;
-  violations.reserve(10);
-  const long double host_block_count =
-      static_cast<long double>(options.device_block_count) *
-      static_cast<long double>(options.host_blocks_factor);
-  if (options.device_block_count <= 0 ||
-      host_block_count >
-          static_cast<long double>(std::numeric_limits<uint32_t>::max())) {
-    violations.emplace_back(
-        "requested host block count exceeds the uint32 block-manager limit; "
-        "reduce --host_blocks_factor");
-  }
+  violations.reserve(9);
   if (!options.supports_host_kv_offload) {
     violations.emplace_back(
         "the current platform has no host KV offload copy/synchronization "
@@ -707,8 +633,8 @@ std::optional<std::string> validate_host_cache_options(
         "prefix caching is disabled for this engine; host offload requires "
         "an engine configuration that supports prefix caching");
   }
-  if (options.enable_disagg_pd) {
-  } else if (options.instance_role != InstanceRole::DEFAULT) {
+  if (!options.enable_disagg_pd &&
+      options.instance_role != InstanceRole::DEFAULT) {
     violations.emplace_back(
         "host offload outside disaggregated serving requires the DEFAULT "
         "instance role");
@@ -761,8 +687,7 @@ std::optional<std::string> validate_host_cache_options(
   }
 
   std::ostringstream error;
-  error << "Invalid host prefix-cache offload configuration "
-        << "(host_blocks_factor=" << options.host_blocks_factor << "): ";
+  error << "Invalid host prefix-cache offload configuration: ";
   for (size_t i = 0; i < violations.size(); ++i) {
     if (i != 0) {
       error << "; ";
@@ -770,26 +695,19 @@ std::optional<std::string> validate_host_cache_options(
     error << violations[i];
   }
   error << ". Fix the listed settings or disable offload with "
-           "--host_blocks_factor=0.";
+           "--max_host_memory_utilization=0.";
   return error.str();
-}
-
-std::vector<int64_t> build_host_tensor_shape(
-    const std::vector<int64_t>& base_shape,
-    double host_blocks_factor) {
-  CHECK(!base_shape.empty()) << "base_shape must not be empty.";
-  std::vector<int64_t> host_shape = base_shape;
-  host_shape[0] = scale_host_block_count(host_shape[0], host_blocks_factor);
-  return host_shape;
 }
 
 std::vector<int64_t> build_host_group_tensor_shape(
     const std::vector<int64_t>& base_shape,
-    double host_blocks_factor,
+    int64_t host_block_count,
     int64_t layer_count) {
+  CHECK(!base_shape.empty()) << "base_shape must not be empty.";
+  CHECK_GT(host_block_count, 0);
   CHECK_GT(layer_count, 0) << "layer_count must be positive.";
-  std::vector<int64_t> host_shape =
-      build_host_tensor_shape(base_shape, host_blocks_factor);
+  std::vector<int64_t> host_shape = base_shape;
+  host_shape[0] = host_block_count;
   host_shape.insert(host_shape.begin() + 1, layer_count);
   return host_shape;
 }

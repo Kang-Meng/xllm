@@ -37,6 +37,11 @@ namespace xllm {
 
 class WorkerClient;
 
+struct HostTransferDispatch {
+  size_t target_count = 0;
+  std::vector<folly::SemiFuture<uint32_t>> replies;
+};
+
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -97,13 +102,7 @@ class Engine {
     return false;
   };
 
-  // Number of cache shards in one DP group, independent of submitted results.
-  virtual uint32_t host_transfer_worker_count() const {
-    NOT_IMPLEMENTED();
-    return 0;
-  }
-
-  virtual std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  virtual HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& block_transfer_info) {
     NOT_IMPLEMENTED();
@@ -201,7 +200,9 @@ class Engine {
 
   void register_host_restore(
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-      const std::vector<uint32_t>& worker_indices,
+      uint32_t dp_rank,
+      uint32_t dp_size,
+      uint32_t dp_width,
       uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 

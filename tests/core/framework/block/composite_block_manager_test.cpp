@@ -236,7 +236,7 @@ TEST(CompositeBlockManagerTest,
       .block_size(2)
       .max_seqs_per_batch(4)
       .enable_prefix_cache(true);
-  block_test::TestBlockManagerPool pool(options, 2);
+  block_test::TestBlockManagerPool pool(options.dp_size(2));
   Sequence producer = MakeTestSequence(0, std::vector<int32_t>(8, 7));
   producer.set_dp_rank(1);
   ASSERT_TRUE(pool.allocate(&producer));
@@ -2694,7 +2694,7 @@ TEST_P(LinearStateWindowTest, PoolReleasesCancelledSequenceBeforeResults) {
         .enable_linear_state(true)
         .linear_state_num_slots(8)
         .enable_prefix_cache(GetParam());
-    block_test::TestBlockManagerPool pool(options, 1);
+    block_test::TestBlockManagerPool pool(options);
     Sequence sequence = make_sequence(0, std::vector<int32_t>(13, 7));
     ASSERT_TRUE(pool.allocate(&sequence, 4));
     std::vector<Batch> first_batch(1);
@@ -3240,8 +3240,7 @@ TEST_F(V41PrefixCacheTest, V41CancelledSharedAliasReleasesAllLeafUsage) {
     for (const bool reverse_order : {false, true}) {
       SCOPED_TRACE(discard);
       SCOPED_TRACE(reverse_order);
-      block_test::TestBlockManagerPool pool(make_v41_prefix_pool_options(),
-                                            /*dp_size=*/1);
+      block_test::TestBlockManagerPool pool(make_v41_prefix_pool_options());
       const auto leaf_usage = [&pool]() {
         std::vector<size_t> usage;
         for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
@@ -3314,8 +3313,7 @@ TEST_F(V41PrefixCacheTest, V41CancelledSharedAliasReleasesAllLeafUsage) {
 
 TEST_F(V41PrefixCacheTest,
        V41CancelledPartialForwardDoesNotPublishUnfinishedUnit) {
-  block_test::TestBlockManagerPool pool(make_v41_prefix_pool_options(),
-                                        /*dp_size=*/1);
+  block_test::TestBlockManagerPool pool(make_v41_prefix_pool_options());
   const std::vector<size_t> initial_usage = pool.num_used_blocks();
   const std::vector<int32_t> tokens(769, /*value=*/7);
   Sequence cancelled = MakeTestSequence(/*index=*/0, tokens);
@@ -3335,8 +3333,8 @@ TEST_F(V41PrefixCacheTest,
 }
 
 TEST_F(V41PrefixCacheTest, V41PrefixPoolsDoNotSharePublishedEntries) {
-  block_test::TestBlockManagerPool pool(make_v41_prefix_pool_options(),
-                                        /*dp_size=*/2);
+  auto options = make_v41_prefix_pool_options();
+  block_test::TestBlockManagerPool pool(options.dp_size(2));
   const std::vector<int32_t> tokens(769, /*value=*/7);
   Sequence producer = MakeTestSequence(/*index=*/0, tokens);
   producer.set_dp_rank(0);
@@ -3616,7 +3614,7 @@ TEST_F(V41SpecPrefixCacheTest,
   options.num_speculative_tokens(5).num_embedding_blocks(8);
   for (const bool discard : {false, true}) {
     SCOPED_TRACE(discard);
-    block_test::TestBlockManagerPool pool(options, 1);
+    block_test::TestBlockManagerPool pool(options);
     Sequence source = MakeTestSequence(0, std::vector<int32_t>(1021, 7));
     ASSERT_TRUE(pool.allocate(&source, 1021));
     source.kv_state().set_kv_cache_tokens_num(1021);
@@ -3645,7 +3643,7 @@ TEST_F(V41SpecPrefixCacheTest,
 TEST_F(V41SpecPrefixCacheTest, SharedSpecRequestsKeepIndependentEmbeddingRows) {
   BlockManagerPool::Options options = make_v41_prefix_pool_options();
   options.num_speculative_tokens(5).num_embedding_blocks(8);
-  block_test::TestBlockManagerPool pool(options, 1);
+  block_test::TestBlockManagerPool pool(options);
   const std::vector<int32_t> tokens(769, 7);
   Sequence source = MakeTestSequence(0, tokens);
   ASSERT_TRUE(pool.allocate(&source, 769));

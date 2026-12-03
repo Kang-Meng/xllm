@@ -93,11 +93,7 @@ class SpeculativeEngineBase final : public Engine {
 
   bool allocate_kv_cache();
 
-  int64_t calculate_kv_cache(const KVCacheCapacity& target_kv_cache_cap,
-                             const KVCacheCapacity& draft_kv_cache_cap) const;
-
   // dtype
-  torch::ScalarType dtype_;
 
   // options
   const runtime::Options options_;

@@ -26,6 +26,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "Mooncake/mooncake-store/include/utils.h"
+#include "Mooncake/mooncake-store/tests/test_server_helpers.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 
@@ -73,9 +75,6 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
     const char* master = std::getenv("XLLM_TEST_STORE_MASTER");
-    ASSERT_NE(master, nullptr)
-        << "Set XLLM_TEST_STORE_MASTER to a Mooncake master with an active "
-           "TCP storage node when enabling the integration target.";
     config_ = make_store_config("split-store-test",
                                 /*tp_rank=*/0,
                                 /*tp_size=*/8,
@@ -83,8 +82,17 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
     config_.model_id +=
         ":" + std::to_string(getpid()) + ":" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    config_.master_server_address = master;
     config_.metadata_server = "P2PHANDSHAKE";
+    if (master != nullptr) {
+      config_.master_server_address = master;
+    } else {
+      ASSERT_TRUE(
+          local_master_.Start(mooncake::InProcMasterConfigBuilder().build()));
+      config_.master_server_address = local_master_.master_address();
+      auto storage_config = backend_config();
+      storage_config.global_segment_size = 32 * 1024 * 1024;
+      ASSERT_TRUE(storage_node_.init(storage_config, {}));
+    }
   }
 
   bool init_store(KVCacheStore& store,
@@ -109,6 +117,8 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
     return config;
   }
 
+  mooncake::testing::InProcMaster local_master_;
+  MooncakeStoreBackend storage_node_;
   KVCacheStoreInitConfig config_;
 };
 
@@ -183,6 +193,46 @@ TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
   EXPECT_TRUE(torch::equal(cache.get_v_cache()[4], cache.get_v_cache()[1]));
   EXPECT_EQ(cache.get_k_cache()[3].count_nonzero().item<int64_t>(), 0);
   EXPECT_EQ(cache.get_v_cache()[3].count_nonzero().item<int64_t>(), 0);
+}
+
+TEST_F(KVCacheStoreIntegrationTest, ReusesCanonicalBlocksAcrossTopologies) {
+  constexpr int64_t kBlockSize = 4;
+  const auto make_index = [](const torch::Tensor& keys) {
+    HostCacheStoreGroup group{
+        /*layer_ids=*/{0},
+        {{KVCacheTensorRole::KEY, keys}},
+        {{KVCacheTensorRole::KEY, {{"key", keys[0].nbytes()}}}}};
+    HostCacheStoreIndex index;
+    index[BlockType::KV].emplace_back(HostCacheStoreEntry{
+        0, "main", std::nullopt, true, {std::move(group)}, kBlockSize});
+    return index;
+  };
+  config_.canonical = true;
+  config_.cp_size = 4;
+  config_.tp_size = 2;
+  config_.kv_split_size = 2;
+  const std::vector<BlockTransferInfo> blocks = {make_block_info(98)};
+  const torch::Tensor source = torch::arange(8).reshape({1, 1, 8});
+  {
+    KVCacheStore writer;
+    ASSERT_TRUE(writer.init(config_, make_index(source)));
+    ASSERT_EQ(writer.batch_put(blocks), 1U);
+  }
+  config_.cp_size = 1;
+  config_.tp_size = 8;
+  torch::Tensor restored = torch::full_like(source, -1);
+  {
+    KVCacheStore reader;
+    ASSERT_TRUE(reader.init(config_, make_index(restored)));
+    ASSERT_EQ(reader.batch_get(blocks), 1U);
+    EXPECT_TRUE(torch::equal(source, restored));
+  }
+  config_.kv_split_size = 1;
+  restored.fill_(-1);
+  KVCacheStore incompatible;
+  ASSERT_TRUE(incompatible.init(config_, make_index(restored)));
+  EXPECT_EQ(incompatible.batch_get(blocks), 0U);
+  EXPECT_TRUE(restored.eq(-1).all().item<bool>());
 }
 
 TEST_F(KVCacheStoreIntegrationTest, MlaReplicaReadsTpZeroPublishedSplit) {
@@ -308,7 +358,7 @@ TEST_F(KVCacheStoreIntegrationTest, ReadsValidBuffersDespiteInvalidNeighbors) {
   EXPECT_TRUE(backend.batch_get({}, {}).empty());
 }
 
-TEST_F(KVCacheStoreIntegrationTest, ValidatesRealClientGetByteCounts) {
+TEST_F(KVCacheStoreIntegrationTest, RejectsMismatchedRealClientGetByteCounts) {
   const torch::Tensor source = torch::arange(32, torch::kFloat32);
   torch::Tensor destination = torch::zeros_like(source);
   torch::Tensor missing_destination = torch::zeros_like(source);
@@ -333,15 +383,14 @@ TEST_F(KVCacheStoreIntegrationTest, ValidatesRealClientGetByteCounts) {
             std::vector<uint8_t>({1, 0}));
   EXPECT_TRUE(torch::equal(destination, source));
 
-  // RealClient accepts sufficient capacity and returns the object's actual
-  // bytes, not destination capacity. That positive short result must be a miss.
+  // The memory replica requires the destination slices to match its size.
+  // Mooncake rejects the transfer before writing to an oversized destination.
   const MultiBuffer larger_buffer{{larger_destination.data_ptr()},
                                   {larger_destination.nbytes()}};
   EXPECT_EQ(backend.batch_get({key}, {larger_buffer}),
             std::vector<uint8_t>({0}));
-  EXPECT_TRUE(
-      torch::equal(larger_destination.narrow(0, 0, source.numel()), source));
-  EXPECT_EQ(larger_destination[32].item<float>(), -1.0F);
+  EXPECT_TRUE(torch::equal(larger_destination,
+                           torch::full_like(larger_destination, -1.0F)));
 }
 
 }  // namespace

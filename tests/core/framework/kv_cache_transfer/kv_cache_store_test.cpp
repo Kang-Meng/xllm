@@ -751,7 +751,7 @@ TEST(KVCacheStoreTest, SchemaExcludesHostCapacity) {
   EXPECT_NE(build_target_key(&small_cache), build_target_key(&different_cache));
 }
 
-TEST(KVCacheStoreTest, CompressedKPoolStoresIndexAndScaleButNotTail) {
+TEST(KVCacheStoreTest, KvOnlyStoreLeavesCompressedKPoolTailUntouched) {
   KVCache cache = make_compressed_kpool_cache(
       /*host_blocks=*/2, /*index_width=*/8, /*tail_blocks=*/3);
   auto kv_group = host_cache_store_group(cache, BlockType::KV);
@@ -759,7 +759,7 @@ TEST(KVCacheStoreTest, CompressedKPoolStoresIndexAndScaleButNotTail) {
   ASSERT_EQ(kv_tensors.size(), 3U);
   ASSERT_EQ(kv_tensors.count(KVCacheTensorRole::INDEX), 1U);
   ASSERT_EQ(kv_tensors.count(KVCacheTensorRole::INDEX_SCALE), 1U);
-  EXPECT_TRUE(host_cache_store_group(cache, BlockType::LINEAR).tensors.empty());
+  EXPECT_EQ(kv_tensors.count(KVCacheTensorRole::KPOOL_TAIL), 0U);
   HostCacheStoreIndex index;
   index[BlockType::KV].emplace_back(HostCacheStoreEntry{/*cache_handle=*/0,
                                                         "main",

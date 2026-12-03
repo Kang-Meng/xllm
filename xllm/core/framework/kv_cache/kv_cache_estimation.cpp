@@ -35,6 +35,7 @@ limitations under the License.
 #include "util/pretty_print.h"
 #include "util/tensor_helper.h"
 #include "util/utils.h"
+#include "worker.pb.h"
 
 namespace xllm {
 
@@ -754,6 +755,70 @@ void init_standard_counts(const ModelArgs& model_args,
 }
 
 }  // namespace
+
+CacheBlockCounts KVCacheCapacity::block_counts() const {
+  CacheBlockCounts counts;
+  if (has_kv_cache() && n_blocks() > 0) {
+    counts.emplace(BlockType::KV, n_blocks());
+  }
+  if (swa_count() > 0) {
+    counts.emplace(BlockType::SWA, swa_count());
+  }
+  // The estimator keeps padding slots even when the model has no state pool.
+  if (linear_cache_size_in_bytes() > 0 && num_linear_state_blocks() > 0) {
+    counts.emplace(BlockType::LINEAR, num_linear_state_blocks());
+  }
+  return counts;
+}
+
+bool KVCacheCapacity::set_block_counts(const CacheBlockCounts& counts) {
+  const CacheBlockCounts limits = block_counts();
+  if (counts.empty() || counts.size() != limits.size()) {
+    return false;
+  }
+  for (const auto& [type, limit] : limits) {
+    const auto count = counts.find(type);
+    if (count == counts.end() || count->second <= 0 || count->second > limit) {
+      return false;
+    }
+  }
+  if (limits.contains(BlockType::KV)) {
+    n_blocks(counts.at(BlockType::KV));
+  }
+  if (swa_count() > 0) {
+    swa_count(counts.at(BlockType::SWA));
+  }
+  if (limits.contains(BlockType::LINEAR)) {
+    num_linear_state_blocks(counts.at(BlockType::LINEAR));
+  }
+  return true;
+}
+
+void cache_block_counts_to_proto(const CacheBlockCounts& counts,
+                                 proto::CacheBlockCounts* message) {
+  message->clear_blocks();
+  for (const auto& [type, count] : counts) {
+    auto* entry = message->add_blocks();
+    entry->set_block_type(static_cast<proto::BlockType>(type));
+    entry->set_count(count);
+  }
+}
+
+bool cache_block_counts_from_proto(const proto::CacheBlockCounts& message,
+                                   CacheBlockCounts* counts) {
+  CacheBlockCounts parsed;
+  for (const auto& entry : message.blocks()) {
+    if (!proto::BlockType_IsValid(entry.block_type()) || entry.count() <= 0 ||
+        entry.count() > std::numeric_limits<int32_t>::max() ||
+        !parsed
+             .emplace(static_cast<BlockType>(entry.block_type()), entry.count())
+             .second) {
+      return false;
+    }
+  }
+  *counts = std::move(parsed);
+  return true;
+}
 
 SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
                                   KVCacheCapacity draft_cap,

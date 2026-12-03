@@ -20,9 +20,10 @@ limitations under the License.
 
 #include "block_manager_pool.h"
 #include "composite_block_manager.h"
+#include "core/framework/block/offload_session.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
+#include "core/util/blockingconcurrentqueue.h"
 #include "distributed_runtime/engine.h"
-#include "util/blockingconcurrentqueue.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -39,24 +40,16 @@ size_t last_reusable_linear_checkpoint(const Slice<Block>& linear_blocks,
                                        size_t base_blocks,
                                        size_t kv_common_blocks,
                                        const std::vector<uint8_t>& hit_counts,
-                                       uint8_t rank_count);
+                                       uint8_t rank_count,
+                                       const std::vector<uint8_t>& writes = {});
 
-// OffloadBlockPair carries the src/dst blocks (device + host) plus the block
-// type so the completion callback can publish success to the correct Host leaf.
-struct OffloadBlockPair {
-  Block src;
-  Block dst;
-  BlockType block_type = BlockType::KV;
-  size_t checkpoint_row = 0;
-};
-
-using OffloadBlockPairQueue =
-    moodycamel::BlockingConcurrentQueue<std::shared_ptr<OffloadBlockPair>>;
 class HierarchyBlockManagerPool : public BlockManagerPool {
  public:
-  explicit HierarchyBlockManagerPool(const BlockManagerPool::Options& options,
-                                     Engine* engine,
-                                     int32_t dp_size = 1);
+  using OffloadBlockPairQueue =
+      moodycamel::BlockingConcurrentQueue<std::shared_ptr<OffloadBlockPair>>;
+
+  explicit HierarchyBlockManagerPool(BlockManagerPool::Options options,
+                                     Engine* engine);
   ~HierarchyBlockManagerPool() override;
 
   bool allocate(Sequence* sequence, size_t num_tokens) override;
@@ -96,12 +89,11 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
 
  private:
   Engine* engine_;
-  // Per-DP Host block managers discovered from the device prefix-cache leaves.
-  std::vector<std::unique_ptr<CompositeBlockManager>> host_block_managers_;
+  std::vector<std::shared_ptr<CompositeBlockManager>> host_block_managers_;
 
-  // Per-DP H2D descriptions waiting to be registered with workers. Blocks stay
-  // owned only by the Sequence's Host/device cache states.
+  // Per-DP H2D descriptions pending dispatch with the first prefill forward.
   std::vector<std::vector<BlockTransferInfo>> load_block_transfer_infos_;
+
   std::vector<OffloadBlockPairQueue> offload_block_pair_queues_;
 
   // Guards the destruction-time invariant for asynchronous prefetch callbacks.

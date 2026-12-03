@@ -138,6 +138,10 @@ bool SpeculativeWorkerImpl::allocate_kv_cache(
   return impl_->allocate_kv_cache(kv_cache_shape);
 }
 
+KVCacheCapacity SpeculativeWorkerImpl::profile_cache_capacity() {
+  return impl_->profile_cache_capacity();
+}
+
 #if defined(USE_NPU) || defined(USE_MUSA)
 bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {

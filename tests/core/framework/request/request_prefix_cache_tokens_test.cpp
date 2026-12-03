@@ -117,7 +117,7 @@ TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  BlockManagerPool pool(options);
 
   {
     // Populate prefix cache via a standalone sequence.
@@ -178,7 +178,7 @@ TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  BlockManagerPool pool(options);
 
   std::shared_ptr<Request> request;
   {
@@ -214,7 +214,7 @@ TEST(RequestCachedTokensTest, RestoredSequenceReportsAtMostPromptTokens) {
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  BlockManagerPool pool(options);
 
   {
     // Cache the 8-token prompt plus 5 generated tokens; full blocks cover 12.
@@ -251,7 +251,7 @@ TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
   BlockManagerPool::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       false);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  BlockManagerPool pool(options);
 
   auto request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 9});
   auto* seq = request->sequences()[0].get();
@@ -269,7 +269,7 @@ TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  BlockManagerPool pool(options);
 
   std::shared_ptr<Request> request;
   {

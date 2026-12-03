@@ -74,6 +74,7 @@ struct CacheTensorLayoutContext {
   int64_t block_token_capacity = 0;
   // Physical pool entries per INDEX block; zero uses block_token_capacity.
   int64_t index_block_capacity = 0;
+  int64_t index_pages_per_resource = 0;
   int64_t kv_head_count = 0;
   int64_t index_head_count = 0;
   // Zero size uses attention TP; otherwise recurrent heads have their own

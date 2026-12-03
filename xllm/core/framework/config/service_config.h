@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
@@ -75,6 +76,10 @@ class ServiceConfig final {
   PROPERTY(int32_t, rpc_channel_timeout_ms) = -1;
 
   PROPERTY(int32_t, max_reconnect_count) = 40;
+
+  std::chrono::seconds worker_startup_timeout() const {
+    return std::chrono::seconds{3} * max_reconnect_count();
+  }
 
   PROPERTY(int32_t, num_threads) = 8;
 

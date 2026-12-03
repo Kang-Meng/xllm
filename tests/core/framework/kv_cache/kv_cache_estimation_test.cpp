@@ -270,6 +270,9 @@ TEST(KVCacheEstimationTest, IgnoresLinearStateSlotsWithoutLinearAttention) {
   EXPECT_EQ(capacity.num_linear_attention_layers(), 0);
   EXPECT_EQ(capacity.n_blocks(), 128);
   EXPECT_EQ(capacity.linear_cache_size_in_bytes(), 0);
+  EXPECT_EQ(capacity.block_counts(), (CacheBlockCounts{{BlockType::KV, 128}}));
+  ASSERT_TRUE(capacity.set_block_counts({{BlockType::KV, 64}}));
+  EXPECT_EQ(capacity.n_blocks(), 64);
 }
 
 TEST(KVCacheEstimationTest, IndexCacheSizesMustBeConfiguredTogether) {
@@ -433,6 +436,8 @@ TEST(KVCacheEstimationTest, ReservesLinearAttentionState) {
   EXPECT_EQ(capacity.linear_slot_size(), 256);
   EXPECT_EQ(capacity.linear_cache_size_in_bytes(), 117248);
   EXPECT_EQ(capacity.n_blocks(), 227);
+  EXPECT_EQ(capacity.block_counts(),
+            (CacheBlockCounts{{BlockType::KV, 227}, {BlockType::LINEAR, 229}}));
 }
 
 TEST(KVCacheEstimationTest, LinearStateCapacityDoesNotDependOnPrefixCache) {

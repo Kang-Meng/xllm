@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
-#include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "runtime/forward_params.h"
 #include "runtime/params_utils.h"
@@ -44,7 +44,9 @@ class CommChannel {
 
   virtual bool hello();
 
-  virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
+  virtual CacheBlockCounts profile_cache_capacity();
+
+  virtual CacheAllocation allocate_kv_cache(const CacheBlockCounts& hbm);
 
   virtual bool get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
@@ -80,9 +82,6 @@ class CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   virtual bool process_group_test();
-
-  virtual bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape);
 
   virtual void transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info,

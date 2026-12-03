@@ -150,9 +150,7 @@ CompositeBlockManager::LeafMap build_composite_leaves(
   if (options.enable_linear_state()) {
     CHECK_GT(options.linear_state_num_slots(), 0)
         << "linear_state_num_slots must be set when linear state is enabled";
-    // PD Decode HBM never probes LINEAR prefix cache. Prefill follows the
-    // composite switch. Decode Host forces the switch on after this builder
-    // and then selects the KV block size itself.
+    // Decode offload snapshots the rolling HBM state at chunk checkpoints.
     const bool linear_prefix_cache = prefix_cache_on && linear_participates;
     CHECK_GT(options.block_size(), 0u)
         << "KV block_size must be positive for linear state";
@@ -426,6 +424,18 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
   for (auto& [type, entry] : leaves_) {
     auto blocks = entry.leaf->allocate_for_sequence(seq, num_tokens);
     if (!blocks.has_value()) {
+      LOG_FIRST_N(INFO, 32)
+          << "[CacheAllocation] request_id=" << seq->request_id()
+          << " dp_rank=" << seq->dp_rank()
+          << " tier=" << (&kv_state == &seq->kv_state() ? "device" : "host")
+          << " block_type=" << static_cast<int32_t>(type)
+          << " target_tokens=" << num_tokens
+          << " cached_tokens=" << seq->kv_cache_tokens_num()
+          << " held_slots=" << kv_state.num_blocks(type)
+          << " block_tokens=" << entry.leaf->block_size()
+          << " free_blocks=" << entry.leaf->num_free_blocks()
+          << " evictable_blocks=" << entry.leaf->num_evictable_blocks()
+          << " total_blocks=" << entry.leaf->num_total_blocks();
       return false;
     }
     if (!blocks->empty()) {

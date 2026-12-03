@@ -156,14 +156,12 @@ folly::SemiFuture<bool> Worker::init_model_async(
       model_weights_path, random_seed, master_status);
 }
 
-folly::SemiFuture<bool> Worker::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
-  return impl_->allocate_kv_cache_async(kv_cache_shape);
+CacheBlockCounts Worker::probe_cache_capacity() {
+  return impl_->probe_cache_capacity();
 }
 
-folly::SemiFuture<bool> Worker::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
-  return impl_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
+CacheAllocation Worker::allocate_kv_cache(const CacheBlockCounts& hbm) {
+  return impl_->allocate_kv_cache(hbm);
 }
 
 folly::SemiFuture<bool> Worker::pull_kv_blocks_async(

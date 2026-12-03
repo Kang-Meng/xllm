@@ -101,7 +101,8 @@ class FakeEngine : public Engine {
       model_args_.layer_types({"linear_attention"});
     }
     fake_tokenizer_ = std::make_unique<FakeTokenizer>();
-    fake_block_manager_ = std::make_unique<BlockManagerPool>(opt, dp_size);
+    fake_block_manager_ =
+        std::make_unique<BlockManagerPool>(opt.dp_size(dp_size));
   }
   ForwardOutput step(std::vector<Batch>& batch) { return {}; }
   void update_last_step_result(std::vector<Batch>& batch) { NOT_IMPLEMENTED(); }
@@ -122,8 +123,7 @@ class FakeEngine : public Engine {
 
 class RetryRestoreBlockManagerPool final : public BlockManagerPool {
  public:
-  RetryRestoreBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  RetryRestoreBlockManagerPool() : BlockManagerPool(make_options()) {}
 
   bool allocate(Sequence* sequence, size_t num_tokens) override {
     allocate_targets_.emplace_back(num_tokens);
@@ -170,8 +170,7 @@ class RetryRestoreBlockManagerPool final : public BlockManagerPool {
 
 class PendingReleaseBlockManagerPool final : public BlockManagerPool {
  public:
-  PendingReleaseBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  PendingReleaseBlockManagerPool() : BlockManagerPool(make_options()) {}
 
   bool allocate(Sequence* /*sequence*/, size_t /*num_tokens*/) override {
     ++allocate_calls_;
@@ -201,8 +200,7 @@ class PendingReleaseBlockManagerPool final : public BlockManagerPool {
 
 class RestoreWaitingBlockManagerPool final : public BlockManagerPool {
  public:
-  RestoreWaitingBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  RestoreWaitingBlockManagerPool() : BlockManagerPool(make_options()) {}
 
   bool allocate(Sequence* /*sequence*/, size_t /*num_tokens*/) override {
     ++allocate_calls_;
@@ -243,8 +241,7 @@ class RestoreWaitingBlockManagerPool final : public BlockManagerPool {
 
 class DecodeVictimBlockManagerPool final : public BlockManagerPool {
  public:
-  DecodeVictimBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  DecodeVictimBlockManagerPool() : BlockManagerPool(make_options()) {}
 
   bool allocate(Sequence* /*sequence*/, size_t /*num_tokens*/) override {
     return false;
@@ -278,8 +275,7 @@ class DecodeVictimBlockManagerPool final : public BlockManagerPool {
 
 class RestorePriorityBlockManagerPool final : public BlockManagerPool {
  public:
-  RestorePriorityBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  RestorePriorityBlockManagerPool() : BlockManagerPool(make_options()) {}
 
   void set_sequences(Sequence* blocked, Sequence* victim) {
     blocked_ = blocked;
@@ -536,7 +532,7 @@ class RoutingTestPolicy final : public PrefillFirstPolicy {
 
 class RoutingTestPool final : public BlockManagerPool {
  public:
-  RoutingTestPool() : BlockManagerPool(make_options(), /*dp_size=*/2) {}
+  RoutingTestPool() : BlockManagerPool(make_options()) {}
 
   std::vector<double> kv_cache_utilization_per_dp() const override {
     return usage;
@@ -562,7 +558,7 @@ class RoutingTestPool final : public BlockManagerPool {
  private:
   static Options make_options() {
     Options options;
-    options.num_blocks(100).block_size(16).max_seqs_per_batch(16);
+    options.dp_size(2).num_blocks(100).block_size(16).max_seqs_per_batch(16);
     return options;
   }
 };
@@ -946,8 +942,8 @@ TEST_F(LoadAwareRoutingTest, BeamAndBestOfKeepOriginalPlacement) {
 }
 
 TEST_F(LoadAwareRoutingTest, HostAndStoreDoNotDisableLoadAwareRouting) {
-  ScopedConfigValue<bool> store_guard(
-      KVCacheStoreConfig::get_instance().enable_kvcache_store(), true);
+  ScopedConfigValue<double> store_guard(
+      KVCacheStoreConfig::get_instance().store_memory_utilization(), 0.5);
   pool_.host_restore = true;
   add_request(0);
   auto incoming = add_request();
@@ -958,8 +954,8 @@ TEST_F(LoadAwareRoutingTest, HostAndStoreDoNotDisableLoadAwareRouting) {
 
 TEST_F(LoadAwareRoutingTest,
        PrefetchAssignedRankRemainsPinnedWithStoreEnabled) {
-  ScopedConfigValue<bool> store_guard(
-      KVCacheStoreConfig::get_instance().enable_kvcache_store(), true);
+  ScopedConfigValue<double> store_guard(
+      KVCacheStoreConfig::get_instance().store_memory_utilization(), 0.5);
   pool_.host_restore = true;
   add_request(0);
   auto prefetched = add_request(0);
@@ -2629,7 +2625,7 @@ TEST(SchedulerPolicyTest,
   prefix_cache_options.num_blocks_ = 4;
   prefix_cache_options.block_size_ = 128;
   prefix_cache_options.max_seqs_per_batch_ = 16;
-  BlockManagerPool prefix_cache_pool(prefix_cache_options, /*dp_size=*/1);
+  BlockManagerPool prefix_cache_pool(prefix_cache_options);
   PrefillFirstPolicy policy(mode, options);
 
   std::vector<std::shared_ptr<Request>> requests =
@@ -2723,8 +2719,6 @@ TEST(SchedulerPolicyTest,
 }
 
 TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2845,8 +2839,6 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
 }
 
 TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2949,8 +2941,6 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
 
 TEST(SchedulerPolicyTest,
      DecodeFirstRetriesBlockedDecodeBeforeRestoringVictim) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -3461,7 +3451,7 @@ namespace {
 class HostRestoreBlockPool final : public BlockManagerPool {
  public:
   HostRestoreBlockPool(int32_t num_blocks, int32_t dp_size)
-      : BlockManagerPool(make_options(num_blocks), dp_size) {}
+      : BlockManagerPool(make_options(num_blocks, dp_size)) {}
 
   bool supports_host_cache_restore() const override { return true; }
 
@@ -3474,8 +3464,10 @@ class HostRestoreBlockPool final : public BlockManagerPool {
   size_t cache_calls() const { return cache_calls_; }
 
  private:
-  static BlockManagerPool::Options make_options(int32_t num_blocks) {
+  static BlockManagerPool::Options make_options(int32_t num_blocks,
+                                                int32_t dp_size) {
     BlockManagerPool::Options options;
+    options.dp_size(dp_size);
     options.num_blocks_ = num_blocks;
     options.block_size_ = 16;
     options.max_seqs_per_batch_ = 16;
@@ -3650,9 +3642,6 @@ BatchMode decode_first_mode() {
 
 class HostRestoreConfig final {
  private:
-  ScopedConfigValue<double> host_blocks_factor_{
-      KVCacheStoreConfig::get_instance().host_blocks_factor(),
-      2.0};
   ScopedConfigValue<int32_t> reserved_tokens_{
       SchedulerConfig::get_instance().decode_reserved_tokens_per_request(),
       0};
@@ -4600,7 +4589,7 @@ void check_best_of_schedule(int32_t prompt_length,
         .hasher_type(hasher);
     const int32_t dp_size = metadata_only ? 2 : 1;
     const int32_t rank = dp_size - 1;
-    BlockManagerPool pool(pool_options, dp_size);
+    BlockManagerPool pool(pool_options.dp_size(dp_size));
     auto options = make_restore_options(/*token_budget=*/64, dp_size);
     BatchMode mode = decode_first_mode();
     auto policy = create_scheduler_policy(mode, options);

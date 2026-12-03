@@ -83,8 +83,8 @@ TEST(PrefetchResultTest, CompleteRunReportsComplete) {
   ASSERT_TRUE(harness.summary().has_value());
   const PrefetchSummary& summary = *harness.summary();
   EXPECT_EQ(summary.stop_reason, PrefetchStopReason::COMPLETE);
-  EXPECT_EQ(summary.rank_count, 2u);
-  EXPECT_EQ(summary.gated_hits, std::vector<uint8_t>({2, 2, 2}));
+  EXPECT_EQ(summary.rank_count, 1u);
+  EXPECT_EQ(summary.gated_hits, std::vector<uint8_t>({1, 1, 1}));
   EXPECT_GE(summary.latency_ms, 0.0);
 }
 
@@ -147,7 +147,7 @@ TEST(PrefetchResultTest, CancelledRequestWithRemainingBatchesIsReported) {
   EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::CANCELLED);
 }
 
-TEST(PrefetchResultTest, FailedWorkerDiscardsHitsButKeepsReason) {
+TEST(PrefetchResultTest, FailedWorkerMarksUnconfirmedUnitsAsMisses) {
   PrefetchResultHarness harness(
       /*worker_count=*/1, /*unit_count=*/2, /*batch_size=*/2);
   PrefetchResult& result = harness.result();
@@ -155,7 +155,7 @@ TEST(PrefetchResultTest, FailedWorkerDiscardsHitsButKeepsReason) {
 
   ASSERT_TRUE(harness.summary().has_value());
   EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::WORKER_FAILED);
-  EXPECT_TRUE(harness.summary()->gated_hits.empty());
+  EXPECT_EQ(harness.summary()->gated_hits, (std::vector<uint8_t>{0, 0}));
 }
 
 }  // namespace

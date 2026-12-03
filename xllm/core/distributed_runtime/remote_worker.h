@@ -58,8 +58,6 @@ class RemoteWorker : public WorkerClient {
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity() override;
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
-
   void get_cache_info(uint64_t& cluster_id,
                       std::string& addr,
                       uint16_t& port) override;
@@ -90,11 +88,8 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<std::tuple<int64_t, int64_t>>
   estimate_kv_cache_capacity_async() override;
 
-  folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape) override;
-
-  folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape) override;
+  CacheBlockCounts probe_cache_capacity() override;
+  CacheAllocation allocate_kv_cache(const CacheBlockCounts& hbm) override;
 
   folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,

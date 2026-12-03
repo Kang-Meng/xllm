@@ -731,7 +731,7 @@ TEST_F(LinearPrefixCheckpointTest,
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
   BlockManagerPool::Options options = make_linear_state_pool_options(32);
   options.num_blocks(64);
-  block_test::TestBlockManagerPool pool(options, 1);
+  block_test::TestBlockManagerPool pool(options);
   auto make_prompt = [](int32_t suffix) {
     return make_hot_front_prompt(suffix, /*prompt_tokens=*/43);
   };
@@ -769,7 +769,7 @@ TEST_F(LinearPrefixCheckpointTest,
 TEST_F(LinearPrefixCheckpointTest, HotFrontIncludesBlockAlignedShortSuffix) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   for (int32_t suffix = 2; suffix <= 5; ++suffix) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
     ASSERT_TRUE(prefill_prompt(pool, observed));
@@ -782,7 +782,7 @@ TEST_F(LinearPrefixCheckpointTest, HotFrontIncludesBlockAlignedShortSuffix) {
 
 TEST_F(LinearPrefixCheckpointTest,
        IdenticalCompletedPromptsDoNotCreateCheckpoint) {
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   for (int32_t request_index = 0; request_index < 2; ++request_index) {
     Sequence observed = make_sequence(request_index, make_hot_front_prompt(2));
     ASSERT_TRUE(prefill_prompt(pool, observed));
@@ -797,8 +797,7 @@ TEST_F(LinearPrefixCheckpointTest,
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
       /*value=*/16);
   block_test::TestBlockManagerPool pool(
-      make_linear_state_pool_options(/*linear_state_num_slots=*/32),
-      /*dp_size=*/1);
+      make_linear_state_pool_options(/*linear_state_num_slots=*/32));
   for (int32_t suffix : {2, 3, 4, 5}) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
     ASSERT_TRUE(prefill_prompt(pool, observed));
@@ -830,7 +829,7 @@ TEST_F(LinearPrefixCheckpointTest,
 TEST_F(LinearPrefixCheckpointTest, HotFrontPredictionSurvivesKvEviction) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   for (int32_t suffix = 2; suffix <= 5; ++suffix) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
     ASSERT_TRUE(prefill_prompt(pool, observed));
@@ -857,7 +856,7 @@ TEST_F(LinearPrefixCheckpointTest,
       &SchedulerConfig::get_instance().enable_chunked_prefill(), false);
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   for (int32_t suffix = 2; suffix <= 5; ++suffix) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
     ASSERT_TRUE(prefill_prompt(pool, observed));
@@ -868,7 +867,7 @@ TEST_F(LinearPrefixCheckpointTest,
 
 TEST_F(LinearPrefixCheckpointTest,
        PredictionRequiresHotBranchNotResidentBlocks) {
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   Sequence producer = make_sequence(0, make_hot_front_prompt(2));
   ASSERT_TRUE(prefill_prompt(pool, producer));
   EXPECT_TRUE(producer.linear_prefix_checkpoint_tokens().has_value());
@@ -900,7 +899,7 @@ TEST_F(LinearPrefixCheckpointTest, HotFilterCapacityAndThresholdAreInjected) {
             .chunk_size = 16,
             .max_entries = limit_capacity ? 1u : 64u,
             .min_distinct_successors = limit_capacity ? 2u : 3u});
-    block_test::TestBlockManagerPool pool(options, 1);
+    block_test::TestBlockManagerPool pool(options);
     for (int32_t suffix = 2; suffix <= 3; ++suffix) {
       Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
       ASSERT_TRUE(prefill_prompt(pool, observed));
@@ -919,7 +918,7 @@ TEST_F(LinearPrefixCheckpointTest, RepeatedPlanningDoesNotAdmitOnePromptTwice) {
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
   BlockManagerPool::Options options = make_linear_state_pool_options(32);
   options.num_blocks(64);
-  block_test::TestBlockManagerPool pool(options, 1);
+  block_test::TestBlockManagerPool pool(options);
   std::vector<int32_t> tokens =
       make_hot_front_prompt(/*suffix=*/2, /*prompt_tokens=*/40);
   Sequence observed = make_sequence(0, tokens);
@@ -937,7 +936,7 @@ TEST_F(LinearPrefixCheckpointTest, RepeatedPlanningDoesNotAdmitOnePromptTwice) {
 TEST_F(LinearPrefixCheckpointTest, StatisticsResetPreservesHotFrontDecision) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   std::vector<int32_t> tokens = make_hot_front_prompt(/*suffix=*/2);
   for (int32_t suffix : {2, 3, 4, 5}) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
@@ -961,8 +960,7 @@ TEST_F(LinearPrefixCheckpointTest,
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
       /*value=*/16);
   block_test::TestBlockManagerPool pool(
-      make_linear_state_pool_options(/*linear_state_num_slots=*/32),
-      /*dp_size=*/1);
+      make_linear_state_pool_options(/*linear_state_num_slots=*/32));
   const std::vector<int32_t> tokens = make_hot_front_prompt(/*suffix=*/2);
   Sequence first = make_sequence(/*index=*/0, tokens);
   Sequence second = make_sequence(1, make_hot_front_prompt(3));
@@ -994,8 +992,8 @@ TEST_F(LinearPrefixCheckpointTest,
 TEST_F(LinearPrefixCheckpointTest, HotFrontObservationsCombineAcrossDpRanks) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32),
-                                        /*dp_size=*/2);
+  auto options = make_linear_state_pool_options(32);
+  block_test::TestBlockManagerPool pool(options.dp_size(2));
   for (size_t round = 0; round < 4; ++round) {
     for (int32_t dp_rank = 0; dp_rank < 2; ++dp_rank) {
       const std::vector<int32_t> tokens =
@@ -1023,7 +1021,7 @@ TEST_F(LinearPrefixCheckpointTest,
       kChunkSize);
   BlockManagerPool::Options options =
       make_linear_state_pool_options(kLinearSlots);
-  block_test::TestBlockManagerPool pool(options, kDpSize);
+  block_test::TestBlockManagerPool pool(options.dp_size(kDpSize));
   for (int32_t observation = 0; observation < 4; ++observation) {
     Sequence observed =
         make_sequence(observation, make_hot_front_prompt(observation + 2));
@@ -1047,7 +1045,7 @@ TEST_F(LinearPrefixCheckpointTest,
       kChunkSize);
   BlockManagerPool::Options options =
       make_linear_state_pool_options(kLinearSlots);
-  block_test::TestBlockManagerPool pool(options, kDpSize);
+  block_test::TestBlockManagerPool pool(options.dp_size(kDpSize));
   for (int32_t suffix : {2, 3, 4, 5}) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
     observed.set_dp_rank(0);
@@ -1085,7 +1083,7 @@ TEST_F(LinearPrefixCheckpointTest, SharedHotFrontDecisionSurvivesDpRankChange) {
       kChunkSize);
   BlockManagerPool::Options options =
       make_linear_state_pool_options(kLinearSlots);
-  block_test::TestBlockManagerPool pool(options, kDpSize);
+  block_test::TestBlockManagerPool pool(options.dp_size(kDpSize));
   Sequence probe = make_sequence(4, make_hot_front_prompt(6));
   probe.set_dp_rank(0);
   EXPECT_EQ(policy_->plan_checkpoint(&probe), 0u);
@@ -1109,8 +1107,8 @@ TEST_F(LinearPrefixCheckpointTest,
        HotFrontPlanUsesDeepestSharedPrefixAcrossDpRanks) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32),
-                                        /*dp_size=*/2);
+  auto options = make_linear_state_pool_options(32);
+  block_test::TestBlockManagerPool pool(options.dp_size(2));
   for (int32_t dp_rank = 0; dp_rank < 2; ++dp_rank) {
     const size_t shared_tokens = dp_rank == 0 ? 8 : 4;
     for (int32_t suffix : {2, 3, 4, 5}) {
@@ -1138,7 +1136,7 @@ TEST_F(LinearPrefixCheckpointTest,
 TEST_F(LinearPrefixCheckpointTest, RepeatedPlanningObservesPromptOnlyOnce) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   std::vector<int32_t> tokens = make_hot_front_prompt(/*suffix=*/2);
   Sequence observed = make_sequence(0, tokens);
   EXPECT_EQ(policy_->plan_checkpoint(&observed), 0u);
@@ -1159,7 +1157,7 @@ TEST_F(LinearPrefixCheckpointTest,
        UnfinishedPromptsContributeSuccessorsDuringPlanning) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   for (int32_t suffix = 2; suffix <= 5; ++suffix) {
     Sequence observed = make_sequence(suffix, make_hot_front_prompt(suffix));
     EXPECT_EQ(policy_->plan_checkpoint(&observed), 0u);
@@ -1178,7 +1176,7 @@ TEST_F(LinearPrefixCheckpointTest,
        HotFrontDecisionStaysStableAcrossSequenceReset) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32), 1);
+  block_test::TestBlockManagerPool pool(make_linear_state_pool_options(32));
   std::vector<int32_t> tokens = make_hot_front_prompt(/*suffix=*/2);
   std::fill(tokens.begin() + 8, tokens.end(), 6);
   Sequence probe = make_sequence(6, tokens);
@@ -1252,7 +1250,7 @@ TEST_F(LinearPrefixCheckpointTest, MtpHotFrontExcludesUnavailableLookahead) {
        {BlockHasherType::MTP_TEXT, BlockHasherType::MTP_MM}) {
     BlockManagerPool::Options options = make_linear_state_pool_options(32);
     options.hasher_type(hasher_type);
-    block_test::TestBlockManagerPool pool(options, 1);
+    block_test::TestBlockManagerPool pool(options);
     policy_ = std::make_unique<LinearPrefixAdmissionPolicy>(
         4,
         LinearPrefixAdmissionPolicy::Options{.chunk_size = 16,

@@ -143,12 +143,15 @@ inline const char* prefetch_stop_reason_name(PrefetchStopReason reason) {
 }
 
 struct PrefetchSummary final {
-  // Per-unit sum across all workers. A unit is a full hit when its value
-  // equals rank_count. gated_hits is the contiguous full-cache prefix;
-  // non_gated_hits selects the deepest optional checkpoint inside that prefix.
+  // A logical unit hits when every destination has completed it. Each hit
+  // counts once. A failed worker leaves its unconfirmed units as misses.
   uint8_t rank_count = 0;
   std::vector<uint8_t> gated_hits;
   std::vector<uint8_t> non_gated_hits;
+
+  // A partial write can overwrite a LINEAR row reused by an earlier unit.
+  std::vector<uint8_t> non_gated_writes;
+  bool unconfirmed_writes = false;
 
   // Measurement fields, valid even when a worker failed.
   PrefetchStopReason stop_reason = PrefetchStopReason::COMPLETE;
@@ -186,7 +189,6 @@ class PrefetchResult final {
   }
 
   size_t worker_count() const { return workers_.size(); }
-  int64_t stream_idle_timeout_ms() const { return timeout_ms_; }
   size_t batch_wire_size() const { return batch_size_; }
   size_t batch_count() const { return request_.batch_count(batch_size_); }
   void mark_worker_failed() {
@@ -259,7 +261,9 @@ class PrefetchResult final {
     return record_batch_result(worker_index, gated, optional);
   }
 
-  void mark_worker_ended(size_t worker_index) {
+  void mark_worker_ended(size_t worker_index,
+                         bool worker_ok = true,
+                         bool may_have_started = true) {
     DoneCallback done;
     PrefetchSummary summary;
     {
@@ -269,7 +273,11 @@ class PrefetchResult final {
       if (worker.state == WorkerState::ENDED) {
         return;
       }
-      if (worker.state != WorkerState::WAITING_CLOSE) {
+      const bool stopped = worker.state == WorkerState::WAITING_CLOSE;
+      if (!stopped && may_have_started) {
+        worker.unconfirmed_batch = worker.batch_index;
+      }
+      if (!stopped || !worker_ok) {
         failed_ = true;
         continue_prefetch_->store(false, std::memory_order_release);
       }
@@ -278,34 +286,38 @@ class PrefetchResult final {
       --remaining_workers_;
       if (remaining_workers_ == 0) {
         const size_t unit_count = request_.unit_count();
-        summary.rank_count = static_cast<uint8_t>(workers_.size());
-        summary.gated_hits.assign(unit_count, 0);
-        summary.non_gated_hits.assign(unit_count, 0);
+        summary.rank_count = 1;
+        summary.gated_hits.assign(unit_count, 1);
+        summary.non_gated_hits.assign(unit_count, 1);
+        summary.non_gated_writes.assign(unit_count, 0);
         for (const WorkerProgress& progress : workers_) {
           for (size_t index = 0; index < unit_count; ++index) {
-            summary.gated_hits[index] += progress.gated_hits[index];
-            summary.non_gated_hits[index] += progress.non_gated_hits[index];
+            summary.gated_hits[index] &= progress.gated_hits[index] != 0;
+            const uint8_t optional_hit = progress.non_gated_hits[index];
+            summary.non_gated_hits[index] &= optional_hit != 0;
+            summary.non_gated_writes[index] |= optional_hit != 0;
+          }
+          if (progress.unconfirmed_batch.has_value()) {
+            summary.unconfirmed_writes = true;
+            const size_t batch = *progress.unconfirmed_batch;
+            const size_t begin = request_.batch_unit_begin(batch, batch_size_);
+            const size_t end =
+                begin + request_.batch_unit_count(batch, batch_size_);
+            for (size_t index = begin; index < end; ++index) {
+              // This batch may have overwritten a LINEAR slot shared with a
+              // confirmed unit. Exclude that slot from the reusable prefix.
+              summary.non_gated_writes[index] |=
+                  !request_.units[index].non_gated_blocks.empty();
+            }
           }
         }
         fill_measurement(&summary);
-        if (failed_) {
-          summary.rank_count = 0;
-          summary.gated_hits.clear();
-          summary.non_gated_hits.clear();
-        }
         done = std::move(done_);
       }
     }
     if (done != nullptr) {
       done(std::move(summary));
     }
-  }
-
-  void mark_worker_ended(size_t worker_index, bool worker_ok) {
-    if (!worker_ok) {
-      mark_worker_failed();
-    }
-    mark_worker_ended(worker_index);
   }
 
  private:
@@ -318,6 +330,7 @@ class PrefetchResult final {
   struct WorkerProgress {
     size_t batch_index = 0;
     WorkerState state = WorkerState::WAITING_RESULT;
+    std::optional<size_t> unconfirmed_batch;
     std::vector<uint8_t> gated_hits;
     std::vector<uint8_t> non_gated_hits;
   };

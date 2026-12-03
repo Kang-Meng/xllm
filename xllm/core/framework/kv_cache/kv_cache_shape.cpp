@@ -25,7 +25,6 @@ limitations under the License.
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "util/utils.h"
-#include "worker.pb.h"
 
 namespace xllm {
 
@@ -52,20 +51,6 @@ constexpr int32_t kNzAlignment = 16;
 int64_t get_local_head_count(int64_t total_head_count, int64_t world_size) {
   CHECK_GT(world_size, 0) << "world_size must be positive.";
   return std::max<int64_t>(1, total_head_count / world_size);
-}
-
-std::vector<int64_t> repeated_field_to_vector(
-    const google::protobuf::RepeatedField<int64_t>& field) {
-  return std::vector<int64_t>(field.begin(), field.end());
-}
-
-void add_shape_to_proto(const std::vector<int64_t>& shape,
-                        google::protobuf::RepeatedField<int64_t>* proto_shape) {
-  CHECK(proto_shape != nullptr) << "proto_shape must not be nullptr.";
-  proto_shape->Reserve(static_cast<int32_t>(shape.size()));
-  for (const int64_t dim : shape) {
-    proto_shape->Add(dim);
-  }
 }
 
 void transpose_dim_1_and_2(std::vector<int64_t>* shape) {
@@ -296,80 +281,34 @@ void KVCacheShape::print_dsv4_pool_shape() const {
             << pool_counts[0] << ", kv=" << pool_counts[1] << "]";
 }
 
-void KVCacheShape::to_proto(proto::KVCacheShape* proto_shape) const {
-  CHECK(proto_shape != nullptr) << "proto_shape must not be nullptr.";
-  proto_shape->Clear();
-  proto_shape->set_grouped_cache_layout(has_grouped_cache_layout());
-  proto_shape->set_uses_decode_dsa_host_kv(uses_decode_dsa_host_kv_);
-  proto_shape->set_kpool_layout(static_cast<int32_t>(kpool_layout_));
-  if (has_kpool_tail_shape()) {
-    add_shape_to_proto(kpool_tail_shape(),
-                       proto_shape->mutable_kpool_tail_shape());
-  }
-  add_shape_to_proto(key_cache_shape(), proto_shape->mutable_key_cache_shape());
-  if (has_value_cache_shape()) {
-    add_shape_to_proto(value_cache_shape(),
-                       proto_shape->mutable_value_cache_shape());
-  }
-  if (has_index_cache_shape()) {
-    add_shape_to_proto(index_cache_shape(),
-                       proto_shape->mutable_index_cache_shape());
-  }
-  if (has_index_cache_scale_shape()) {
-    add_shape_to_proto(index_cache_scale_shape(),
-                       proto_shape->mutable_index_cache_scale_shape());
-  }
-  if (has_conv_cache_shape()) {
-    add_shape_to_proto(conv_cache_shape(),
-                       proto_shape->mutable_conv_cache_shape());
-    add_shape_to_proto(ssm_cache_shape(),
-                       proto_shape->mutable_ssm_cache_shape());
-  }
-}
-
-KVCacheShape KVCacheShape::from_proto(const proto::KVCacheShape& proto_shape) {
-  KVCacheShape kv_cache_shape;
-  kv_cache_shape.uses_decode_dsa_host_kv_ =
-      proto_shape.uses_decode_dsa_host_kv();
-  CHECK(proto_shape.kpool_layout() ==
-            static_cast<int32_t>(KPoolCacheLayout::PACKED) ||
-        proto_shape.kpool_layout() ==
-            static_cast<int32_t>(KPoolCacheLayout::COMPRESSED_WITH_TAIL))
-      << "unknown kpool_layout=" << proto_shape.kpool_layout();
-  kv_cache_shape.kpool_layout_ =
-      static_cast<KPoolCacheLayout>(proto_shape.kpool_layout());
-  if (proto_shape.kpool_tail_shape_size() > 0) {
-    kv_cache_shape.kpool_tail_shape_ =
-        repeated_field_to_vector(proto_shape.kpool_tail_shape());
-  }
-  if (proto_shape.grouped_cache_layout()) {
-    CHECK_EQ(proto_shape.key_cache_shape_size(), 2)
+KVCacheShape::KVCacheShape(KVCacheShapeDimensions dimensions)
+    : kpool_layout_(dimensions.kpool_layout) {
+  if (dimensions.grouped_cache_layout) {
+    CHECK_EQ(dimensions.key_cache_shape.size(), 2)
         << "Grouped cache requires [swa_count, kv_count].";
-    kv_cache_shape.shape_kind_ = ShapeKind::GROUPED_POOL;
+    shape_kind_ = ShapeKind::GROUPED_POOL;
   }
-  kv_cache_shape.key_cache_shape_ =
-      repeated_field_to_vector(proto_shape.key_cache_shape());
-  if (proto_shape.value_cache_shape_size() > 0) {
-    kv_cache_shape.value_cache_shape_ =
-        repeated_field_to_vector(proto_shape.value_cache_shape());
+  if (!dimensions.key_cache_shape.empty()) {
+    key_cache_shape_ = std::move(dimensions.key_cache_shape);
   }
-  if (proto_shape.index_cache_shape_size() > 0) {
-    kv_cache_shape.index_cache_shape_ =
-        repeated_field_to_vector(proto_shape.index_cache_shape());
+  if (!dimensions.value_cache_shape.empty()) {
+    value_cache_shape_ = std::move(dimensions.value_cache_shape);
   }
-  if (proto_shape.index_cache_scale_shape_size() > 0) {
-    kv_cache_shape.index_cache_scale_shape_ =
-        repeated_field_to_vector(proto_shape.index_cache_scale_shape());
+  if (!dimensions.index_cache_shape.empty()) {
+    index_cache_shape_ = std::move(dimensions.index_cache_shape);
   }
-  if (proto_shape.conv_cache_shape_size() > 0) {
-    kv_cache_shape.conv_cache_shape_ =
-        repeated_field_to_vector(proto_shape.conv_cache_shape());
+  if (!dimensions.index_cache_scale_shape.empty()) {
+    index_cache_scale_shape_ = std::move(dimensions.index_cache_scale_shape);
   }
-  if (proto_shape.ssm_cache_shape_size() > 0) {
-    kv_cache_shape.ssm_cache_shape_ =
-        repeated_field_to_vector(proto_shape.ssm_cache_shape());
+  if (!dimensions.conv_cache_shape.empty()) {
+    conv_cache_shape_ = std::move(dimensions.conv_cache_shape);
   }
-  return kv_cache_shape;
+  if (!dimensions.ssm_cache_shape.empty()) {
+    ssm_cache_shape_ = std::move(dimensions.ssm_cache_shape);
+  }
+  if (!dimensions.kpool_tail_shape.empty()) {
+    kpool_tail_shape_ = std::move(dimensions.kpool_tail_shape);
+  }
 }
 
 void KVCacheShape::init_key_cache_shape(const KVCacheCapacity& kv_cache_cap,

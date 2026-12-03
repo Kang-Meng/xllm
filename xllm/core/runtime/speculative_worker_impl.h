@@ -43,6 +43,9 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   ~SpeculativeWorkerImpl() override;
 
  protected:
+  KVCacheCapacity profile_cache_capacity() override;
+  const WorkerImpl& cache_layout_worker() const override { return *impl_; }
+
   // `options` is passed to WorkerImpl (preserves enable_schedule_overlap etc.),
   // `target_options` is used to create impl_ (target model worker).
   // Each algorithm subclass decides its own target_options.

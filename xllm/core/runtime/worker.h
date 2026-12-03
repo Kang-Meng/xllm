@@ -110,13 +110,10 @@ class Worker {
   estimate_kv_cache_capacity_async();
 
   // initialize kv cache. async call
-  folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape);
+  CacheBlockCounts probe_cache_capacity();
+  CacheAllocation allocate_kv_cache(const CacheBlockCounts& hbm);
 
   // initialize kv cache with kv cache transfer. async call
-  virtual folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape);
-
   virtual folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,

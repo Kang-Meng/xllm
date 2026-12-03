@@ -36,13 +36,18 @@ namespace {
 constexpr int32_t kStreamTimeoutMs = 60000;
 constexpr size_t kCopyStreamCount = 6;
 
-struct CopyPlan {
-  std::vector<torch::Tensor> src_tensors;
-  std::vector<torch::Tensor> dst_tensors;
+// Stage only fragmented Host blocks. Each leased stream owns its storage so
+// simultaneous loads and offloads cannot reuse each other's DMA buffers.
+constexpr int64_t kStagingBytes = 8 * 1024 * 1024;
+
+struct CopyStreamState {
+  std::unique_ptr<Stream> stream;
+  HostPageAlignedRegion region;
+  torch::Tensor staging;
 };
 
 using CopyStreamQueue =
-    moodycamel::BlockingConcurrentQueue<std::unique_ptr<Stream>>;
+    moodycamel::BlockingConcurrentQueue<std::unique_ptr<CopyStreamState>>;
 
 class CopyStreamLease final {
  public:
@@ -55,11 +60,22 @@ class CopyStreamLease final {
   CopyStreamLease(const CopyStreamLease&) = delete;
   CopyStreamLease& operator=(const CopyStreamLease&) = delete;
 
-  Stream* get() const { return stream_.get(); }
+  Stream* get() const { return stream_->stream.get(); }
+
+  torch::Tensor& staging(int64_t block_bytes) {
+    torch::Tensor& buffer = stream_->staging;
+    if (!buffer.defined() || buffer.numel() < block_bytes) {
+      create_host_page_aligned_tensor({std::max(block_bytes, kStagingBytes)},
+                                      torch::kUInt8,
+                                      &buffer,
+                                      &stream_->region);
+    }
+    return buffer;
+  }
 
   void drain_or_die(const char* reason) const {
     try {
-      const int32_t result = stream_->synchronize();
+      const int32_t result = get()->synchronize();
       if (result != 0) {
         LOG(FATAL) << "Failed to drain Host KV copy stream: reason=" << reason
                    << ", result=" << result;
@@ -72,18 +88,104 @@ class CopyStreamLease final {
 
  private:
   CopyStreamQueue* streams_ = nullptr;
-  std::unique_ptr<Stream> stream_;
+  std::unique_ptr<CopyStreamState> stream_;
 };
 
-CopyPlan build_plan(const HostKVLayout& layout,
-                    const std::vector<HostKVMapping>& mappings,
-                    const LayerRange& range,
-                    bool is_load) {
-  CopyPlan plan;
-  const size_t estimated_copies =
-      mappings.size() * static_cast<size_t>(range.end - range.begin);
-  plan.src_tensors.reserve(estimated_copies);
-  plan.dst_tensors.reserve(estimated_copies);
+class BlockCopyBatch final {
+ public:
+  BlockCopyBatch(BatchMemcpy& backend,
+                 CopyStreamLease& stream,
+                 bool is_load,
+                 size_t estimated_blocks)
+      : backend_(backend), stream_(stream), is_load_(is_load) {
+    host_.reserve(estimated_blocks);
+    device_.reserve(estimated_blocks);
+  }
+
+  bool append(torch::Tensor host,
+              torch::Tensor device,
+              const std::vector<HostCacheCopyRegion>* regions) {
+    if (regions != nullptr) {
+      const int64_t bytes = static_cast<int64_t>(device.nbytes());
+      const HostCacheCopyRegion& first = regions->front();
+      if (regions->size() == 1 && first.rows == 1) {
+        host = host.view({-1}).narrow(
+            0, first.host_offset / host.element_size(), device.numel());
+      } else {
+        // Flush before growing or reusing the staging allocation.
+        if (used_ > 0 && bytes > capacity_ - used_ && !flush()) {
+          return false;
+        }
+        torch::Tensor& staging = stream_.staging(bytes);
+        capacity_ = staging.numel();
+        torch::Tensor local = staging.narrow(0, used_, bytes);
+        auto* canonical = static_cast<uint8_t*>(host.data_ptr());
+        uint8_t* packed = local.data_ptr<uint8_t>();
+        if (is_load_) {
+          copy_host_block(canonical, packed, *regions, true);
+        } else {
+          scatters_.push_back({canonical, packed, regions});
+        }
+        host = std::move(local);
+        used_ += bytes;
+      }
+    }
+    host_.emplace_back(std::move(host));
+    device_.emplace_back(std::move(device));
+    return true;
+  }
+
+  bool flush() {
+    if (host_.empty()) {
+      return true;
+    }
+    const bool ok = is_load_
+                        ? backend_.submit_h2d(host_, device_, stream_.get())
+                        : backend_.copy_d2h(device_, host_, stream_.get());
+    if (!ok) {
+      stream_.drain_or_die("block copy failed");
+      return false;
+    }
+    if (used_ > 0 && is_load_) {
+      stream_.drain_or_die("H2D staging buffer reuse");
+    }
+    for (const Scatter& scatter : scatters_) {
+      copy_host_block(scatter.host, scatter.packed, *scatter.regions, false);
+    }
+    scatters_.clear();
+    host_.clear();
+    device_.clear();
+    used_ = 0;
+    return true;
+  }
+
+ private:
+  struct Scatter {
+    uint8_t* host;
+    uint8_t* packed;
+    const std::vector<HostCacheCopyRegion>* regions;
+  };
+  BatchMemcpy& backend_;
+  CopyStreamLease& stream_;
+  bool is_load_;
+  int64_t used_ = 0;
+  int64_t capacity_ = 0;
+  std::vector<torch::Tensor> host_;
+  std::vector<torch::Tensor> device_;
+  std::vector<Scatter> scatters_;
+};
+
+bool copy_blocks(const HostKVLayout& layout,
+                 const std::vector<HostKVMapping>& mappings,
+                 const LayerRange& range,
+                 bool is_load,
+                 BatchMemcpy& backend,
+                 CopyStreamLease& stream) {
+  BlockCopyBatch batch(
+      backend,
+      stream,
+      is_load,
+      mappings.size() * static_cast<size_t>(range.end - range.begin));
   std::unordered_map<const HostKVLayerLayout*,
                      std::unordered_map<size_t, BlockTypeTensorMap>>
       device_tensor_cache;
@@ -105,24 +207,28 @@ CopyPlan build_plan(const HostKVLayout& layout,
       }
       const BlockTypeTensorMap& device_tensors = tensor_it->second;
       for (const auto& [role, device_tensor] : device_tensors) {
+        if (!is_load && group.offload_read_only_roles.contains(role)) {
+          continue;
+        }
         auto host_it = group.host_roles.find(role);
         if (host_it == group.host_roles.end()) {
           continue;
         }
+        torch::Tensor device_block = device_tensor[mapping.device_block_id];
         torch::Tensor host_block =
             host_it->second[mapping.host_block_id][layer.group_layer_slot];
-        torch::Tensor device_block = device_tensor[mapping.device_block_id];
-        if (is_load) {
-          plan.src_tensors.emplace_back(host_block);
-          plan.dst_tensors.emplace_back(device_block);
-        } else {
-          plan.src_tensors.emplace_back(device_block);
-          plan.dst_tensors.emplace_back(host_block);
+        const auto regions = group.role_block_regions.find(role);
+        if (!batch.append(std::move(host_block),
+                          std::move(device_block),
+                          regions == group.role_block_regions.end()
+                              ? nullptr
+                              : &regions->second)) {
+          return false;
         }
       }
     }
   }
-  return plan;
+  return batch.flush();
 }
 
 }  // namespace
@@ -148,7 +254,9 @@ class BasicHostKVTransfer::Impl final {
     }
     CHECK(batch_memcpy_ != nullptr) << "Host KV batch memcpy is unavailable.";
     for (size_t index = 0; index < kCopyStreamCount; ++index) {
-      streams_.enqueue(device_.get_stream_from_pool(kStreamTimeoutMs));
+      auto state = std::make_unique<CopyStreamState>();
+      state->stream = device_.get_stream_from_pool(kStreamTimeoutMs);
+      streams_.enqueue(std::move(state));
     }
   }
 
@@ -168,44 +276,37 @@ class BasicHostKVTransfer::Impl final {
 
   bool load(const HostKVRequest& request, const HostKVLoadHandle& handle) {
     CopyStreamLease stream(&streams_);
-    bool stream_has_work = false;
     for (size_t index = 0; index < ranges_.size(); ++index) {
-      CopyPlan plan = build_plan(
-          layout_, request.target_mappings, ranges_[index], /*is_load=*/true);
-      if (!plan.src_tensors.empty()) {
-        if (!batch_memcpy_->submit_h2d(
-                plan.src_tensors, plan.dst_tensors, stream.get())) {
-          return false;
-        }
-        stream_has_work = true;
+      if (!copy_blocks(layout_,
+                       request.target_mappings,
+                       ranges_[index],
+                       /*is_load=*/true,
+                       *batch_memcpy_,
+                       stream)) {
+        return false;
       }
       if (!handle.synchronizer->record_stream(static_cast<int64_t>(index),
                                               stream.get())) {
-        if (stream_has_work) {
-          stream.drain_or_die("layer-ready event recording failed");
-        }
+        stream.drain_or_die("layer-ready event recording failed");
         return false;
       }
+    }
+    if (request.draft_mappings.empty()) {
+      return true;
     }
     for (const LayerRange& range : ranges_) {
-      CopyPlan plan =
-          build_plan(layout_, request.draft_mappings, range, /*is_load=*/true);
-      if (!plan.src_tensors.empty() &&
-          !batch_memcpy_->submit_h2d(
-              plan.src_tensors, plan.dst_tensors, stream.get())) {
-        if (stream_has_work) {
-          stream.drain_or_die("draft cache copy submission failed");
-        }
+      if (!copy_blocks(layout_,
+                       request.draft_mappings,
+                       range,
+                       /*is_load=*/true,
+                       *batch_memcpy_,
+                       stream)) {
         return false;
       }
-      stream_has_work = stream_has_work || !plan.src_tensors.empty();
     }
-    if (!request.draft_mappings.empty() &&
-        !handle.synchronizer->record_stream(
+    if (!handle.synchronizer->record_stream(
             static_cast<int64_t>(ranges_.size()), stream.get())) {
-      if (stream_has_work) {
-        stream.drain_or_die("draft cache completion event recording failed");
-      }
+      stream.drain_or_die("draft cache completion event recording failed");
       return false;
     }
     return true;
@@ -217,11 +318,12 @@ class BasicHostKVTransfer::Impl final {
     const auto offload_mappings =
         [this, &stream](const std::vector<HostKVMapping>& mappings) {
           for (const LayerRange& range : ranges_) {
-            CopyPlan plan =
-                build_plan(layout_, mappings, range, /*is_load=*/false);
-            if (!plan.src_tensors.empty() &&
-                !batch_memcpy_->copy_d2h(
-                    plan.src_tensors, plan.dst_tensors, stream.get())) {
+            if (!copy_blocks(layout_,
+                             mappings,
+                             range,
+                             /*is_load=*/false,
+                             *batch_memcpy_,
+                             stream)) {
               return false;
             }
           }
@@ -236,9 +338,9 @@ class BasicHostKVTransfer::Impl final {
       return;
     }
     drained_ = true;
-    std::unique_ptr<Stream> stream;
+    std::unique_ptr<CopyStreamState> stream;
     while (streams_.try_dequeue(stream)) {
-      if (stream != nullptr && stream->synchronize() != 0) {
+      if (stream != nullptr && stream->stream->synchronize() != 0) {
         LOG(FATAL) << "Failed to drain Basic Host KV copy stream.";
       }
     }

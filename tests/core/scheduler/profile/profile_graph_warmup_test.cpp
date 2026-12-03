@@ -147,7 +147,7 @@ class RecordingProfileEngine final : public Engine {
         .num_embedding_blocks(16)
         .num_speculative_tokens(num_speculative_tokens)
         .instance_is_decode(role == InstanceRole::DECODE);
-    block_manager_ = std::make_unique<BlockManagerPool>(options, /*dp_size=*/1);
+    block_manager_ = std::make_unique<BlockManagerPool>(options);
     model_args_.vocab_size(128)
         .eos_token_id(2)
         .max_position_embeddings(16)
@@ -729,7 +729,7 @@ TEST(GraphWarmupTest, PresetDpRankControlsBlockAllocation) {
       .block_size(/*block_size=*/2)
       .enable_prefix_cache(/*enable_prefix_cache=*/false)
       .max_seqs_per_batch(/*max_seqs_per_batch=*/4);
-  BlockManagerPool pool(options, /*dp_size=*/2);
+  BlockManagerPool pool(options.dp_size(2));
   Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
   sequence.set_dp_rank(/*dp_rank=*/1);
   const std::vector<size_t> used_before = pool.num_used_blocks();

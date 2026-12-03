@@ -73,7 +73,6 @@ class CacheTransferEngine final : public Engine {
   std::vector<int64_t> get_active_activation_memory() const override {
     return {0};
   }
-  uint32_t host_transfer_worker_count() const override { return 1; }
 
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
@@ -102,7 +101,7 @@ class CacheTransferEngine final : public Engine {
       const std::vector<BlockTransferInfo>& infos) override {
     loads_ = infos;
   }
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
       const std::vector<BlockTransferInfo>& infos) override {
     offloads_ = infos;
@@ -110,7 +109,7 @@ class CacheTransferEngine final : public Engine {
     results.reserve(1);
     results.emplace_back(
         folly::makeSemiFuture(static_cast<uint32_t>(infos.size())));
-    return results;
+    return {1, std::move(results)};
   }
   void finish_prefetch() {
     ASSERT_NE(result_, nullptr);

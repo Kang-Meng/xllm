@@ -63,8 +63,7 @@ struct KVCacheCreateOptions {
   PROPERTY(torch::ScalarType, dtype) = torch::kBFloat16;
   // ssm dtype for linear attention layers
   PROPERTY(torch::ScalarType, ssm_dtype) = torch::kBFloat16;
-  PROPERTY(double, host_blocks_factor) = 0.0;
-  PROPERTY(int64_t, host_swa_block_count) = 0;
+  PROPERTY(int64_t, host_block_count) = 0;
   PROPERTY(int64_t, num_layers) = 0;
   // full attention interval for linear attention layers
   PROPERTY(int64_t, full_attention_interval) = 1;
@@ -139,8 +138,7 @@ struct LinearAttentionKVCacheTensors {
 };
 
 struct HostCacheValidationOptions {
-  double host_blocks_factor = 0.0;
-  int64_t device_block_count = 0;
+  bool enable_host_cache = false;
   bool supports_host_kv_offload = false;
   bool enable_prefix_cache = true;
   bool enable_disagg_pd = false;
@@ -270,40 +268,15 @@ LinearAttentionKVCacheTensors create_linear_attention_kv_cache_tensors(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& create_options);
 
-// Scale a device block count to the host block count using host_blocks_factor
-// (clamped to >= 1.0 so the host pool is never smaller than the device pool).
-int64_t scale_host_block_count(int64_t block_count, double host_blocks_factor);
-
-// Prefill Host LINEAR slots: one checkpoint per chunk that fits in the Host
-// KV token capacity. Decode keeps its own sizing and does not use this.
-int64_t prefill_host_linear_block_count(int64_t host_kv_block_count,
-                                        int64_t kv_block_size,
-                                        int64_t chunk_size);
-
-// Reserve one SWA window tail per compressed unit; keep the Host tensor and
-// typed block pool in sync.
-int64_t dsv4_host_swa_block_count(int64_t checkpoint_block_count,
-                                  double host_blocks_factor,
-                                  int64_t window_size,
-                                  int64_t block_size,
-                                  int64_t cache_unit_size);
-
 // Return an actionable error for an unsupported host prefix-cache
 // configuration, or std::nullopt when the configuration is valid.
 std::optional<std::string> validate_host_cache_options(
     const HostCacheValidationOptions& options);
 
-// Build a host tensor shape from a per-layer device shape by scaling dim 0
-// (block count) by host_blocks_factor.
-std::vector<int64_t> build_host_tensor_shape(
-    const std::vector<int64_t>& base_shape,
-    double host_blocks_factor);
-
-// Build a grouped host tensor shape: scales dim 0 then inserts a layer
-// dimension at index 1, yielding [host_blocks, layer_count, ...per_block_dims].
+// Build [host_blocks, layer_count, ...per_block_dims] from a device shape.
 std::vector<int64_t> build_host_group_tensor_shape(
     const std::vector<int64_t>& base_shape,
-    double host_blocks_factor,
+    int64_t host_block_count,
     int64_t layer_count);
 
 // Fold a per-layer cache shape [blocks * pages, page_tokens, ...] into

@@ -27,6 +27,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 #include "common/global_flags.h"
@@ -175,25 +176,36 @@ bool CommChannel::check_health() {
   return resp.ok();
 }
 
-bool CommChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  if (!kv_cache_shape.has_key_cache_shape() ||
-      kv_cache_shape.key_cache_shape().empty()) {
-    LOG(ERROR) << "allocate_kv_cache failed: key cache shape is empty";
-    return false;
+CacheBlockCounts CommChannel::profile_cache_capacity() {
+  proto::Empty request;
+  proto::CacheBlockCounts response;
+  brpc::Controller controller;
+  stub_->ProfileCacheCapacity(&controller, &request, &response, nullptr);
+  CacheBlockCounts counts;
+  if (controller.Failed() ||
+      !cache_block_counts_from_proto(response, &counts)) {
+    LOG(ERROR) << "ProfileCacheCapacity failed: " << controller.ErrorText();
+    return {};
   }
+  return counts;
+}
+
+CacheAllocation CommChannel::allocate_kv_cache(const CacheBlockCounts& hbm) {
   proto::AllocateKVCacheRequest request;
-  kv_cache_shape.to_proto(request.mutable_kv_cache_shape());
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->AllocateKVCache(&cntl, &request, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "allocate_kv_cache failed: " << cntl.ErrorText();
-    return false;
+  cache_block_counts_to_proto(hbm, request.mutable_hbm());
+  proto::AllocateKVCacheResponse response;
+  brpc::Controller controller;
+  controller.set_max_retry(0);
+  stub_->AllocateKVCache(&controller, &request, &response, nullptr);
+  CacheAllocation allocation;
+  if (controller.Failed() || !response.ok() ||
+      !cache_block_counts_from_proto(response.hbm(), &allocation.hbm) ||
+      !cache_block_counts_from_proto(response.host(), &allocation.host)) {
+    LOG(ERROR) << "AllocateKVCache failed: " << controller.ErrorText();
+    return {};
   }
-
-  return true;
+  allocation.ok = true;
+  return allocation;
 }
 
 bool CommChannel::get_cache_info(uint64_t& cluster_id,
@@ -358,28 +370,6 @@ bool CommChannel::process_group_test() {
   return true;
 }
 
-bool CommChannel::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
-  if (!kv_cache_shape.has_key_cache_shape() ||
-      kv_cache_shape.key_cache_shape().empty()) {
-    LOG(ERROR)
-        << "AllocateKVCacheWithTransfer failed: key cache shape is empty";
-    return false;
-  }
-  proto::AllocateKVCacheRequest request;
-  kv_cache_shape.to_proto(request.mutable_kv_cache_shape());
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->AllocateKVCacheWithTransfer(&cntl, &request, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "AllocateKVCacheWithTransfer failed: " << cntl.ErrorText();
-    return false;
-  }
-  return true;
-}
-
 void CommChannel::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info,
     folly::Promise<uint32_t>& promise) {
@@ -393,6 +383,7 @@ void CommChannel::transfer_kv_blocks(
 
   auto done = new TransferBlocksClosure();
   done->promise = std::move(promise);
+  done->cntl.set_max_retry(0);
   stub_->TransferBlocks(
       &done->cntl, &pb_block_transfer_info, &done->response, done);
 }
@@ -609,7 +600,9 @@ void CommChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
   proto::PrefetchRequest proto_request;
   if (!storage_prefetch_request_to_proto(request, &proto_request)) {
     LOG(ERROR) << "Failed to serialize Mooncake prefetch request.";
-    result->mark_worker_ended(worker_index, /*worker_ok=*/false);
+    result->mark_worker_ended(worker_index,
+                              /*worker_ok=*/false,
+                              /*may_have_started=*/false);
     return;
   }
 
@@ -619,14 +612,19 @@ void CommChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
   brpc::StreamId stream_id;
   proto::Status response;
   stream_options.handler = receiver;
-  stream_options.idle_timeout_ms = result->stream_idle_timeout_ms();
+  // The prefetch deadline stops the next batch. The current batch must report
+  // completion before the receiver tells the worker to stop.
+  stream_options.idle_timeout_ms = -1;
   if (brpc::StreamCreate(&stream_id, cntl, &stream_options) != 0) {
     LOG(ERROR) << "Failed to create Mooncake prefetch stream.";
     delete receiver;
-    result->mark_worker_ended(worker_index, /*worker_ok=*/false);
+    result->mark_worker_ended(worker_index,
+                              /*worker_ok=*/false,
+                              /*may_have_started=*/false);
     return;
   }
 
+  cntl.set_max_retry(0);
   stub_->PrefetchFromStorage(&cntl, &proto_request, &response, nullptr);
   if (cntl.Failed() || !response.ok()) {
     LOG(ERROR) << "Failed to connect Mooncake prefetch stream: "
@@ -753,7 +751,7 @@ void TransferBlocksClosure::Run() {
 
   bool success = !cntl.Failed();
   if (!success) {
-    promise.setValue(0);
+    promise.setException(std::runtime_error(cntl.ErrorText()));
   } else {
     promise.setValue(response.success_cnt());
   }

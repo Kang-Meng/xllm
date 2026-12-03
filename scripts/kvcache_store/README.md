@@ -109,8 +109,8 @@ source scripts/kvcache_store/xllm_mooncake_ha_args.sh
 
 ```text
 --enable_prefix_cache=true
---host_blocks_factor=4
---enable_kvcache_store=true
+--max_host_memory_utilization=0.8
+--store_memory_utilization=0.2
 --store_protocol=tcp
 --store_rdma_devices=
 --store_master_server_address=etcd://10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379
@@ -124,7 +124,8 @@ source scripts/kvcache_store/xllm_mooncake_ha_args.sh
 
 | 环境变量 | 默认值 | 对应 xLLM 参数 |
 | --- | --- | --- |
-| `XLLM_HOST_BLOCKS_FACTOR` | `4` | `host_blocks_factor` |
+| `XLLM_MAX_HOST_MEMORY_UTILIZATION` | `0.8` | `max_host_memory_utilization` |
+| `XLLM_STORE_MEMORY_UTILIZATION` | `0.2` | `store_memory_utilization` |
 | `XLLM_STORE_PROTOCOL` | `tcp` | `store_protocol` |
 | `XLLM_STORE_RDMA_DEVICES` | 空 | `store_rdma_devices` |
 | `XLLM_STORE_METADATA_SERVER` | `P2PHANDSHAKE` | `store_metadata_server` |

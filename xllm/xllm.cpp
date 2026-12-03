@@ -299,8 +299,10 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .priority_strategy(scheduler_config.priority_strategy())
       .enable_online_preempt_offline(
           scheduler_config.enable_online_preempt_offline())
-      .host_blocks_factor(kv_cache_store_config.host_blocks_factor())
-      .enable_kvcache_store(kv_cache_store_config.enable_kvcache_store())
+      .max_host_memory_utilization(
+          kv_cache_store_config.max_host_memory_utilization())
+      .store_memory_utilization(
+          kv_cache_store_config.store_memory_utilization())
       .prefetch_timeout(kv_cache_store_config.prefetch_timeout())
       .prefetch_batch_size(kv_cache_store_config.prefetch_batch_size())
       .prefetch_valid_blocks_per_batch(
@@ -553,11 +555,9 @@ void validate_config(const std::string& model_type) {
                          scheduler_config,
                          speculative_config);
 
-  if (kv_cache_store_config.enable_kvcache_store()) {
+  if (kv_cache_store_config.store_memory_utilization() > 0.0) {
     CHECK(kv_cache_config.enable_prefix_cache())
         << "KV cache Store requires --enable_prefix_cache=true.";
-    CHECK_GT(kv_cache_store_config.host_blocks_factor(), 1.0)
-        << "KV cache Store requires --host_blocks_factor > 1.";
   }
 
   if (model_config.backend().empty()) {

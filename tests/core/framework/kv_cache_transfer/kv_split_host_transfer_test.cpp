@@ -150,7 +150,7 @@ class PlainPool final {
 HierarchyKVCacheTransfer::Options make_transfer_options() {
   HierarchyKVCacheTransfer::Options transfer_options;
   transfer_options.layers(kLayerCount)
-      .host_blocks_factor(2.0)
+      .host_block_counts({{BlockType::KV, 16}})
       .layers_wise_copy_batchs(1);
   return transfer_options;
 }
@@ -158,7 +158,7 @@ HierarchyKVCacheTransfer::Options make_transfer_options() {
 void run_kv_round_trip(HierarchyKVCacheTransfer& transfer, uint64_t batch_id) {
   BlockTransferInfo offload_info(/*src_block_id=*/0, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   ASSERT_EQ(transfer.transfer_kv_blocks(batch_id, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, /*dst_block_id=*/1);

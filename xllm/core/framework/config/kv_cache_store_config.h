@@ -45,8 +45,8 @@ class KVCacheStoreConfig final {
          "prefetch_batch_size",
          "prefetch_valid_blocks_per_batch",
          "layers_wise_copy_batchs",
-         "host_blocks_factor",
-         "enable_kvcache_store",
+         "max_host_memory_utilization",
+         "store_memory_utilization",
          "store_protocol",
          "store_rdma_devices",
          "store_master_server_address",
@@ -70,9 +70,8 @@ class KVCacheStoreConfig final {
   // when graph execution is enabled.
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
 
-  PROPERTY(double, host_blocks_factor) = 0.0;
-
-  PROPERTY(bool, enable_kvcache_store) = false;
+  PROPERTY(double, max_host_memory_utilization) = 0.0;
+  PROPERTY(double, store_memory_utilization) = 0.0;
 
   PROPERTY(std::string, store_protocol) = "tcp";
 

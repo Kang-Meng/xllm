@@ -845,15 +845,14 @@ class ImmediateHostEngine final : public Engine {
   std::vector<int64_t> get_active_activation_memory() const override {
     return {0};
   }
-  uint32_t host_transfer_worker_count() const override { return 1; }
-  std::vector<folly::SemiFuture<uint32_t>> transfer_kv_blocks(
+  HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
       const std::vector<BlockTransferInfo>& infos) override {
     std::vector<folly::SemiFuture<uint32_t>> results;
     results.reserve(1);
     results.emplace_back(
         folly::makeSemiFuture(static_cast<uint32_t>(infos.size())));
-    return results;
+    return {1, std::move(results)};
   }
   void transfer_kv_blocks(
       uint32_t dp_rank,
@@ -877,7 +876,7 @@ TEST_P(HostRestoreInputTest,
       .block_size(4)
       .enable_prefix_cache(true)
       .enable_host_offload(true);
-  HierarchyBlockManagerPool pool(options, &engine, /*dp_size=*/1);
+  HierarchyBlockManagerPool pool(options, &engine);
   const std::vector<int32_t> tokens = {1, 2, 3, 4, 5};
   Sequence source = make_basic_sequence(tokens);
   ASSERT_TRUE(pool.allocate(&source, /*num_tokens=*/4));
@@ -1464,7 +1463,7 @@ TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
   options.max_seqs_per_batch(1024);
   options.num_speculative_tokens(1);
   options.num_embedding_blocks(8);
-  BlockManagerPool manager(options, /*dp_size=*/1);
+  BlockManagerPool manager(options);
 
   Sequence sequence = make_basic_sequence({1, 2, 3});
   ASSERT_TRUE(manager.allocate(&sequence));
@@ -1493,7 +1492,7 @@ TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
   options.max_seqs_per_batch(1024);
   options.num_speculative_tokens(1);
   options.num_embedding_blocks(8);
-  BlockManagerPool manager(options, /*dp_size=*/1);
+  BlockManagerPool manager(options);
 
   Sequence first = make_basic_sequence({1, 2, 3});
   ASSERT_TRUE(manager.allocate(&first));
@@ -3440,7 +3439,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
           .enable_prefix_cache(false)
           .enable_linear_state(linear_state)
           .linear_state_num_slots(5);
-      BlockManagerPool pool(options, 1);
+      BlockManagerPool pool(options);
       const size_t initial_free_blocks = pool.num_free_blocks().front();
       RequestSamplingParam sampling;
       StoppingChecker stopping;

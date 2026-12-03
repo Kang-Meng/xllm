@@ -192,9 +192,17 @@ class Options {
 
   PROPERTY(bool, enable_online_preempt_offline) = true;
 
-  PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(double, max_host_memory_utilization) = 0.0;
+  PROPERTY(double, store_memory_utilization) = 0.0;
 
   PROPERTY(bool, enable_kvcache_store) = false;
+
+  bool host_cache_enabled() const {
+    return max_host_memory_utilization() > 0.0;
+  }
+  bool cache_store_enabled() const {
+    return store_memory_utilization() > 0.0 || enable_kvcache_store();
+  }
 
   PROPERTY(std::string, store_protocol) = "tcp";
 

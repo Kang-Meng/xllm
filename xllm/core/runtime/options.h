@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "framework/kv_cache/kv_cache_capacity.h"
 
 namespace xllm {
 namespace runtime {
@@ -195,11 +196,21 @@ class Options {
 
   PROPERTY(bool, enable_online_preempt_offline) = true;
 
-  // host block factor, e.g. host block num = host_blocks_factor * hbm block num
-  PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(double, max_host_memory_utilization) = 0.0;
+  PROPERTY(double, store_memory_utilization) = 0.0;
+
+  // Explicit capacities for in-process callers with pre-sized Host pools.
+  PROPERTY(CacheBlockCounts, host_block_counts);
 
   // enable kvcache store.
   PROPERTY(bool, enable_kvcache_store) = false;
+
+  bool host_cache_enabled() const {
+    return max_host_memory_utilization() > 0.0 || !host_block_counts().empty();
+  }
+  bool cache_store_enabled() const {
+    return store_memory_utilization() > 0.0 || enable_kvcache_store();
+  }
 
   // store transfer protocol.
   PROPERTY(std::string, store_protocol) = "tcp";

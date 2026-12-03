@@ -272,6 +272,9 @@ struct ParallelArgs {
   // unset preserves the existing native/legacy topology behavior.
   std::optional<parallel_state::DcpTopology> dcp_topology_;
 
+  int32_t host_cache_local_rank_ = -1;
+  int32_t host_cache_local_world_size_ = 0;
+
   // ProcessGroups for DiT models
   ProcessGroup* dit_tp_group_ = nullptr;
   ProcessGroup* dit_sp_group_ = nullptr;

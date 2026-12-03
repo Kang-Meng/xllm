@@ -30,6 +30,12 @@ struct LayerRange {
 
 using GroupedHostKVMappings = std::map<int32_t, std::vector<HostKVMapping>>;
 
+// Copy one local block to or from its ranges in the canonical Host block.
+void copy_host_block(uint8_t* host,
+                     uint8_t* packed,
+                     const std::vector<HostCacheCopyRegion>& regions,
+                     bool is_load);
+
 uint32_t get_layers_per_event(int64_t num_layers, uint32_t requested_batches);
 
 std::vector<LayerRange> build_layer_ranges(int64_t num_layers,

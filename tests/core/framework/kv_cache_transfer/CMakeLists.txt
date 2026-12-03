@@ -201,10 +201,7 @@ cc_test(
     GTest::gtest_main
 )
 
-# Live Mooncake checks need a configured master and TCP storage node. Keep
-# this heavier executable out of the default all_tests and CTest sets; build it
-# explicitly with XLLM_ENABLE_MOONCAKE_INTEGRATION_TESTS for manual validation.
-# Requires XLLM_TEST_STORE_MASTER to name an active TCP storage service.
+# Run against an isolated TCP Store, or an existing XLLM_TEST_STORE_MASTER.
 option(XLLM_ENABLE_MOONCAKE_INTEGRATION_TESTS
   "Build live Mooncake KV cache store integration tests" OFF)
 if(XLLM_ENABLE_MOONCAKE_INTEGRATION_TESTS)

@@ -1526,7 +1526,6 @@ bool SchedulerPolicy::should_wait_for_decode_restore(
       state.options.instance_role().value() != InstanceRole::DECODE ||
       !state.enable_prefix_cache || state.options.enable_schedule_overlap() ||
       !state.kv_cache_manager->supports_host_cache_restore() ||
-      ::xllm::KVCacheStoreConfig::get_instance().host_blocks_factor() <= 1.0 ||
       request == nullptr || request->sequences().size() != 1 ||
       request->check_beam_search()) {
     return false;

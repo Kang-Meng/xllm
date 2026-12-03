@@ -52,6 +52,8 @@ cc_library(
     cache_layout_builder.h
     cache_layout_types.h
     deepseek_v4_kv_cache_impl.h
+    host_cache_shared_arena.h
+    host_cache_plane_layout.h
     host_cache_plan.h
     indexed_kv_cache_impl.h
     kv_cache.h
@@ -68,6 +70,8 @@ cc_library(
   SRCS
     cache_layout_builder.cpp
     deepseek_v4_kv_cache_impl.cpp
+    host_cache_shared_arena.cpp
+    host_cache_plane_layout.cpp
     host_cache_plan.cpp
     indexed_kv_cache_impl.cpp
     kv_cache.cpp

@@ -80,8 +80,7 @@ class FakeTokenizer final : public Tokenizer {
 // Keep real allocation and eviction; model a backend that permits Host restore.
 class RestoreBlockManager final : public BlockManagerPool {
  public:
-  RestoreBlockManager(const Options& options, int32_t dp_size)
-      : BlockManagerPool(options, dp_size) {}
+  using BlockManagerPool::BlockManagerPool;
   bool supports_host_cache_restore() const override { return true; }
   bool has_pending_async_block_release() const override {
     return pending_release_.load();
@@ -105,7 +104,7 @@ class RestoreBlockManager final : public BlockManagerPool {
 class GatedAdmissionPool final : public BlockManagerPool {
  public:
   explicit GatedAdmissionPool(const Options& options)
-      : BlockManagerPool(options, /*dp_size=*/1),
+      : BlockManagerPool(options),
         release_(release_promise_.get_future().share()) {}
 
   bool try_allocate(Sequence* sequence) override {
@@ -140,7 +139,8 @@ class FakeEngine final : public Engine {
         .enable_disagg_pd(true)
         .num_speculative_tokens(speculative_tokens)
         .num_embedding_blocks(num_blocks);
-    block_manager_ = std::make_unique<RestoreBlockManager>(options, dp_size);
+    block_manager_ =
+        std::make_unique<RestoreBlockManager>(options.dp_size(dp_size));
     model_args_.num_speculative_tokens(speculative_tokens);
   }
   ForwardOutput step(std::vector<Batch>& /*batch*/) override {
@@ -449,9 +449,6 @@ class HostRestoreSchedulerTest : public ::testing::Test {
   RestoreConfigGuard<bool> mix_{
       SchedulerConfig::get_instance().enable_mix_batch(),
       false};
-  RestoreConfigGuard<double> host_{
-      KVCacheStoreConfig::get_instance().host_blocks_factor(),
-      2.0};
   // Restore mechanics with a handful of blocks; reserve tests set it.
   RestoreConfigGuard<int32_t> reserve_{
       SchedulerConfig::get_instance().decode_reserved_tokens_per_request(),

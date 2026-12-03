@@ -18,8 +18,29 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstring>
 
 namespace xllm {
+
+void copy_host_block(uint8_t* host,
+                     uint8_t* packed,
+                     const std::vector<HostCacheCopyRegion>& regions,
+                     bool is_load) {
+  for (const HostCacheCopyRegion& region : regions) {
+    if (!is_load && !region.write_host) {
+      continue;
+    }
+    for (size_t row = 0; row < region.rows; ++row) {
+      uint8_t* canonical = host + region.host_offset + row * region.host_stride;
+      uint8_t* local = packed + region.device_offset + row * region.bytes;
+      if (is_load) {
+        std::memcpy(local, canonical, region.bytes);
+      } else {
+        std::memcpy(canonical, local, region.bytes);
+      }
+    }
+  }
+}
 
 uint32_t get_layers_per_event(int64_t num_layers, uint32_t requested_batches) {
   CHECK_GT(num_layers, 0) << "host KV layer count must be positive.";

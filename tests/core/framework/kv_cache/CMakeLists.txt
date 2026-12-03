@@ -63,6 +63,28 @@ target_link_libraries(kv_cache_test
 
 cc_test(
   NAME
+    host_cache_shared_arena_test
+  CPU_ONLY
+  SRCS
+    host_cache_shared_arena_test.cpp
+  DEPS
+    :kv_cache
+    GTest::gtest_main
+)
+target_link_libraries(host_cache_shared_arena_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+set_tests_properties(
+  HostCacheSharedArenaTest.CanonicalRanksShareSlotContents
+  HostCacheSharedArenaTest.LastProcessReleasesNameAfterCreatorExits
+  PROPERTIES RUN_SERIAL TRUE)
+
+cc_test(
+  NAME
     linear_state_restore_test
   CPU_ONLY
   SRCS

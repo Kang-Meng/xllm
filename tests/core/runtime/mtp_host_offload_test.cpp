@@ -98,17 +98,27 @@ KVCacheCreateOptions make_create_options(const torch::Device& device,
   return create_options;
 }
 
-runtime::Options make_runtime_options(double host_blocks_factor) {
+runtime::Options make_runtime_options(bool enable_host_cache) {
   runtime::Options options;
-  options.model_id("test_target")
+  options.model_id("test_target-" + std::to_string(::getpid()))
+      .master_node_addr("mtp-host-offload-test")
       .block_size(kBlockSize)
       .num_speculative_tokens(1)
-      .host_blocks_factor(host_blocks_factor)
       .layers_wise_copy_batchs(1)
       .world_size(1)
       .dp_size(1)
       .cp_size(1);
+  if (enable_host_cache) {
+    options.host_block_counts({{BlockType::KV, 16}, {BlockType::SWA, 16}});
+  }
   return options;
+}
+
+ParallelArgs make_single_rank_parallel_args() {
+  ParallelArgs args(/*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  args.host_cache_local_rank_ = 0;
+  args.host_cache_local_world_size_ = 1;
+  return args;
 }
 
 // config.json declares model_type so DFlashWorkerImpl's allow_cp check (which
@@ -534,8 +544,9 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
     const torch::Device device(Platform::type_torch(), /*index=*/0);
     const ParallelArgs parallel_args(
         /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-    runtime::Options options = make_runtime_options(/*host_blocks_factor=*/0);
-    options.speculative_algorithm(/*speculative_algorithm=*/"MTP");
+    runtime::Options options =
+        make_runtime_options(/*enable_host_cache=*/false);
+    options.speculative_algorithm("MTP");
     ModelArgs args =
         make_model_args(target_type, /*layer_count=*/1, /*head_dim=*/2);
     args.hidden_size(/*hidden_size=*/2);
@@ -827,7 +838,8 @@ TEST_F(MTPHostOffloadTest, VectorTransferWithoutHierarchyIsNoop) {
   const torch::Device device(Platform::type_torch(), /*index=*/0);
   const ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
+  const runtime::Options options =
+      make_runtime_options(/*enable_host_cache=*/false);
   TestMTPWorker worker(parallel_args, device, options);
 
   const std::vector<BlockTransferInfo> transfer_info = {
@@ -859,7 +871,8 @@ TEST_F(MTPHostOffloadTest, StorePrefetchWithoutHierarchyMisses) {
   const torch::Device device(Platform::type_torch(), /*index=*/0);
   const ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(0.0);
+  const runtime::Options options =
+      make_runtime_options(/*enable_host_cache=*/false);
   TestMTPWorker worker(parallel_args, device, options);
 
   const std::vector<BlockTransferInfo> transfer_info = {
@@ -885,9 +898,9 @@ TEST_F(MTPHostOffloadTest, BindsAndReleasesUnifiedTransferOwner) {
   Device device(/*device_index=*/0);
   device.set_device();
   device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
+  const runtime::Options options =
+      make_runtime_options(/*enable_host_cache=*/true);
   const ModelArgs target_model_args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const ModelArgs draft_model_args =
@@ -950,9 +963,8 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
   Device device(/*device_index=*/0);
   device.set_device();
   device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options = make_runtime_options(2.0);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
   options.speculative_algorithm("DFlash");
   const ModelArgs model_args =
       make_model_args("test_dflash", /*layer_count=*/2, /*head_dim=*/8);
@@ -1010,7 +1022,7 @@ TEST_F(MTPHostOffloadTest, DFlash2AllowsGlm5NextContextParallelism) {
       /*cp_size=*/2,
       /*process_group=*/nullptr,
       /*ep_size=*/1);
-  runtime::Options options = make_runtime_options(2.0);
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
   options.speculative_algorithm("DFlash2");
   const ScopedModelTypeConfig model_config("glm5_next");
   options.model_path(model_config.path().string());
@@ -1037,7 +1049,7 @@ TEST_F(MTPHostOffloadTest, DeepseekV4StillAllowsContextParallelism) {
       /*cp_size=*/2,
       /*process_group=*/nullptr,
       /*ep_size=*/1);
-  runtime::Options options = make_runtime_options(2.0);
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
   options.speculative_algorithm("DSpark");
   const ScopedModelTypeConfig model_config("deepseek_v4");
   options.model_path(model_config.path().string());
@@ -1067,7 +1079,7 @@ TEST_F(MTPHostOffloadTest, DFlash2AllowsGlmMoeDsaContextParallelism) {
       /*cp_size=*/2,
       /*process_group=*/nullptr,
       /*ep_size=*/1);
-  runtime::Options options = make_runtime_options(2.0);
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
   options.speculative_algorithm("DFlash2");
   const ScopedModelTypeConfig model_config("glm_moe_dsa");
   options.model_path(model_config.path().string());
@@ -1095,9 +1107,9 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
   Device device(/*device_index=*/0);
   device.set_device();
   device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
+  const runtime::Options options =
+      make_runtime_options(/*enable_host_cache=*/true);
   const ModelArgs target_model_args =
       make_model_args("test_target", /*layer_count=*/2, /*head_dim=*/8);
   const ModelArgs draft_model_args =
@@ -1128,7 +1140,7 @@ TEST_F(MTPHostOffloadTest, UnifiedTransferRoundTripUsesSharedSynchronizer) {
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   EXPECT_EQ(worker.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
@@ -1168,9 +1180,9 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
   Device device(/*device_index=*/0);
   device.set_device();
   device.init_device_context();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  const runtime::Options options = make_runtime_options(2.0);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
+  const runtime::Options options =
+      make_runtime_options(/*enable_host_cache=*/true);
 
   ModelArgs target_model_args =
       make_model_args("deepseek_v4", /*layer_count=*/3, /*head_dim=*/8);
@@ -1223,7 +1235,7 @@ TEST_F(MTPHostOffloadTest, Dsv4DraftSkipsUnsupportedCompressedBlockTypes) {
 
     offload_info.emplace_back(kSourceBlockId, /*dst_block_id=*/0);
     offload_info.back().block_type = block_type;
-    offload_info.back().transfer_type = TransferType::D2H2G;
+    offload_info.back().transfer_type = TransferType::D2H;
     load_info.emplace_back(/*src_block_id=*/0, kDestinationBlockId);
     load_info.back().block_type = block_type;
     load_info.back().transfer_type = TransferType::H2D;

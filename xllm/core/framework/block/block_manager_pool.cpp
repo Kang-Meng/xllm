@@ -32,11 +32,11 @@ limitations under the License.
 
 namespace xllm {
 
-BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
-    : options_(options) {
+BlockManagerPool::BlockManagerPool(Options options)
+    : options_(std::move(options)) {
+  const int32_t dp_size = options_.dp_size();
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
   block_managers_.reserve(dp_size);
-
   BlockManager::Options block_options;
   block_options.num_blocks(options_.num_blocks())
       .block_size(options_.block_size())
@@ -63,7 +63,8 @@ BlockManagerPool::BlockManagerPool(const Options& options, int32_t dp_size)
 
   for (int32_t i = 0; i < dp_size; ++i) {
     auto leaves = build_composite_leaves(block_options, /*dp_rank=*/i);
-    if (options_.num_speculative_tokens() > 0) {
+    if (options_.num_embedding_blocks() > 0 &&
+        options_.num_speculative_tokens() > 0) {
       // EMBEDDING uses the same wrapper as the other leaves when sequence-level
       // entry points run off the scheduler thread.
       std::unique_ptr<BlockManager> embedding_leaf =

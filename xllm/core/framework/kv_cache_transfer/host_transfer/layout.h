@@ -20,9 +20,11 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "framework/block/block.h"
+#include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 
 namespace xllm {
@@ -45,6 +47,9 @@ struct HostKVGroupLayout {
   int32_t group_id = -1;
   std::map<KVCacheTensorRole::Value, torch::Tensor> host_roles;
   std::vector<HostKVLayerLayout> layers;
+  std::set<KVCacheTensorRole::Value> offload_read_only_roles{};
+  std::map<KVCacheTensorRole::Value, std::vector<HostCacheCopyRegion>>
+      role_block_regions{};
 };
 
 struct HostKVMapping {

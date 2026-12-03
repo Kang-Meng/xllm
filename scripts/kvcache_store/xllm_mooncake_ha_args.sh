@@ -47,8 +47,8 @@ configure_xllm_mooncake_ha_args() {
 
   XLLM_MOONCAKE_HA_ARGS=(
     "--enable_prefix_cache=true"
-    "--host_blocks_factor=${XLLM_HOST_BLOCKS_FACTOR:-4}"
-    "--enable_kvcache_store=true"
+    "--max_host_memory_utilization=${XLLM_MAX_HOST_MEMORY_UTILIZATION:-0.8}"
+    "--store_memory_utilization=${XLLM_STORE_MEMORY_UTILIZATION:-0.2}"
     "--store_protocol=${XLLM_STORE_PROTOCOL:-tcp}"
     "--store_rdma_devices=${XLLM_STORE_RDMA_DEVICES:-}"
     "--store_master_server_address=$MOONCAKE_HA_ENTRY"

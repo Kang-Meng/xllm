@@ -17,27 +17,35 @@ limitations under the License.
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
+#include <fcntl.h>
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <torch/torch.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "common/metrics.h"
 #include "core/distributed_runtime/spawn_worker_server/spawn_worker_protocol.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
@@ -47,6 +55,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/lora/lora_config.h"
@@ -63,6 +72,7 @@ limitations under the License.
 #include "runtime/forward_params.h"
 #include "runtime/worker.h"
 #include "server/xllm_server_registry.h"
+#include "util/hash_util.h"
 #include "util/net.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
@@ -76,6 +86,75 @@ limitations under the License.
 extern char** environ;
 
 namespace xllm {
+
+namespace {
+
+std::string detect_host_cache_shm_domain() {
+  std::ifstream boot_id_file("/proc/sys/kernel/random/boot_id");
+  std::string boot_id;
+  CHECK(boot_id_file >> boot_id) << "Cannot read the Linux boot ID";
+  struct stat shm_stat{};
+  CHECK_EQ(stat("/dev/shm", &shm_stat), 0) << "Cannot inspect /dev/shm";
+  return boot_id + ':' + std::to_string(shm_stat.st_dev) + ':' +
+         std::to_string(shm_stat.st_ino);
+}
+
+class HostCacheRankRegistration final {
+ public:
+  HostCacheRankRegistration(const std::string& master_address, int32_t rank)
+      : prefix_("/xllm_host_rank_" + hash_string(master_address).to_hex()),
+        name_(rank_name(rank)) {
+    fd_ = shm_open(name_.c_str(), O_RDWR | O_CREAT, 0600);
+    PCHECK(fd_ >= 0) << "Cannot register a local Host cache rank";
+    PCHECK(flock(fd_, LOCK_EX | LOCK_NB) == 0)
+        << "Duplicate local Host cache registration for rank " << rank;
+  }
+
+  ~HostCacheRankRegistration() {
+    shm_unlink(name_.c_str());
+    close(fd_);
+  }
+
+  HostCacheRankRegistration(const HostCacheRankRegistration&) = delete;
+  HostCacheRankRegistration& operator=(const HostCacheRankRegistration&) =
+      delete;
+
+  std::vector<int32_t> local_ranks(int32_t world_size, int32_t own_rank) const {
+    std::vector<int32_t> ranks;
+    ranks.reserve(world_size);
+    // The startup handshake reports ready only after every rank has opened
+    // its registration. Locks distinguish live ranks from stale shm names.
+    for (int32_t rank = 0; rank < world_size; ++rank) {
+      if (rank == own_rank) {
+        ranks.emplace_back(rank);
+        continue;
+      }
+      const std::string name = rank_name(rank);
+      const int32_t peer_fd = shm_open(name.c_str(), O_RDWR, 0600);
+      if (peer_fd < 0) {
+        PCHECK(errno == ENOENT);
+        continue;
+      }
+      if (flock(peer_fd, LOCK_SH | LOCK_NB) != 0) {
+        PCHECK(errno == EWOULDBLOCK);
+        ranks.emplace_back(rank);
+      }
+      close(peer_fd);
+    }
+    return ranks;
+  }
+
+ private:
+  std::string rank_name(int32_t rank) const {
+    return prefix_ + "_" + std::to_string(rank);
+  }
+
+  const std::string prefix_;
+  const std::string name_;
+  int32_t fd_ = -1;
+};
+
+}  // namespace
 
 void WorkerServer::create_server(const runtime::Options& options,
                                  std::atomic<bool>& done,
@@ -168,6 +247,11 @@ void WorkerServer::create_server(const runtime::Options& options,
   proto::AddressInfo addr_info;
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(worker_global_rank);
+  std::optional<HostCacheRankRegistration> host_cache_registration;
+  if (Platform::is_npu() && options.host_cache_enabled()) {
+    addr_info.set_host_cache_shm_domain(detect_host_cache_shm_domain());
+    host_cache_registration.emplace(master_node_addr, worker_global_rank);
+  }
   proto::CommUniqueIdList uids;
   if (!sync_master_node(master_node_addr, addr_info, uids)) {
     LOG(WARNING) << "Worker#" << worker_global_rank
@@ -191,10 +275,8 @@ void WorkerServer::create_server(const runtime::Options& options,
     // DP1 layerwise KV preparation must agree across the full TP x CP cohort.
     // This worker-side condition is a necessary-condition approximation: it
     // may build the group when the feature will not proceed, but never skips
-    // it for an admitted run. LLMEngine::estimate_kv_cache_capacity remains
-    // the authoritative admission (NPU, TORCH, DP1, eager, PUSH). On ATB the
-    // communicator returns before assigning tp_cp_group_, but that engine
-    // CHECK fires first, so an ATB run never reaches this worker.
+    // it for an admitted run. Worker cache profiling validates eligibility
+    // (NPU, TORCH, DP1, eager, PUSH) before using the group.
     // Keep the DP check in sync with the DP=1 admission in
     // kv_cache_estimation.cpp; DP>1 needs a per-DP cohort first.
     const bool needs_tp_cp_group =
@@ -219,6 +301,18 @@ void WorkerServer::create_server(const runtime::Options& options,
   parallel_args = comm->parallel_args();
 
   ParallelArgs worker_parallel_args = *parallel_args;
+  if (host_cache_registration.has_value()) {
+    CHECK(uids.host_cache_topology_ready());
+    const std::vector<int32_t> local_ranks =
+        host_cache_registration->local_ranks(world_size, worker_global_rank);
+    const auto own_rank = std::lower_bound(
+        local_ranks.begin(), local_ranks.end(), worker_global_rank);
+    CHECK(own_rank != local_ranks.end() && *own_rank == worker_global_rank);
+    worker_parallel_args.host_cache_local_rank_ =
+        static_cast<int32_t>(own_rank - local_ranks.begin());
+    worker_parallel_args.host_cache_local_world_size_ =
+        static_cast<int32_t>(local_ranks.size());
+  }
   const int32_t cp_group_size =
       worker_parallel_args.cp_group_ == nullptr
           ? 1
@@ -387,6 +481,10 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   LoadConfig::get_instance().append_config_json(worker_config);
   MultimodalConfig::get_instance().append_config_json(worker_config);
   ModelConfig::get_instance().append_config_json(worker_config);
+  KVCacheConfig::get_instance().append_config_json(worker_config);
+  SchedulerConfig::get_instance().append_config_json(worker_config);
+  ServiceConfig::get_instance().append_config_json(worker_config);
+  DisaggPDConfig::get_instance().append_config_json(worker_config);
   SpeculativeConfig::get_instance().append_config_json(worker_config);
   if (options.enable_lora()) {
     LoRAConfig::from_options(options).append_config_json(worker_config);
@@ -394,7 +492,9 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   }
   worker_config["embedding_send_pool_size"] =
       options.embedding_send_pool_size();
+  worker_config["max_cache_size"] = options.max_cache_size();
   worker_config["max_memory_utilization"] = options.max_memory_utilization();
+  worker_config["enable_prefix_cache"] = options.enable_prefix_cache();
   const std::string worker_config_str = worker_config.dump();
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),
@@ -499,6 +599,9 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                << " does not support spawned workers yet. Disable offline "
                   "spawn workers or use --speculative_algorithm=MTP.";
   }
+  CHECK(!use_spawn_worker || !Platform::is_npu() ||
+        !options.host_cache_enabled())
+      << "Spawned offline NPU workers do not support shared Host cache.";
 
   if (worker_type == WorkerType::LLM || worker_type == WorkerType::ELM ||
       worker_type == WorkerType::VLM || worker_type == WorkerType::EVLM ||
@@ -557,36 +660,38 @@ bool WorkerServer::sync_master_node(const std::string& master_node_addr,
   }
   proto::Collective_Stub stub(&channel);
 
-  // Retry until master node ready
-  int32_t try_count = 0;
+  const auto deadline = std::chrono::steady_clock::now() +
+                        ServiceConfig::get_instance().worker_startup_timeout();
   brpc::Controller cntl;
-  constexpr int32_t kSleepTimeSecond = 3;
-  while (try_count <
-         ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
+  for (auto now = std::chrono::steady_clock::now(); now < deadline;
+       now = std::chrono::steady_clock::now()) {
+    const auto remaining =
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     cntl.Reset();
+    cntl.set_timeout_ms(std::min<int64_t>(10000, remaining.count()));
+    cntl.set_max_retry(0);
+    uids.Clear();
     stub.Sync(&cntl, &addr_info, &uids, nullptr);
-    if (cntl.Failed()) {
-      LOG(WARNING) << "Worker#" << addr_info.global_rank()
-                   << " try connect to engine server error, try again."
-                   << " Error message: " << cntl.ErrorText();
-      std::this_thread::sleep_for(std::chrono::seconds(kSleepTimeSecond));
-    } else {
-      LOG(INFO) << "Worker#" << addr_info.global_rank() << " connect to "
-                << master_node_addr << " success.";
-      break;
+    if (!cntl.Failed()) {
+      if (!uids.startup_error().empty()) {
+        LOG(ERROR) << uids.startup_error();
+        return false;
+      }
+      if (addr_info.host_cache_shm_domain().empty() ||
+          uids.host_cache_topology_ready()) {
+        LOG(INFO) << "Worker#" << addr_info.global_rank() << " connected to "
+                  << master_node_addr;
+        return true;
+      }
     }
-    try_count++;
+    std::this_thread::sleep_until(std::min(
+        deadline, std::chrono::steady_clock::now() + std::chrono::seconds(3)));
   }
 
-  if (try_count >=
-      ::xllm::ServiceConfig::get_instance().max_reconnect_count()) {
-    LOG(ERROR) << "Worker#" << addr_info.global_rank() << " connect to "
-               << master_node_addr << " failed."
-               << " Error message: " << cntl.ErrorText();
-    return false;
-  }
-
-  return true;
+  LOG(ERROR) << "Worker#" << addr_info.global_rank()
+             << " timed out waiting for startup registration at "
+             << master_node_addr << ". " << cntl.ErrorText();
+  return false;
 }
 
 WorkerServer::~WorkerServer() { stop(); }

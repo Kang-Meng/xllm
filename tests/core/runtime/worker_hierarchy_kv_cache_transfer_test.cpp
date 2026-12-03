@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/kv_cache/cache_layout_builder.h"
 #include "core/framework/kv_cache/kv_cache_capacity.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/model_args.h"
@@ -70,14 +71,25 @@ KVCacheCreateOptions make_create_options(const torch::Device& device) {
   return create_options;
 }
 
-runtime::Options make_runtime_options(double host_blocks_factor) {
+runtime::Options make_runtime_options(bool enable_host_cache) {
   runtime::Options options;
-  options.model_id("test_model")
-      .host_blocks_factor(host_blocks_factor)
+  options.model_id("test_model-" + std::to_string(::getpid()))
+      .master_node_addr("worker-hierarchy-cache-test")
+      .block_size(kBlockSize)
       .world_size(1)
       .dp_size(1)
       .cp_size(1);
+  if (enable_host_cache) {
+    options.host_block_counts({{BlockType::KV, 16}, {BlockType::SWA, 16}});
+  }
   return options;
+}
+
+ParallelArgs make_single_rank_parallel_args() {
+  ParallelArgs args(/*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  args.host_cache_local_rank_ = 0;
+  args.host_cache_local_world_size_ = 1;
+  return args;
 }
 
 class TestHierarchyWorker final : public LLMWorkerImpl {
@@ -151,7 +163,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   TestHierarchyWorker worker(parallel_args,
                              device_->unwrap(),
-                             make_runtime_options(/*host_blocks_factor=*/0.0),
+                             make_runtime_options(/*enable_host_cache=*/false),
                              model_args);
   worker.initialize_hierarchy_cache(cache_shape, create_options);
 
@@ -169,9 +181,8 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
        OverlapOffloadsCompletedBlockWithoutWaitingForNextStep) {
   constexpr int32_t kCompletedValue = 37;
   const ModelArgs model_args = make_model_args();
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  runtime::Options options = make_runtime_options(/*host_blocks_factor=*/2.0);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
   options.enable_schedule_overlap(true);
   TestHierarchyWorker worker(
       parallel_args, device_->unwrap(), options, model_args);
@@ -191,7 +202,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
 
   std::future<uint32_t> offload = std::async(std::launch::async, [&worker] {
     BlockTransferInfo info(/*src_block_id=*/0, /*dst_block_id=*/0);
-    info.transfer_type = TransferType::D2H2G;
+    info.transfer_type = TransferType::D2H;
     return worker.transfer_kv_blocks(/*batch_id=*/1, {info});
   });
   const auto offload_status = offload.wait_for(std::chrono::seconds(5));
@@ -219,7 +230,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   TestHierarchyWorker worker(parallel_args,
                              device_->unwrap(),
-                             make_runtime_options(/*host_blocks_factor=*/0.0),
+                             make_runtime_options(/*enable_host_cache=*/false),
                              model_args);
   ModelInputParams params;
   params.meta.batch_id = 91;
@@ -236,11 +247,10 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   const KVCacheShape cache_shape = make_cache_shape(model_args);
   const KVCacheCreateOptions create_options =
       make_create_options(device_->unwrap());
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
   TestHierarchyWorker worker(parallel_args,
                              device_->unwrap(),
-                             make_runtime_options(/*host_blocks_factor=*/2.0),
+                             make_runtime_options(/*enable_host_cache=*/true),
                              model_args);
   worker.initialize_hierarchy_cache(cache_shape, create_options);
 
@@ -274,15 +284,14 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   const KVCacheShape cache_shape = make_cache_shape(model_args);
   const KVCacheCreateOptions create_options =
       make_create_options(device_->unwrap());
-  const ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  const ParallelArgs parallel_args = make_single_rank_parallel_args();
   std::weak_ptr<HierarchyKVCacheTransfer> owned_transfer;
 
   {
     auto worker = std::make_unique<TestHierarchyWorker>(
         parallel_args,
         device_->unwrap(),
-        make_runtime_options(/*host_blocks_factor=*/2.0),
+        make_runtime_options(/*enable_host_cache=*/true),
         model_args);
     worker->initialize_hierarchy_cache(cache_shape, create_options);
     std::shared_ptr<HierarchyKVCacheTransfer> transfer =
@@ -299,7 +308,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
        EmptyHybridTargetInitializesAndResetsAcceptedTokens) {
   ModelArgs model_args = make_model_args();
   model_args.full_attention_interval(2);
-  runtime::Options options = make_runtime_options(0.0);
+  runtime::Options options = make_runtime_options(/*enable_host_cache=*/false);
   options.world_size(2)
       .dp_size(2)
       .num_speculative_tokens(/*num_speculative_tokens=*/3)
@@ -345,7 +354,8 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   for (int32_t decoding_tokens : {1, 4}) {
     ModelArgs model_args = make_model_args();
     model_args.full_attention_interval(decoding_tokens == 1 ? 2 : 1);
-    runtime::Options options = make_runtime_options(0.0);
+    runtime::Options options =
+        make_runtime_options(/*enable_host_cache=*/false);
     options.world_size(2)
         .dp_size(2)
         .num_speculative_tokens(decoding_tokens - 1)
@@ -374,126 +384,174 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   if (master == nullptr) {
     GTEST_SKIP() << "Set XLLM_TEST_STORE_MASTER to a local TCP Mooncake Store.";
   }
+  constexpr int32_t kWorldSize = 8;
+  constexpr int32_t kCpSize = 4;
+  using CacheRole = HierarchyKVCacheTransfer::CacheRole;
   struct SplitCase {
     int32_t size;
     bool draft;
-    std::array<int32_t, 8> values;
+    std::array<int32_t, kWorldSize> values;
+    int32_t node_count = 1;
   };
-  const std::vector<SplitCase> cases = {{0, true, {1, 1, 2, 2, 3, 3, 4, 4}},
-                                        {1, false, {1, 1, 1, 1, 1, 1, 1, 1}},
-                                        {2, false, {1, 1, 1, 1, 2, 2, 2, 2}},
-                                        {4, true, {1, 1, 2, 2, 3, 3, 4, 4}},
-                                        {8, true, {1, 2, 3, 4, 5, 6, 7, 8}}};
+  struct RankCache {
+    std::vector<KVCache> target;
+    std::vector<KVCache> draft;
+    std::shared_ptr<HierarchyKVCacheTransfer> transfer;
+  };
+  std::vector<SplitCase> cases = {{0, true, {1, 1, 2, 2, 3, 3, 4, 4}},
+                                  {1, false, {1, 1, 1, 1, 1, 1, 1, 1}},
+                                  {2, false, {1, 1, 1, 1, 2, 2, 2, 2}},
+                                  {4, true, {1, 1, 2, 2, 3, 3, 4, 4}},
+                                  {8, true, {1, 2, 3, 4, 5, 6, 7, 8}}};
   const ModelArgs model_args = make_model_args();
   const KVCacheShape shape = make_cache_shape(model_args);
   const KVCacheCreateOptions create_options =
       make_create_options(device_->unwrap());
   std::unique_ptr<Stream> stream = device_->current_stream();
+  const bool canonical = Platform::is_npu();
+  if (canonical) {
+    cases.emplace_back(SplitCase{1, false, {1, 1, 1, 1, 1, 1, 1, 1}, 2});
+  }
   for (const SplitCase& topology : cases) {
-    runtime::Options options = make_runtime_options(/*host_blocks_factor=*/2.0);
-    options.world_size(8)
-        .cp_size(4)
+    runtime::Options options = make_runtime_options(/*enable_host_cache=*/true);
+    options.world_size(kWorldSize)
+        .nnodes(canonical ? topology.node_count : kWorldSize)
+        .cp_size(kCpSize)
         .enable_mla(true)
         .enable_kvcache_store(true)
         .store_protocol("tcp")
         .store_metadata_server("P2PHANDSHAKE")
         .store_master_server_address(master)
         .store_local_hostname("127.0.0.1:25100")
-        .model_id("worker-split-test:" + std::to_string(getpid()) + ":" +
-                  std::to_string(topology.size));
-    const auto round_trip = [&](int32_t rank,
-                                bool restore,
-                                bool missing_draft = false) {
-      SCOPED_TRACE(::testing::Message() << "size=" << topology.size << " rank="
-                                        << rank << " restore=" << restore);
-      ParallelArgs args(rank,
-                        /*world_size=*/8,
-                        /*dp_size=*/1,
-                        /*cp_size=*/4,
-                        /*process_group=*/nullptr,
-                        /*ep_size=*/8);
-      args.kv_split_size(topology.size);
-      TestHierarchyWorker worker(args, device_->unwrap(), options, model_args);
-      std::vector<KVCache> target;
-      std::vector<KVCache> draft;
-      allocate_kv_caches(target, shape, create_options);
-      allocate_kv_caches(draft, shape, create_options);
-      const int32_t value = topology.values[rank];
-      target.front().get_k_cache().fill_(restore ? 0 : value);
-      target.front().get_v_cache().fill_(restore ? 0 : value + 10);
-      draft.front().get_k_cache().fill_(restore ? 0 : value + 20);
-      draft.front().get_v_cache().fill_(restore ? 0 : value + 30);
-      ASSERT_EQ(device_->synchronize_default_stream(), 0);
-      auto transfer = worker.create_hierarchy_kv_cache_transfer();
-      const auto register_cache = [&](std::vector<KVCache>& caches,
-                                      HierarchyKVCacheTransfer::CacheRole role,
-                                      const std::string& component) {
-        HierarchyKVCacheTransfer::CacheRegistration registration;
-        registration.role = role;
-        registration.device_kv_caches = &caches;
-        registration.kv_cache_shape = shape;
-        registration.create_options = create_options;
-        registration.producer_stream = stream.get();
-        registration.store_key_component = component;
-        transfer->register_cache(std::move(registration));
-      };
-      register_cache(
-          target, HierarchyKVCacheTransfer::CacheRole::TARGET, "main");
-      if (topology.draft) {
-        register_cache(draft,
-                       HierarchyKVCacheTransfer::CacheRole::DRAFT,
-                       missing_draft ? "missing-draft" : "draft");
+        .model_id("worker-split-test:" + std::to_string(::getpid()) + ":" +
+                  std::to_string(topology.size) + ":" +
+                  std::to_string(topology.node_count));
+    const int32_t node_width = kWorldSize / topology.node_count;
+    const int32_t stripe_width =
+        kWorldSize / (topology.size > 0 ? topology.size : kCpSize);
+    const auto initialize =
+        [&](int32_t rank, bool restore, bool missing_draft, RankCache& cache) {
+          ParallelArgs args(rank,
+                            kWorldSize,
+                            /*dp_size=*/1,
+                            kCpSize,
+                            /*process_group=*/nullptr,
+                            /*ep_size=*/kWorldSize);
+          args.kv_split_size(topology.size);
+          args.host_cache_local_rank_ = rank % node_width;
+          args.host_cache_local_world_size_ = node_width;
+          runtime::Options rank_options = options;
+          rank_options.node_rank(rank / node_width);
+          TestHierarchyWorker worker(
+              args, device_->unwrap(), rank_options, model_args);
+          allocate_kv_caches(cache.target, shape, create_options);
+          const bool losing_replica =
+              canonical && (rank % node_width) % stripe_width != 0;
+          const int32_t value =
+              topology.values[rank] + (losing_replica ? 100 : 0);
+          cache.target.front().get_k_cache().fill_(restore ? 0 : value);
+          cache.target.front().get_v_cache().fill_(restore ? 0 : value + 10);
+          if (topology.draft) {
+            allocate_kv_caches(cache.draft, shape, create_options);
+            cache.draft.front().get_k_cache().fill_(restore ? 0 : value + 20);
+            cache.draft.front().get_v_cache().fill_(restore ? 0 : value + 30);
+          }
+          ASSERT_EQ(device_->synchronize_default_stream(), 0);
+          cache.transfer = worker.create_hierarchy_kv_cache_transfer();
+          const auto register_cache = [&](std::vector<KVCache>& caches,
+                                          CacheRole role,
+                                          const std::string& component) {
+            HierarchyKVCacheTransfer::CacheRegistration registration;
+            registration.role = role;
+            registration.device_kv_caches = &caches;
+            registration.kv_cache_shape = shape;
+            registration.create_options = create_options;
+            registration.tensor_layout = make_cache_tensor_layout_context(
+                args, model_args, kBlockSize, LinearAttentionPolicy());
+            apply_cache_shape_layout(shape, &registration.tensor_layout);
+            registration.producer_stream = stream.get();
+            registration.store_key_component = component;
+            cache.transfer->register_cache(std::move(registration));
+          };
+          register_cache(cache.target, CacheRole::TARGET, "main");
+          if (topology.draft) {
+            register_cache(cache.draft,
+                           CacheRole::DRAFT,
+                           missing_draft ? "missing-draft" : "draft");
+          }
+          ASSERT_TRUE(cache.transfer->finalize_registration());
+          EXPECT_EQ(cache.transfer->owns_canonical_store(),
+                    canonical && rank % node_width == 0);
+        };
+    const auto round_trip = [&](bool restore, bool missing_draft = false) {
+      SCOPED_TRACE(::testing::Message()
+                   << "size=" << topology.size
+                   << " nodes=" << topology.node_count << " restore=" << restore
+                   << " missing_draft=" << missing_draft);
+      std::array<RankCache, kWorldSize> ranks;
+      for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+        ASSERT_NO_FATAL_FAILURE(
+            initialize(rank, restore, missing_draft, ranks[rank]));
       }
-      ASSERT_TRUE(transfer->finalize_registration());
       BlockTransferInfo info(/*src_block_id=*/0, /*dst_block_id=*/0);
       std::fill(std::begin(info.hash_key), std::end(info.hash_key), 93);
-      info.transfer_type = TransferType::D2H2G;
       if (!restore) {
-        ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/1, {info}), 1U);
-        return;
+        info.transfer_type = TransferType::D2H;
+        for (const RankCache& cache : ranks) {
+          ASSERT_EQ(cache.transfer->transfer_kv_blocks(1, {info}), 1U);
+        }
+        info.transfer_type = TransferType::H2G;
+        const int32_t writer_count = canonical ? 1 : kWorldSize;
+        for (int32_t rank = 0; rank < writer_count; ++rank) {
+          ASSERT_EQ(ranks[rank].transfer->transfer_kv_blocks(1, {info}), 1U);
+        }
+        if (topology.node_count == 1) {
+          return;
+        }
+      } else {
+        info.transfer_type = TransferType::G2H;
+        std::vector<BlockTransferInfo> infos = {info};
+        Slice<BlockTransferInfo> slice(infos);
+        const int32_t reader_stride = canonical ? node_width : 1;
+        for (int32_t rank = 0; rank < kWorldSize; rank += reader_stride) {
+          ASSERT_EQ(
+              ranks[rank].transfer->prefetch_kv_blocks(slice, nullptr),
+              std::vector<uint8_t>({missing_draft ? uint8_t{0} : uint8_t{1}}));
+        }
+        if (missing_draft) {
+          return;
+        }
       }
-      info.transfer_type = TransferType::G2H;
-      std::vector<BlockTransferInfo> infos = {info};
-      Slice<BlockTransferInfo> slice(infos);
-      if (missing_draft) {
-        EXPECT_EQ(transfer->prefetch_kv_blocks(slice, /*stats=*/nullptr),
-                  std::vector<uint8_t>({0}));
-        return;
-      }
-      ASSERT_EQ(transfer->prefetch_kv_blocks(slice, /*stats=*/nullptr),
-                std::vector<uint8_t>({1}));
       info.transfer_type = TransferType::H2D;
       info.dst_block_id = 1;
-      ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/2, {info}), 1U);
-      ModelInputParams params;
-      params.meta.batch_id = 2;
-      params.meta.requires_host_restore = true;
-      transfer->set_layer_synchronizer(params);
-      ASSERT_TRUE(params.synchronize_layer(/*layer_id=*/0));
-      EXPECT_TRUE(torch::equal(
-          target.front().get_k_cache()[1],
-          torch::full_like(target.front().get_k_cache()[1], value)));
-      EXPECT_TRUE(torch::equal(
-          target.front().get_v_cache()[1],
-          torch::full_like(target.front().get_v_cache()[1], value + 10)));
-      if (topology.draft) {
-        ASSERT_TRUE(params.synchronize_draft_layer());
-        EXPECT_TRUE(torch::equal(
-            draft.front().get_k_cache()[1],
-            torch::full_like(draft.front().get_k_cache()[1], value + 20)));
-        EXPECT_TRUE(torch::equal(
-            draft.front().get_v_cache()[1],
-            torch::full_like(draft.front().get_v_cache()[1], value + 30)));
+      for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+        SCOPED_TRACE(rank);
+        const RankCache& cache = ranks[rank];
+        ASSERT_EQ(cache.transfer->transfer_kv_blocks(2, {info}), 1U);
+        ModelInputParams params;
+        params.meta.batch_id = 2;
+        params.meta.requires_host_restore = true;
+        cache.transfer->set_layer_synchronizer(params);
+        ASSERT_TRUE(params.synchronize_layer(/*layer_id=*/0));
+        const auto expect_kv = [](const KVCache& kv_cache, int32_t expected) {
+          const torch::Tensor key = kv_cache.get_k_cache()[1];
+          const torch::Tensor value = kv_cache.get_v_cache()[1];
+          EXPECT_TRUE(torch::equal(key, torch::full_like(key, expected)));
+          EXPECT_TRUE(
+              torch::equal(value, torch::full_like(value, expected + 10)));
+        };
+        expect_kv(cache.target.front(), topology.values[rank]);
+        if (topology.draft) {
+          ASSERT_TRUE(params.synchronize_draft_layer());
+          expect_kv(cache.draft.front(), topology.values[rank] + 20);
+        }
       }
     };
-    for (int32_t rank = 0; rank < 8; ++rank) {
-      round_trip(rank, /*restore=*/false);
-    }
-    for (int32_t rank = 0; rank < 8; ++rank) {
-      round_trip(rank, /*restore=*/true);
-    }
+    ASSERT_NO_FATAL_FAILURE(round_trip(/*restore=*/false));
+    ASSERT_NO_FATAL_FAILURE(round_trip(/*restore=*/true));
     if (topology.draft) {
-      round_trip(/*rank=*/7, /*restore=*/true, /*missing_draft=*/true);
+      ASSERT_NO_FATAL_FAILURE(
+          round_trip(/*restore=*/true, /*missing_draft=*/true));
     }
   }
 }

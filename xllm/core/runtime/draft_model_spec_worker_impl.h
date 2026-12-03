@@ -69,6 +69,9 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   ForwardInput update_input_by_last_step_output(ForwardInput& inputs) override;
 
  protected:
+  KVCacheCapacity profile_cache_capacity() override;
+  CacheBlockCounts allocated_embedding_blocks() const override;
+
   DraftModelSpecWorkerImpl(
       const ParallelArgs& parallel_args,
       const torch::Device& device,
@@ -147,6 +150,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   std::unique_ptr<LLMWorkerImpl> draft_impl_;
   DraftVocabMapping draft_vocab_;
   std::shared_ptr<EmbeddingCache> embedding_cache_;
+  std::optional<KVCacheCapacity> profiled_draft_capacity_;
 };
 
 }  // namespace xllm

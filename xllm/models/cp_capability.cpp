@@ -298,7 +298,7 @@ std::optional<std::string> validate_model_cp(const Options& options,
         // CP plan, and that combination stays untested. This admission is
         // also what makes host offload configurable for glm5_next CP:
         // validate_host_cache_options requires prefix caching, so without
-        // this shape a CP prefill could never set --host_blocks_factor > 1.
+        // this shape a CP prefill could not enable Host cache.
         if (KVCacheConfig::get_instance().enable_prefix_cache() &&
             !is_pd_prefill_role(options)) {
           return "Python GLM-5 Next CP with enable_prefix_cache=true "

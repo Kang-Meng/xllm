@@ -22,10 +22,12 @@ limitations under the License.
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/distributed_runtime/dist_manager.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -34,23 +36,247 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/options.h"
+#include "core/util/threadpool.h"
 #include "core/util/utils.h"
 #include "framework/block/block_utils.h"
 #include "framework/block/hierarchy_block_manager_pool.h"
-#include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "runtime/worker_client.h"
 
 namespace xllm {
 namespace {
 
-bool uses_shared_window_cache(const runtime::Options& options,
-                              const KVCacheCapacity& capacity) {
-  return options.is_draft_engine() && !capacity.has_kv_cache() &&
-         capacity.swa_count() > 0;
+template <typename Operation>
+auto run_on_cache_workers(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers,
+    const Operation& operation) {
+  CHECK(!workers.empty());
+  CHECK_LE(workers.size(), std::numeric_limits<int32_t>::max() / 2);
+  TaskGroup tasks(static_cast<int32_t>(workers.size()));
+  std::vector<decltype(operation(*workers.front()))> results(workers.size());
+  // Every rank must be able to run concurrently. An arena attach can wait
+  // for its owner to reach allocation.
+  ThreadPool pool(workers.size(), /*cpu_binding=*/false, "Engine.cache_init");
+  for (size_t rank = 0; rank < workers.size(); ++rank) {
+    pool.schedule(
+        tasks.wrap([&, rank] { results[rank] = operation(*workers[rank]); }));
+  }
+  tasks.wait();
+  return results;
 }
 
 }  // namespace
+
+CacheBlockCounts profile_worker_cache(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers) {
+  const auto results = run_on_cache_workers(workers, [](WorkerClient& worker) {
+    return worker.probe_cache_capacity();
+  });
+  CacheBlockCounts common;
+  for (size_t rank = 0; rank < results.size(); ++rank) {
+    const CacheBlockCounts& counts = results[rank];
+    CHECK(!counts.empty()) << "Empty cache profile from rank " << rank;
+    if (rank == 0) {
+      common = counts;
+    }
+    CHECK_EQ(common.size(), counts.size());
+    for (auto& [type, count] : common) {
+      const auto entry = counts.find(type);
+      CHECK(entry != counts.end())
+          << "Inconsistent cache types at rank " << rank;
+      CHECK_GT(entry->second, 0);
+      CHECK_LE(entry->second, std::numeric_limits<int32_t>::max());
+      count = std::min(count, entry->second);
+    }
+  }
+  return common;
+}
+
+bool allocate_worker_cache(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers,
+    const CacheBlockCounts& hbm,
+    std::vector<CacheBlockCounts>* host_by_rank) {
+  auto results = run_on_cache_workers(workers, [&](WorkerClient& worker) {
+    return worker.allocate_kv_cache(hbm);
+  });
+  std::vector<CacheBlockCounts> host;
+  host.reserve(workers.size());
+  for (size_t rank = 0; rank < results.size(); ++rank) {
+    CacheAllocation& result = results[rank];
+    if (!result.ok || result.hbm != hbm) {
+      LOG(ERROR)
+          << "Cache allocation failed or returned mismatched HBM capacity"
+          << " for rank " << rank;
+      return false;
+    }
+    host.emplace_back(std::move(result.host));
+  }
+  *host_by_rank = std::move(host);
+  return true;
+}
+
+void configure_device_block_manager(BlockManagerPool::Options& block_options,
+                                    const runtime::Options& runtime_options,
+                                    const ModelArgs& args,
+                                    const CacheBlockCounts& hbm) {
+  const auto kv = hbm.find(BlockType::KV);
+  const auto swa = hbm.find(BlockType::SWA);
+  const auto linear = hbm.find(BlockType::LINEAR);
+  const auto embedding = hbm.find(BlockType::EMBEDDING);
+  block_options.dp_size(runtime_options.dp_size())
+      .num_blocks(kv == hbm.end() ? 0 : kv->second)
+      .enable_linear_state(linear != hbm.end())
+      .linear_state_num_slots(linear == hbm.end() ? 0 : linear->second)
+      .num_embedding_blocks(embedding == hbm.end() ? 0 : embedding->second)
+      .num_speculative_tokens(runtime_options.num_speculative_tokens());
+  if (swa != hbm.end()) {
+    // The scheduler uses the model's token spans for request admission.
+    const bool npu_v4 =
+        Platform::is_npu() &&
+        !util::is_deepseek_v41_family_model_type(args.model_type());
+    const int64_t swa_block_size = dsv4_swa_block_size();
+    const int64_t window = std::max(args.window_size(), 1);
+    const int64_t max_model_len = args.max_seq_len();
+    const int64_t effective_window =
+        max_model_len > 0 ? std::min(window, max_model_len) : window;
+    CHECK_LE(effective_window, std::numeric_limits<uint32_t>::max());
+    CHECK_GE(runtime_options.max_tokens_per_batch(), 0);
+    // Preserve the leaf combination for SWA-only and SWA+KV schedulers.
+    constexpr uint32_t kKVManager = 0;
+    constexpr uint32_t kSWAManager = 1;
+    std::vector<uint32_t> managers{kSWAManager};
+    if (kv != hbm.end()) {
+      managers.push_back(kKVManager);
+    } else {
+      block_options.enable_prefix_cache(false);
+    }
+    const int64_t swa_blocks_per_seq =
+        get_swa_blocks_per_seq(effective_window, swa_block_size);
+    CHECK_LE(swa_blocks_per_seq, std::numeric_limits<uint32_t>::max());
+    block_options.swa_block_size(swa_block_size)
+        .sliding_window_size(effective_window)
+        .block_size(dsv4_kv_block_size(npu_v4))
+        .swa_blocks_per_seq(swa_blocks_per_seq)
+        .swa_num_blocks(swa->second)
+        .max_tokens_per_batch(runtime_options.max_tokens_per_batch())
+        .manager_types(std::move(managers));
+  }
+}
+
+std::vector<uint32_t> host_cache_store_workers(
+    uint32_t dp_size,
+    std::span<const int32_t> machine_by_rank) {
+  CHECK_GT(dp_size, 0U);
+  CHECK(!machine_by_rank.empty());
+  CHECK_LE(machine_by_rank.size(), std::numeric_limits<uint32_t>::max());
+  CHECK_EQ(machine_by_rank.size() % dp_size, 0U);
+  const uint32_t dp_width =
+      static_cast<uint32_t>(machine_by_rank.size() / dp_size);
+  std::unordered_map<int32_t, uint32_t> first_worker_by_machine;
+  std::vector<uint32_t> owners;
+  owners.reserve(dp_size);
+  for (uint32_t dp = 0; dp < dp_size; ++dp) {
+    const uint32_t begin = dp * dp_width;
+    const int32_t machine = machine_by_rank[begin];
+    CHECK_GE(machine, 0);
+    for (uint32_t rank = begin + 1; rank < begin + dp_width; ++rank) {
+      CHECK_EQ(machine_by_rank[rank], machine)
+          << "Shared Host cache requires each DP on one machine.";
+    }
+    const auto owner =
+        first_worker_by_machine.try_emplace(machine, begin).first;
+    owners.emplace_back(owner->second);
+  }
+  return owners;
+}
+
+std::vector<uint32_t> build_store_worker_by_dp(
+    const runtime::Options& options,
+    uint32_t worker_count,
+    const DistManager* dist_manager) {
+  if (!Platform::is_npu() || !options.host_cache_enabled() ||
+      worker_count == 0) {
+    return {};
+  }
+  if (dist_manager != nullptr && !dist_manager->host_cache_machines().empty()) {
+    const auto& machine_by_rank = dist_manager->host_cache_machines();
+    CHECK_EQ(machine_by_rank.size(), worker_count);
+    return host_cache_store_workers(options.dp_size(), machine_by_rank);
+  }
+  CHECK_GT(options.nnodes(), 0);
+  const uint32_t node_count = static_cast<uint32_t>(options.nnodes());
+  CHECK_EQ(worker_count % node_count, 0U);
+  const uint32_t node_width = worker_count / node_count;
+  std::vector<int32_t> machine_by_rank;
+  machine_by_rank.reserve(worker_count);
+  for (uint32_t rank = 0; rank < worker_count; ++rank) {
+    machine_by_rank.emplace_back(static_cast<int32_t>(rank / node_width));
+  }
+  return host_cache_store_workers(options.dp_size(), machine_by_rank);
+}
+
+std::unique_ptr<KVCacheManager> make_cache_manager(
+    BlockManagerPool::Options block_options,
+    Engine* engine,
+    std::span<const uint32_t> store_worker_by_dp,
+    const std::vector<CacheBlockCounts>& host_by_rank) {
+  CHECK(!host_by_rank.empty());
+  if (std::all_of(
+          host_by_rank.begin(),
+          host_by_rank.end(),
+          [](const CacheBlockCounts& counts) { return counts.empty(); })) {
+    return std::make_unique<BlockManagerPool>(std::move(block_options));
+  }
+
+  CHECK_GT(block_options.dp_size(), 0);
+  const uint32_t dp_size = static_cast<uint32_t>(block_options.dp_size());
+  std::vector<int32_t> owners(dp_size);
+  std::vector<BlockManagerPool::HostBlockCounts> capacities(dp_size);
+  const auto install = [&](uint32_t owner, const CacheBlockCounts& counts) {
+    CHECK(!counts.empty()) << "Missing Host cache capacity for DP " << owner;
+    const auto kv = counts.find(BlockType::KV);
+    if (kv != counts.end()) {
+      LOG(INFO) << "Host KV capacity: dp_owner=" << owner
+                << ", blocks=" << kv->second
+                << ", block_tokens=" << block_options.block_size()
+                << ", hbm_blocks=" << block_options.num_blocks();
+    }
+    for (const auto& [type, count] : counts) {
+      CHECK_GT(count, 0);
+      CHECK_LE(count, std::numeric_limits<int32_t>::max());
+      capacities[owner].emplace(type, static_cast<uint32_t>(count));
+      block_options.host_num_blocks_by_type().try_emplace(
+          type, static_cast<uint32_t>(count));
+    }
+  };
+  if (Platform::is_npu()) {
+    CHECK_EQ(store_worker_by_dp.size(), dp_size);
+  }
+  CHECK_EQ(host_by_rank.size() % dp_size, 0U);
+  const size_t dp_width = host_by_rank.size() / dp_size;
+  for (uint32_t dp = 0; dp < dp_size; ++dp) {
+    const size_t begin = dp * dp_width;
+    const size_t owner = Platform::is_npu() ? store_worker_by_dp[dp] : begin;
+    CHECK_LE(owner, begin);
+    CHECK_EQ(owner % dp_width, 0U);
+    const CacheBlockCounts& counts = host_by_rank[owner];
+    for (size_t rank = begin; rank < begin + dp_width; ++rank) {
+      CHECK(host_by_rank[rank] == counts)
+          << "Inconsistent Host cache capacity at rank " << rank
+          << " for owner rank " << owner;
+    }
+    owners[dp] = static_cast<int32_t>(owner / dp_width);
+    if (owner == begin) {
+      install(dp, counts);
+    }
+  }
+  block_options.enable_host_offload(true)
+      .host_owner_by_dp(std::move(owners))
+      .host_counts_by_owner(std::move(capacities));
+  return std::make_unique<HierarchyBlockManagerPool>(std::move(block_options),
+                                                     engine);
+}
 
 runtime::Options build_draft_engine_options(const runtime::Options& options,
                                             int64_t world_size) {
@@ -114,70 +340,6 @@ runtime::DecodeGraphWarmupConfig build_decode_graph_warmup_config(
   return warmup_config;
 }
 
-void configure_dsv4_block_manager_options(const ModelArgs& args,
-                                          BlockManagerPool::Options& options,
-                                          const KVCacheCapacity& kv_cache_cap,
-                                          int32_t max_tokens_per_batch) {
-  if (!util::is_deepseek_v4_model_type(args.model_type())) {
-    return;
-  }
-
-  constexpr uint32_t kManagerTypeBlockManagerImpl = 0;
-  constexpr uint32_t kManagerTypeSlidingWindowBlockManager = 1;
-
-  std::vector<uint32_t> manager_types{kManagerTypeSlidingWindowBlockManager};
-  if (kv_cache_cap.has_kv_cache()) {
-    manager_types.push_back(kManagerTypeBlockManagerImpl);
-  } else {
-    // A standalone SWA ring has no history checkpoint to share as a prefix.
-    options.enable_prefix_cache(false);
-  }
-
-  const int64_t semantic_window = std::max(args.window_size(), 1);
-  const int64_t max_model_len = args.max_seq_len();
-  const int64_t effective_window =
-      max_model_len > 0 ? std::min<int64_t>(semantic_window, max_model_len)
-                        : semantic_window;
-  // The pool exposes the window as uint32_t; a value beyond that would silently
-  // truncate on the cast below, so reject it like the block-count checks.
-  CHECK_LE(effective_window,
-           static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-      << "DSV4 effective_window exceeds uint32_t range: " << effective_window;
-  CHECK_GT(kv_cache_cap.swa_block_size(), 0);
-  CHECK_LE(kv_cache_cap.swa_block_size(),
-           static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
-  const int64_t swa_blocks_per_seq =
-      get_swa_blocks_per_seq(effective_window, kv_cache_cap.swa_block_size());
-  CHECK_LE(swa_blocks_per_seq,
-           static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-      << "DSV4 swa_blocks_per_seq exceeds uint32_t range: "
-      << swa_blocks_per_seq;
-  const uint32_t swa_blocks_per_seq_u32 =
-      static_cast<uint32_t>(swa_blocks_per_seq);
-  CHECK_LE(kv_cache_cap.swa_count(),
-           static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-      << "DSV4 swa_count exceeds uint32_t range: " << kv_cache_cap.swa_count();
-  CHECK_LE(kv_cache_cap.n_blocks(),
-           static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-      << "DSV4 n_blocks exceeds uint32_t range: " << kv_cache_cap.n_blocks();
-  // The pool exposes this as uint32_t; a negative value would wrap to a huge
-  // capacity, so reject it up front like the block-count checks above.
-  CHECK_GE(max_tokens_per_batch, 0)
-      << "DSV4 max_tokens_per_batch must be >= 0, got " << max_tokens_per_batch;
-  CHECK_GT(kv_cache_cap.block_size(), 0);
-  CHECK_LE(kv_cache_cap.block_size(),
-           static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
-
-  options.swa_block_size(static_cast<int32_t>(kv_cache_cap.swa_block_size()))
-      .sliding_window_size(static_cast<uint32_t>(effective_window))
-      .block_size(static_cast<int32_t>(kv_cache_cap.block_size()))
-      .swa_blocks_per_seq(swa_blocks_per_seq_u32)
-      .swa_num_blocks(static_cast<uint32_t>(kv_cache_cap.swa_count()))
-      .num_blocks(static_cast<uint32_t>(kv_cache_cap.n_blocks()))
-      .max_tokens_per_batch(static_cast<uint32_t>(max_tokens_per_batch))
-      .manager_types(std::move(manager_types));
-}
-
 std::vector<uint32_t> dp_group_worker_indices(uint32_t dp_rank,
                                               uint32_t dp_size,
                                               uint32_t local_worker_count,
@@ -200,7 +362,7 @@ std::vector<uint32_t> dp_group_worker_indices(uint32_t dp_rank,
 
 void Engine::init_host_restore_threadpool(const runtime::Options& options,
                                           uint32_t dp_group_size) {
-  if (options.host_blocks_factor() > 1.0 && dp_group_size > 0) {
+  if (options.host_cache_enabled() && dp_group_size > 0) {
     host_restore_threadpool_ =
         std::make_unique<ThreadPool>(/*num_threads=*/dp_group_size,
                                      /*cpu_binding=*/false,
@@ -210,7 +372,9 @@ void Engine::init_host_restore_threadpool(const runtime::Options& options,
 
 void Engine::register_host_restore(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-    const std::vector<uint32_t>& worker_indices,
+    uint32_t dp_rank,
+    uint32_t dp_size,
+    uint32_t dp_width,
     uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (block_transfer_info.empty()) {
@@ -218,11 +382,13 @@ void Engine::register_host_restore(
   }
   CHECK(host_restore_threadpool_) << "Host restore thread pool is unavailable";
 
+  const auto worker_indices = dp_group_worker_indices(
+      dp_rank, dp_size, dp_width, worker_clients.size());
+  const auto blocks = std::make_shared<const std::vector<BlockTransferInfo>>(
+      block_transfer_info);
   const auto deadline =
       std::chrono::steady_clock::now() +
       std::chrono::milliseconds(kHostRestoreRegistrationTimeoutMs);
-  const auto blocks = std::make_shared<const std::vector<BlockTransferInfo>>(
-      block_transfer_info);
   std::vector<folly::SemiFuture<folly::Unit>> registrations;
   registrations.reserve(worker_indices.size());
   for (const uint32_t worker_rank : worker_indices) {
@@ -256,6 +422,44 @@ void Engine::register_host_restore(
   }
 }
 
+std::vector<uint32_t> storage_worker_indices(
+    uint32_t dp_rank,
+    uint32_t dp_size,
+    uint32_t dp_width,
+    size_t worker_count,
+    std::span<const uint32_t> store_worker_by_dp) {
+  if (!Platform::is_npu()) {
+    return dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
+  }
+  CHECK_LT(dp_rank, store_worker_by_dp.size());
+  const uint32_t owner = store_worker_by_dp[dp_rank];
+  CHECK_LT(owner, worker_count);
+  return {owner};
+}
+
+HostTransferDispatch dispatch_host_transfer(
+    const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
+    uint32_t dp_rank,
+    uint32_t dp_size,
+    uint32_t dp_width,
+    std::span<const uint32_t> store_worker_by_dp,
+    const std::vector<BlockTransferInfo>& transfers) {
+  CHECK(!transfers.empty());
+  const size_t worker_count = worker_clients.size();
+  const auto worker_indices =
+      transfers.front().transfer_type == TransferType::H2G
+          ? storage_worker_indices(
+                dp_rank, dp_size, dp_width, worker_count, store_worker_by_dp)
+          : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
+  std::vector<folly::SemiFuture<uint32_t>> futures;
+  futures.reserve(worker_indices.size());
+  for (const uint32_t worker_rank : worker_indices) {
+    futures.emplace_back(
+        worker_clients[worker_rank]->transfer_kv_blocks(transfers));
+  }
+  return {worker_indices.size(), std::move(futures)};
+}
+
 void dispatch_storage_prefetch(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     const std::vector<uint32_t>& worker_indices,
@@ -283,7 +487,8 @@ void dispatch_storage_prefetch(
                                                  std::move(done));
   for (size_t local_rank = 0; local_rank < worker_indices.size();
        ++local_rank) {
-    worker_clients[worker_indices[local_rank]]->prefetch_from_storage(
+    const uint32_t worker_rank = worker_indices[local_rank];
+    worker_clients[worker_rank]->prefetch_from_storage(
         request, result, local_rank);
   }
 }
@@ -296,124 +501,4 @@ int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size) {
   return block_size * kv_split_size;
 }
 
-HostCacheValidationOptions build_host_cache_validation_options(
-    const runtime::Options& options,
-    const ModelArgs& args,
-    const KVCacheShape& kv_cache_shape,
-    const KVCacheCapacity& kv_cache_cap,
-    int32_t kv_split_size_eff) {
-  const bool needs_transfer_folding =
-      (Platform::requires_dsa_indexer_cache_replication() &&
-       kv_split_size_eff > 1) ||
-      (SpeculativeConfig::draft_replicated_block_pages(
-           options.speculative_algorithm(), kv_split_size_eff) > 1);
-  return {
-      .host_blocks_factor = uses_shared_window_cache(options, kv_cache_cap)
-                                ? 0.0
-                                : options.host_blocks_factor(),
-      .device_block_count = kv_cache_cap.n_blocks(),
-      .supports_host_kv_offload = Platform::supports_host_kv_offload(),
-      .enable_prefix_cache = options.enable_prefix_cache(),
-      .enable_disagg_pd = options.enable_disagg_pd(),
-      .enable_kvcache_store = options.enable_kvcache_store(),
-      .instance_role = options.instance_role(),
-      .has_key_cache_shape = kv_cache_shape.has_key_cache_shape(),
-      .has_grouped_cache_layout = kv_cache_shape.has_grouped_cache_layout(),
-      .supports_grouped_cache_offload =
-          util::is_deepseek_v4_model_type(args.model_type()),
-      .has_conv_cache_shape = kv_cache_shape.has_conv_cache_shape(),
-      .has_ssm_cache_shape = kv_cache_shape.has_ssm_cache_shape(),
-      .kv_cache_dtype = options.kv_cache_dtype(),
-      .indexer_cache_dtype =
-          KVCacheConfig::get_instance().indexer_cache_dtype(),
-      .model_type = args.model_type(),
-      .is_npu_platform = Platform::is_npu(),
-      .needs_transfer_folding = needs_transfer_folding,
-  };
-}
-
-std::unique_ptr<KVCacheManager> create_kv_cache_manager(
-    BlockManagerPool::Options& block_options,
-    const runtime::Options& runtime_options,
-    const KVCacheCapacity& kv_cache_cap,
-    bool has_gdn_state,
-    Engine* engine,
-    uint32_t dp_size) {
-  if (runtime_options.enable_kvcache_store()) {
-    CHECK_GT(runtime_options.host_blocks_factor(), 1.0)
-        << "KV cache Store requires Host cache blocks.";
-  }
-  const bool is_mtp_draft_engine = runtime_options.is_draft_engine() &&
-                                   SpeculativeConfig::is_mtp_algorithm(
-                                       runtime_options.speculative_algorithm());
-  if (is_mtp_draft_engine) {
-    block_options.enable_prefix_cache(false);
-  }
-  if (runtime_options.host_blocks_factor() <= 1.0 || is_mtp_draft_engine ||
-      uses_shared_window_cache(runtime_options, kv_cache_cap)) {
-    return std::make_unique<BlockManagerPool>(block_options, dp_size);
-  }
-  CHECK(kv_cache_cap.has_kv_cache())
-      << "Standalone window-only cache does not support Host offload: "
-         "restoration requires a KV checkpoint.";
-
-  BlockManagerPool::HostBlockCounts host_capacities;
-  const int64_t host_kv_block_count = scale_host_block_count(
-      kv_cache_cap.n_blocks(), runtime_options.host_blocks_factor());
-  // Preserve scalar capacity only for flat KV without LINEAR state. Hybrid
-  // LINEAR layouts always install typed KV capacity from host_kv_block_count;
-  // their LINEAR count below must use that same installed KV capacity.
-  if (!block_options.manager_types().empty() || has_gdn_state ||
-      block_options.host_num_blocks() == 0) {
-    CHECK_LE(host_kv_block_count,
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-        << "Host KV block count exceeds uint32_t range: "
-        << host_kv_block_count;
-    host_capacities.emplace(BlockType::KV,
-                            static_cast<uint32_t>(host_kv_block_count));
-  }
-  if (has_gdn_state) {
-    int64_t host_linear_blocks = 0;
-    if (runtime_options.instance_role() == InstanceRole::DECODE) {
-      host_linear_blocks = kv_cache_cap.num_linear_state_blocks() * 2;
-    } else {
-      CHECK_EQ(kv_cache_cap.block_size(), runtime_options.block_size())
-          << "Host LINEAR physical block size must match worker allocation";
-      const int64_t chunk_size = static_cast<int64_t>(
-          SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill());
-      // Host LINEAR rows follow the worker's physical KV width, not the
-      // folded logical block-manager width used by grouped KV/SWA pools.
-      host_linear_blocks = prefill_host_linear_block_count(
-          host_kv_block_count, kv_cache_cap.block_size(), chunk_size);
-    }
-    CHECK_GE(host_linear_blocks, 0)
-        << "Host linear block count must be non-negative: "
-        << host_linear_blocks;
-    CHECK_LE(host_linear_blocks,
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
-        << "Host linear block count exceeds uint32_t range: "
-        << host_linear_blocks;
-    host_capacities.emplace(BlockType::LINEAR,
-                            static_cast<uint32_t>(host_linear_blocks));
-  }
-  if (kv_cache_cap.swa_count() > 0) {
-    CHECK_GT(host_kv_block_count, 0)
-        << "Host SWA checkpoints require positive KV capacity.";
-    const int64_t host_swa_count =
-        dsv4_host_swa_block_count(kv_cache_cap.n_blocks(),
-                                  runtime_options.host_blocks_factor(),
-                                  block_options.sliding_window_size(),
-                                  kv_cache_cap.swa_block_size(),
-                                  kv_cache_cap.block_size());
-    CHECK_LE(host_swa_count,
-             static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
-    host_capacities.emplace(BlockType::SWA,
-                            static_cast<uint32_t>(host_swa_count));
-  }
-
-  block_options.host_num_blocks_by_type(std::move(host_capacities));
-  block_options.enable_host_offload(true);
-  return std::make_unique<HierarchyBlockManagerPool>(
-      block_options, engine, dp_size);
-}
 }  // namespace xllm

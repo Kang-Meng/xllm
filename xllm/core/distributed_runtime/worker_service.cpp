@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/runtime/forward_params.h"
 #include "core/runtime/params_utils.h"
 #include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
@@ -518,20 +519,32 @@ void WorkerService::ProfileDeviceMemory(
   return;
 }
 
-void WorkerService::AllocateKVCache(
-    ::google::protobuf::RpcController* controller,
-    const proto::AllocateKVCacheRequest* request,
-    proto::Status* response,
+void WorkerService::ProfileCacheCapacity(
+    ::google::protobuf::RpcController* /*controller*/,
+    const proto::Empty* /*request*/,
+    proto::CacheBlockCounts* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    const KVCacheShape kv_cache_shape =
-        KVCacheShape::from_proto(request->kv_cache_shape());
-    auto future = worker_->allocate_kv_cache_async(kv_cache_shape);
-    bool status = std::move(future).get();
-    response->set_ok(status);
-  });
-  return;
+  brpc::ClosureGuard done_guard(done);
+  cache_block_counts_to_proto(worker_->probe_cache_capacity(), response);
+}
+
+void WorkerService::AllocateKVCache(
+    ::google::protobuf::RpcController* /*controller*/,
+    const proto::AllocateKVCacheRequest* request,
+    proto::AllocateKVCacheResponse* response,
+    ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard done_guard(done);
+  CacheBlockCounts hbm;
+  if (!cache_block_counts_from_proto(request->hbm(), &hbm) || hbm.empty()) {
+    response->set_ok(false);
+    return;
+  }
+  const CacheAllocation allocation = worker_->allocate_kv_cache(hbm);
+  response->set_ok(allocation.ok);
+  if (allocation.ok) {
+    cache_block_counts_to_proto(allocation.hbm, response->mutable_hbm());
+    cache_block_counts_to_proto(allocation.host, response->mutable_host());
+  }
 }
 
 void WorkerService::SetSpeculativeValidateTimePredictor(
@@ -543,23 +556,6 @@ void WorkerService::SetSpeculativeValidateTimePredictor(
   LOG_FIRST_N(WARNING, 1)
       << "SetSpeculativeValidateTimePredictor is no longer supported";
   response->set_ok(/*value=*/false);
-}
-
-void WorkerService::AllocateKVCacheWithTransfer(
-    ::google::protobuf::RpcController* controller,
-    const proto::AllocateKVCacheRequest* req,
-    proto::Status* resp,
-    ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    const KVCacheShape kv_cache_shape =
-        KVCacheShape::from_proto(req->kv_cache_shape());
-    auto future =
-        worker_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
-    bool status = std::move(future).get();
-    resp->set_ok(status);
-  });
-  return;
 }
 
 void WorkerService::GetCacheInfo(::google::protobuf::RpcController* controller,

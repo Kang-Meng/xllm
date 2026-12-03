@@ -95,6 +95,9 @@ CompactOffloadExecutor::~CompactOffloadExecutor() { drain(); }
 void CompactOffloadExecutor::execute(const HostKVRequest& request,
                                      const Stream& compute_stream) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (groups_.empty()) {
+    return;
+  }
   GroupedHostKVMappings request_groups =
       group_mappings(request.target_mappings);
   for (const HostKVMapping& mapping : request.draft_mappings) {
@@ -102,7 +105,11 @@ void CompactOffloadExecutor::execute(const HostKVRequest& request,
   }
   pack_stream_->wait_stream(compute_stream);
   for (auto& [group_id, mappings] : request_groups) {
-    const GroupState& group = groups_.at(group_id);
+    const auto group_it = groups_.find(group_id);
+    if (group_it == groups_.end()) {
+      continue;
+    }
+    const GroupState& group = group_it->second;
     std::sort(mappings.begin(), mappings.end(), mapping_less);
 
     for (size_t stage_begin = 0; stage_begin < mappings.size();) {
@@ -204,11 +211,10 @@ CompactOffloadExecutor::GroupState CompactOffloadExecutor::make_group(
       layout.active_roles(layout_group.group_id);
   group.roles.reserve(roles.size());
   for (KVCacheTensorRole::Value role : roles) {
-    append_role(&group, layout, layout_group, role);
+    if (!layout_group.offload_read_only_roles.contains(role)) {
+      append_role(&group, layout, layout_group, role);
+    }
   }
-  CHECK(!group.roles.empty()) << "compact D2H group must have active roles.";
-  CHECK_GT(group.packed_bytes, 0U)
-      << "compact D2H group must have packed bytes.";
   for (const RoleState& role : group.roles) {
     for (const SourceState& source : role.sources) {
       CHECK(source.layer != nullptr) << "compact D2H source layer is null.";
@@ -227,6 +233,9 @@ void CompactOffloadExecutor::init(const HostKVLayout& layout) {
   bool expanded_for_mapping = false;
   for (const HostKVGroupLayout& layout_group : layout.groups()) {
     GroupState group = make_group(layout, layout_group);
+    if (group.roles.empty()) {
+      continue;
+    }
     expanded_for_mapping =
         expanded_for_mapping || group.packed_bytes > target_bytes_;
     const size_t tile_blocks =
@@ -245,7 +254,9 @@ void CompactOffloadExecutor::init(const HostKVLayout& layout) {
     groups_.emplace(layout_group.group_id, std::move(group));
   }
 
-  CHECK_GT(slot_bytes, 0U) << "compact D2H slot capacity must be positive.";
+  if (groups_.empty()) {
+    return;
+  }
   slot_bytes = aligned_slot_bytes(slot_bytes);
   const torch::TensorOptions byte_options =
       torch::TensorOptions().dtype(torch::kUInt8).device(device_.unwrap());

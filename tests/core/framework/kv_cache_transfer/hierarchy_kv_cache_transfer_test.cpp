@@ -86,7 +86,7 @@ TEST_P(CompressedKVHostTransferTest, LogicalRequestRestoresAllPhysicalGroups) {
 
   HierarchyKVCacheTransfer::Options transfer_options;
   transfer_options.layers(layer_count)
-      .host_blocks_factor(2.0)
+      .host_block_counts({{BlockType::KV, 16}, {BlockType::SWA, 16}})
       .layers_wise_copy_batchs(1);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   HierarchyKVCacheTransfer transfer(transfer_options,
@@ -103,7 +103,7 @@ TEST_P(CompressedKVHostTransferTest, LogicalRequestRestoresAllPhysicalGroups) {
 
   BlockTransferInfo offload(0, 0);
   offload.block_type = BlockType::KV;
-  offload.transfer_type = TransferType::D2H2G;
+  offload.transfer_type = TransferType::D2H;
   ASSERT_EQ(transfer.transfer_kv_blocks(17, {offload}), 1U);
   BlockTransferInfo load(0, 1);
   load.block_type = BlockType::KV;
@@ -152,6 +152,7 @@ TEST(HierarchyKVCacheTransferTest,
   indexed.index_cache_scale =
       torch::zeros({3, 4, 1}, options.dtype(torch::kFloat16));
   indexed.kpool_tail = torch::full({3, 2, 4, 4}, 45, options);
+  indexed.kpool_tail[1].fill_(-1);
   caches.emplace_back(indexed);
   for (size_t layer = 0; layer < caches.size(); ++layer) {
     for (const auto& [role, tensor] :
@@ -161,7 +162,9 @@ TEST(HierarchyKVCacheTransferTest,
   }
   ASSERT_EQ(device.synchronize_default_stream(), 0);
   HierarchyKVCacheTransfer::Options transfer_options;
-  transfer_options.layers(3).host_blocks_factor(2.0).layers_wise_copy_batchs(2);
+  transfer_options.layers(3)
+      .host_block_counts({{BlockType::KV, 16}})
+      .layers_wise_copy_batchs(2);
   KVCacheCreateOptions create_options;
   create_options.block_size(128);
   std::unique_ptr<Stream> stream = device.current_stream();
@@ -174,7 +177,7 @@ TEST(HierarchyKVCacheTransferTest,
   ASSERT_TRUE(transfer.supports_block_type(BlockType::KV));
   EXPECT_FALSE(transfer.supports_block_type(BlockType::LINEAR));
   BlockTransferInfo offload(/*src_id=*/0, /*dst_id=*/0);
-  offload.transfer_type = TransferType::D2H2G;
+  offload.transfer_type = TransferType::D2H;
   ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/18, {offload}), 1U);
   BlockTransferInfo load(/*src_id=*/0, /*dst_id=*/1);
   load.transfer_type = TransferType::H2D;
@@ -190,7 +193,8 @@ TEST(HierarchyKVCacheTransferTest,
       EXPECT_TRUE(torch::equal(tensor[0], tensor[1]));
     }
   }
-  EXPECT_TRUE(torch::all(caches.back().get_kpool_tail() == 45).item<bool>());
+  EXPECT_TRUE(torch::all(indexed.kpool_tail[0] == 45).item<bool>());
+  EXPECT_TRUE(torch::all(indexed.kpool_tail[1] == -1).item<bool>());
 }
 
 class V41HierarchyTransferTest : public ::testing::TestWithParam<bool> {};
@@ -231,7 +235,7 @@ TEST_P(V41HierarchyTransferTest, TokenSourceLayersRoundTripAllRoles) {
   transfer_options.layers(6)
       .tp_rank(0)
       .tp_size(1)
-      .host_blocks_factor(2.0)
+      .host_block_counts({{BlockType::KV, 16}, {BlockType::SWA, 16}})
       .layers_wise_copy_batchs(2)
       .instance_role(GetParam() ? InstanceRole::DECODE : InstanceRole::PREFILL);
   if (GetParam()) {
@@ -270,8 +274,12 @@ TEST_P(V41HierarchyTransferTest, TokenSourceLayersRoundTripAllRoles) {
     std::array<uint8_t, XXH3_128BITS_HASH_VALUE_LEN> hash{};
     hash.fill(static_cast<uint8_t>(type));
     BlockTransferInfo offload(
-        /*src_id=*/1, /*dst_id=*/0, hash.data(), TransferType::D2H2G, type);
+        /*src_id=*/1, /*dst_id=*/0, hash.data(), TransferType::D2H, type);
     ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/81, {offload}), 1u);
+    if (GetParam()) {
+      offload.transfer_type = TransferType::H2G;
+      ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/81, {offload}), 1u);
+    }
   }
   if (GetParam()) {
     // Fresh Host buffers on P must fetch objects produced by D, rather than
@@ -361,7 +369,7 @@ TEST_P(V41HierarchyTransferTest,
       transfer_options.layers(6)
           .tp_rank(0)
           .tp_size(1)
-          .host_blocks_factor(2.0)
+          .host_block_counts({{BlockType::KV, 16}, {BlockType::SWA, 16}})
           .layers_wise_copy_batchs(2)
           .instance_role(GetParam() ? InstanceRole::DECODE
                                     : InstanceRole::PREFILL);
@@ -431,7 +439,7 @@ TEST_P(V41HierarchyTransferTest,
         hash.fill(static_cast<uint8_t>(type));
         const int64_t host_row = 7;
         offloads.emplace_back(
-            1, host_row, hash.data(), TransferType::D2H2G, type);
+            1, host_row, hash.data(), TransferType::D2H, type);
         gets.emplace_back(-1, 0, hash.data(), TransferType::G2H, type);
         loads.emplace_back(
             GetParam() ? 0 : host_row, 2, hash.data(), TransferType::H2D, type);
@@ -439,6 +447,11 @@ TEST_P(V41HierarchyTransferTest,
       ASSERT_EQ(device.synchronize_default_stream(), 0);
       ASSERT_EQ(transfer->transfer_kv_blocks(91, offloads), block_types.size());
       if (GetParam()) {
+        for (BlockTransferInfo& offload : offloads) {
+          offload.transfer_type = TransferType::H2G;
+        }
+        ASSERT_EQ(transfer->transfer_kv_blocks(91, offloads),
+                  block_types.size());
         is_reader = true;
         transfer.reset();
         transfer = make_transfer("spec_draft::dspark::different-weights");
@@ -529,7 +542,7 @@ TEST(HierarchyKVCacheTransferTest,
 
   HierarchyKVCacheTransfer::Options transfer_options;
   transfer_options.layers(kLayerCount)
-      .host_blocks_factor(2.0)
+      .host_block_counts({{BlockType::KV, 16}})
       .layers_wise_copy_batchs(2);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   HierarchyKVCacheTransfer transfer(transfer_options,
@@ -559,7 +572,7 @@ TEST(HierarchyKVCacheTransferTest,
 
   BlockTransferInfo offload_info(kSourceBlockId, /*dst_block_id=*/0);
   offload_info.block_type = BlockType::KV;
-  offload_info.transfer_type = TransferType::D2H2G;
+  offload_info.transfer_type = TransferType::D2H;
   EXPECT_EQ(transfer.transfer_kv_blocks(kBatchId, {offload_info}), 1U);
 
   BlockTransferInfo load_info(/*src_block_id=*/0, kDestinationBlockId);
@@ -663,7 +676,9 @@ void verify_committed_linear_round_trip(const char* model_type) {
   ASSERT_EQ(device.synchronize_default_stream(), 0);
 
   HierarchyKVCacheTransfer::Options transfer_options;
-  transfer_options.layers(2).host_blocks_factor(2.0).layers_wise_copy_batchs(1);
+  transfer_options.layers(2)
+      .host_block_counts({{BlockType::KV, 16}, {BlockType::LINEAR, 16}})
+      .layers_wise_copy_batchs(1);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   const int32_t old_chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
@@ -678,7 +693,7 @@ void verify_committed_linear_round_trip(const char* model_type) {
       old_chunk_size);
   BlockTransferInfo offload(kSourceSlot, /*dst_block_id=*/0);
   offload.block_type = BlockType::LINEAR;
-  offload.transfer_type = TransferType::D2H2G;
+  offload.transfer_type = TransferType::D2H;
   ASSERT_EQ(transfer.transfer_kv_blocks(/*batch_id=*/9, {offload}), 1U);
 
   conv[kDestinationSlot].fill_(-1.0);
@@ -752,7 +767,9 @@ TEST(HierarchyKVCacheTransferTest, RejectsMixedOffloadBatchBeforeSubmission) {
   allocate_kv_caches(caches, cache_shape, create_options);
 
   HierarchyKVCacheTransfer::Options transfer_options;
-  transfer_options.layers(1).host_blocks_factor(2.0).layers_wise_copy_batchs(1);
+  transfer_options.layers(1)
+      .host_block_counts({{BlockType::KV, 16}})
+      .layers_wise_copy_batchs(1);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   HierarchyKVCacheTransfer transfer(transfer_options,
                                     device.unwrap(),
@@ -763,7 +780,7 @@ TEST(HierarchyKVCacheTransferTest, RejectsMixedOffloadBatchBeforeSubmission) {
 
   BlockTransferInfo d2h_info(/*src_block_id=*/0, /*dst_block_id=*/0);
   d2h_info.block_type = BlockType::KV;
-  d2h_info.transfer_type = TransferType::D2H2G;
+  d2h_info.transfer_type = TransferType::D2H;
   BlockTransferInfo h2d_info(/*src_block_id=*/0, /*dst_block_id=*/1);
   h2d_info.block_type = BlockType::KV;
   h2d_info.transfer_type = TransferType::H2D;

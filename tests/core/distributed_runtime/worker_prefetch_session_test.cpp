@@ -117,9 +117,10 @@ class SessionHarness final {
         changed_.notify_all();
       };
     }
+    StoragePrefetchRequest request = make_request();
     session = std::make_shared<WorkerPrefetchSession>(copy_pool_.get(),
                                                       stats_pool_.get(),
-                                                      make_request(),
+                                                      std::move(request),
                                                       /*batch_size=*/4,
                                                       /*worker_rank=*/0,
                                                       std::move(callbacks));

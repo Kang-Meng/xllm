@@ -22,313 +22,98 @@ limitations under the License.
 #include <utility>
 
 #include "core/distributed_runtime/engine_utils.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
 #include "framework/block/block_utils.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
-#include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "runtime/worker_client.h"
 
 namespace xllm {
-class VLMEngineCacheTestPeer final {
- public:
-  template <typename... Args>
-  static auto make_kv_cache_manager(Args&&... args) {
-    return VLMEngine::make_kv_cache_manager(std::forward<Args>(args)...);
-  }
-};
-
 namespace {
 
-BlockManagerPool::HostBlockCounts make_grouped_host_cache_capacities(
-    const ModelArgs& args,
-    const KVCacheCapacity& capacity,
-    double host_blocks_factor) {
+class CacheCapacityWorker final : public WorkerClient {
+ public:
+  CacheCapacityWorker(CacheBlockCounts profile, CacheAllocation allocation)
+      : profile_(std::move(profile)), allocation_(std::move(allocation)) {}
+
+  CacheBlockCounts probe_cache_capacity() override { return profile_; }
+
+  CacheAllocation allocate_kv_cache(const CacheBlockCounts& hbm) override {
+    requested = hbm;
+    return allocation_;
+  }
+
+  CacheBlockCounts requested;
+
+ private:
+  CacheBlockCounts profile_;
+  CacheAllocation allocation_;
+};
+
+TEST(EngineUtilsTest, UsesPerTypeMinimumAndChecksActualAllocation) {
+  const CacheBlockCounts expected{{BlockType::KV, 8}, {BlockType::LINEAR, 4}};
+  const CacheBlockCounts host{{BlockType::KV, 32}};
+  auto first = std::make_shared<CacheCapacityWorker>(
+      CacheBlockCounts{{BlockType::KV, 8}, {BlockType::LINEAR, 6}},
+      CacheAllocation{true, expected, host});
+  auto second = std::make_shared<CacheCapacityWorker>(
+      CacheBlockCounts{{BlockType::KV, 12}, {BlockType::LINEAR, 4}},
+      CacheAllocation{true, expected, host});
+  const std::vector<std::shared_ptr<WorkerClient>> workers{first, second};
+  ASSERT_EQ(profile_worker_cache(workers), expected);
+  std::vector<CacheBlockCounts> host_by_rank;
+  ASSERT_TRUE(allocate_worker_cache(workers, expected, &host_by_rank));
+  EXPECT_EQ(first->requested, expected);
+  EXPECT_EQ(second->requested, expected);
+  EXPECT_EQ(host_by_rank, (std::vector<CacheBlockCounts>{host, host}));
+  EXPECT_FALSE(allocate_worker_cache(
+      workers, {{BlockType::KV, 12}, {BlockType::LINEAR, 4}}, &host_by_rank));
+}
+
+TEST(EngineUtilsTest, RejectsDifferentReportedHostCapacitiesOnOneMachine) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16).block_size(128).enable_prefix_cache(true);
+  const std::vector<uint32_t> store_worker_by_dp{0};
+  const CacheBlockCounts host{{BlockType::KV, 64}};
+  auto pool =
+      make_cache_manager(options, nullptr, store_worker_by_dp, {host, host});
+  ASSERT_TRUE(pool->supports_host_cache_restore());
+  EXPECT_DEATH(
+      make_cache_manager(
+          options, nullptr, store_worker_by_dp, {host, {{BlockType::KV, 65}}}),
+      "Inconsistent Host cache capacity");
+}
+
+TEST(EngineUtilsTest, RoutesInterleavedLocalDpsToOneStoreOwnerPerMachine) {
+  const std::vector<int32_t> machine_by_rank{0, 0, 1, 1, 0, 0};
+  EXPECT_EQ(host_cache_store_workers(/*dp_size=*/3, machine_by_rank),
+            (std::vector<uint32_t>{0, 2, 0}));
+}
+
+TEST(EngineUtilsTest, KeepsWindowAndLinearSchedulingFromCountTypes) {
+  ModelArgs args;
+  args.model_type("deepseek_v4").window_size(512);
   runtime::Options runtime_options;
-  runtime_options.host_blocks_factor(host_blocks_factor);
+  runtime_options.max_tokens_per_batch(512)
+      .speculative_algorithm("suffix")
+      .num_speculative_tokens(3);
   BlockManagerPool::Options block_options;
   block_options.enable_prefix_cache(true);
-  configure_dsv4_block_manager_options(
-      args, block_options, capacity, /*max_tokens_per_batch=*/512);
-  auto pool = create_kv_cache_manager(block_options,
-                                      runtime_options,
-                                      capacity,
-                                      /*has_gdn_state=*/false,
-                                      /*engine=*/nullptr,
-                                      /*dp_size=*/1);
-  return block_options.host_num_blocks_by_type();
-}
-
-TEST(VLMEngineTest, BuildsTypedV4HostCacheCapacities) {
-  ModelArgs args;
-  args.model_type("deepseek_v4").window_size(512);
-  KVCacheCapacity capacity;
-  capacity.n_blocks(8)
-      .block_size(dsv4_kv_block_size(Platform::is_npu()))
-      .swa_count(4)
-      .swa_block_size(kDsv4SwaBlockSize);
-
-  const BlockManagerPool::HostBlockCounts host_capacities =
-      make_grouped_host_cache_capacities(args, capacity, 2.0);
-
-  ASSERT_EQ(host_capacities.size(), 2u);
-  EXPECT_EQ(host_capacities.at(BlockType::KV), 16u);
-  EXPECT_EQ(host_capacities.at(BlockType::SWA), Platform::is_npu() ? 64u : 16u);
-}
-
-TEST(VLMEngineTest, BuildsTypedV41HostCacheCapacities) {
-  ModelArgs args;
-  args.model_type("deepseek_v41").window_size(512);
-  KVCacheCapacity capacity;
-  capacity.n_blocks(8)
-      .block_size(kDsv4FixedBlockSize)
-      .swa_count(4)
-      .swa_block_size(kDsv4SwaBlockSize);
-
-  const BlockManagerPool::HostBlockCounts host_capacities =
-      make_grouped_host_cache_capacities(args, capacity, 2.0);
-
-  ASSERT_EQ(host_capacities.size(), 2u);
-  EXPECT_EQ(host_capacities.at(BlockType::SWA), 16u);
-  EXPECT_EQ(host_capacities.at(BlockType::KV), 16u);
-}
-
-TEST(VLMEngineTest, RejectsInvalidTypedHostCapacityArguments) {
-  ModelArgs args;
-  args.model_type("deepseek_v4").window_size(512);
-  KVCacheCapacity capacity;
-  capacity.n_blocks(8)
-      .block_size(dsv4_kv_block_size(Platform::is_npu()))
-      .swa_count(4)
-      .swa_block_size(kDsv4SwaBlockSize);
-  EXPECT_TRUE(make_grouped_host_cache_capacities(args, capacity, 1.0).empty());
-  capacity.block_size(0);
-  EXPECT_DEATH(make_grouped_host_cache_capacities(args, capacity, 2.0),
-               "kv_cache_cap.block_size\\(\\) > 0");
-  capacity.block_size(dsv4_kv_block_size(Platform::is_npu()))
-      .n_blocks(0)
-      .has_kv_cache(false);
-  EXPECT_DEATH(make_grouped_host_cache_capacities(args, capacity, 2.0),
-               "Standalone window-only cache does not support Host offload");
-}
-
-TEST(VLMEngineTest, GroupedHostCapacityUsesLogicalKvAndSwaSpans) {
-  ModelArgs args;
-  args.model_type("deepseek_v4").window_size(512).max_seq_len(1024);
-  KVCacheCapacity capacity;
-  capacity.n_blocks(8)
-      .block_size(dsv4_kv_block_size(Platform::is_npu()))
-      .swa_count(4)
-      .swa_block_size(kDsv4SwaBlockSize);
-  runtime::Options runtime_options;
-  runtime_options.block_size(128).host_blocks_factor(2.0);
-  BlockManagerPool::Options block_options;
-  block_options.num_blocks(16)
-      .block_size(
-          fold_kv_cache_block_size(/*block_size=*/128, /*kv_split_size=*/2))
-      .enable_prefix_cache(true);
-  configure_dsv4_block_manager_options(args,
-                                       block_options,
-                                       capacity,
-                                       /*max_tokens_per_batch=*/512);
-  EXPECT_EQ(block_options.swa_blocks_per_seq(), 4u);
-  auto pool =
-      VLMEngineCacheTestPeer::make_kv_cache_manager(block_options,
-                                                    runtime_options,
-                                                    capacity,
-                                                    /*has_gdn_state=*/false,
-                                                    /*engine=*/nullptr,
-                                                    /*dp_size=*/1);
-  ASSERT_NE(pool, nullptr);
-  const int64_t worker_host_swa_count =
-      dsv4_host_swa_block_count(capacity.n_blocks(),
-                                runtime_options.host_blocks_factor(),
-                                block_options.sliding_window_size(),
-                                capacity.swa_block_size(),
-                                capacity.block_size());
-  EXPECT_EQ(block_options.host_num_blocks_by_type().at(BlockType::SWA),
-            worker_host_swa_count);
-  EXPECT_EQ(block_options.block_size(), capacity.block_size());
-  EXPECT_EQ(worker_host_swa_count, Platform::is_npu() ? 64 : 16);
-  EXPECT_EQ(prefill_host_linear_block_count(
-                /*host_kv_block_count=*/16,
-                /*worker_block_size=*/128,
-                /*chunk_size=*/512),
-            4);
-  EXPECT_DEATH(prefill_host_linear_block_count(
-                   /*host_kv_block_count=*/1,
-                   /*worker_block_size=*/128,
-                   /*chunk_size=*/512),
-               "prefill Host linear pool needs more than one slot");
-}
-
-TEST(VLMEngineTest, SelectsFlatHostPoolOnlyWhenEnabled) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(16).block_size(128);
-  runtime::Options runtime_options;
-  runtime_options.host_blocks_factor(1.0);
-  BlockManagerPool::Options block_options;
-  block_options.num_blocks(16).block_size(128).enable_prefix_cache(true);
-  auto device_pool =
-      VLMEngineCacheTestPeer::make_kv_cache_manager(block_options,
-                                                    runtime_options,
-                                                    capacity,
-                                                    /*has_gdn_state=*/false,
-                                                    /*engine=*/nullptr,
-                                                    /*dp_size=*/1);
-  ASSERT_NE(device_pool, nullptr);
-  EXPECT_FALSE(block_options.enable_host_offload());
-  EXPECT_TRUE(block_options.host_num_blocks_by_type().empty());
-
-  runtime_options.host_blocks_factor(2.0);
-  auto host_pool =
-      VLMEngineCacheTestPeer::make_kv_cache_manager(block_options,
-                                                    runtime_options,
-                                                    capacity,
-                                                    /*has_gdn_state=*/false,
-                                                    /*engine=*/nullptr,
-                                                    /*dp_size=*/1);
-  ASSERT_NE(host_pool, nullptr);
-  EXPECT_TRUE(block_options.enable_host_offload());
-  EXPECT_EQ(block_options.host_num_blocks_by_type().at(BlockType::KV), 32u);
-  EXPECT_EQ(block_options.host_num_blocks(), 0u);
-  // An empty flat Host map used to build null Host managers on release.
-  host_pool->reset_prefix_cache();
-}
-
-TEST(VLMEngineTest, VlmHostLinearCapacityUsesPhysicalWorkerBlockSize) {
-  auto& scheduler_config = SchedulerConfig::get_instance();
-  const int32_t previous_chunk_size =
-      scheduler_config.max_tokens_per_chunk_for_prefill();
-  auto restore = folly::makeGuard([&scheduler_config, previous_chunk_size]() {
-    scheduler_config.max_tokens_per_chunk_for_prefill(previous_chunk_size);
-  });
-  scheduler_config.max_tokens_per_chunk_for_prefill(512);
-
-  KVCacheCapacity capacity;
-  capacity.n_blocks(8).block_size(128).num_linear_state_blocks(16);
-  runtime::Options runtime_options;
-  runtime_options.backend("vlm").block_size(128).host_blocks_factor(2.0);
-  BlockManagerPool::Options block_options;
-  block_options.num_blocks(8)
-      .block_size(256)
-      .host_num_blocks(7)
-      .enable_prefix_cache(true)
-      .enable_linear_state(true)
-      .linear_state_num_slots(16);
-  auto pool =
-      VLMEngineCacheTestPeer::make_kv_cache_manager(block_options,
-                                                    runtime_options,
-                                                    capacity,
-                                                    /*has_gdn_state=*/true,
-                                                    /*engine=*/nullptr,
-                                                    /*dp_size=*/1);
-  ASSERT_NE(pool, nullptr);
-  // Hybrid layouts install typed KV even when a scalar was supplied.
-  EXPECT_EQ(block_options.host_num_blocks(), 7u);
-  EXPECT_EQ(block_options.host_num_blocks_by_type().at(BlockType::KV), 16u);
-  // WorkerImpl passes runtime_options.block_size() to the Host tensor's
-  // KVCacheCreateOptions. LINEAR rows must use that physical 128-token width,
-  // not the block manager's kv_split-folded 256-token width (which gives 8).
-  EXPECT_EQ(block_options.host_num_blocks_by_type().at(BlockType::LINEAR), 4u);
-  pool.reset();
-  capacity.block_size(256);
-  EXPECT_DEATH(
-      VLMEngineCacheTestPeer::make_kv_cache_manager(block_options,
-                                                    runtime_options,
-                                                    capacity,
-                                                    /*has_gdn_state=*/true,
-                                                    /*engine=*/nullptr,
-                                                    /*dp_size=*/1),
-      "Host LINEAR physical block size must match worker allocation");
-  // LLM and direct callers must reject the same mismatch without relying on
-  // the VLM wrapper to validate the worker's physical block width.
-  EXPECT_DEATH(create_kv_cache_manager(block_options,
-                                       runtime_options,
-                                       capacity,
-                                       /*has_gdn_state=*/true,
-                                       /*engine=*/nullptr,
-                                       /*dp_size=*/1),
-               "Host LINEAR physical block size must match worker allocation");
-}
-
-TEST(EngineUtilsTest, PreservesPreparedFlatHostCapacity) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(16).block_size(128);
-  runtime::Options runtime_options;
-  runtime_options.host_blocks_factor(2.0);
-  BlockManagerPool::Options block_options;
-  block_options.num_blocks(16)
-      .block_size(128)
-      .host_num_blocks(32)
-      .enable_prefix_cache(true);
-  auto pool = create_kv_cache_manager(block_options,
-                                      runtime_options,
-                                      capacity,
-                                      /*has_gdn_state=*/false,
-                                      /*engine=*/nullptr,
-                                      /*dp_size=*/1);
-  ASSERT_NE(pool, nullptr);
-  EXPECT_TRUE(block_options.enable_host_offload());
-  EXPECT_EQ(block_options.host_num_blocks(), 32u);
-  EXPECT_TRUE(block_options.host_num_blocks_by_type().empty());
-  pool->reset_prefix_cache();
-}
-
-TEST(EngineUtilsTest, MtpDraftRetainsExistingDevicePoolPolicy) {
-  KVCacheCapacity capacity;
-  capacity.n_blocks(16).block_size(128);
-  runtime::Options runtime_options;
-  runtime_options.host_blocks_factor(2.0)
-      .enable_kvcache_store(true)
-      .is_draft_engine(true)
-      .speculative_algorithm("MTP");
-  BlockManagerPool::Options block_options;
-  block_options.num_blocks(16)
-      .block_size(128)
-      .host_num_blocks(32)
-      .enable_prefix_cache(true);
-  auto pool = create_kv_cache_manager(block_options,
-                                      runtime_options,
-                                      capacity,
-                                      /*has_gdn_state=*/false,
-                                      /*engine=*/nullptr,
-                                      /*dp_size=*/1);
-  ASSERT_NE(pool, nullptr);
-  EXPECT_FALSE(block_options.enable_prefix_cache());
-  EXPECT_FALSE(block_options.enable_host_offload());
-  EXPECT_TRUE(block_options.host_num_blocks_by_type().empty());
-}
-
-TEST(EngineUtilsTest, HostValidationOptionsIncludeRuntimeConfiguration) {
-  ModelArgs args;
-  args.model_type("deepseek_v41");
-  KVCacheCapacity capacity;
-  capacity.n_blocks(16);
-  KVCacheShape shape;
-  runtime::Options runtime_options;
-  runtime_options.host_blocks_factor(2.0)
-      .enable_prefix_cache(false)
-      .enable_disagg_pd(true)
-      .enable_kvcache_store(true)
-      .instance_role(InstanceRole::DECODE)
-      .kv_cache_dtype("auto");
-  const auto options = build_host_cache_validation_options(
-      runtime_options, args, shape, capacity, /*kv_split_size_eff=*/1);
-  EXPECT_EQ(options.host_blocks_factor, 2.0);
-  EXPECT_EQ(options.device_block_count, 16);
-  EXPECT_FALSE(options.enable_prefix_cache);
-  EXPECT_TRUE(options.enable_disagg_pd);
-  EXPECT_TRUE(options.enable_kvcache_store);
-  EXPECT_EQ(options.instance_role, InstanceRole::DECODE);
-  EXPECT_EQ(options.has_key_cache_shape, shape.has_key_cache_shape());
-  EXPECT_TRUE(options.supports_grouped_cache_offload);
-  EXPECT_EQ(options.indexer_cache_dtype,
-            KVCacheConfig::get_instance().indexer_cache_dtype());
+  configure_device_block_manager(
+      block_options,
+      runtime_options,
+      args,
+      {{BlockType::KV, 8}, {BlockType::SWA, 4}, {BlockType::LINEAR, 2}});
+  EXPECT_EQ(block_options.num_blocks(), 8U);
+  EXPECT_EQ(block_options.swa_num_blocks(), 4U);
+  EXPECT_EQ(block_options.swa_blocks_per_seq(), 4U);
+  EXPECT_EQ(block_options.block_size(), dsv4_kv_block_size(Platform::is_npu()));
+  EXPECT_EQ(block_options.linear_state_num_slots(), 2);
+  EXPECT_EQ(block_options.num_speculative_tokens(), 3U);
+  EXPECT_EQ(block_options.num_embedding_blocks(), 0U);
 }
 
 class RejectPrematurePrefetchWorker final : public WorkerClient {
@@ -386,6 +171,12 @@ TEST(VLMEngineTest, DpGroupWorkerIndicesPartitionWorkersExactlyOnce) {
                    /*local_worker_count=*/4,
                    /*worker_count=*/7),
                "DP-local worker width does not partition the worker group");
+}
+
+TEST(EngineUtilsTest, RejectsHostCacheDpAcrossMachines) {
+  const std::vector<int32_t> machine_by_rank{0, 0, 0, 1, 1, 1};
+  EXPECT_DEATH(host_cache_store_workers(/*dp_size=*/3, machine_by_rank),
+               "Shared Host cache requires each DP on one machine");
 }
 
 }  // namespace

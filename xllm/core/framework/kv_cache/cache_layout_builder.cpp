@@ -505,7 +505,9 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
   // A logical index block owns `indexer_pages_per_block()` physical pages on
   // the NPU, so the replicated descriptor of an index cache must span the whole
   // block instead of a single page.
-  const int64_t index_pages = indexer_pages_per_block();
+  const int64_t index_pages = context.index_pages_per_resource > 0
+                                  ? context.index_pages_per_resource
+                                  : indexer_pages_per_block();
   if (index_pages > 1 &&
       (cache_tensor->role == KVCacheTensorRole::INDEX ||
        cache_tensor->role == KVCacheTensorRole::INDEX_SCALE)) {

@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "framework/kv_cache_transfer/host_transfer/basic_transfer.h"
 #include "framework/kv_cache_transfer/host_transfer/compact_transfer.h"
+#include "framework/kv_cache_transfer/host_transfer/transfer_utils.h"
 #include "platform/batch_memcpy.h"
 #include "platform/layer_synchronizer.h"
 #include "platform/platform.h"
@@ -173,15 +174,23 @@ bool copy_host_backed_device_blocks(const HostKVLayout& layout,
     const HostKVGroupLayout& group = layout.group(mapping.group_id);
     for (const HostKVLayerLayout& layer : group.layers) {
       for (const auto& [role, device_tensor] : layer.device_roles) {
+        if (!is_load && group.offload_read_only_roles.contains(role)) {
+          continue;
+        }
         const torch::Tensor& host_tensor = group.host_roles.at(role);
         const size_t element_size = host_tensor.element_size();
-        auto* host_data = static_cast<char*>(host_tensor.data_ptr()) +
+        auto* host_data = static_cast<uint8_t*>(host_tensor.data_ptr()) +
                           (mapping.host_block_id * host_tensor.stride(0) +
                            layer.group_layer_slot * host_tensor.stride(1)) *
                               element_size;
         auto* device_data =
-            static_cast<char*>(device_tensor.data_ptr()) +
+            static_cast<uint8_t*>(device_tensor.data_ptr()) +
             mapping.device_block_id * device_tensor.stride(0) * element_size;
+        const auto regions = group.role_block_regions.find(role);
+        if (regions != group.role_block_regions.end()) {
+          copy_host_block(host_data, device_data, regions->second, is_load);
+          continue;
+        }
         std::memcpy(is_load ? device_data : host_data,
                     is_load ? host_data : device_data,
                     layout.block_bytes(mapping.group_id, role));

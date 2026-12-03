@@ -74,10 +74,6 @@ bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
   return true;
 }
 
-bool RemoteWorker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  return channel_->allocate_kv_cache(kv_cache_shape);
-}
-
 void RemoteWorker::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
                                   uint16_t& port) {
@@ -195,36 +191,12 @@ folly::SemiFuture<bool> RemoteWorker::init_model_async(
   return future;
 }
 
-folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        if (!channel_->allocate_kv_cache(kv_cache_shape)) {
-          LOG(ERROR) << "allocate_kv_cache_async failed";
-          promise.setValue(false);
-        } else {
-          promise.setValue(true);
-        }
-      });
-  return future;
+CacheBlockCounts RemoteWorker::probe_cache_capacity() {
+  return channel_->profile_cache_capacity();
 }
 
-folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
-  folly::Promise<bool> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        if (!channel_->allocate_kv_cache_with_transfer(kv_cache_shape)) {
-          LOG(ERROR) << "AllocateKVCacheWithTransfer failed";
-          promise.setValue(false);
-        } else {
-          promise.setValue(true);
-        }
-      });
-  return future;
+CacheAllocation RemoteWorker::allocate_kv_cache(const CacheBlockCounts& hbm) {
+  return channel_->allocate_kv_cache(hbm);
 }
 
 folly::SemiFuture<bool> RemoteWorker::pull_kv_blocks_async(
@@ -253,9 +225,7 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
   folly::Promise<uint32_t> promise;
   auto future = promise.getSemiFuture();
   copy_threadpool_.schedule(
-      [this,
-       block_transfer_info = std::move(block_transfer_info),
-       promise = std::move(promise)]() mutable {
+      [this, block_transfer_info, promise = std::move(promise)]() mutable {
         channel_->transfer_kv_blocks(block_transfer_info, promise);
       });
   return future;

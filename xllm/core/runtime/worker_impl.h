@@ -33,6 +33,7 @@ limitations under the License.
 #include "framework/constraint/xgrammar_support.h"
 #endif
 #include "framework/eplb/eplb_executor.h"
+#include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/prefill_layerwise_kv_cache.h"
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
@@ -203,12 +204,8 @@ class WorkerImpl {
   virtual folly::SemiFuture<std::tuple<int64_t, int64_t>>
   estimate_kv_cache_capacity_async();
 
-  // initialize kv cache. async call
-  virtual folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape);
-
-  virtual folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape);
+  CacheBlockCounts probe_cache_capacity();
+  CacheAllocation allocate_kv_cache(const CacheBlockCounts& hbm);
 
   virtual bool sleep(MasterStatus master_status);
 
@@ -336,6 +333,14 @@ class WorkerImpl {
 
   const runtime::Options& get_options() const { return options_; }
 
+  KVCacheEstimateOptions cache_estimate_options(int64_t bytes) const;
+  KVCacheCapacity estimate_model_cache_capacity(
+      const KVCacheEstimateOptions& estimate) const;
+  virtual KVCacheCapacity profile_cache_capacity();
+  int64_t cache_budget_bytes();
+  KVCacheShape make_cache_shape(const KVCacheCapacity& capacity) const;
+  CacheBlockCounts allocated_hbm_blocks(const KVCacheShape& shape) const;
+
   // model context, includes model args, parallel args and date type etc.
   mutable ModelContext context_;
   LinearAttentionPolicy linear_attention_policy_;
@@ -345,6 +350,13 @@ class WorkerImpl {
   }
 
  protected:
+  virtual const WorkerImpl& cache_layout_worker() const { return *this; }
+  virtual CacheBlockCounts allocated_embedding_blocks() const { return {}; }
+
+  std::mutex cache_initialization_mutex_;
+  std::optional<KVCacheCapacity> profiled_cache_capacity_;
+  bool allocating_profiled_cache_ = false;
+
   struct HierarchyKVCacheTransferContext {
     KVCacheShape kv_cache_shape;
     KVCacheCreateOptions create_options;

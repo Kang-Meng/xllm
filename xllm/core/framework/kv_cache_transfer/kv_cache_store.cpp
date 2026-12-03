@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -113,6 +114,7 @@ bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
   backend_config.metadata_server = config_.metadata_server;
   backend_config.master_server_address = config_.master_server_address;
   backend_config.replica_num = config_.replica_num;
+  backend_config.global_segment_size = config_.global_segment_size;
   auto backend = std::make_unique<MooncakeStoreBackend>();
   if (!backend->init(backend_config, *ranges)) {
     return false;
@@ -159,13 +161,16 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
       // LINEAR state is not KV-split even when the entry belongs to target.
       const bool is_split_cache =
           entry.is_target && block_type != BlockType::LINEAR;
-      const bool put_owner = is_put_owner(tp_layout, is_split_cache);
+      const bool put_owner =
+          config_.canonical || is_put_owner(tp_layout, is_split_cache);
       std::vector<StorePlane> planes;
       std::vector<torch::Tensor> registration_tensors;
       int64_t host_blocks = -1;
-      for (const HostCacheStoreGroup& group : entry.groups) {
+      for (HostCacheStoreGroup& group : entry.groups) {
         const BlockTypeTensorMap& tensors = group.tensors;
         CHECK(!tensors.empty()) << "Host Store group has no tensors.";
+        CHECK_EQ(group.logical_components.size(),
+                 config_.canonical ? tensors.size() : 0U);
         planes.reserve(planes.size() +
                        tensors.size() *
                            std::max<size_t>(group.layer_ids.size(), 1));
@@ -181,6 +186,20 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
             CHECK_EQ(host_blocks, tensor.size(0));
           }
           registration_tensors.emplace_back(tensor);
+          if (config_.canonical) {
+            auto& components = group.logical_components.at(role);
+            CHECK(!components.empty());
+            CHECK(!group.layer_ids.empty());
+            CHECK_GT(tensor.dim(), 2);
+            CHECK_EQ(tensor.size(1),
+                     static_cast<int64_t>(group.layer_ids.size()));
+            planes.emplace_back(StorePlane{group.layer_ids.front(),
+                                           role,
+                                           tensor,
+                                           std::move(components),
+                                           group.layer_ids});
+            continue;
+          }
           if (group.layer_ids.empty()) {
             planes.emplace_back(StorePlane{-1, role, tensor});
             continue;
@@ -190,8 +209,9 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
                    static_cast<int64_t>(group.layer_ids.size()));
           for (size_t slot = 0; slot < group.layer_ids.size(); ++slot) {
             CHECK_GE(group.layer_ids[slot], 0);
+            const int64_t layer_slot = static_cast<int64_t>(slot);
             planes.emplace_back(StorePlane{
-                group.layer_ids[slot], role, tensor.select(1, slot)});
+                group.layer_ids[slot], role, tensor.select(1, layer_slot)});
           }
         }
       }
@@ -214,17 +234,23 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
                                                 schema_hash,
                                                 tp_layout,
                                                 is_split_cache);
-      std::vector<torch::Tensor> block_tensors;
-      block_tensors.reserve(planes.size());
-      for (StorePlane& plane : planes) {
-        block_tensors.emplace_back(std::move(plane.tensor));
+      uint64_t object_bytes = 0;
+      for (const StorePlane& plane : planes) {
+        object_bytes += plane.tensor.nbytes() / host_blocks;
       }
+      LOG(INFO) << "[Mooncake][StoreLayout] component=" << entry.key_component
+                << ", type=" << store_block_type_name(block_type)
+                << ", block_tokens=" << entry.block_size
+                << ", host_blocks=" << host_blocks
+                << ", bytes_per_object=" << object_bytes
+                << ", local_segment_bytes=" << config_.global_segment_size
+                << ", key_prefix_hash=" << hash_string(key_prefix).to_hex();
       store_entries.emplace_back(StoreEntry{entry.cache_handle,
                                             std::move(entry.key_component),
                                             std::move(schema_hash),
                                             block_type,
                                             std::move(key_prefix),
-                                            std::move(block_tensors),
+                                            std::move(planes),
                                             std::move(registration_tensors),
                                             put_owner});
     }
@@ -271,7 +297,8 @@ std::string KVCacheStore::build_schema_hash(
     const std::vector<StorePlane>& planes,
     StoreTpLayout tp_layout,
     int64_t block_size) const {
-  std::string cache_schema = tp_layout == StoreTpLayout::TP_REPLICATED
+  std::string cache_schema = config_.canonical ? "full-host-v1"
+                             : tp_layout == StoreTpLayout::TP_REPLICATED
                                  ? "parallel=mla"
                                  : "tp=" + std::to_string(config_.tp_size);
   cache_schema.append("|type=");
@@ -286,8 +313,17 @@ std::string KVCacheStore::build_schema_hash(
   // declared mode (see hierarchy_kv_cache_transfer) into this config.
   cache_schema.append("|block_size=");
   cache_schema.append(std::to_string(block_size));
-  cache_schema.append("|cp_index_write_mode=");
-  cache_schema.append(std::to_string(config_.cp_index_write_mode));
+  if (config_.canonical) {
+    CHECK_GT(config_.kv_split_size, 0);
+    CHECK_LE(block_size,
+             std::numeric_limits<int64_t>::max() / config_.kv_split_size);
+    cache_schema.append("|slot_tokens=");
+    cache_schema.append(std::to_string(block_size * config_.kv_split_size));
+  }
+  if (!config_.canonical) {
+    cache_schema.append("|cp_index_write_mode=");
+    cache_schema.append(std::to_string(config_.cp_index_write_mode));
+  }
   for (const StorePlane& plane : planes) {
     const torch::Tensor& tensor = plane.tensor;
     CHECK(tensor[0].is_contiguous());
@@ -299,9 +335,23 @@ std::string KVCacheStore::build_schema_hash(
     cache_schema.append(
         std::to_string(static_cast<int32_t>(tensor.scalar_type())));
     cache_schema.append(",shape=");
-    for (int64_t dim = 1; dim < tensor.dim(); ++dim) {
-      cache_schema.append(std::to_string(tensor.size(dim)));
-      cache_schema.push_back('x');
+    if (config_.canonical) {
+      for (int64_t layer : plane.layer_ids) {
+        append_key_field(cache_schema, std::to_string(layer));
+      }
+      for (int64_t dim : tensor.sizes().slice(2)) {
+        cache_schema.append(std::to_string(dim));
+        cache_schema.push_back('x');
+      }
+      for (const HostCacheLogicalComponent& part : plane.logical_components) {
+        append_key_field(cache_schema, part.name);
+        append_key_field(cache_schema, std::to_string(part.bytes));
+      }
+    } else {
+      for (int64_t dim = 1; dim < tensor.dim(); ++dim) {
+        cache_schema.append(std::to_string(tensor.size(dim)));
+        cache_schema.push_back('x');
+      }
     }
   }
   const XXH3Key schema_hash = hash_string(cache_schema);
@@ -314,9 +364,15 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
                                            const std::string& schema_hash,
                                            StoreTpLayout tp_layout,
                                            bool is_split_cache) const {
-  std::string prefix = "xllm-kv-v5:";
+  std::string prefix =
+      config_.canonical ? "xllm-kv-full-host-v1:" : "xllm-kv-v5:";
   append_key_field(prefix, config_.model_id);
   append_key_field(prefix, key_component);
+  if (config_.canonical) {
+    append_key_field(prefix, store_block_type_name(block_type));
+    append_key_field(prefix, schema_hash);
+    return prefix;
+  }
   if (tp_layout == StoreTpLayout::TP_REPLICATED) {
     prefix.append("mla:");
   } else {
@@ -555,7 +611,10 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
     for (size_t index = 0; index < get_request_indices.size(); ++index) {
       const size_t request_index = get_request_indices[index];
       physical_results[request_index] = results[index] != 0;
-      if (stats == nullptr || physical_results[request_index] == 0) {
+      if (physical_results[request_index] == 0) {
+        continue;
+      }
+      if (stats == nullptr) {
         continue;
       }
       const MultiBuffer& buffer = get_buffers[index];
@@ -620,16 +679,17 @@ void KVCacheStore::record_get(MooncakeReplicaTier tier,
 std::optional<MultiBuffer> KVCacheStore::build_multi_buffer(
     const StoreEntry& entry,
     int32_t block_id) const {
-  if (entry.block_tensors.empty()) {
+  if (entry.planes.empty()) {
     LOG(ERROR) << "Missing Host cache for BlockType "
                << static_cast<int32_t>(entry.block_type);
     return std::nullopt;
   }
 
   MultiBuffer buffer;
-  buffer.addresses.reserve(entry.block_tensors.size());
-  buffer.sizes.reserve(entry.block_tensors.size());
-  for (const torch::Tensor& tensor : entry.block_tensors) {
+  buffer.addresses.reserve(entry.planes.size());
+  buffer.sizes.reserve(entry.planes.size());
+  for (const StorePlane& plane : entry.planes) {
+    const torch::Tensor& tensor = plane.tensor;
     if (block_id < 0 || block_id >= tensor.size(0)) {
       LOG(ERROR) << "Invalid Host cache block id=" << block_id;
       return std::nullopt;

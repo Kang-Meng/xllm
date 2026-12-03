@@ -51,9 +51,7 @@ class ScopedConfigValue final {
 
 class ControllableBlockManagerPool final : public BlockManagerPool {
  public:
-  explicit ControllableBlockManagerPool(const Options& options,
-                                        int32_t dp_size = 1)
-      : BlockManagerPool(options, dp_size) {}
+  using BlockManagerPool::BlockManagerPool;
 
   bool has_pending_async_block_release() const override {
     return pending_async_release_.load();
@@ -163,7 +161,7 @@ class FakeEngine : public Engine {
     opt.enable_prefix_cache(options.enable_prefix_cache());
     fake_tokenizer_ = std::make_unique<FakeTokenizer>();
     fake_block_manager_ =
-        std::make_unique<ControllableBlockManagerPool>(opt, dp_size);
+        std::make_unique<ControllableBlockManagerPool>(opt.dp_size(dp_size));
   }
   ForwardOutput step(std::vector<Batch>& batch) { return {}; }
   void update_last_step_result(std::vector<Batch>& batch) { NOT_IMPLEMENTED(); }
@@ -1275,8 +1273,7 @@ TEST(EnginePrefixCacheTest, MtpDraftKeepsSharedCacheLayoutConfiguration) {
 TEST(EnginePrefixCacheTest, DecodeLinearSupportsHostPrefixCacheAndStore) {
   FakeEngine engine(32, 4, true, true, InstanceRole::DECODE);
   HostCacheValidationOptions options;
-  options.host_blocks_factor = 2.0;
-  options.device_block_count = 32;
+  options.enable_host_cache = true;
   options.supports_host_kv_offload = true;
   options.enable_prefix_cache =
       engine.block_manager_pool()->options().enable_prefix_cache();

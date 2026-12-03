@@ -507,6 +507,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 scheduler_source.parent.mkdir(parents=True, exist_ok=True)
                 scheduler_source.touch()
             for relative_source in (
+                "core/distributed_runtime/spawn_worker_server/spawn_worker_server_signal.cpp",
                 "core/framework/kv_cache_transfer/kv_cache_store.cpp",
                 "core/distributed_runtime/spawn_worker_server/spawn_worker_server_signal.cpp",
                 "models/dit/utils/lanczos_resample.cpp",

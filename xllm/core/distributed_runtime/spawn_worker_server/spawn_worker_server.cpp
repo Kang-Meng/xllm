@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/worker_server.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -113,7 +114,20 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       is_dit_backend ? text_encoder_tp_size : 1;
   const SpeculativeConfig& speculative_config =
       SpeculativeConfig::get_instance();
+  const auto& cache = KVCacheConfig::get_instance();
+  const auto& scheduler = SchedulerConfig::get_instance();
+  const auto& pd = DisaggPDConfig::get_instance();
   runner_options.block_size(block_size)
+      .max_cache_size(cache.max_cache_size())
+      .max_memory_utilization(cache.max_memory_utilization())
+      .enable_prefix_cache(cache.enable_prefix_cache())
+      .kv_cache_dtype(cache.kv_cache_dtype())
+      .max_linear_state_cache_slots(cache.max_linear_state_cache_slots())
+      .enable_chunked_prefill(scheduler.enable_chunked_prefill())
+      .max_tokens_per_chunk_for_prefill(
+          scheduler.max_tokens_per_chunk_for_prefill())
+      .enable_disagg_pd(pd.enable_disagg_pd())
+      .kv_cache_transfer_mode(pd.kv_cache_transfer_mode())
       .comm_buffer_offset(comm_buffer_offset)
       .backend(backend)
       .enable_lora(lora_config.enable_lora)
@@ -158,8 +172,6 @@ SpawnWorkerServer::SpawnWorkerServer(const std::string& master_node_addr,
       .instance_role(instance_role)
       .embedding_send_pool_size(
           MultimodalConfig::get_instance().embedding_send_pool_size())
-      .max_memory_utilization(
-          KVCacheConfig::get_instance().max_memory_utilization())
       .max_encoder_cache_size(max_encoder_cache_size);
   if (backend == "vlm") {
     MultimodalConfig::validate_embedding_pool_sizes(
