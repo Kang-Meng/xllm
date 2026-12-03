@@ -1582,8 +1582,10 @@ bool DisaggPDScheduler::decode_recv_first_generation(
                  << ". Falling back to 0.";
     num_cached_tokens = 0;
   }
-  request->record_num_prefix_cache_tokens(
-      static_cast<size_t>(num_cached_tokens));
+  // PD admission is driven by this already-validated first sequence. Capture
+  // its local match before bootstrap/transfer; incoming KV is not a D hit.
+  request->record_pd_prefix_cache_tokens(num_cached_tokens,
+                                         sequence->num_prefix_cache_tokens());
   if (options_.num_speculative_tokens() > 0) {
     const int32_t slot_id = sequence->get_embedding_block_id();
     if (slot_id < 0) {

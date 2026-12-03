@@ -124,6 +124,10 @@ bool request_output_to_proto(const RequestOutput& output,
     proto_usage->set_num_generated_tokens(usage.num_generated_tokens);
     proto_usage->set_num_total_tokens(usage.num_total_tokens);
     proto_usage->set_num_cached_tokens(usage.num_cached_tokens);
+    if (usage.num_decode_cached_tokens.has_value()) {
+      proto_usage->set_num_decode_cached_tokens(
+          *usage.num_decode_cached_tokens);
+    }
   }
 
   generation->mutable_outputs()->Reserve(

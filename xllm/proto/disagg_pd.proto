@@ -176,8 +176,11 @@ message OutputUsage {
   int32 num_generated_tokens = 2;
   // the total number of tokens used in the request (prompt + completion).
   int32 num_total_tokens = 3;
-  // the number of prompt tokens served from prefix cache.
+  // Prompt tokens skipped by Prefill (including colocated execution).
   int32 num_cached_tokens = 4;
+  // Local prefix reused at remote Decode admission, not Prefill savings.
+  // Missing on non-PD outputs and on older Engines; zero is a measured miss.
+  optional int32 num_decode_cached_tokens = 5;
 }
 
 message LogProbData {

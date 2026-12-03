@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -244,6 +245,13 @@ class Request : public RequestBase {
 
   void record_num_prefix_cache_tokens(size_t num_prefix_cache_tokens);
 
+  // Capture validated prompt-token counts at the remote PD handoff, before
+  // bootstrap or transfer can mutate the Decode sequence. Zero is a sample.
+  void record_pd_prefix_cache_tokens(int32_t prefill_cached_tokens,
+                                     size_t decode_cached_tokens);
+
+  // Prefill work avoided. On remote Decode this is the upstream Prefill count,
+  // not the local match. Decode admission has its own metric and usage field.
   size_t num_prefix_cache_tokens() const { return num_prefix_cache_tokens_; }
 
   // First time this request is selected into a batch. Later steps and
@@ -302,6 +310,10 @@ class Request : public RequestBase {
   bool starved_ = false;
 
   size_t num_prefix_cache_tokens_ = 0;
+
+  // Also identifies a remote PD handoff: local matches must not replace the
+  // Prefill usage once Decode has received it.
+  std::optional<int32_t> num_decode_cached_tokens_;
 
   size_t store_prefetch_tokens_ = 0;
 

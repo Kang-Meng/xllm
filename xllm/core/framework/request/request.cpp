@@ -798,6 +798,7 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   CHECK_LE(num_prefix_cache_tokens_,
            static_cast<size_t>(std::numeric_limits<int32_t>::max()));
   usage.num_cached_tokens = static_cast<int32_t>(num_prefix_cache_tokens_);
+  usage.num_decode_cached_tokens = num_decode_cached_tokens_;
   usage.num_total_tokens = usage.num_prompt_tokens + usage.num_generated_tokens;
 
   RequestOutput output;
@@ -822,20 +823,17 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
 }
 
 void Request::record_num_prefix_cache_tokens() {
-  size_t current_max = 0;
-  for (const auto& seq : sequences()) {
-    current_max = std::max(current_max, seq->num_prefix_cache_tokens());
+  size_t current_max = num_decode_cached_tokens_.value_or(0);
+  if (!num_decode_cached_tokens_.has_value()) {
+    for (const auto& seq : sequences()) {
+      current_max = std::max(current_max, seq->num_prefix_cache_tokens());
+    }
+    record_num_prefix_cache_tokens(current_max);
   }
-  record_num_prefix_cache_tokens(current_max);
   if (prefix_cache_hit_metrics_recorded_) {
     return;
   }
-
-  // Capture both values at this stage's first resolved allocation. The usage
-  // maximum may include upstream PD hits or later rematches, neither of which
-  // belongs to this stage's paired monitoring event.
-  // Schedulers call after successful allocation/restore trimming; matching has
-  // already published the usable logical cursor, even if H2D is still pending.
+  // On remote Decode, report the admission sample, not a later KV rematch.
   record_prefix_cache_hit_metrics(state_.prompt_tokens.size(), current_max);
   prefix_cache_hit_metrics_recorded_ = true;
 }
@@ -843,6 +841,15 @@ void Request::record_num_prefix_cache_tokens() {
 void Request::record_num_prefix_cache_tokens(size_t num_prefix_cache_tokens) {
   num_prefix_cache_tokens_ =
       std::max(num_prefix_cache_tokens_, num_prefix_cache_tokens);
+}
+
+void Request::record_pd_prefix_cache_tokens(int32_t prefill_cached_tokens,
+                                            size_t decode_cached_tokens) {
+  CHECK_GE(prefill_cached_tokens, 0);
+  CHECK_LE(decode_cached_tokens,
+           static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+  num_prefix_cache_tokens_ = static_cast<size_t>(prefill_cached_tokens);
+  num_decode_cached_tokens_ = static_cast<int32_t>(decode_cached_tokens);
 }
 
 void Request::update_connection_status() {

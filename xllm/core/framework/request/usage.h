@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace xllm {
 
@@ -30,8 +31,12 @@ struct Usage {
   // the total number of tokens used in the request (prompt + completion).
   int32_t num_total_tokens = 0;
 
-  // the number of prompt tokens served from prefix cache.
+  // The prompt tokens skipped by Prefill, including colocated execution.
   int32_t num_cached_tokens = 0;
+
+  // The local prefix reused by a remote Decode, not Prefill compute savings.
+  // Present even for a miss; absent when there was no remote Decode sample.
+  std::optional<int32_t> num_decode_cached_tokens;
 };
 
 }  // namespace xllm

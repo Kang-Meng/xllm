@@ -31,6 +31,7 @@ limitations under the License.
 #include <future>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +40,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/metrics.h"
 #include "core/common/public_error.h"
 #include "core/scheduler/perf_model.h"
 #include "core/scheduler/scheduler_test_adapter.h"
@@ -1481,7 +1483,8 @@ TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
       /*src_dp_size=*/1,
       /*src_dp_rank=*/0,
       /*prefill_text_withheld=*/false,
-      bootstrap_embedding));
+      bootstrap_embedding,
+      /*num_cached_tokens=*/2));
 
   ASSERT_EQ(engine.pulled_mappings.size(), 1u);
   EXPECT_EQ(engine.pulled_mappings[0].group_id,
@@ -1517,6 +1520,13 @@ TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
             std::vector<int32_t>({transferred_id}));
   ASSERT_EQ(input.input_params.attention.host.kv_cache_tokens_nums.size(), 1u);
   EXPECT_GT(input.input_params.attention.host.kv_cache_tokens_nums[0], 0);
+
+  const RequestOutput usage_output =
+      request->generate_output(*engine.tokenizer());
+  ASSERT_TRUE(usage_output.usage.has_value());
+  EXPECT_EQ(usage_output.usage->num_cached_tokens, 2);
+  ASSERT_TRUE(usage_output.usage->num_decode_cached_tokens.has_value());
+  EXPECT_EQ(*usage_output.usage->num_decode_cached_tokens, 0);
 }
 
 TEST(DisaggPDSchedulerTest, FirstGenerationQueuesLocalTimingBeforePublication) {
@@ -1630,21 +1640,55 @@ TEST(DisaggPDSchedulerTest, DecodeLatencyUsesCumulativeUpstreamElapsed) {
                 (generated_tokens - 1));
 }
 
-TEST(DisaggPDSchedulerTest, PreservesPrefillCachedTokensOnDecodeRequest) {
-  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
-  TestDisaggPDScheduler scheduler(&engine, make_options());
-  std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
-  Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
-  ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
-
-  ASSERT_TRUE(recv_first_generation(
-      &scheduler, torch::Tensor(), /*num_cached_tokens=*/2));
-
-  std::shared_ptr<Request> queued;
-  ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
-  EXPECT_EQ(queued->num_prefix_cache_tokens(), 2u);
+TEST(DisaggPDSchedulerTest, ReportsPrefillAndDecodeCachedTokensSeparately) {
+  for (const auto& [prefill_hit, decode_hit] :
+       {std::pair<int32_t, int32_t>{0, 4}, {2, 4}, {2, 0}}) {
+    SCOPED_TRACE(prefill_hit);
+    SCOPED_TRACE(decode_hit);
+    FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+    TestDisaggPDScheduler scheduler(&engine, make_decode_options());
+    BlockManagerPool* pool = engine.block_manager_pool();
+    if (decode_hit != 0) {
+      auto seed = make_request({1, 2, 3, 4, 6}, /*req_id=*/"seed");
+      Sequence* seq = seed->sequences().front().get();
+      ASSERT_TRUE(pool->allocate(seq));
+      seq->kv_state().set_kv_cache_tokens_num(seq->num_prompt_tokens());
+      pool->deallocate(seed.get());
+    }
+    auto request = make_request({1, 2, 3, 4, 5});
+    Sequence* sequence = request->sequences().front().get();
+    ASSERT_EQ(scheduler.try_admit(request), DecodeAdmissionResult::ADMITTED);
+    ASSERT_EQ(sequence->num_prefix_cache_tokens(),
+              static_cast<size_t>(decode_hit));
+    ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
+    ASSERT_TRUE(
+        recv_first_generation(&scheduler, torch::Tensor(), prefill_hit));
+    std::shared_ptr<Request> queued;
+    ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
+    auto& kv = sequence->kv_state();
+    if (decode_hit == 0) {
+      // Simulate a later rematch before the metric is recorded.
+      kv.set_shared_blocks_num(BlockType::KV, 2);
+      ASSERT_EQ(sequence->num_prefix_cache_tokens(), 4u);
+    }
+    const double prompt_before =
+        COUNTER_VALUE(prefix_cache_prompt_tokens_total);
+    const double hit_before = COUNTER_VALUE(prefix_cache_hit_tokens_total);
+    queued->record_num_prefix_cache_tokens();
+    queued->record_num_prefix_cache_tokens();
+    EXPECT_EQ(COUNTER_VALUE(prefix_cache_prompt_tokens_total),
+              prompt_before + 5);
+    EXPECT_EQ(COUNTER_VALUE(prefix_cache_hit_tokens_total),
+              hit_before + decode_hit);
+    if (decode_hit == 0) {
+      kv.set_shared_blocks_num(BlockType::KV, 0);
+    }
+    const auto output = queued->generate_output(*engine.tokenizer());
+    ASSERT_TRUE(output.usage.has_value());
+    EXPECT_EQ(output.usage->num_cached_tokens, prefill_hit);
+    EXPECT_EQ(output.usage->num_decode_cached_tokens, decode_hit);
+    pool->deallocate(queued.get());
+  }
 }
 
 TEST(DisaggPDSchedulerTest, DecodePromptCapacityBoundary) {
@@ -1910,7 +1954,8 @@ TEST(DisaggPDSchedulerTest, PermanentDecodeRejectionIsPublicContextError) {
 }
 
 TEST(DisaggPDSchedulerTest, InvalidPrefillCachedTokensFallBackToZero) {
-  for (int32_t num_cached_tokens : {-1, 5}) {
+  for (const int32_t num_cached_tokens :
+       {-1, 5, std::numeric_limits<int32_t>::max()}) {
     FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
     TestDisaggPDScheduler scheduler(&engine, make_options());
     std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
