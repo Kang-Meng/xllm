@@ -82,7 +82,32 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     use_rolling_load_ = LoadConfig::get_instance().enable_rolling_load() &&
                         parallel.tp_size() == 1 && device_.is_privateuseone();
 #endif
-    CHECK_EQ(parallel.vae_size(), 1);
+    const int32_t vae_size = parallel.vae_size();
+    CHECK_GT(vae_size, 0);
+    if (vae_size > 1) {
+      CHECK(parallel.dit_vae_group_ != nullptr);
+      CHECK_EQ(parallel.dit_vae_group_->world_size(), vae_size);
+      const auto layout = parallel.python_group_layouts_.find("dit_vae");
+      CHECK(layout != parallel.python_group_layouts_.end());
+      // `rank_per_group` lists a group's members by group-local rank, so the
+      // decode root is rank 0 of the group that holds the output rank. Only
+      // that group builds a decoder; the others are left without one.
+      const auto& groups = layout->second;
+      const auto output_group = std::find_if(
+          groups.begin(), groups.end(), [](const std::vector<int32_t>& ranks) {
+            return !ranks.empty() && ranks.front() == 0;
+          });
+      CHECK(output_group != groups.end())
+          << "dit_vae groups must be ordered by group-local rank and the group "
+             "holding the output rank must start with it";
+      if (std::find(output_group->begin(),
+                    output_group->end(),
+                    parallel.rank()) != output_group->end()) {
+        vae_group_ = parallel.dit_vae_group_;
+      }
+      CHECK_EQ(output_rank_, vae_group_ != nullptr && vae_group_->rank() == 0)
+          << "the output rank must be the decode root of its VAE group";
+    }
     CHECK(context.get_dit_config().selected_policy == PolicyType::None);
     const int32_t dit_ranks = parallel.tp_size() * parallel.sp_size();
     CHECK(dit_ranks == 1 || world_group_ != nullptr);
@@ -112,9 +137,12 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
         downsample.begin(), downsample.end(), int64_t{1}, std::multiplies<>());
     transformer_ = register_module(
         "transformer", MiniMaxH3ImageTransformer(context, use_rolling_load_));
-    if (output_rank_) {
+    if (output_rank_ || vae_group_ != nullptr) {
       vae_ = register_module(
-          "vae", MiniMaxH3ImageVae(vae_args, device_, spatial_ratio_));
+          "vae",
+          MiniMaxH3ImageVae(vae_args, device_, spatial_ratio_, output_rank_));
+    }
+    if (output_rank_) {
       const auto options = torch::dtype(torch::kFloat32).device(device_);
       pixel_mean_ =
           torch::tensor({0.485f, 0.456f, 0.406f}, options).view({1, 3, 1, 1});
@@ -178,7 +206,7 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
       init_rolling_transformer();
     }
 #endif
-    if (output_rank_) {
+    if (vae_) {
       vae_->load_model(loader->take_component_loader("vae"));
     }
     if (DiTConfig::get_instance().dit_enable_text_encoder()) {
@@ -363,24 +391,35 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
     }
 
     DiTForwardOutput output;
-    if (output_rank_) {
-      torch::Tensor latent = generated
-                                 .reshape({1,
-                                           height / patch_height_,
-                                           width / patch_width_,
-                                           channels_,
-                                           patch_height_,
-                                           patch_width_})
-                                 .permute({0, 3, 1, 4, 2, 5})
-                                 .reshape({1, channels_, 1, height, width});
-      torch::Tensor decoded =
-          (vae_->decode(latent).squeeze(2) * pixel_std_ + pixel_mean_)
-              .clamp(0.0, 1.0);
-      decoded = resize((decoded * 255.0).floor(), params.height, params.width)
-                    .round()
-                    .clamp(0.0, 255.0)
-                    .div(255.0);
-      output.tensors.emplace_back(std::move(decoded));
+    if (vae_) {
+      torch::Tensor latent;
+      if (output_rank_) {
+        latent = generated
+                     .reshape({1,
+                               height / patch_height_,
+                               width / patch_width_,
+                               channels_,
+                               patch_height_,
+                               patch_width_})
+                     .permute({0, 3, 1, 4, 2, 5})
+                     .reshape({1, channels_, 1, height, width});
+      } else {
+        latent = torch::empty({1, channels_, 1, height, width}, options);
+      }
+      if (vae_group_ != nullptr) {
+        latent = latent.contiguous();
+        vae_group_->broadcast(latent, /*root_rank=*/0);
+      }
+      torch::Tensor decoded = vae_->decode(latent, vae_group_);
+      if (output_rank_) {
+        decoded =
+            (decoded.squeeze(2) * pixel_std_ + pixel_mean_).clamp(0.0, 1.0);
+        decoded = resize((decoded * 255.0).floor(), params.height, params.width)
+                      .round()
+                      .clamp(0.0, 255.0)
+                      .div(255.0);
+        output.tensors.emplace_back(std::move(decoded));
+      }
     }
     if (world_group_ != nullptr && world_group_->world_size() > 1) {
       torch::Tensor barrier = torch::zeros({1}, options);
@@ -699,9 +738,10 @@ class MiniMaxH3ImagePipelineImpl final : public torch::nn::Module {
   }
 
   torch::Device device_;
-  // The DiT runtime owns the group for the lifetime of the pipeline.
+  // The DiT runtime owns the groups for the lifetime of the pipeline.
   ProcessGroup* world_group_;
   ProcessGroup* text_encoder_group_;
+  ProcessGroup* vae_group_ = nullptr;
   bool output_rank_;
   bool use_rolling_load_ = false;
   int64_t patch_height_ = 0;

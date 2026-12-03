@@ -32,12 +32,14 @@ limitations under the License.
 
 #include "core/framework/dit_model_loader.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/npu_ops_api.h"
 #endif
 #include "models/dit/transformers/transformer_minimax_h3.h"
+#include "models/dit/utils/minimax_h3_vae_tile_window.h"
 #include "models/model_registry.h"
 
 namespace xllm::minimax_h3_image_vae {
@@ -751,7 +753,8 @@ inline torch::Tensor blend(const torch::Tensor& left,
   torch::Tensor right_weight =
       (positions / static_cast<double>(blend_extent)).view(shape);
   torch::Tensor left_tail =
-      left.slice(dimension, left.size(dimension) - blend_extent);
+      left.slice(dimension, left.size(dimension) - blend_extent)
+          .to(right.scalar_type());
   torch::Tensor right_head = right.slice(dimension, 0, blend_extent);
   torch::Tensor blended = left_tail * left_weight + right_head * right_weight;
   if (blend_extent == right.size(dimension)) {
@@ -770,7 +773,7 @@ inline torch::Tensor stitch_tiles(
     std::vector<torch::Tensor> result_row;
     result_row.reserve(tiles[row].size());
     for (size_t column = 0; column < tiles[row].size(); ++column) {
-      torch::Tensor tile = tiles[row][column];
+      torch::Tensor tile = tiles[row][column].to(torch::kFloat32);
       if (row > 0) {
         tile = blend(tiles[row - 1][column],
                      tile,
@@ -1109,20 +1112,23 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
  public:
   MiniMaxH3ImageVaeImpl(const ModelArgs& args,
                         const torch::Device& device,
-                        int64_t spatial_ratio)
+                        int64_t spatial_ratio,
+                        bool load_encoder)
       : spatial_ratio_(spatial_ratio), channels_(args.latent_channels()) {
-    encoder_ =
-        register_module("encoder", minimax_h3_image_vae::Encoder3d(args));
-    quant_conv_ = register_module(
-        "quant_conv",
-        minimax_h3_image_vae::Conv3d1x1(2 * channels_, 2 * channels_));
+    if (load_encoder) {
+      encoder_ =
+          register_module("encoder", minimax_h3_image_vae::Encoder3d(args));
+      quant_conv_ = register_module(
+          "quant_conv",
+          minimax_h3_image_vae::Conv3d1x1(2 * channels_, 2 * channels_));
+      encoder_->to(device, torch::kFloat32);
+      quant_conv_->to(device, torch::kFloat32);
+    }
     post_quant_conv_ =
         register_module("post_quant_conv",
                         minimax_h3_image_vae::Conv3d1x1(channels_, channels_));
     decoder_ =
         register_module("decoder", ImageViTDecoder(args, spatial_ratio_));
-    encoder_->to(device, torch::kFloat32);
-    quant_conv_->to(device, torch::kFloat32);
     post_quant_conv_->to(device, torch::kBFloat16);
     decoder_->to_device(device);
     const torch::TensorOptions options =
@@ -1135,6 +1141,8 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
 
   torch::Tensor encode(const torch::Tensor& pixels,
                        torch::Generator& generator) {
+    CHECK(encoder_)
+        << "MiniMax-H3 image VAE encoder is only loaded on the output rank";
     torch::Tensor moments = tiled_forward(
         pixels, spatial_ratio_, [this](const torch::Tensor& tile) {
           return quant_conv_->forward(encoder_->forward(tile))
@@ -1151,7 +1159,9 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
            latent_std_;
   }
 
-  torch::Tensor decode(const torch::Tensor& latents) {
+  // With a VAE group, only its root returns the stitched image; the other
+  // members return an empty tensor with numel() == 0.
+  torch::Tensor decode(const torch::Tensor& latents, ProcessGroup* vae_group) {
     torch::Tensor denormalized = latents * latent_std_ + latent_mean_;
     return tiled_forward(
         denormalized,
@@ -1159,15 +1169,19 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
         [this](const torch::Tensor& tile) {
           torch::Tensor projected =
               post_quant_conv_->forward(tile.to(torch::kBFloat16)).squeeze(2);
-          return decoder_->forward(projected).unsqueeze(2).to(torch::kFloat32);
+          return decoder_->forward(projected).unsqueeze(2);
         },
-        spatial_ratio_);
+        spatial_ratio_,
+        vae_group);
   }
 
   void load_model(std::unique_ptr<DiTFolderLoader> loader) {
     for (const auto& shard : loader->get_state_dicts()) {
-      encoder_->load_state_dict(shard->get_dict_with_prefix("encoder."));
-      quant_conv_->load_state_dict(shard->get_dict_with_prefix("quant_conv."));
+      if (encoder_) {
+        encoder_->load_state_dict(shard->get_dict_with_prefix("encoder."));
+        quant_conv_->load_state_dict(
+            shard->get_dict_with_prefix("quant_conv."));
+      }
       // The image checkpoint stores a 2D 1x1 kernel. The shared 3D helper
       // operates on a singleton frame and uses the identical channel matrix.
       post_quant_conv_->load_state_dict(shard->get_dict_with_prefix(
@@ -1177,8 +1191,10 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
           }));
       decoder_->load_state_dict(shard->get_dict_with_prefix("decoder."));
     }
-    encoder_->verify_loaded_weights("encoder.");
-    quant_conv_->verify_loaded_weights("quant_conv.");
+    if (encoder_) {
+      encoder_->verify_loaded_weights("encoder.");
+      quant_conv_->verify_loaded_weights("quant_conv.");
+    }
     post_quant_conv_->verify_loaded_weights("post_quant_conv.");
     decoder_->verify_loaded_weights("decoder.");
   }
@@ -1188,27 +1204,73 @@ class MiniMaxH3ImageVaeImpl final : public torch::nn::Module {
   torch::Tensor tiled_forward(const torch::Tensor& input,
                               int64_t output_divisor,
                               const RunTile& run_tile,
-                              int64_t input_divisor = 1) const {
+                              int64_t input_divisor = 1,
+                              ProcessGroup* vae_group = nullptr) const {
     constexpr int64_t kTileSize = 256;
     constexpr int64_t kTileOverlap = 64;
     auto height = minimax_h3_image_vae::split_tiles(
         input.size(3) * input_divisor, kTileSize, kTileOverlap, spatial_ratio_);
     auto width = minimax_h3_image_vae::split_tiles(
         input.size(4) * input_divisor, kTileSize, kTileOverlap, spatial_ratio_);
+    const int64_t row_count = static_cast<int64_t>(height.starts.size());
+    const int64_t column_count = static_cast<int64_t>(width.starts.size());
+    const auto produce_tile = [&](int64_t tile_index) {
+      const size_t row = static_cast<size_t>(tile_index / column_count);
+      const size_t column = static_cast<size_t>(tile_index % column_count);
+      torch::Tensor tile = input
+                               .narrow(/*dim=*/3,
+                                       height.starts[row] / input_divisor,
+                                       height.lengths[row] / input_divisor)
+                               .narrow(/*dim=*/4,
+                                       width.starts[column] / input_divisor,
+                                       width.lengths[column] / input_divisor);
+      return run_tile(tile);
+    };
+
+    torch::Tensor gathered;
+    if (vae_group != nullptr) {
+      const int64_t tile_count = row_count * column_count;
+      const int64_t world_size = vae_group->world_size();
+      const int64_t rank = vae_group->rank();
+      // Every rank joins the same gather. A grid smaller than the group pads
+      // the task list with repeated tiles, which are never read, so whether a
+      // collective runs here never depends on the requested image size.
+      const int64_t task_count = std::max(tile_count, world_size);
+      const int64_t local_capacity =
+          minimax_h3_video::rank_major_tile_capacity(task_count, world_size);
+      const auto padded_tile = [&produce_tile, tile_count](int64_t tile_index) {
+        return produce_tile(std::min(tile_index, tile_count - 1));
+      };
+      const auto select_frames = [](const torch::Tensor& tile) {
+        return minimax_h3_video::FrameSelection{.first_count =
+                                                    tile.size(/*dim=*/2)};
+      };
+      const auto gather_tiles = [vae_group](const torch::Tensor& local_tiles) {
+        return vae_group->allgather_base_sync(local_tiles);
+      };
+      gathered = minimax_h3_video::gather_rank_major_tiles(task_count,
+                                                           local_capacity,
+                                                           world_size,
+                                                           rank,
+                                                           padded_tile,
+                                                           select_frames,
+                                                           gather_tiles);
+      if (rank != 0) {
+        return torch::empty({0}, input.options());
+      }
+    }
+
     std::vector<std::vector<torch::Tensor>> tiles;
     tiles.reserve(height.starts.size());
-    for (size_t row = 0; row < height.starts.size(); ++row) {
+    for (int64_t row = 0; row < row_count; ++row) {
       auto& tile_row = tiles.emplace_back();
       tile_row.reserve(width.starts.size());
-      for (size_t column = 0; column < width.starts.size(); ++column) {
-        torch::Tensor tile = input
-                                 .narrow(/*dim=*/3,
-                                         height.starts[row] / input_divisor,
-                                         height.lengths[row] / input_divisor)
-                                 .narrow(/*dim=*/4,
-                                         width.starts[column] / input_divisor,
-                                         width.lengths[column] / input_divisor);
-        tile_row.emplace_back(run_tile(tile));
+      for (int64_t column = 0; column < column_count; ++column) {
+        const int64_t tile_index = row * column_count + column;
+        tile_row.emplace_back(
+            gathered.defined()
+                ? minimax_h3_video::rank_major_tile(gathered, tile_index)
+                : produce_tile(tile_index));
       }
     }
     for (int64_t& overlap : height.overlaps) {
