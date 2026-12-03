@@ -612,6 +612,19 @@ TrimOutcome trim_flat_kv_linear(std::vector<ProbeResult> probes) {
   return out;
 }
 
+size_t swa_prefix_token_limit(const Sequence& sequence) {
+  const size_t num_tokens = sequence.num_tokens();
+  size_t limit = num_tokens == 0 ? 0 : num_tokens - 1;
+  // Leave the final token to compute. Sampling also needs the hidden state
+  // immediately before each requested position, which a KV hit cannot supply.
+  for (const SampleSlot& slot : sequence.sample_slots()) {
+    const size_t source_position =
+        slot.token_position == 0 ? 0 : slot.token_position - 1;
+    limit = std::min(limit, source_position);
+  }
+  return limit;
+}
+
 // SWA_KV: cross-leaf min -> largest-block clamp -> SWA tail-continuity
 // (fallback in complete KV blocks) -> per-leaf trim.
 TrimOutcome trim_swa_kv(std::vector<ProbeResult> probes,
@@ -757,12 +770,8 @@ size_t CompositeBlockManager::prefix_hit_tokens(
       auto kv = take_probe(probes, BlockType::KV);
       return kv.has_value() ? kv->blocks.size() * kv->block_size : 0;
     }
-    size_t max_tokens = sequence.num_tokens() - 1;
-    for (const SampleSlot& slot : sequence.sample_slots()) {
-      max_tokens = std::min(
-          max_tokens, slot.token_position == 0 ? 0 : slot.token_position - 1);
-    }
-    return trim_swa_kv(std::move(probes), max_tokens).safe_hit_tokens;
+    return trim_swa_kv(std::move(probes), swa_prefix_token_limit(sequence))
+        .safe_hit_tokens;
   }
   if (combination_ == LeafCombination::FLAT_KV_LINEAR) {
     return trim_flat_kv_linear(std::move(probes)).safe_hit_tokens;
@@ -825,16 +834,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(
         probes.clear();
         break;
       }
-      size_t max_prefix_tokens =
-          seq->tokens().empty() ? 0 : seq->tokens().size() - 1;
-      // KV aliases do not retain hidden states needed by /v1/sample. Keep the
-      // earliest selector's preceding token in the next forward.
-      for (const SampleSlot& slot : seq->sample_slots()) {
-        const size_t source_position =
-            slot.token_position == 0 ? 0 : slot.token_position - 1;
-        max_prefix_tokens = std::min(max_prefix_tokens, source_position);
-      }
-      trimmed = trim_swa_kv(std::move(probes), max_prefix_tokens);
+      trimmed = trim_swa_kv(std::move(probes), swa_prefix_token_limit(*seq));
       break;
     }
     case LeafCombination::UNSUPPORTED:
