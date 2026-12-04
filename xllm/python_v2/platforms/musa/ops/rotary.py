@@ -14,78 +14,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 import torch.nn as nn
-
-
-class RotaryEmbedding(nn.Module):
-    """Holds the NEOX-style RoPE cos/sin cache in the exact layout the fused
-    ``xllm_ops.fused_qk_norm_rope`` kernel expects.
-
-    ``cos_sin_cache`` is a single ``[max_position, head_dim]`` tensor whose first
-    ``head_dim/2`` columns are ``cos(freqs)`` and last ``head_dim/2`` are
-    ``sin(freqs)`` (``freqs = outer(positions, inv_freq)``). This matches C++
-    ``MRotaryEmbedding::precomputed_cos_sin_cache()`` so both paths use identical
-    rotary tables. Built on ``device`` in the model dtype to match C++ exactly.
-    """
-
-    cos_sin_cache: torch.Tensor
-
-    def __init__(
-        self,
-        head_dim: int,
-        max_position: int,
-        rope_theta: float,
-        dtype: torch.dtype | None = None,
-        device: torch.device | str | None = None,
-    ) -> None:
-        super().__init__()
-        self.head_dim = head_dim
-        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
-        t = torch.arange(max_position, dtype=torch.float32, device=device)
-        freqs = torch.outer(t, inv_freq)  # [max_position, head_dim/2]
-        cos_half = freqs.cos()  # [max_position, head_dim/2]
-        sin_half = freqs.sin()
-        if dtype is not None:
-            cos_half = cos_half.to(dtype)
-            sin_half = sin_half.to(dtype)
-
-        cos_sin_cache = torch.cat([cos_half, sin_half], dim=-1)
-        self.register_buffer("cos_sin_cache", cos_sin_cache.contiguous(), persistent=False)
-
-    def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Index into the cache and return per-token (cos, sin).
-
-        Returns cos/sin as ``[1, num_tokens, 1, head_dim]``.
-        """
-        num_tokens = positions.size(0)
-        cos_half, sin_half = self.cos_sin_cache.index_select(0, positions.to(torch.long)).chunk(2, dim=-1)
-        cos = torch.cat((cos_half, cos_half), dim=-1).view(1, num_tokens, 1, self.head_dim)
-        sin = torch.cat((sin_half, sin_half), dim=-1).view(1, num_tokens, 1, self.head_dim)
-        return cos, sin
-
-
-def gather_half_rope_cos_sin(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather per-token ``(cos_half, sin_half)`` rows from a cache built by
-    :class:`RotaryEmbedding` (first half cos, second half sin)."""
-    cos_sin = cos_sin_cache.index_select(0, positions.to(torch.long))
-    half = cos_sin.size(-1) // 2
-    return cos_sin[..., :half], cos_sin[..., half:]
-
-
-def apply_rotary_half(x: torch.Tensor, half_cos: torch.Tensor, half_sin: torch.Tensor) -> torch.Tensor:
-    """NEOX rotate-half RoPE from half-width cos/sin rows.
-
-    ``x``: [num_tokens, num_heads, head_dim]; ``half_cos``/``half_sin``:
-    [num_tokens, head_dim // 2] (as returned by :func:`gather_half_rope_cos_sin`),
-    broadcast over heads.
-    """
-    cos = half_cos.unsqueeze(1)
-    sin = half_sin.unsqueeze(1)
-    half = half_cos.size(-1)
-    x1 = x[..., :half]
-    x2 = x[..., half:]
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
 class PartialRotaryEmbedding(nn.Module):
@@ -99,12 +31,31 @@ class PartialRotaryEmbedding(nn.Module):
         rope_theta: float,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        mrope_section: Sequence[int] = (),
+        mrope_interleaved: bool = False,
     ) -> None:
         super().__init__()
         if rotary_dim <= 0 or rotary_dim % 2 or rotary_dim > head_dim:
             raise ValueError("partial rotary dimension must be positive, even, and within head_dim")
         self.head_dim = head_dim
         self.rotary_dim = rotary_dim
+        self.mrope_section = tuple(mrope_section)
+        self.mrope_interleaved = mrope_interleaved
+        half = rotary_dim // 2
+        if self.mrope_section and (len(self.mrope_section) != 3 or sum(self.mrope_section) != half):
+            raise ValueError("mRoPE sections must cover the half rotary dimension")
+        axis = torch.zeros(half, dtype=torch.long, device=device)
+        if self.mrope_section:
+            if mrope_interleaved:
+                for index, count in enumerate(self.mrope_section[1:], 1):
+                    axis[index : count * 3 : 3] = index
+            else:
+                start = 0
+                for index, count in enumerate(self.mrope_section):
+                    axis[start : start + count] = index
+                    start += count
+        self.register_buffer("_mrope_axes", axis, persistent=False)
         inv_freq = 1.0 / (
             rope_theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
         )
@@ -131,8 +82,19 @@ class PartialRotaryEmbedding(nn.Module):
 
     def forward(self, positions: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
         rotary, passthrough = value.split((self.rotary_dim, self.head_dim - self.rotary_dim), dim=-1)
-        cached = self.cos_sin_cache.index_select(0, positions.to(torch.long))
         half = self.rotary_dim // 2
+        if positions.ndim == 1:
+            cached = self.cos_sin_cache.index_select(0, positions.to(torch.long))
+        else:
+            if positions.ndim != 2 or positions.shape[0] != 3 or not self.mrope_section:
+                raise ValueError("mRoPE positions require [3, tokens] and three configured sections")
+            cached_axes = self.cos_sin_cache.index_select(0, positions.to(torch.long).reshape(-1)).view(
+                3, positions.shape[1], -1
+            )
+            columns = torch.arange(half, device=positions.device)
+            cos_half = cached_axes[self._mrope_axes, :, columns].transpose(0, 1)
+            sin_half = cached_axes[self._mrope_axes, :, columns + half].transpose(0, 1)
+            cached = torch.cat((cos_half, sin_half), dim=-1)
         cos = torch.cat((cached[..., :half], cached[..., :half]), dim=-1).unsqueeze(1)
         sin = torch.cat((cached[..., half:], cached[..., half:]), dim=-1).unsqueeze(1)
         rotated = rotary * cos + self._rotate_half(rotary) * sin

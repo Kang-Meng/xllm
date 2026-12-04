@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
+#include "core/layers/common/attention_metadata.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "core/runtime/params_utils.h"
 #include "core/scheduler/disagg_pd_scheduler.h"
@@ -66,6 +67,66 @@ class ConstraintSnapshotTransportTest : public ::testing::Test {
  private:
   bool previous_contiguous_ = false;
 };
+
+#if defined(USE_MUSA)
+TEST_F(ConstraintSnapshotTransportTest, PagedHostMirrorsRespectGraphOwnership) {
+  ForwardInput input;
+  auto& params = input.input_params;
+  params.attn_metadata = std::make_shared<layer::AttentionMetadata>();
+  const auto plan = params.attn_metadata;
+  auto& mirror = plan->fa3_metadata;
+  mirror.paged_kv_indptr_host = torch::tensor({0, 1}, torch::kInt32);
+  mirror.paged_kv_indices_host = torch::tensor({2}, torch::kInt32);
+  mirror.paged_kv_last_page_len_host = torch::tensor({3}, torch::kInt32);
+  params.attention.host.paged_kv_indptr = torch::tensor({0, 2}, torch::kInt32);
+  params.attention.host.paged_kv_indices = torch::tensor({4, 5}, torch::kInt32);
+  params.attention.host.paged_kv_last_page_len =
+      torch::tensor({7}, torch::kInt32);
+  bool is_creator = false;
+  const std::string name =
+      ForwardSharedMemoryManager::create_unique_name("paged_host_mirrors",
+                                                     /*dp_group=*/0,
+                                                     ForwardType::RAW_INPUT,
+                                                     /*rank=*/0);
+  ForwardSharedMemoryManager writer(
+      name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
+  bool is_reader_creator = false;
+  ForwardSharedMemoryManager reader(
+      name, /*size=*/1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
+  for (const auto& [metadata, is_graph_plan] :
+       {std::pair{std::shared_ptr<layer::AttentionMetadata>{}, false},
+        std::pair{plan, false},
+        std::pair{plan, true}}) {
+    params.attn_metadata = metadata;
+    plan->enable_cuda_graph = is_graph_plan;
+    params.attention.device.paged_kv_indptr =
+        is_graph_plan ? mirror.paged_kv_indptr_host
+                      : torch::tensor({0, 2}, torch::kInt32);
+    params.attention.device.paged_kv_indices =
+        is_graph_plan ? mirror.paged_kv_indices_host
+                      : torch::tensor({8, 9}, torch::kInt32);
+    params.attention.device.paged_kv_last_page_len =
+        is_graph_plan ? mirror.paged_kv_last_page_len_host
+                      : torch::tensor({3}, torch::kInt32);
+    ASSERT_TRUE(writer.input_write(input));
+    ForwardInput restored;
+    ASSERT_TRUE(reader.input_read(restored, torch::Device(torch::kCPU)));
+    EXPECT_EQ(restored.input_params.attn_metadata, nullptr);
+    EXPECT_TRUE(
+        torch::equal(restored.input_params.attention.host.paged_kv_indptr,
+                     is_graph_plan ? mirror.paged_kv_indptr_host
+                                   : params.attention.host.paged_kv_indptr));
+    EXPECT_TRUE(
+        torch::equal(restored.input_params.attention.host.paged_kv_indices,
+                     is_graph_plan ? mirror.paged_kv_indices_host
+                                   : params.attention.host.paged_kv_indices));
+    EXPECT_TRUE(torch::equal(
+        restored.input_params.attention.host.paged_kv_last_page_len,
+        is_graph_plan ? mirror.paged_kv_last_page_len_host
+                      : params.attention.host.paged_kv_last_page_len));
+  }
+}
+#endif
 
 TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV16WithAndWithoutIds) {
   ForwardInput input;

@@ -159,6 +159,21 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
     }
   }
 #endif
+#if defined(USE_MUSA)
+  const auto& execution_config = ExecutionConfig::get_instance();
+  if (ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      execution_config.enable_graph() &&
+      (options_.instance_role() == InstanceRole::DEFAULT ||
+       options_.instance_role() == InstanceRole::DECODE)) {
+    if (execution_config.disable_graph_warmup()) {
+      LOG(INFO)
+          << "MUSA graph warmup disabled; decode will use eager execution";
+    } else {
+      warmup_decode_for_graph();
+    }
+  }
+#endif
 }
 
 // ---------------------- dump to file-----------------------

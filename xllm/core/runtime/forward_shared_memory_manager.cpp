@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #if defined(USE_MUSA)
+#include "core/layers/common/attention_metadata_builder.h"
 #include "layers/common/attention_metadata.h"
 #endif
 #include "platform/stream.h"
@@ -2448,27 +2449,18 @@ inline void deserialize_forward_input_payload(
                          input_params.attention.host.kv_seq_lens,
                          stream);
 #if defined(USE_MUSA)
-  torch::Tensor paged_kv_indptr_host;
-  torch::Tensor paged_kv_indices_host;
-  torch::Tensor paged_kv_last_page_len_host;
   read_tensor_and_host(context,
                        input_params.attention.device.paged_kv_indptr,
-                       paged_kv_indptr_host,
+                       input_params.attention.host.paged_kv_indptr,
                        stream);
   read_tensor_and_host(context,
                        input_params.attention.device.paged_kv_indices,
-                       paged_kv_indices_host,
+                       input_params.attention.host.paged_kv_indices,
                        stream);
   read_tensor_and_host(context,
                        input_params.attention.device.paged_kv_last_page_len,
-                       paged_kv_last_page_len_host,
+                       input_params.attention.host.paged_kv_last_page_len,
                        stream);
-  auto attn_metadata = std::make_shared<layer::AttentionMetadata>();
-  attn_metadata->fa3_metadata.paged_kv_indptr_host = paged_kv_indptr_host;
-  attn_metadata->fa3_metadata.paged_kv_indices_host = paged_kv_indices_host;
-  attn_metadata->fa3_metadata.paged_kv_last_page_len_host =
-      paged_kv_last_page_len_host;
-  input_params.attn_metadata = std::move(attn_metadata);
 #else
   read_tensor(context, input_params.attention.device.paged_kv_indptr, stream);
   read_tensor(context, input_params.attention.device.paged_kv_indices, stream);
@@ -3020,27 +3012,31 @@ inline void serialize_forward_input_sections(
   if (input_params.attn_metadata != nullptr) {
     fa3_metadata = &input_params.attn_metadata->fa3_metadata;
   }
-  const torch::Tensor paged_kv_indptr_host =
-      fa3_metadata == nullptr ? torch::Tensor()
-                              : fa3_metadata->paged_kv_indptr_host;
-  const torch::Tensor paged_kv_indices_host =
-      fa3_metadata == nullptr ? torch::Tensor()
-                              : fa3_metadata->paged_kv_indices_host;
-  const torch::Tensor paged_kv_last_page_len_host =
-      fa3_metadata == nullptr ? torch::Tensor()
-                              : fa3_metadata->paged_kv_last_page_len_host;
-  write_tensor(
-      context,
-      choose_paged_kv_host_or_device_tensor(
-          paged_kv_indptr_host, input_params.attention.device.paged_kv_indptr));
-  write_tensor(context,
-               choose_paged_kv_host_or_device_tensor(
-                   paged_kv_indices_host,
-                   input_params.attention.device.paged_kv_indices));
-  write_tensor(context,
-               choose_paged_kv_host_or_device_tensor(
-                   paged_kv_last_page_len_host,
-                   input_params.attention.device.paged_kv_last_page_len));
+  const bool is_graph_plan = input_params.attn_metadata != nullptr &&
+                             input_params.attn_metadata->enable_cuda_graph;
+  const auto write_paged_kv =
+      [&context, fa3_metadata, is_graph_plan](
+          const torch::Tensor& host,
+          const torch::Tensor& device,
+          torch::Tensor layer::Fa3AttentionMetadata::* mirror_member) {
+        const torch::Tensor mirror = fa3_metadata == nullptr
+                                         ? torch::Tensor()
+                                         : fa3_metadata->*mirror_member;
+        const torch::Tensor selected_source =
+            layer::resolve_paged_kv_source(host, device, mirror, is_graph_plan);
+        write_tensor(
+            context,
+            choose_paged_kv_host_or_device_tensor(selected_source, device));
+      };
+  write_paged_kv(input_params.attention.host.paged_kv_indptr,
+                 input_params.attention.device.paged_kv_indptr,
+                 &layer::Fa3AttentionMetadata::paged_kv_indptr_host);
+  write_paged_kv(input_params.attention.host.paged_kv_indices,
+                 input_params.attention.device.paged_kv_indices,
+                 &layer::Fa3AttentionMetadata::paged_kv_indices_host);
+  write_paged_kv(input_params.attention.host.paged_kv_last_page_len,
+                 input_params.attention.device.paged_kv_last_page_len,
+                 &layer::Fa3AttentionMetadata::paged_kv_last_page_len_host);
 #else
   write_tensor(context, input_params.attention.device.paged_kv_indptr);
   write_tensor(context, input_params.attention.device.paged_kv_indices);

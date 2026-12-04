@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -21,6 +22,18 @@ import torch.nn as nn
 
 if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
+
+
+def lookup_state_tensor(
+    state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict], name: str
+) -> torch.Tensor | None:
+    for state in state_dicts:
+        if isinstance(state, Mapping):
+            if name in state:
+                return state[name]
+        elif state.has(name):
+            return state.get_tensor(name)
+    return None
 
 
 class PyModelBase(nn.Module):

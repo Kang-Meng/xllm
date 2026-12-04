@@ -565,6 +565,14 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
   if (ModelConfig::is_python_model_impl(model_impl)) {
     return std::make_unique<PyCausalLM>(context, /*is_vlm=*/false);
   }
+#elif defined(USE_MUSA)
+  if (ModelConfig::is_python_v2_model_impl(model_impl)) {
+    return std::make_unique<PyCausalLM>(context, /*is_vlm=*/false);
+  }
+  if (ModelConfig::is_python_model_impl(model_impl)) {
+    LOG(ERROR) << "MUSA Python models require --model_impl=python_v2.";
+    return nullptr;
+  }
 #else
   if (ModelConfig::is_python_model_impl(model_impl)) {
     LOG(ERROR) << "--model_impl=python/python_v2 is only supported on CUDA/NPU "

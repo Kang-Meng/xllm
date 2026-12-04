@@ -58,7 +58,8 @@ class InputBatch:
             raise ValueError("Query boundaries must agree with scheduled token counts")
         if self.input_ids.ndim != 1 or self.input_ids.numel() != self.num_tokens_after_padding:
             raise ValueError("Input IDs must match padded token capacity")
-        if self.positions.ndim != 1 or self.positions.numel() != self.num_tokens_after_padding:
+        valid_positions = self.positions.ndim == 1 or (self.positions.ndim == 2 and self.positions.shape[0] == 3)
+        if not valid_positions or self.positions.shape[-1] != self.num_tokens_after_padding:
             raise ValueError("Positions must match padded token capacity")
         if self.is_padding is not None and (
             self.is_padding.dtype != torch.bool or self.is_padding.shape != self.input_ids.shape

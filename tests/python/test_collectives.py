@@ -41,6 +41,15 @@ _MODULE_PATH = Path(__file__).parents[2] / "xllm" / "python" / "distributed" / "
 collectives = load_source_module(_MODULE_PATH, "_xllm_collectives_under_test")
 
 
+@pytest.mark.parametrize("device_type, backend", (("cuda", "nccl"), ("npu", "hccl"), ("musa", "mccl")))
+def test_process_group_backend_matches_device_type(
+    monkeypatch: pytest.MonkeyPatch, device_type: str, backend: str
+) -> None:
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch_musa", SimpleNamespace())
+    assert collectives._backend_for(SimpleNamespace(type=device_type)) == backend
+
+
 @pytest.mark.parametrize("counts", ([0, 2], [0, 0]))
 def test_vision_dp_gather_uses_native_tp_without_python_group(
     monkeypatch: pytest.MonkeyPatch, counts: list[int]

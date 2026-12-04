@@ -27,11 +27,18 @@ limitations under the License.
 
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/sampling/sampler.h"
+#include "core/platform/platform.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
 #include "platform/layer_synchronizer.h"
+
+#if defined(USE_MUSA)
+#include <shared_mutex>
+
+#include "core/platform/cuda/device_capture_lock.h"
+#endif
 
 #if defined(USE_NPU)
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -46,18 +53,28 @@ namespace py = pybind11;
 namespace xllm {
 namespace {
 
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
 class DeviceCaptureGuard final {
  public:
   explicit DeviceCaptureGuard(c10::DeviceIndex device_index)
+#if defined(USE_NPU)
       : lock_(npu::DeviceCaptureLock::get_instance().get_lock(device_index),
-              std::defer_lock) {}
+#else
+      : lock_(cuda::DeviceCaptureLock::get_instance().get_write_lock(
+                  device_index),
+#endif
+              std::defer_lock) {
+  }
 
   void acquire() { lock_.lock(); }
   void release() { lock_.unlock(); }
 
  private:
+#if defined(USE_NPU)
   std::unique_lock<std::mutex> lock_;
+#else
+  std::unique_lock<std::shared_mutex> lock_;
+#endif
 };
 #endif
 
@@ -72,6 +89,7 @@ bool is_unconstrained_greedy(const ModelSamplingInput& input) {
 }
 
 void register_xllm_runtime_module(py::module_& m) {
+  m.attr("platform") = Platform::type_str();
   py::class_<SamplingParameters>(m, "SamplingParameters")
       .def_property_readonly(/*name=*/"sampling_mode",
                              [](const SamplingParameters& params) {
@@ -224,7 +242,7 @@ void register_xllm_runtime_module(py::module_& m) {
     py_causal_lm->eplb_wait_batch_isend_irecv();
   });
 
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
   py::class_<DeviceCaptureGuard>(m, "DeviceCaptureGuard")
       .def(py::init<c10::DeviceIndex>())
       .def("__enter__",
@@ -235,6 +253,8 @@ void register_xllm_runtime_module(py::module_& m) {
               const py::object&,
               const py::object&,
               const py::object&) { guard.release(); });
+#endif
+#if defined(USE_NPU)
   m.def("is_ascend_a3", &kernel::npu::is_ascend_a3);
   py::class_<NPULayerSynchronizerImpl,
              std::shared_ptr<NPULayerSynchronizerImpl>>(m, "LayerSynchronizer")

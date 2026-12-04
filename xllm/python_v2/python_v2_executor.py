@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -87,12 +88,18 @@ class PythonV2Executor:
         acl_graph_decode_batch_size_limit: int | None = None,
     ) -> None:
         config = dict(config)
-        platform = str(config.get("platform", "npu")).strip()
+        native_platform = getattr(sys.modules.get("xllm_runtime"), "platform", None)
+        platform = str(config.get("platform", native_platform) or "").strip()
         if not platform:
-            raise ValueError("python_v2 platform must not be empty")
+            raise ValueError("python_v2 platform must be provided by config or native runtime")
+        if native_platform is not None and platform != native_platform:
+            raise ValueError(
+                f"python_v2 platform {platform!r} does not match native runtime platform {native_platform!r}"
+            )
         config["platform"] = platform
-        distributed_groups = _runtime_distributed_groups(config)
+        config.setdefault("device", platform)
         runtime = initialize_runtime(platform)
+        distributed_groups = _runtime_distributed_groups(config)
         create_executor = getattr(runtime, "create_executor", None)
         if not callable(create_executor):
             raise RuntimeError(f"python_v2 platform runtime {platform!r} does not create executors")

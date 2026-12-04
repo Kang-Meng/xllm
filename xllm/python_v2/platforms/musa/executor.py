@@ -26,6 +26,7 @@ from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
 from xllm.python_v2.model_executor.runtime_input import RuntimeInput
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 
@@ -35,13 +36,14 @@ def _optional(value: object) -> torch.Tensor | None:
         return None
     if not isinstance(value, torch.Tensor):
         raise TypeError("MUSA runtime tensor slots must be tensors or None")
-    return value if value.numel() else None
+    return value
 
 
 def _host_values(value: object) -> tuple[int, ...] | None:
+    """C++ exposes absent host twins as empty vectors, not None."""
     if value is None:
         return None
-    return tuple(int(item) for item in value)  # type: ignore[union-attr]
+    return tuple(int(item) for item in value) or None  # type: ignore[union-attr]
 
 
 def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
@@ -86,10 +88,6 @@ def _dp_execution_context(metadata: object) -> DpExecutionContext | None:
     decode = tuple(bool(value) for value in getattr(metadata, "dp_is_decode", ()))
     if not counts and not decode:
         return None
-    if len(counts) != len(decode):
-        raise ValueError(
-            f"MUSA DP token counts and decode flags must have matching lengths: {len(counts)} != {len(decode)}"
-        )
     return DpExecutionContext(counts, decode)
 
 
@@ -158,8 +156,6 @@ class MusaExecutor:
         config = dict(config)
         config.setdefault("device", "musa")
         config.setdefault("max_seqs_per_batch", int(max_seqs_per_batch))
-        if bool(config.get("enable_graph", False)):
-            raise NotImplementedError("python_v2 MUSA graph execution has not been migrated")
         if bool(config.get("is_draft_engine", False)) or int(config.get("num_speculative_tokens", 0) or 0):
             raise NotImplementedError("python_v2 MUSA speculative execution has not been migrated")
         if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
@@ -181,10 +177,24 @@ class MusaExecutor:
             if group.size() != tp_size or group.rank() != int(config.get("tp_rank", 0)):
                 raise ValueError("MUSA TP process group does not match the model configuration")
         self.model = model
+        self._graph_enabled = bool(config.get("enable_graph", False))
+        self._graph_warmup_pending = False
+        self._cache_binding: tuple[object, ...] | None = None
         self.executor = ModelExecutor.from_model(model, config, platform="musa")
 
     def bind_kv_caches(self, kv_caches: Sequence[object]) -> None:
-        self.executor.bind_kv_caches(normalize_layer_caches(kv_caches))
+        caches = normalize_layer_caches(kv_caches)
+        binding = tuple(
+            None
+            if tensor is None
+            else (tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), tensor.dtype, tensor.device)
+            for cache in caches
+            for tensor in (cache.key, cache.value, cache.conv, cache.ssm)
+        )
+        self.executor.bind_kv_caches(caches)
+        if self._graph_enabled and binding != self._cache_binding:
+            self.reset_graphs()
+        self._cache_binding = binding
 
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         del kv_page_size
@@ -196,14 +206,20 @@ class MusaExecutor:
 
     def reset_graphs(self) -> None:
         self.executor.reset_graphs()
+        self._graph_warmup_pending = False
 
     def warmup(self, inputs: ModelInput) -> None:
         self.executor.warmup(inputs)
 
     @torch.inference_mode()
     def execute(self, request: RuntimeInput) -> object:
+        input_embedding = request.input_embedding
         if request.multimodal_inputs is not None:
-            raise NotImplementedError("python_v2 MUSA multimodal execution has not been migrated")
+            if not isinstance(request.multimodal_inputs, MultimodalInputs):
+                raise TypeError("MUSA VLM requires prepared MultimodalInputs")
+            if input_embedding is not None or request.multimodal_inputs.deepstack_input_embeds is not None:
+                raise ValueError("Qwen3.5 VLM accepts one prepared embedding stream without DeepStack")
+            input_embedding = request.multimodal_inputs.inputs_embeds
         if request.expert_load_data is not None or request.eplb_decode_token_mask is not None:
             raise NotImplementedError("python_v2 MUSA EPLB execution has not been migrated")
         if request.mtp_draft_step or request.draft_load_event_index is not None:
@@ -224,14 +240,19 @@ class MusaExecutor:
             input_ids=request.input_ids,
             positions=request.positions,
             input_batch=batch,
-            input_embedding=request.input_embedding,
+            input_embedding=input_embedding,
             metadata=_attention_metadata_view(request.metadata),
             dp_context=_dp_execution_context(request.metadata),
             layer_synchronizer=request.layer_synchronizer,
             layer_load_context=load_context,
         )
         if request.is_graph_warmup:
-            return self.executor.warmup_one(model_input)
+            warmup_output = self.executor.warmup_one(model_input)
+            self._graph_warmup_pending = self._graph_enabled
+            return warmup_output
+        if self._graph_warmup_pending:
+            self.executor.validate_graph_capture()
+            self._graph_warmup_pending = False
         return self.executor.execute_model(model_input)
 
 

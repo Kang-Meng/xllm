@@ -12,8 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from xllm.python_v2.registry import PipelineRegistration
+from xllm.python_v2.model_executor.execution_pipeline import create_single_model_pipeline
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder
+from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
+from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
+from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
+from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+from xllm.python_v2.registry import ModelResource, PipelineRegistration
 
-MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = ()
+QWEN3_5_REGISTRATION = PipelineRegistration(
+    model_types=("qwen3_5_text", "Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM"),
+    models=(
+        ModelResource(
+            name="main",
+            model_class=Qwen3_5ForCausalLM,
+            metadata_builder_classes=(PagedAttentionMetadataBuilder, GdnMetadataBuilder),
+        ),
+    ),
+    metadata_builder_classes=(),
+    backend_factory=MusaRunnerBackendFactory,
+    pipeline_factory=create_single_model_pipeline,
+)
+QWEN3_5_VL_REGISTRATION = PipelineRegistration(
+    model_types=("qwen3_5", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"),
+    models=(
+        ModelResource(
+            name="main",
+            model_class=Qwen3_5ForConditionalGeneration,
+            metadata_builder_classes=(PagedAttentionMetadataBuilder, GdnMetadataBuilder),
+        ),
+    ),
+    metadata_builder_classes=(),
+    backend_factory=MusaRunnerBackendFactory,
+    pipeline_factory=create_single_model_pipeline,
+)
+MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (QWEN3_5_REGISTRATION, QWEN3_5_VL_REGISTRATION)
 
 __all__ = ["MUSA_REGISTRATIONS"]

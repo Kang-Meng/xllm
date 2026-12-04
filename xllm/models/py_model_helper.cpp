@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kernels/xllm_torch_ops.h"
+#include "core/platform/platform.h"
 
 namespace py = pybind11;
 
@@ -107,11 +108,22 @@ void ensure_python_interpreter() {
         py::module_::import("xllm.python._npu_bootstrap");
       }
 #endif
+      const bool use_python_v2 =
+          Platform::is_musa() && ModelConfig::is_python_v2_model_impl(
+                                     ModelConfig::get_instance().model_impl());
+      const std::string runtime_package =
+          use_python_v2 ? "xllm.python_v2.runtime" : "xllm.python";
       try {
-        py::module_ python_package = py::module_::import("xllm.python");
-        python_package.attr("initialize_runtime")();
+        py::module_ python_package =
+            py::module_::import(runtime_package.c_str());
+        if (use_python_v2) {
+          python_package.attr("initialize_runtime")(Platform::type_str());
+        } else {
+          python_package.attr("initialize_runtime")();
+        }
       } catch (const py::error_already_set& e) {
-        LOG(FATAL) << "Failed to initialize the 'xllm.python' model runtime. "
+        LOG(FATAL) << "Failed to initialize the '" << runtime_package
+                   << "' model runtime. "
                       "Set --python_model_path (or XLLM_PYTHON_MODEL_PATH) to "
                       "the directory containing the 'xllm' package. Error: "
                    << e.what();

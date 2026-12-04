@@ -202,6 +202,15 @@ def test_qwen3_5_config_parses_nested_text_config() -> None:
     assert config.rope_theta == 10_000_000
 
 
+def test_qwen3_5_config_and_builders_reject_invalid_layer_layout() -> None:
+    factories = (Qwen3_5Config.from_dict, GdnMetadataBuilder.from_config, PagedAttentionMetadataBuilder.from_config)
+    for factory in factories:
+        with pytest.raises(ValueError, match="full_attention_interval must be positive"):
+            factory(_config(full_attention_interval=0))
+        with pytest.raises(TypeError, match="layer_types must be a sequence"):
+            factory(_config(layer_types="full_attention"))
+
+
 def test_qwen3_5_full_attention_forward_uses_model_owned_graph(cpu_ops: None) -> None:
     del cpu_ops
     model = Qwen3_5ForCausalLM(_config(num_hidden_layers=1, layer_types=["full_attention"]))

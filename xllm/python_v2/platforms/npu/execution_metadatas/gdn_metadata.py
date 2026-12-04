@@ -24,7 +24,7 @@ import torch
 
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.platforms.npu.ops.cache import LayerCache, normalize_layer_caches
-from xllm.python_v2.utils.utils import merge_text_config
+from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 MEGA_GDN_MTP_MIN_VERIFY_TOKENS = 2
 MEGA_GDN_MTP_MAX_VERIFY_TOKENS = 17
@@ -119,24 +119,7 @@ class GdnMetadataBuilder:
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> GdnMetadataBuilder | None:
         normalized = merge_text_config(config)
-        num_layers = int(normalized.get("n_layers", normalized.get("num_hidden_layers", 0)))
-        layer_types_value = normalized.get("layer_types")
-        if layer_types_value is not None:
-            if not isinstance(layer_types_value, Sequence) or isinstance(layer_types_value, (str, bytes)):
-                raise TypeError("GDN layer_types must be a sequence")
-            layer_types = tuple(str(layer_type) for layer_type in layer_types_value)
-        else:
-            layer_types = ()
-        if not layer_types:
-            full_attention_interval = int(normalized.get("full_attention_interval", 4))
-            if full_attention_interval <= 0:
-                raise ValueError("GDN full-attention interval must be positive")
-            layer_types = tuple(
-                "full_attention" if (layer_id + 1) % full_attention_interval == 0 else "linear_attention"
-                for layer_id in range(num_layers)
-            )
-        if len(layer_types) != num_layers:
-            raise ValueError("GDN layer_types must contain one entry per layer")
+        layer_types = derive_layer_types(normalized)
 
         layer_ids = tuple(
             layer_id for layer_id, layer_type in enumerate(layer_types) if layer_type == "linear_attention"

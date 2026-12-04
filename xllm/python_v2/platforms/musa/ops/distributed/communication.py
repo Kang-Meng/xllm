@@ -65,6 +65,11 @@ def tp_all_reduce(value: torch.Tensor) -> None:
 
 
 def dp_all_true(value: bool, *, device: torch.device | str, world_size: int) -> bool:
+    """Agree on a device boolean with one all-reduce and a scalar read.
+
+    All DP ranks must call collectives in the same order. Missing peers use
+    the initialized c10d group's timeout; the scalar read synchronizes the device.
+    """
     group = _group("dp", device)
     if group.size() != world_size:
         raise ValueError("Data-parallel group size mismatch")

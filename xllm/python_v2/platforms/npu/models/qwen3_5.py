@@ -36,6 +36,7 @@ from xllm.python_v2.platforms.npu.ops.rotary import (
     has_split_qkv_rmsnorm_mrope_specialization,
     split_qkv_rmsnorm_mrope,
 )
+from xllm.python_v2.utils.utils import derive_layer_types
 
 from .base import PyModelBase
 
@@ -93,17 +94,13 @@ class Qwen3_5Config:
             return default
 
         n_layers = int(pick("n_layers", "num_hidden_layers", default=0))
-        interval = int(pick("full_attention_interval", default=4))
-        layer_types = tuple(str(value) for value in pick("layer_types", default=()))
-        if not layer_types:
-            layer_types = tuple(
-                "full_attention" if (layer_id + 1) % interval == 0 else "linear_attention"
-                for layer_id in range(n_layers)
-            )
-        if len(layer_types) != n_layers:
-            raise ValueError("layer_types must contain one entry per hidden layer")
-        if any(layer_type not in ("full_attention", "linear_attention") for layer_type in layer_types):
-            raise ValueError("unsupported Qwen3.5 layer type")
+        layer_types = derive_layer_types(
+            {
+                "n_layers": n_layers,
+                "full_attention_interval": pick("full_attention_interval", default=4),
+                "layer_types": pick("layer_types", default=()),
+            }
+        )
         rope_parameters = source.get("rope_parameters") or {}
         if not isinstance(rope_parameters, dict):
             raise ValueError("rope_parameters must be an object")

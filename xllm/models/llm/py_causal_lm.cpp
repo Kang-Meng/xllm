@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
+#include "core/platform/platform.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/utils.h"
 #include "models/llm/lora_bootstrap.h"
@@ -553,6 +554,9 @@ py::dict PyCausalLM::build_config_dict(
   // models use it to select their weight-format path.
   d["weight_quant_method"] = weight_quant_method_;
   d["device"] = c10::str(device_);
+#if defined(USE_MUSA)
+  d["platform"] = Platform::type_str();
+#endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   if (is_qwen3_5_target_model_type(model_args_.model_type())) {
     d["instance_role"] = DisaggPDConfig::get_instance().instance_role();

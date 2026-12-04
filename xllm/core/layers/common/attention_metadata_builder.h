@@ -29,6 +29,15 @@ namespace layer {
 
 struct AttentionMetadata;
 
+#if defined(USE_MUSA)
+// Select paging input or its graph-plan mirror; callers normalize residency
+// and dtype for metadata construction or transport.
+torch::Tensor resolve_paged_kv_source(const torch::Tensor& host,
+                                      const torch::Tensor& device,
+                                      const torch::Tensor& plan_mirror = {},
+                                      bool is_graph_plan = false);
+#endif
+
 struct AttentionMetadataBuildOptions {
   bool materialize_linear_state_validity = true;
 };

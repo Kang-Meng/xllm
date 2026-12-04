@@ -44,9 +44,6 @@ limitations under the License.
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
-#if defined(USE_MUSA)
-#include "layers/common/attention_metadata.h"
-#endif
 #include "models/vlm/mposition/mposition.h"
 #include "platform/platform.h"
 #include "runtime/params_utils.h"
@@ -1405,23 +1402,22 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   }
 
 #if defined(USE_MUSA)
-  auto paged_kv_indptr_cpu = torch::tensor(state_.paged_kv_indptr, torch::kInt);
-  auto paged_kv_indices_cpu =
+  torch::Tensor paged_kv_indptr_cpu =
+      torch::tensor(state_.paged_kv_indptr, torch::kInt);
+  torch::Tensor paged_kv_indices_cpu =
       torch::tensor(state_.paged_kv_indices, torch::kInt);
-  auto paged_kv_last_page_len_cpu =
+  torch::Tensor paged_kv_last_page_len_cpu =
       torch::tensor(state_.paged_kv_last_page_len, torch::kInt);
+  // to(device) uploads the device slots; the host twins retain these CPU
+  // staging tensors for metadata construction and shared-memory transport.
   input_params.attention.device.paged_kv_indptr = paged_kv_indptr_cpu;
   input_params.attention.device.paged_kv_indices = paged_kv_indices_cpu;
   input_params.attention.device.paged_kv_last_page_len =
       paged_kv_last_page_len_cpu;
-  // This carries FA3 host mirrors, not an executor-prepared graph plan.
-  auto attn_metadata = std::make_shared<layer::AttentionMetadata>();
-  attn_metadata->enable_cuda_graph = false;
-  attn_metadata->fa3_metadata.paged_kv_indptr_host = paged_kv_indptr_cpu;
-  attn_metadata->fa3_metadata.paged_kv_indices_host = paged_kv_indices_cpu;
-  attn_metadata->fa3_metadata.paged_kv_last_page_len_host =
+  input_params.attention.host.paged_kv_indptr = paged_kv_indptr_cpu;
+  input_params.attention.host.paged_kv_indices = paged_kv_indices_cpu;
+  input_params.attention.host.paged_kv_last_page_len =
       paged_kv_last_page_len_cpu;
-  input_params.attn_metadata = std::move(attn_metadata);
 #else
   // for flashinfer
   input_params.attention.device.paged_kv_indptr =

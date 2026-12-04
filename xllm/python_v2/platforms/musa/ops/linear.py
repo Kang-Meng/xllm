@@ -20,6 +20,15 @@ import torch.nn as nn
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 
 
+def prepare_column_parallel_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Copy BF16 [out, in] weights to column-major for torch_musa F.linear.
+
+    This optimizes large output shards at small decode batches, not prefill.
+    Row-parallel input shards retain their checkpoint layout.
+    """
+    return weight.t().contiguous().t()
+
+
 class ColumnParallelLinear(nn.Module):
     """Linear sharded on the output dim (dim 0): each rank owns
     ``[out_per_partition, in]`` and computes its slice of the output. No

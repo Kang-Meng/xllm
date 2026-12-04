@@ -22,12 +22,22 @@ from xllm.python_v2.model_executor.execution_context import ExecutionMetadataBui
 from xllm.python_v2.model_executor.runner import ExecutionBackend, RunnerConfig
 
 from .eager import EagerRunner
+from .musa_graph import Capture, MusaGraphRunner
 
 
 class MusaRunnerBackendFactory:
+    def __init__(self, capture: Capture | None = None) -> None:
+        self._capture = capture
+
     def create(
         self, model: nn.Module, builders: Sequence[ExecutionMetadataBuilder], config: RunnerConfig
     ) -> tuple[ExecutionBackend, ExecutionBackend | None]:
-        if config.enable_graph:
-            raise NotImplementedError("python_v2 MUSA graph execution has not been migrated")
-        return EagerRunner(model, builders), None
+        eager = EagerRunner(model, builders)
+        graph = (
+            MusaGraphRunner(model, builders, config, self._capture)
+            if config.enable_graph
+            and not bool(config.model_config.get("disable_graph_warmup", False))
+            and (config.device.type == "musa" or self._capture is not None)
+            else None
+        )
+        return eager, graph

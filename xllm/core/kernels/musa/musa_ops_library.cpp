@@ -23,7 +23,12 @@ limitations under the License.
 #include <torch/library.h>
 #include <torch/torch.h>
 
+#include <optional>
+#include <tuple>
+#include <utility>
+
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/param.h"
 
 namespace xllm {
 namespace {
@@ -105,6 +110,78 @@ torch::Tensor reshape_paged_cache_op(const torch::Tensor& slot_mapping,
   return key_cache;
 }
 
+torch::Tensor causal_conv1d_decode_op(torch::Tensor x,
+                                      torch::Tensor conv_state,
+                                      torch::Tensor weight,
+                                      torch::Tensor state_indices,
+                                      torch::Tensor query_start_loc) {
+  xllm::kernel::CausalConv1dUpdateParams params;
+  params.x = std::move(x);
+  params.conv_state = std::move(conv_state);
+  params.weight = std::move(weight);
+  params.conv_state_indices = std::move(state_indices);
+  params.query_start_loc = std::move(query_start_loc);
+  params.max_query_len = 1;
+  CHECK_EQ(params.x.dim(), 2);
+  CHECK_EQ(params.x.size(0), params.conv_state_indices->size(0));
+  CHECK_EQ(params.query_start_loc->dim(), 1);
+  CHECK_EQ(params.query_start_loc->numel(), params.x.size(0) + 1);
+  // Providing output storage selects the native fused decode kernel instead
+  // of the composed tensor reference path.
+  torch::Tensor output = torch::empty(params.x.sizes(), params.x.options());
+  return xllm::kernel::musa::causal_conv1d_update(params, output);
+}
+
+torch::Tensor causal_conv1d_prefill_op(const torch::Tensor& x,
+                                       const torch::Tensor& weight,
+                                       const torch::Tensor& conv_state,
+                                       const torch::Tensor& state_indices,
+                                       const torch::Tensor& has_initial_state,
+                                       const torch::Tensor& cu_seqlens) {
+  return kernel::musa::causal_conv1d_prefill(x,
+                                             weight,
+                                             conv_state,
+                                             std::nullopt,
+                                             cu_seqlens,
+                                             state_indices,
+                                             has_initial_state,
+                                             /*silu_activation=*/true);
+}
+
+torch::Tensor gated_layer_norm_op(torch::Tensor x,
+                                  torch::Tensor weight,
+                                  torch::Tensor z,
+                                  double eps) {
+  xllm::kernel::GatedLayerNormParams params;
+  params.x = std::move(x);
+  params.weight = std::move(weight);
+  params.bias = torch::Tensor();
+  params.eps = eps;
+  params.z = std::move(z);
+  params.group_size = -1;
+  params.norm_before_gate = true;
+  params.is_rms_norm = true;
+  return xllm::kernel::musa::gated_layer_norm(params, std::nullopt);
+}
+
+torch::Tensor gemma_rms_norm_op(const torch::Tensor& input,
+                                const torch::Tensor& weight,
+                                double eps) {
+  torch::Tensor output = torch::empty_like(input);
+  kernel::musa::gemma_rms_norm(output, input, weight, eps);
+  return output;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_add_gemma_rms_norm_op(
+    torch::Tensor& input,
+    torch::Tensor& residual,
+    const torch::Tensor& weight,
+    double eps) {
+  torch::Tensor rms_weight = weight;
+  kernel::musa::fused_add_gemma_rms_norm(input, residual, rms_weight, eps);
+  return {input, residual};
+}
+
 }  // namespace
 
 void ensure_xllm_ops_registered() {}
@@ -112,6 +189,22 @@ void ensure_xllm_ops_registered() {}
 }  // namespace xllm
 
 TORCH_LIBRARY(xllm_ops, m) {
+  m.def(
+      "causal_conv1d_decode(Tensor x, Tensor(a!) conv_state, Tensor weight, "
+      "Tensor state_indices, Tensor query_start_loc) -> "
+      "Tensor");
+  m.def(
+      "causal_conv1d_prefill(Tensor x, Tensor weight, Tensor(a!) conv_state, "
+      "Tensor state_indices, Tensor has_initial_state, Tensor cu_seqlens) -> "
+      "Tensor");
+  m.def(
+      "gated_layer_norm(Tensor x, Tensor weight, Tensor z, float eps) -> "
+      "Tensor");
+  m.def("gemma_rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
+  m.def(
+      "fused_add_gemma_rms_norm(Tensor(a!) input, Tensor(b!) residual, Tensor "
+      "weight, float eps) -> (Tensor, Tensor)");
+
   m.def("rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
   m.def(
       "fused_add_rms_norm(Tensor(a!) input, Tensor(b!) residual, Tensor "
@@ -131,6 +224,13 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("causal_conv1d_decode", TORCH_FN(xllm::causal_conv1d_decode_op));
+  m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_op));
+  m.impl("gated_layer_norm", TORCH_FN(xllm::gated_layer_norm_op));
+  m.impl("gemma_rms_norm", TORCH_FN(xllm::gemma_rms_norm_op));
+  m.impl("fused_add_gemma_rms_norm",
+         TORCH_FN(xllm::fused_add_gemma_rms_norm_op));
+
   m.impl("rms_norm", TORCH_FN(xllm::rms_norm));
   m.impl("fused_add_rms_norm", TORCH_FN(xllm::fused_add_rms_norm));
   m.impl("silu_and_mul", TORCH_FN(xllm::silu_and_mul));

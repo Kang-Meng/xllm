@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 
 def merge_text_config(config: Mapping[str, object]) -> dict[str, object]:
@@ -33,4 +33,23 @@ def merge_text_config(config: Mapping[str, object]) -> dict[str, object]:
     return merged
 
 
-__all__ = ["merge_text_config"]
+def derive_layer_types(config: Mapping[str, object]) -> tuple[str, ...]:
+    """Resolve and validate a hybrid model's full/linear attention layout."""
+    count = int(config.get("n_layers", config.get("num_hidden_layers", 0)))
+    interval = int(config.get("full_attention_interval", 4))
+    if interval <= 0:
+        raise ValueError("full_attention_interval must be positive")
+    supplied = config.get("layer_types")
+    if supplied is not None and (not isinstance(supplied, Sequence) or isinstance(supplied, (str, bytes))):
+        raise TypeError("layer_types must be a sequence")
+    kinds = tuple(
+        supplied or ("full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(count))
+    )
+    if len(kinds) != count:
+        raise ValueError("layer_types must contain one entry per layer")
+    if any(kind not in ("full_attention", "linear_attention") for kind in kinds):
+        raise ValueError("Invalid hybrid attention layer type")
+    return kinds
+
+
+__all__ = ["derive_layer_types", "merge_text_config"]

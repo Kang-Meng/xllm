@@ -21,7 +21,12 @@ _PLATFORMS: dict[str, ModuleType] = {}
 
 
 def initialize_runtime(platform: str) -> ModuleType:
-    """Explicit platform selection; unrelated platforms never load their operators."""
+    """Select a platform without importing unrelated platform operators.
+
+    Platform modules provide ``initialize_runtime()`` and ``create_executor(...)``.
+    The C++ runtime creates process groups through ``xllm.python.distributed``;
+    the executor bridge passes these groups to the platform executor.
+    """
     if not platform.isidentifier():
         raise ValueError(f"Invalid platform name: {platform!r}")
     if platform not in _PLATFORMS:

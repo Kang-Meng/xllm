@@ -34,6 +34,18 @@ limitations under the License.
 
 namespace xllm::layer {
 
+#if defined(USE_MUSA)
+torch::Tensor resolve_paged_kv_source(const torch::Tensor& host,
+                                      const torch::Tensor& device,
+                                      const torch::Tensor& plan_mirror,
+                                      bool is_graph_plan) {
+  if (plan_mirror.defined() && (is_graph_plan || !host.defined())) {
+    return plan_mirror;
+  }
+  return host.defined() ? host : device;
+}
+#endif
+
 namespace {
 
 torch::TensorOptions int32_options_like(const torch::Tensor& preferred,
@@ -170,17 +182,20 @@ void populate_fa3_attention_metadata(
   attn_metadata.kv_cu_seq_lens = to_int32_contiguous(kv_cu_seq_lens);
 
   if (!attn_metadata.fa3_metadata.paged_kv_indptr_host.defined()) {
-    attn_metadata.fa3_metadata.paged_kv_indptr_host =
-        to_host_int32_contiguous(params.attention.device.paged_kv_indptr);
+    attn_metadata.fa3_metadata.paged_kv_indptr_host = to_host_int32_contiguous(
+        resolve_paged_kv_source(params.attention.host.paged_kv_indptr,
+                                params.attention.device.paged_kv_indptr));
   }
   if (!attn_metadata.fa3_metadata.paged_kv_indices_host.defined()) {
-    attn_metadata.fa3_metadata.paged_kv_indices_host =
-        to_host_int32_contiguous(params.attention.device.paged_kv_indices);
+    attn_metadata.fa3_metadata.paged_kv_indices_host = to_host_int32_contiguous(
+        resolve_paged_kv_source(params.attention.host.paged_kv_indices,
+                                params.attention.device.paged_kv_indices));
   }
   if (!attn_metadata.fa3_metadata.paged_kv_last_page_len_host.defined()) {
     attn_metadata.fa3_metadata.paged_kv_last_page_len_host =
-        to_host_int32_contiguous(
-            params.attention.device.paged_kv_last_page_len);
+        to_host_int32_contiguous(resolve_paged_kv_source(
+            params.attention.host.paged_kv_last_page_len,
+            params.attention.device.paged_kv_last_page_len));
   }
 
   if (attn_mask.has_value() && attn_mask->dim() == 1) {
@@ -301,24 +316,22 @@ AttentionMetadata build_attention_metadata(
   // attention execution, but the flag itself is no longer carried in metadata.
   AttentionMetadata attn_metadata;
 #if defined(USE_MUSA)
-  if (params.attn_metadata != nullptr) {
+  if (params.attn_metadata != nullptr &&
+      params.attn_metadata->enable_cuda_graph) {
     // The executor refreshes metadata before capture/replay. Only reuse it
     // for the same batch phase and query geometry, preserving persistent views.
-    if (params.attn_metadata->enable_cuda_graph) {
-      CHECK_EQ(params.attn_metadata->is_prefill,
-               params.meta.batch_forward_type.is_prefill());
-      CHECK_EQ(params.attn_metadata->is_chunked_prefill,
-               params.meta.batch_forward_type.is_mixed() ||
-                   params.meta.batch_forward_type.is_chunked_prefill());
-      CHECK_EQ(params.attn_metadata->is_spec_verify, params.is_spec_verify);
-      CHECK_EQ(params.attn_metadata->max_query_len,
-               params.meta.q_max_seq_len == 0 ? 1 : params.meta.q_max_seq_len);
-      CHECK_GE(params.attn_metadata->max_seq_len,
-               std::max<int64_t>(params.meta.kv_max_seq_len,
-                                 params.graph.kv_seq_len_capacity));
-      return *params.attn_metadata;
-    }
-    attn_metadata.fa3_metadata = params.attn_metadata->fa3_metadata;
+    CHECK_EQ(params.attn_metadata->is_prefill,
+             params.meta.batch_forward_type.is_prefill());
+    CHECK_EQ(params.attn_metadata->is_chunked_prefill,
+             params.meta.batch_forward_type.is_mixed() ||
+                 params.meta.batch_forward_type.is_chunked_prefill());
+    CHECK_EQ(params.attn_metadata->is_spec_verify, params.is_spec_verify);
+    CHECK_EQ(params.attn_metadata->max_query_len,
+             params.meta.q_max_seq_len == 0 ? 1 : params.meta.q_max_seq_len);
+    CHECK_GE(params.attn_metadata->max_seq_len,
+             std::max<int64_t>(params.meta.kv_max_seq_len,
+                               params.graph.kv_seq_len_capacity));
+    return *params.attn_metadata;
   }
 #endif
   attn_metadata.q_cu_seq_lens = params.attention.device.q_seq_lens;

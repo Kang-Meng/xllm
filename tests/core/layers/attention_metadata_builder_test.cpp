@@ -420,10 +420,12 @@ TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
     params.attention.device.paged_kv_last_page_len =
         torch::tensor({3, 7}, options);
 
-    params.attn_metadata = std::make_shared<AttentionMetadata>();
-    params.attn_metadata->fa3_metadata.share_fa3_scheduler_metadata = true;
-    params.attn_metadata->fa3_metadata.fa3_scheduler_metadata =
-        torch::tensor({4, 3, 2, 1}, options);
+    params.attention.host.paged_kv_indptr =
+        params.attention.device.paged_kv_indptr.to(torch::kInt32);
+    params.attention.host.paged_kv_indices =
+        params.attention.device.paged_kv_indices.to(torch::kInt32);
+    params.attention.host.paged_kv_last_page_len =
+        params.attention.device.paged_kv_last_page_len.to(torch::kInt32);
 
     AttentionMetadata metadata =
         AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
@@ -455,12 +457,13 @@ TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
               torch::kInt32);
     EXPECT_EQ(metadata.fa3_metadata.paged_kv_last_page_len_host.scalar_type(),
               torch::kInt32);
-    EXPECT_TRUE(metadata.fa3_metadata.share_fa3_scheduler_metadata);
-    EXPECT_TRUE(torch::equal(
-        metadata.fa3_metadata.fa3_scheduler_metadata,
-        params.attn_metadata->fa3_metadata.fa3_scheduler_metadata));
+    EXPECT_EQ(metadata.fa3_metadata.paged_kv_indptr_host.data_ptr(),
+              params.attention.host.paged_kv_indptr.data_ptr());
+    EXPECT_EQ(metadata.fa3_metadata.paged_kv_indices_host.data_ptr(),
+              params.attention.host.paged_kv_indices.data_ptr());
+    EXPECT_EQ(metadata.fa3_metadata.paged_kv_last_page_len_host.data_ptr(),
+              params.attention.host.paged_kv_last_page_len.data_ptr());
 
-    const auto eager_metadata = params.attn_metadata;
     params.attn_metadata = std::make_shared<AttentionMetadata>(metadata);
     params.attn_metadata->enable_cuda_graph = true;
     const AttentionMetadata graph_metadata =
@@ -471,7 +474,7 @@ TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
               metadata.kv_seq_lens.data_ptr());
     EXPECT_EQ(graph_metadata.block_table.data_ptr(),
               metadata.block_table.data_ptr());
-    params.attn_metadata = eager_metadata;
+    params.attn_metadata.reset();
 
     params.meta.num_sequences = 0;
     params.execution_batch.num_tokens = 2;

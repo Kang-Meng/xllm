@@ -15,7 +15,7 @@
 """Tensor-parallel process groups and collectives.
 
 The collectives themselves are hardware-neutral: only the ProcessGroup backend
-differs (NCCL on CUDA, HCCL on NPU), and torch picks it from the device. They
+differs (NCCL on CUDA, HCCL on NPU, MCCL on MUSA), selected from the device. They
 are graph operators so that a compiled graph keeps the communication node in
 place instead of splitting around it.
 """
@@ -74,6 +74,10 @@ _moe_ep_comm_name_cache: dict[str, str] = {}
 def _backend_for(device: torch.device) -> str:
     if device.type == "cuda":
         return "nccl"
+    if device.type == "musa":
+        import torch_musa  # noqa: F401
+
+        return "mccl"
     import torch_npu  # noqa: F401
 
     return "hccl"

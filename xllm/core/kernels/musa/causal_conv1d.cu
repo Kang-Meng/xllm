@@ -609,8 +609,7 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
       col1 = col2;
       col2 = current;
       if (params.silu_activation) {
-        constexpr float kLog2e = 1.4426950408889634f;
-        value = value / (1.0f + exp2f(-value * kLog2e));
+        value = value / (1.0f + expf(-value));
       }
       out[(seq_start + token_offset + token_i) * params.out_l_stride +
           feature * params.out_c_stride] = input_t(value);
@@ -755,7 +754,7 @@ void causal_conv1d_fwd_token_major(const at::Tensor& x,
                                    const at::Tensor& has_initial_state,
                                    bool silu_activation,
                                    int64_t pad_slot_id) {
-  TORCH_CHECK(x.dim() == 2 && x.is_contiguous());
+  CHECK(x.dim() == 2 && x.stride(1) == 1);
   TORCH_CHECK(out.sizes() == x.sizes() && out.is_contiguous());
   TORCH_CHECK(weight.dim() == 2 && weight.size(1) == 4);
   TORCH_CHECK(weight.size(0) == x.size(1));
