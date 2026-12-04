@@ -18,10 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <functional>
-#include <map>
 #include <numeric>
-#include <sstream>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -153,19 +150,6 @@ std::unique_ptr<KVCacheImpl> create_host_kv_cache_impl(
       LOG(FATAL) << "Unsupported non-DSV4 host block type: "
                  << static_cast<int32_t>(type);
   }
-}
-
-std::string int32_vector_string(const std::vector<int32_t>& values) {
-  std::ostringstream oss;
-  oss << "[";
-  for (size_t i = 0; i < values.size(); ++i) {
-    if (i > 0) {
-      oss << ",";
-    }
-    oss << values[i];
-  }
-  oss << "]";
-  return oss.str();
 }
 
 // Allocate standard key/value KV cache for all layers on a single VMM-backed
@@ -395,34 +379,9 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
   }
 
   if (util::is_deepseek_v4_model_type(create_options.model_type())) {
-    std::vector<int32_t> layer_compress_ratios;
-    layer_compress_ratios.reserve(static_cast<size_t>(num_layers));
-    std::map<int32_t, std::string> ratio_shape_summaries;
-    const std::vector<int32_t>& compress_ratios =
-        create_options.compress_ratios();
-
     for (int64_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
-      const int32_t compress_ratio =
-          layer_idx < static_cast<int64_t>(compress_ratios.size())
-              ? compress_ratios[static_cast<size_t>(layer_idx)]
-              : 1;
-      DeepSeekV4KVCacheTensors tensors =
-          create_dsv4_cache_tensors(kv_cache_shape, create_options, layer_idx);
-      layer_compress_ratios.emplace_back(compress_ratio);
-      if (ratio_shape_summaries.find(compress_ratio) ==
-          ratio_shape_summaries.end()) {
-        ratio_shape_summaries.emplace(compress_ratio,
-                                      dsv4_shape_summary(tensors));
-      }
-      kv_caches.emplace_back(tensors);
-    }
-
-    LOG(INFO) << "[DSV4][KVCacheInit] layer_crs: "
-              << int32_vector_string(layer_compress_ratios);
-    for (const std::pair<const int32_t, std::string>& summary :
-         ratio_shape_summaries) {
-      LOG(INFO) << "[DSV4][KVCacheInit] cr_" << summary.first
-                << " shapes: " << summary.second;
+      kv_caches.emplace_back(
+          create_dsv4_cache_tensors(kv_cache_shape, create_options, layer_idx));
     }
     return;
   }

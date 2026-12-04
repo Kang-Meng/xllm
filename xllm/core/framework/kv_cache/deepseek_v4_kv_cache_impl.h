@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
-#include <string>
 #include <vector>
 
 #include "framework/kv_cache/kv_cache_impl.h"
@@ -83,7 +82,5 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& create_options,
     int64_t layer_idx);
-
-std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors);
 
 }  // namespace xllm

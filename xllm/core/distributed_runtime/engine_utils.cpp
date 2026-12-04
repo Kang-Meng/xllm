@@ -235,13 +235,6 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
   std::vector<BlockManagerPool::HostBlockCounts> capacities(dp_size);
   const auto install = [&](uint32_t owner, const CacheBlockCounts& counts) {
     CHECK(!counts.empty()) << "Missing Host cache capacity for DP " << owner;
-    const auto kv = counts.find(BlockType::KV);
-    if (kv != counts.end()) {
-      LOG(INFO) << "Host KV capacity: dp_owner=" << owner
-                << ", blocks=" << kv->second
-                << ", block_tokens=" << block_options.block_size()
-                << ", hbm_blocks=" << block_options.num_blocks();
-    }
     for (const auto& [type, count] : counts) {
       CHECK_GT(count, 0);
       CHECK_LE(count, std::numeric_limits<int32_t>::max());

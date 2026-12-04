@@ -44,10 +44,13 @@ limitations under the License.
 #endif
 
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -134,6 +137,71 @@ constexpr uint32_t TIMEOUT_S = 60;      // second
 constexpr uint32_t TIMEOUT_MS = 60000;  // millisecond
 
 namespace {
+
+void log_worker_cache_shapes(const std::vector<KVCache>& caches,
+                             const KVCacheCreateOptions& options,
+                             int32_t worker_rank,
+                             const char* model_role,
+                             const char* pool) {
+  // DSV4.1 source and non-source layers can differ even at the same ratio.
+  // Group the actual tensors by role and layout, not by ratio alone.
+  using ShapeKey = std::tuple<bool,
+                              KVCacheTensorRole::Value,
+                              torch::ScalarType,
+                              std::vector<int64_t>,
+                              std::optional<int32_t>>;
+  std::map<ShapeKey, std::vector<int64_t>> layers_by_shape;
+  const bool is_dsv4 = util::is_deepseek_v4_model_type(options.model_type());
+  const std::vector<int32_t>& ratios = options.compress_ratios();
+  for (size_t layer = 0; layer < caches.size(); ++layer) {
+    std::optional<int32_t> compress_ratio;
+    if (is_dsv4) {
+      compress_ratio = layer < ratios.size() ? ratios[layer] : 1;
+    }
+    for (const KVCacheTensor& entry : caches[layer].get_cache_tensors()) {
+      const torch::Tensor& tensor = entry.tensor;
+      layers_by_shape[{tensor.device().is_cpu(),
+                       entry.role,
+                       tensor.scalar_type(),
+                       tensor.sizes().vec(),
+                       compress_ratio}]
+          .emplace_back(static_cast<int64_t>(layer));
+    }
+  }
+  for (const auto& [key, layers] : layers_by_shape) {
+    const auto& [on_host, role, dtype, shape, compress_ratio] = key;
+    LOG(INFO) << "[KVCacheInit] component=worker tier="
+              << (on_host ? "host" : "hbm") << " event=shape pool=" << pool
+              << " worker_rank=" << worker_rank << " model_role=" << model_role
+              << " model_type=" << options.model_type()
+              << " cache_role=" << KVCacheTensorRole(role).to_string()
+              << " shape=" << torch::IntArrayRef(shape)
+              << " dtype=" << torch::toString(dtype)
+              << " layers=" << torch::IntArrayRef(layers)
+              << (compress_ratio.has_value()
+                      ? " compress_ratio=" + std::to_string(*compress_ratio)
+                      : "");
+  }
+}
+
+size_t worker_host_cache_bytes(const std::vector<KVCache>& caches) {
+  // Count each allocation once, even when multiple cache roles alias it.
+  std::unordered_set<const c10::StorageImpl*> storages;
+  size_t bytes = 0;
+  for (const KVCache& cache : caches) {
+    for (const KVCacheTensor& entry : cache.get_cache_tensors()) {
+      const torch::Tensor& tensor = entry.tensor;
+      if (!tensor.device().is_cpu()) {
+        continue;
+      }
+      const auto& storage = tensor.storage();
+      if (storages.emplace(storage.unsafeGetStorageImpl()).second) {
+        bytes += storage.nbytes();
+      }
+    }
+  }
+  return bytes;
+}
 
 // During TP model initialization, each rank loads weights concurrently.
 // MoE weight assembly (especially stack/cat on large expert tensors) runs on
@@ -643,6 +711,41 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         /*load_resident_layer=*/options_.host_cache_enabled());
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
+  }
+  const int32_t worker_rank = parallel_args_.rank();
+  const char* model_role =
+      is_spec_draft_ || options_.is_draft_engine() ? "draft" : "target";
+  // Keep a default shape summary and use verbose logging to inspect layouts
+  // on the other ranks. Host capacity on each owner stays visible at INFO.
+  const bool log_shapes = worker_rank == 0 || VLOG_IS_ON(1);
+  if (log_shapes) {
+    log_worker_cache_shapes(
+        kv_caches_, create_options, worker_rank, model_role, "runtime");
+  }
+  if (create_options.device().is_cpu() ||
+      kv_cache_shape.uses_decode_dsa_host_kv()) {
+    const size_t host_storage_bytes = worker_host_cache_bytes(kv_caches_);
+    if (host_storage_bytes > 0) {
+      LOG(INFO) << "[KVCacheInit] component=worker tier=host event=capacity"
+                << " pool=runtime worker_rank=" << worker_rank
+                << " model_role=" << model_role << " scope=worker"
+                << " allocated_gb=" << host_storage_bytes / kBytesPerGB;
+    }
+  }
+  if (prefill_layerwise_kv_cache_ != nullptr) {
+    if (log_shapes) {
+      log_worker_cache_shapes(prefill_layerwise_kv_cache_->host_caches(),
+                              create_options,
+                              worker_rank,
+                              model_role,
+                              "prefill_layerwise");
+    }
+    if (prefill_layerwise_kv_cache_->owns_host_pool_restore()) {
+      LOG(INFO) << "[KVCacheInit] component=worker tier=host event=capacity"
+                << " pool=prefill_layerwise worker_rank=" << worker_rank
+                << " model_role=" << model_role << " allocated_gb="
+                << prefill_layerwise_kv_cache_->host_bytes() / kBytesPerGB;
+    }
   }
   if (!target_configures_layerwise || options_.host_cache_enabled()) {
     init_hierarchy_kv_cache_transfer(kv_cache_shape, create_options);

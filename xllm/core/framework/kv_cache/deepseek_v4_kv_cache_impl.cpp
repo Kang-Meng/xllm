@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <sstream>
 #include <utility>
 
 #if defined(USE_NPU)
@@ -74,15 +73,6 @@ Dsv4StateCache make_dsv4_state_cache(torch::Tensor packed,
         std::move(packed), std::move(kv), std::move(score));
   }
   return Dsv4StateCache::from_split(std::move(kv), std::move(score));
-}
-
-std::string tensor_shape_string(const torch::Tensor& tensor) {
-  if (!tensor.defined()) {
-    return "undefined";
-  }
-  std::ostringstream oss;
-  oss << tensor.sizes();
-  return oss.str();
 }
 
 }  // namespace
@@ -388,30 +378,6 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
     }
   }
   return tensors;
-}
-
-std::string dsv4_shape_summary(const DeepSeekV4KVCacheTensors& tensors) {
-  std::ostringstream summary;
-  bool first = true;
-  auto append = [&](const char* name, const torch::Tensor& tensor) {
-    if (!tensor.defined()) {
-      return;
-    }
-    if (!first) {
-      summary << ", ";
-    }
-    summary << name << "=" << tensor_shape_string(tensor);
-    first = false;
-  };
-  append("key_cache", tensors.key_cache);
-  append("index_cache", tensors.index_cache);
-  append("indexer_cache_scale", tensors.indexer_cache_scale);
-  append("swa_cache", tensors.swa_cache);
-  append("compress_kv_state", tensors.compress_kv_state);
-  append("compress_score_state", tensors.compress_score_state);
-  append("compress_index_kv_state", tensors.compress_index_kv_state);
-  append("compress_index_score_state", tensors.compress_index_score_state);
-  return summary.str();
 }
 
 }  // namespace xllm

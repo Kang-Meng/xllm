@@ -26,6 +26,8 @@ inline constexpr char kContentLength[] = "Content-Length";
 inline constexpr int32_t kHostRestoreRegistrationTimeoutMs = 1000;
 
 inline constexpr int64_t kBytesPerMiB = 1024 * 1024;
+// Cache capacity logs use GB as shorthand for 1024^3 bytes (GiB).
+inline constexpr double kBytesPerGB = 1024.0 * kBytesPerMiB;
 
 // Reserved row 0 of the linear / SSM state cache, used as the padding slot for
 // padded decode batch rows. This mirrors the KV cache convention, where block

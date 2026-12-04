@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import requests
@@ -17,6 +18,28 @@ def _metric(metrics: str, name: str) -> float:
     if match is None:
         raise ValueError(f"Missing serving metric {name}")
     return float(match.group(1))
+
+
+def _host_kv_usable_blocks(lines: Iterable[str]) -> int:
+    expected = {
+        "component": "scheduler",
+        "tier": "host",
+        "event": "blocks",
+        "dp_rank": "0",
+        "block_type": "kv",
+    }
+    for line in lines:
+        _, marker, record = line.partition("[KVCacheInit]")
+        if not marker:
+            continue
+        fields = dict(field.split("=", 1) for field in record.split() if "=" in field)
+        if not all(fields.get(key) == value for key, value in expected.items()):
+            continue
+        usable_blocks = fields.get("usable_blocks", "")
+        if not usable_blocks.isdecimal() or int(usable_blocks) <= 0:
+            raise AssertionError(f"Invalid Host KV usable_blocks for Store eviction: {usable_blocks!r}")
+        return int(usable_blocks)
+    raise AssertionError("Missing Host KV block counts for DP 0 in [KVCacheInit] logs")
 
 
 def main() -> None:
@@ -83,16 +106,7 @@ def main() -> None:
     )
     if args.mode == "store":
         with args.rank_log.open(errors="replace") as log:
-            host_blocks = next(
-                (
-                    int(match[1])
-                    for line in log
-                    if (match := re.search(r"Host KV capacity: dp_owner=0, blocks=(\d+)", line))
-                ),
-                None,
-            )
-        if not host_blocks:
-            raise AssertionError("Missing Host KV capacity for Store eviction")
+            host_blocks = _host_kv_usable_blocks(log)
         capacity = max(capacity, host_blocks)
     if blocks_per_request < 1 or capacity < blocks_per_request:
         raise AssertionError(f"Invalid cache capacity {capacity} for {seed_tokens} tokens")

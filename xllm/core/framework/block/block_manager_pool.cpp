@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "block_manager_pool.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <limits>
 #include <string_view>
@@ -85,6 +87,7 @@ BlockManagerPool::BlockManagerPool(Options options)
     }
     auto manager = std::make_unique<CompositeBlockManager>(std::move(leaves),
                                                            block_options);
+    log_block_counts(*manager, i, /*dp_count=*/1, "hbm");
     add_pool_metrics(*manager, i, "device");
     block_managers_.emplace_back(std::move(manager));
   }
@@ -445,6 +448,24 @@ BlockManagerPool::~BlockManagerPool() {
   for (const auto& metric : kv_cache_pool_metrics_) {
     set_multi_gauge_value(
         MULTI_GAUGE_kv_cache_pool_occupied_resources, metric.labels_, 0.0);
+  }
+}
+
+void BlockManagerPool::log_block_counts(const CompositeBlockManager& manager,
+                                        int32_t dp_rank,
+                                        int32_t dp_count,
+                                        const char* tier) const {
+  for (const auto& [type, entry] : manager.leaf_entries()) {
+    const BlockManager& leaf = *entry.leaf;
+    LOG(INFO) << "[KVCacheInit] component=scheduler tier=" << tier
+              << " event=blocks model_id=" << options_.model_id()
+              << " model_role="
+              << (options_.is_draft_engine() ? "draft" : "target")
+              << " dp_rank=" << dp_rank << " dp_count=" << dp_count
+              << " block_type=" << block_type_label(type)
+              << " num_blocks=" << leaf.options().num_blocks()
+              << " usable_blocks=" << leaf.num_total_blocks()
+              << " block_size=" << leaf.block_size();
   }
 }
 

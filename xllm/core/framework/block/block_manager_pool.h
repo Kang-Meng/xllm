@@ -171,6 +171,10 @@ class BlockManagerPool : public KVCacheManager {
   std::vector<std::vector<BlockTransferInfo>> swap_block_transfer_infos_;
 
  protected:
+  void log_block_counts(const CompositeBlockManager& manager,
+                        int32_t dp_rank,
+                        int32_t dp_count,
+                        const char* tier) const;
   void add_pool_metrics(const CompositeBlockManager& manager,
                         int32_t dp_rank,
                         const char* memory_type);

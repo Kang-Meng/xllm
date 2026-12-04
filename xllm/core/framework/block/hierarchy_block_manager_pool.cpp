@@ -679,6 +679,7 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
     } else {
       auto manager = std::make_shared<CompositeBlockManager>(
           std::move(per_type), composite->options());
+      log_block_counts(*manager, owner, dp_count_by_owner[owner], "host");
       add_pool_metrics(*manager, i, "host");
       host_block_managers_.emplace_back(std::move(manager));
     }

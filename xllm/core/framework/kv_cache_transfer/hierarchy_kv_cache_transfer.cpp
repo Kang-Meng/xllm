@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/constants.h"
 #include "framework/config/scheduler_config.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -487,6 +488,28 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
           combined_groups.end(), domain_groups.begin(), domain_groups.end());
     }
 
+    // The NPU arena is shared by all local workers; count its allocation
+    // only on the owner. Private Host regions are allocated per worker.
+    if (host_cache_arena_ != nullptr) {
+      if (options_.host_cache_local_rank() == 0) {
+        LOG(INFO) << "[KVCacheInit] component=worker tier=host event=capacity"
+                  << " pool=offload scope=shared_arena worker_rank="
+                  << options_.store_worker_id() << " allocated_gb="
+                  << host_cache_arena_->payload_bytes() / kBytesPerGB;
+      }
+    } else {
+      size_t allocated_bytes = 0;
+      for (const CacheDomain& domain : cache_domains_) {
+        for (const HostPageAlignedRegion& region : domain.host_regions) {
+          allocated_bytes += region.total_bytes;
+        }
+      }
+      LOG(INFO) << "[KVCacheInit] component=worker tier=host event=capacity"
+                << " pool=offload scope=worker worker_rank="
+                << options_.store_worker_id()
+                << " allocated_gb=" << allocated_bytes / kBytesPerGB;
+    }
+
     if (!combined_groups.empty()) {
       HostKVTransferConfig config;
       config.layer_copy_batches = options_.layers_wise_copy_batchs();
@@ -588,6 +611,10 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     kv_cache_store_ = std::make_unique<KVCacheStore>();
     CHECK(kv_cache_store_->init(store_config, std::move(store_index)))
         << "Failed to initialize Mooncake Store.";
+    LOG(INFO) << "[KVCacheInit] component=worker tier=store event=capacity"
+              << " worker_rank=" << options_.store_worker_id()
+              << " endpoint=" << store_local_hostname << " contributed_gb="
+              << store_config.global_segment_size / kBytesPerGB;
     LOG(INFO) << "[Mooncake][StoreEngine] ready, endpoint="
               << store_local_hostname << ", protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
@@ -831,6 +858,11 @@ void HierarchyKVCacheTransfer::allocate_host_kv_groups(
   for (HostKVGroupLayout& group : *groups) {
     const BlockType resource = domain->group_resources.at(group.group_id);
     const int64_t blocks = domain->host_plan.block_counts.at(resource);
+    std::vector<int64_t> layer_ids;
+    layer_ids.reserve(group.layers.size());
+    for (const HostKVLayerLayout& layer : group.layers) {
+      layer_ids.emplace_back(layer.absolute_layer_id);
+    }
     for (const auto& [role, tensor] : group.layers.front().device_roles) {
       torch::Tensor host_tensor;
       if (!domain->canonical_planes.empty()) {
@@ -859,6 +891,17 @@ void HierarchyKVCacheTransfer::allocate_host_kv_groups(
             &host_tensor,
             &domain->host_regions.back());
       }
+      LOG(INFO) << "[KVCacheInit] component=worker tier=host event=shape"
+                << " pool=offload worker_rank=" << options_.store_worker_id()
+                << " model_role="
+                << (domain->role == CacheRole::TARGET ? "target" : "draft")
+                << " model_type=" << domain->create_options.model_type()
+                << " cache_role=" << KVCacheTensorRole(role).to_string()
+                << " shape=" << host_tensor.sizes()
+                << " dtype=" << torch::toString(host_tensor.scalar_type())
+                << " block_type=" << block_type_label(resource)
+                << " group_id=" << group.group_id
+                << " layers=" << torch::IntArrayRef(layer_ids);
       group.host_roles.emplace(role, std::move(host_tensor));
     }
   }
