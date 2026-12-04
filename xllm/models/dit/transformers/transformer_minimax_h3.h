@@ -692,14 +692,29 @@ class H3AdaLayerNormModulationImpl final : public torch::nn::Module {
                                     context.get_tensor_options()));
   }
 
+  // Local projection without the TP output all-gather. Callers batch
+  // these across blocks and gather once, avoiding per-block collectives.
+  torch::ScalarType weight_scalar_type() const {
+    return linear_->weight().scalar_type();
+  }
+  // Local projection from an already-activated (silu'd, cast) time embedding.
+  torch::Tensor forward_local_activated(const torch::Tensor& activated_temb) {
+    return linear_->forward(activated_temb, /*gather=*/false);
+  }
+  // Reshape a gathered projection into the six AdaLN terms.
+  std::vector<torch::Tensor> postprocess(
+      const torch::Tensor& x,
+      const torch::Tensor& adaln_indices) const {
+    torch::Tensor y = x.view({-1, 6 * hidden_size_})
+                          .index_select(/*dim=*/0, adaln_indices)
+                          .unsqueeze(/*dim=*/0);
+    return y.chunk(/*chunks=*/6, /*dim=*/-1);
+  }
   std::vector<torch::Tensor> forward(const torch::Tensor& temb,
                                      const torch::Tensor& adaln_indices) {
     torch::Tensor x =
         linear_->forward(torch::silu(temb).to(linear_->weight().scalar_type()));
-    x = x.view({-1, 6 * hidden_size_})
-            .index_select(/*dim=*/0, adaln_indices)
-            .unsqueeze(/*dim=*/0);
-    return x.chunk(/*chunks=*/6, /*dim=*/-1);
+    return postprocess(x, adaln_indices);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -746,13 +761,22 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
         H3AdaLayerNormModulation(time_embed_dim, hidden_size, context));
   }
 
+  torch::ScalarType adaln_weight_scalar_type() const {
+    return adaln_->weight_scalar_type();
+  }
+  torch::Tensor adaln_forward_local_activated(
+      const torch::Tensor& activated_temb) {
+    return adaln_->forward_local_activated(activated_temb);
+  }
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const torch::Tensor& temb,
                         const torch::Tensor& adaln_indices,
                         const torch::Tensor& cos,
-                        const torch::Tensor& sin) {
+                        const torch::Tensor& sin,
+                        const torch::Tensor* adaln_proj = nullptr) {
     const std::vector<torch::Tensor> chunks =
-        adaln_->forward(temb, adaln_indices);
+        adaln_proj != nullptr ? adaln_->postprocess(*adaln_proj, adaln_indices)
+                              : adaln_->forward(temb, adaln_indices);
     const torch::Tensor& shift_msa = chunks[0];
     const torch::Tensor& scale_msa = chunks[1];
     const torch::Tensor& gate_msa = chunks[2];
@@ -886,6 +910,9 @@ class MiniMaxH3Transformer3DModelImpl final
         << "MiniMax-H3 supports only None, TaylorSeer, FBCache and "
            "FBCacheTaylorSeer cache policies";
     const ParallelArgs& parallel_args = context.get_parallel_args();
+    tp_group_ = parallel_args.dit_tp_group_;
+    batch_adaln_ =
+        parallel_args.tp_size() > 1 && cache_policy == PolicyType::None;
     CHECK(parallel_args.tp_size() == 1 ||
           parallel_args.dit_tp_group_ != nullptr)
         << "MiniMax-H3 TP requires a DiT TP process group";
@@ -1118,19 +1145,41 @@ class MiniMaxH3Transformer3DModelImpl final
           // Blocks replace their input without modifying it in place, so
           // this snapshot preserves the local input for residual-based caches.
           const torch::Tensor original_local_packed = local_packed;
+          torch::Tensor batched_adaln;
+          if (batch_adaln_) {
+            // All blocks share one adaln weight dtype (validate_module_dtype),
+            // so activate the time embedding once instead of per block.
+            const torch::Tensor temb_act =
+                torch::silu(temb).to(blocks_[0]
+                                         ->as<minimax_h3::H3TransformerBlock>()
+                                         ->adaln_weight_scalar_type());
+            std::vector<torch::Tensor> locals;
+            locals.reserve(blocks_->size());
+            for (const auto& block : *blocks_) {
+              locals.push_back(block->as<minimax_h3::H3TransformerBlock>()
+                                   ->adaln_forward_local_activated(temb_act));
+            }
+            batched_adaln = xllm::parallel_state::gather(
+                torch::stack(locals), tp_group_, /*dim=*/-1);
+          }
           exec_cache_step(step_idx, local_packed, original_local_packed, [&]() {
             exec_cached_single_blocks(
                 static_cast<int64_t>(blocks_->size()),
                 local_packed,
                 original_local_packed,
                 [&](int64_t block_idx, const torch::Tensor& block_input) {
+                  torch::Tensor adaln_proj;
+                  if (batch_adaln_) {
+                    adaln_proj = batched_adaln[block_idx];
+                  }
                   return blocks_[block_idx]
                       ->as<minimax_h3::H3TransformerBlock>()
                       ->forward(block_input,
                                 temb,
                                 local_adaln_indices,
                                 rotary.first,
-                                rotary.second);
+                                rotary.second,
+                                batch_adaln_ ? &adaln_proj : nullptr);
                 },
                 /*block_id_offset=*/0,
                 /*use_cfg=*/false,
@@ -1277,6 +1326,8 @@ class MiniMaxH3Transformer3DModelImpl final
   }
 
   torch::TensorOptions options_;
+  ProcessGroup* tp_group_ = nullptr;
+  bool batch_adaln_ = false;
   int64_t heads_;
   int64_t head_dim_;
   int64_t hidden_size_;
