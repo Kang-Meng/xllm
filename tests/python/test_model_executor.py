@@ -2646,8 +2646,12 @@ def test_eager_runner_preserves_qwen_pure_prefill_cp_context_contract() -> None:
     )
 
 
-def test_eager_runner_reuses_cp_plan_only_for_matching_geometry() -> None:
+@pytest.mark.parametrize("mmrs_enabled", [False, True])
+def test_eager_runner_reuses_cp_plan_only_for_matching_geometry(mmrs_enabled: bool) -> None:
     runner = _make_eager_runner()
+    runner.model.modules.assert_not_called()
+    runner.model.modules.return_value = [SimpleNamespace(requires_cp_mmrs=mmrs_enabled)]
+    runner.mmrs_comm_mode = "ai_cpu"
     metadata = SimpleNamespace(
         is_prefill=True,
         is_chunked_prefill=False,
@@ -2664,10 +2668,16 @@ def test_eager_runner_reuses_cp_plan_only_for_matching_geometry() -> None:
 
     runner.model.side_effect = execute_model
     plans = [object(), object(), object()]
-    with patch(
-        "xllm.python.model_executor.runners.eager.build_cp_context",
-        side_effect=plans,
-    ) as build_context:
+    with (
+        patch(
+            "xllm.python.model_executor.runners.eager.build_cp_context",
+            side_effect=plans,
+        ) as build_context,
+        patch(
+            "xllm.python.model_executor.runners.eager.prepare_cp_mmrs_context",
+            side_effect=lambda plan, device, comm_mode: plan,
+        ) as prepare_mmrs,
+    ):
         runner.execute(torch.zeros(8), torch.arange(8), metadata)
         runner.execute(torch.zeros(8), torch.arange(8), metadata)
         metadata.kv_seq_lens_host = torch.tensor([7, 9], dtype=torch.int32)
@@ -2676,6 +2686,10 @@ def test_eager_runner_reuses_cp_plan_only_for_matching_geometry() -> None:
         runner.execute(torch.zeros(8), torch.arange(8), metadata)
 
     assert build_context.call_count == 3
+    assert prepare_mmrs.call_count == (3 if mmrs_enabled else 0)
+    assert runner.model.modules.call_count == 1
+    if mmrs_enabled:
+        assert all(call.args[2] == "ai_cpu" for call in prepare_mmrs.call_args_list)
     assert contexts == [plans[0], plans[0], plans[1], plans[2]]
 
 

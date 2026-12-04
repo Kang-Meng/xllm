@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -151,6 +151,9 @@ class CpContext:
     # [total_global] index into the rank-major all-gather output that restores
     # the original global token order.
     restore_index: torch.Tensor
+    # [cp_size * total_local] inverse of restore_index: global rows in CP
+    # rank-major order. Padding slots gather row zero and are masked locally.
+    rank_major_index: torch.Tensor
     # [total_real_local] local rows carrying a real token (this rank's queries),
     # packed per (sequence, half) in local order. Selects the FIA query rows
     # from the local packed hidden and, reused as a scatter index, writes the
@@ -178,6 +181,9 @@ class CpContext:
     segment_kv_seq_lens_tensor: torch.Tensor
     # True when this forward extends an existing paged-cache prefix.
     has_prefix: bool
+    # Prepared with the CP plan, outside model forward and graph capture.
+    # None for devices/topologies without the fused CP projection capability.
+    hccl_comm_name: str | None = None
 
 
 def build_cp_context(
@@ -216,6 +222,8 @@ def build_cp_context(
         device,
     )
 
+    rank_major_index = restore_index.new_zeros(total_local * cp_size)
+    rank_major_index.index_copy_(0, restore_index, torch.arange(restore_index.numel(), device=device))
     return CpContext(
         cp_size=cp_size,
         cp_rank=cp_rank,
@@ -224,6 +232,7 @@ def build_cp_context(
         shard_gather_index=shard_gather_index,
         shard_valid_mask=shard_valid_mask,
         restore_index=restore_index,
+        rank_major_index=rank_major_index,
         query_index=query_index,
         q_cu_seqlens=q_cu_seqlens,
         q_cu_seqlens_tensor=torch.tensor(q_cu_seqlens, dtype=torch.int32, device=device),
@@ -238,6 +247,16 @@ def build_cp_context(
         ),
         has_prefix=any(kv != q for q, kv in zip(q_seq_lens, kv_seq_lens, strict=True)),
     )
+
+
+def prepare_cp_mmrs_context(ctx: CpContext, device: torch.device, comm_mode: str = "aiv") -> CpContext:
+    """Bind communication before execution, only for an opted-in MMRS model."""
+    comm_name, rank, world_size = distributed.cp_hccl_info(device)
+    if (rank, world_size) != (ctx.cp_rank, ctx.cp_size):
+        raise RuntimeError("CP projection communication group does not match the sharding plan")
+    if not distributed.cp_mmrs_supported(device, comm_mode):
+        return ctx
+    return replace(ctx, hccl_comm_name=comm_name)
 
 
 def cp_shard_rows(x: torch.Tensor, ctx: CpContext) -> torch.Tensor:

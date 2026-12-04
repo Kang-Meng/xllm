@@ -67,6 +67,7 @@ class Runner:
         self.model = model
         self.metadata_builders = tuple(metadata_builders)
         self.eager_runner = EagerRunner(model, attention_backend, config.device)
+        self.eager_runner.mmrs_comm_mode = str(config.model_config.get("mmrs_comm_mode", "aiv"))
         if attention_backend is not None:
             self.eager_runner.cp_size = int(config.model_config.get("cp_size", 1))
             self.eager_runner.cp_rank = int(config.model_config.get("cp_rank", 0))

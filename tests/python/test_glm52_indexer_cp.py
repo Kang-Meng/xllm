@@ -126,6 +126,9 @@ def _build_cp_context(q_lens: list[int], kv_lens: list[int], cp_size: int, cp_ra
             restore_index.append(owner_rank * total_local + local_pos)
     shard = torch.tensor(shard_index, dtype=torch.int64)
     valid = shard >= 0
+    restore = torch.tensor(restore_index, dtype=torch.int64)
+    rank_major = torch.zeros(total_local * cp_size, dtype=torch.int64)
+    rank_major.index_copy_(0, restore, torch.arange(len(restore_index)))
     return CpContext(
         cp_size=cp_size,
         cp_rank=cp_rank,
@@ -133,7 +136,8 @@ def _build_cp_context(q_lens: list[int], kv_lens: list[int], cp_size: int, cp_ra
         shard_index=shard,
         shard_gather_index=shard.clamp_min(0),
         shard_valid_mask=valid,
-        restore_index=torch.tensor(restore_index, dtype=torch.int64),
+        restore_index=restore,
+        rank_major_index=rank_major,
         query_index=torch.tensor(query_index, dtype=torch.int64),
         q_cu_seqlens=q_cu_seqlens,
         q_cu_seqlens_tensor=torch.tensor(q_cu_seqlens, dtype=torch.int32),

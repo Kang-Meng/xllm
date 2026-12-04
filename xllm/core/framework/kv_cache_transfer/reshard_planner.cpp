@@ -16,6 +16,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/reshard_planner.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -757,6 +758,56 @@ Status validate_writer_coverage(
         writer_regions,
     const std::set<CoverageKey>& required_groups,
     const RegionGroups& destination_groups) {
+  // KV blocks need complete coverage within every token stripe. Recurrent
+  // heads instead span CP ranks across those stripes and must be checked
+  // together within their DP replica.
+  RegionGroups partition_destinations = destination_groups;
+  RegionGroups cp_destinations;
+  for (const auto& [group, regions] : writer_regions) {
+    static_cast<void>(group);
+    for (const AtomicLogicalRegion& region : regions) {
+      if (!region.tensor->shard.partitioned_across_cp) {
+        continue;
+      }
+      const auto destination =
+          partition_destinations.find(logical_tensor_key(region));
+      if (destination != partition_destinations.end()) {
+        cp_destinations.emplace(destination->first, destination->second);
+        partition_destinations.erase(destination);
+      }
+    }
+  }
+
+  if (!cp_destinations.empty()) {
+    std::map<int32_t, std::vector<AtomicLogicalRegion>> cp_writers;
+    for (const auto& [group, regions] : writer_regions) {
+      auto& dp_writers = cp_writers[group.first];
+      dp_writers.reserve(dp_writers.size() + regions.size());
+      std::copy_if(
+          regions.begin(),
+          regions.end(),
+          std::back_inserter(dp_writers),
+          [&cp_destinations](const AtomicLogicalRegion& region) {
+            return cp_destinations.contains(logical_tensor_key(region));
+          });
+    }
+    std::set<int32_t> validated_dp_ranks;
+    for (const CoverageKey& group : required_groups) {
+      if (!validated_dp_ranks.emplace(group.first).second) {
+        continue;
+      }
+      const Status cp_coverage = validate_coverage_for_sources(
+          cp_writers[group.first], cp_destinations);
+      if (!cp_coverage.ok()) {
+        return invalid(
+            "source DP rank " + std::to_string(group.first) +
+            " cannot cover CP-sharded destination: " + cp_coverage.message());
+      }
+    }
+  }
+  if (partition_destinations.empty()) {
+    return Status();
+  }
   for (const CoverageKey& group : required_groups) {
     const auto writers_it = writer_regions.find(group);
     if (writers_it == writer_regions.end()) {
@@ -765,8 +816,8 @@ Status validate_writer_coverage(
                      " cannot cover destination: destination logical bytes "
                      "have no source writer");
     }
-    const Status coverage =
-        validate_coverage_for_sources(writers_it->second, destination_groups);
+    const Status coverage = validate_coverage_for_sources(
+        writers_it->second, partition_destinations);
     if (!coverage.ok()) {
       return invalid("source DP rank " + std::to_string(group.first) +
                      ", KV-split rank " + std::to_string(group.second) +
@@ -776,15 +827,14 @@ Status validate_writer_coverage(
   return Status();
 }
 
-bool same_template_key(const StridedRegionTemplate& lhs,
-                       const StridedRegionTemplate& rhs) {
+bool same_template_domain(const StridedRegionTemplate& lhs,
+                          const StridedRegionTemplate& rhs) {
   return lhs.cache_namespace == rhs.cache_namespace &&
          lhs.layer_id == rhs.layer_id && lhs.role == rhs.role &&
          lhs.group_id == rhs.group_id &&
          lhs.logical_tensor == rhs.logical_tensor &&
          lhs.local_buffer_id == rhs.local_buffer_id &&
          lhs.remote_buffer_id == rhs.remote_buffer_id &&
-         lhs.bytes_per_region == rhs.bytes_per_region &&
          lhs.local_resource_count == rhs.local_resource_count &&
          lhs.remote_resource_count == rhs.remote_resource_count &&
          lhs.local_resource_stride == rhs.local_resource_stride &&
@@ -822,11 +872,39 @@ void compact_planned_regions(std::vector<PlannedAtomicRegion>* candidates,
                               rhs.logical_offset);
             });
 
-  std::vector<uint64_t> last_logical_offsets;
-  last_logical_offsets.reserve(candidates->size());
+  // Coalesce adjacent head spans before encoding token strides. Otherwise a
+  // TP reshard expands every head again for each request, only for the binder
+  // to sort and join those same bytes back into a single token row.
+  std::vector<PlannedAtomicRegion> contiguous_candidates;
+  contiguous_candidates.reserve(candidates->size());
   for (const PlannedAtomicRegion& candidate : *candidates) {
+    if (!contiguous_candidates.empty()) {
+      PlannedAtomicRegion& previous = contiguous_candidates.back();
+      const uint64_t length = previous.region.bytes_per_region;
+      const bool adjacent =
+          !add_overflows(previous.logical_offset, length) &&
+          !add_overflows(previous.region.local_offset_in_resource, length) &&
+          !add_overflows(previous.region.remote_offset_in_resource, length) &&
+          previous.logical_offset + length == candidate.logical_offset &&
+          previous.region.local_offset_in_resource + length ==
+              candidate.region.local_offset_in_resource &&
+          previous.region.remote_offset_in_resource + length ==
+              candidate.region.remote_offset_in_resource;
+      if (adjacent && same_template_domain(previous.region, candidate.region) &&
+          !add_overflows(length, candidate.region.bytes_per_region)) {
+        previous.region.bytes_per_region += candidate.region.bytes_per_region;
+        continue;
+      }
+    }
+    contiguous_candidates.emplace_back(candidate);
+  }
+
+  std::vector<uint64_t> last_logical_offsets;
+  last_logical_offsets.reserve(contiguous_candidates.size());
+  for (const PlannedAtomicRegion& candidate : contiguous_candidates) {
     if (output->empty() ||
-        !same_template_key(output->back(), candidate.region)) {
+        !same_template_domain(output->back(), candidate.region) ||
+        output->back().bytes_per_region != candidate.region.bytes_per_region) {
       output->emplace_back(candidate.region);
       last_logical_offsets.emplace_back(candidate.logical_offset);
       continue;

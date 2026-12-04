@@ -163,6 +163,7 @@ def _toy_cp_context(q_seq_lens: list[int], cp_size: int, cp_rank: int, device: t
         shard_gather_index=gather_index,
         shard_valid_mask=valid_mask,
         restore_index=torch.zeros(max(total_global, 1), dtype=torch.int64, device=device),
+        rank_major_index=torch.zeros(layout["total_local"] * cp_size, dtype=torch.int64, device=device),
         query_index=query_index,
         q_cu_seqlens=layout["q_cu_seqlens"],
         q_cu_seqlens_tensor=torch.tensor(layout["q_cu_seqlens"], dtype=torch.int32, device=device),

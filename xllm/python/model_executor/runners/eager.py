@@ -17,7 +17,7 @@ from __future__ import annotations
 import torch
 
 from xllm.python.attention.backend import AttentionMetadata
-from xllm.python.model_executor.cp_utils import CpContext, build_cp_context
+from xllm.python.model_executor.cp_utils import CpContext, build_cp_context, prepare_cp_mmrs_context
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -55,8 +55,20 @@ class EagerRunner(BaseRunner):
     # the prefill sequence across these ranks; decode is left on the non-CP path.
     cp_size: int = 1
     cp_rank: int = 0
+    mmrs_comm_mode: str = "aiv"
     _cp_context_key: tuple[tuple[int, ...], tuple[int, ...], int, int, torch.device] | None = None
     _cp_context: CpContext | None = None
+    _cp_mmrs_enabled: bool | None = None
+
+    @property
+    def cp_mmrs_enabled(self) -> bool:
+        # First queried during CP plan preparation, after weight loading has
+        # resolved projection eligibility. It is fixed for this bound model.
+        if self._cp_mmrs_enabled is None:
+            self._cp_mmrs_enabled = any(
+                getattr(module, "requires_cp_mmrs", False) is True for module in self.model.modules()
+            )
+        return self._cp_mmrs_enabled
 
     @property
     def model_restores_aux_hidden_under_cp(self) -> bool:
@@ -143,6 +155,8 @@ class EagerRunner(BaseRunner):
                         self.cp_rank,
                         self.device,
                     )
+                    if self.cp_mmrs_enabled:
+                        self._cp_context = prepare_cp_mmrs_context(self._cp_context, self.device, self.mmrs_comm_mode)
                     self._cp_context_key = context_key
                 cp_context = self._cp_context
 

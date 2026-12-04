@@ -22,6 +22,7 @@ place instead of splitting around it.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import socket
@@ -29,6 +30,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from functools import cache
 from typing import Callable
 
 import torch
@@ -456,6 +458,92 @@ def cp_process_group(device: torch.device | str) -> ProcessGroup:
     if group is None:
         raise RuntimeError(f"cp process group was not initialized for {device}")
     return group
+
+
+def _hccl_device_index(device: torch.device) -> int:
+    """HCCL communicator accessors take a local device index, not a group rank."""
+    if device.index is not None:
+        return device.index
+    import torch_npu
+
+    return torch_npu.npu.current_device()
+
+
+def cp_hccl_info(device: torch.device | str) -> tuple[str, int, int]:
+    """Return the initialized CP group's HCCL name, rank and size."""
+    device_obj = torch.device(device)
+    group = cp_process_group(device_obj)
+    rank, world_size = group.rank(), group.size()
+    if world_size <= 1 or not 0 <= rank < world_size:
+        raise RuntimeError(f"CP communication requires an initialized multi-rank group: rank {rank}/{world_size}")
+    get_comm_name = getattr(group._get_backend(device_obj), "get_hccl_comm_name", None)
+    if get_comm_name is None:
+        raise RuntimeError("CP communication requires an HCCL process group")
+    comm_name = get_comm_name(_hccl_device_index(device_obj))
+    if not isinstance(comm_name, str) or not comm_name:
+        raise RuntimeError("CP communication requires a nonempty HCCL communication name")
+    return comm_name, rank, world_size
+
+
+@cache
+def _cp_mmrs_opapi(comm_mode: str) -> ctypes.CDLL | None:
+    """Resolve the operator API selected by the configured communication mode."""
+    try:
+        opapi = ctypes.CDLL("libopapi.so")
+    except OSError:
+        return None
+    operator = "aclnnMatmulReduceScatter" if comm_mode == "ai_cpu" else "aclnnMatmulReduceScatterV2"
+    if not all(hasattr(opapi, symbol) for symbol in (operator, f"{operator}GetWorkspaceSize")):
+        return None
+    return opapi
+
+
+@cache
+def _cp_mmrs_buffer_query() -> Callable | None:
+    """Resolve optional V2 runtime APIs before model execution."""
+    if _cp_mmrs_opapi("aiv") is None:
+        return None
+    try:
+        hccl = ctypes.CDLL("libhccl.so")
+    except OSError:
+        # Older runtime stacks retain the ordinary GEMM + collective path.
+        return None
+    get_buffer = getattr(hccl, "HcclGetHcclBuffer", None)
+    if get_buffer is not None:
+        get_buffer.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64)]
+        get_buffer.restype = ctypes.c_int32
+    return get_buffer
+
+
+def cp_mmrs_supported(device: torch.device, comm_mode: str = "aiv") -> bool:
+    """Check the configured MMRS path before model execution on A2/A3."""
+    if comm_mode not in ("aiv", "ai_cpu", "none"):
+        raise ValueError(f"Unsupported CP MMRS communication mode: {comm_mode}")
+    if device.type != "npu":
+        return False
+    import torch_npu
+
+    if not torch_npu.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910_93")):
+        return False
+    # ai_cpu uses the original operator, without the V2 AIV buffer minimum.
+    if comm_mode == "ai_cpu":
+        return _cp_mmrs_opapi(comm_mode) is not None
+    get_buffer = _cp_mmrs_buffer_query()
+    group = cp_process_group(device)
+    backend = group._get_backend(device)
+    get_comm = getattr(backend, "get_hccl_comm", None)
+    if get_buffer is None or get_comm is None:
+        return False
+    comm = get_comm(_hccl_device_index(device))
+    if not comm:
+        return False
+    buffer, size = ctypes.c_void_p(), ctypes.c_uint64()
+    status = get_buffer(ctypes.c_void_p(comm), ctypes.byref(buffer), ctypes.byref(size))
+    if status != 0:
+        return False
+    # Pinned AIV tiling uses half of HcclGetHcclBuffer's send/receive region
+    # and requires at least 200 MiB; HCCL_BUFFSIZE may differ from this group.
+    return size.value // 2 >= 200 * 1024 * 1024
 
 
 def layerwise_rank(device: torch.device | str) -> int:

@@ -412,7 +412,12 @@ def test_stable_sfa_layout_handles_multiple_sequences_and_invalid_tail() -> None
     assert layout.page_count == 9
 
 
-def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
+@pytest.mark.parametrize("device_type", ["cpu", "npu"])
+def test_build_cp_context_materializes_mla_segment_lengths_on_device(
+    monkeypatch: pytest.MonkeyPatch, device_type: str
+) -> None:
+    from xllm.python.model_executor import cp_utils
+
     q_cu_seqlens = [2, 5]
     segment_kv_seq_lens = [4, 9]
     op_result = (
@@ -429,6 +434,21 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
         2,
     )
     device = torch.device("cpu")
+    requested_device = device if device_type == "cpu" else SimpleNamespace(type="npu")
+    tensor, arange = torch.tensor, torch.arange
+
+    def host_tensor(*args: object, **kwargs: object) -> torch.Tensor:
+        kwargs["device"] = device
+        return tensor(*args, **kwargs)
+
+    def host_arange(*args: object, **kwargs: object) -> torch.Tensor:
+        kwargs["device"] = device
+        return arange(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", host_tensor)
+    monkeypatch.setattr(torch, "arange", host_arange)
+    hccl = MagicMock(side_effect=AssertionError("geometry construction must not query HCCL"))
+    monkeypatch.setattr(cp_utils.distributed, "cp_hccl_info", hccl, raising=False)
 
     with patch.object(
         torch.ops.xllm_ops,
@@ -436,7 +456,7 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
         return_value=op_result,
         create=True,
     ):
-        context = build_cp_context([2, 3], [4, 5], 2, 0, device)
+        context = build_cp_context([2, 3], [4, 5], 2, 0, requested_device)
 
     assert context.q_cu_seqlens is q_cu_seqlens
     assert context.segment_kv_seq_lens is segment_kv_seq_lens
@@ -446,6 +466,23 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
     assert context.segment_kv_seq_lens_tensor.dtype == torch.int32
     assert context.segment_kv_seq_lens_tensor.device == device
     assert context.segment_kv_seq_lens_tensor.tolist() == segment_kv_seq_lens
+    torch.testing.assert_close(
+        context.rank_major_index.index_select(0, context.restore_index),
+        torch.arange(context.restore_index.numel()),
+    )
+    assert context.rank_major_index.shape == (context.cp_size * context.total_local,)
+    assert context.hccl_comm_name is None
+    hccl.assert_not_called()
+    hccl.side_effect = None
+    hccl.return_value = ("cp-test", 0, 2)
+    monkeypatch.setattr(cp_utils.distributed, "cp_mmrs_supported", lambda device, comm_mode: True, raising=False)
+    prepared = cp_utils.prepare_cp_mmrs_context(context, device)
+    assert prepared.hccl_comm_name == "cp-test"
+    assert prepared.rank_major_index is context.rank_major_index
+    assert context.hccl_comm_name is None
+    hccl.return_value = ("wrong-group", 1, 2)
+    with pytest.raises(RuntimeError, match="does not match"):
+        cp_utils.prepare_cp_mmrs_context(context, device)
 
 
 def test_materialization_rejects_incomplete_owner_distribution() -> None:

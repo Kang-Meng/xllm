@@ -914,47 +914,86 @@ TEST(ReshardPlannerTest, PreservesKvSplitWhenDecodeCollapsesCpAndTp) {
 }
 
 TEST(ReshardPlannerTest, CollapsesCpHeadShardsWithoutDuplicatingMlaReplicas) {
-  std::vector<WorkerCacheLayoutManifest> sources;
-  sources.reserve(4);
-  for (int32_t rank = 0; rank < 4; ++rank) {
-    auto source = make_ssm_manifest(
-        rank, 4, 4, 3 + rank, "source" + std::to_string(rank));
-    source.coordinates.tp_rank = rank % 2;
-    source.coordinates.tp_size = 2;
-    source.coordinates.cp_rank = rank / 2;
-    source.coordinates.cp_size = 2;
-    auto& state = source.tensors[0];
-    state.shard.partitioned_across_cp = true;
-    for (auto& span : state.shard.spans) {
-      span.owner_tp_rank = rank % 2;
+  for (int32_t kv_split_size : {1, 2}) {
+    std::vector<WorkerCacheLayoutManifest> sources;
+    sources.reserve(4);
+    for (int32_t rank = 0; rank < 4; ++rank) {
+      auto source = make_ssm_manifest(
+          rank, 4, 4, 3 + rank, "source" + std::to_string(rank));
+      source.coordinates.tp_rank = rank % 2;
+      source.coordinates.tp_size = 2;
+      source.coordinates.cp_rank = rank / 2;
+      source.coordinates.cp_size = 2;
+      source.coordinates.kv_split_size = kv_split_size;
+      source.coordinates.kv_split_rank = rank / (4 / kv_split_size);
+      auto& state = source.tensors[0];
+      state.shard.partitioned_across_cp = true;
+      for (auto& span : state.shard.spans) {
+        span.owner_tp_rank = rank % 2;
+      }
+      auto replica = make_head_manifest(rank % 2, 2, 1, 20 + rank, "replica");
+      source.tensors.emplace_back(replica.tensors[0]);
+      sources.emplace_back(std::move(source));
     }
-    auto replica = make_head_manifest(rank % 2, 2, 1, 20 + rank, "replica");
-    source.tensors.emplace_back(replica.tensors[0]);
+    auto destination = make_ssm_manifest(0, 1, 4, 30, "destination");
+    destination.tensors.emplace_back(
+        make_head_manifest(0, 1, 1, 31, "replica").tensors[0]);
+    std::vector<size_t> selected;
+    ReshardPlanner planner;
+    const Status status =
+        planner.select_sources(sources, destination, &selected);
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(selected, (std::vector<size_t>{0, 1, 2, 3}));
+    for (size_t index : selected) {
+      ReshardPlanTemplate plan;
+      const Status planned =
+          planner.build_outgoing_plan(sources[index],
+                                      destination,
+                                      &plan,
+                                      /*include_replicas=*/true);
+      ASSERT_TRUE(planned.ok()) << planned.message();
+      ASSERT_FALSE(plan.regions.empty());
+      for (const auto& region : plan.regions) {
+        if (index % (4 / kv_split_size) != 0) {
+          EXPECT_EQ(region.role, static_cast<int32_t>(KVCacheTensorRole::SSM));
+        }
+      }
+    }
+  }
+}
+
+TEST(ReshardPlannerTest, RejectsIncompleteNonCpKvWithCompleteCpState) {
+  std::vector<WorkerCacheLayoutManifest> sources;
+  sources.reserve(2);
+  for (int32_t rank = 0; rank < 2; ++rank) {
+    auto source = make_ssm_manifest(
+        rank, 2, 4, 3 + rank, "source" + std::to_string(rank));
+    source.coordinates.tp_rank = 0;
+    source.coordinates.tp_size = 1;
+    source.coordinates.cp_rank = rank;
+    source.coordinates.cp_size = 2;
+    source.coordinates.kv_split_rank = rank;
+    source.coordinates.kv_split_size = 2;
+    source.tensors[0].shard.partitioned_across_cp = true;
+    for (auto& span : source.tensors[0].shard.spans) {
+      span.owner_tp_rank = 0;
+    }
+    auto kv = make_head_manifest(rank, 2, 2, 20 + rank, "kv");
+    // Together the stripes cover both heads; neither stripe is complete.
+    kv.tensors[0].shard.spans[0].owner_tp_rank = 0;
+    source.tensors.emplace_back(std::move(kv.tensors[0]));
     sources.emplace_back(std::move(source));
   }
   auto destination = make_ssm_manifest(0, 1, 4, 30, "destination");
   destination.tensors.emplace_back(
-      make_head_manifest(0, 1, 1, 31, "replica").tensors[0]);
-  std::vector<size_t> selected;
-  ReshardPlanner planner;
-  const Status status = planner.select_sources(sources, destination, &selected);
-  ASSERT_TRUE(status.ok()) << status.message();
-  EXPECT_EQ(selected, (std::vector<size_t>{0, 1, 2, 3}));
-  for (size_t index : selected) {
-    ReshardPlanTemplate plan;
-    const Status planned =
-        planner.build_outgoing_plan(sources[index],
-                                    destination,
-                                    &plan,
-                                    /*include_replicas=*/true);
-    ASSERT_TRUE(planned.ok()) << planned.message();
-    ASSERT_FALSE(plan.regions.empty());
-    for (const auto& region : plan.regions) {
-      if (index > 0) {
-        EXPECT_EQ(region.role, static_cast<int32_t>(KVCacheTensorRole::SSM));
-      }
-    }
-  }
+      make_head_manifest(0, 1, 2, 31, "kv").tensors[0]);
+
+  const Status status =
+      ReshardPlanner().validate_destination_coverage(sources, destination);
+  EXPECT_FALSE(status.ok());
+  EXPECT_NE(status.message().find("KV-split rank"), std::string::npos)
+      << status.message();
+  EXPECT_EQ(status.message().find("CP-sharded destination"), std::string::npos);
 }
 
 TEST(ReshardPlannerTest, SelectsLowestCpReplicaForPartitionCollapse) {

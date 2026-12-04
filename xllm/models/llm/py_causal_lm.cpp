@@ -693,6 +693,7 @@ py::dict PyCausalLM::build_config_dict(
   // Missing key = true (non-NPU builds do not emit it; the Python gate then
   // declines via the CP-ops availability branch and takes the legacy path).
   d["enable_kda_cp"] = KernelConfig::get_instance().enable_kda_cp();
+  d["mmrs_comm_mode"] = KernelConfig::get_instance().mmrs_comm_mode();
   const auto& eplb_config = EPLBConfig::get_instance();
   // Typed GLM5.2 EP metadata is registered from ep_size; degree-2 decode
   // admits the graph-capturable MC2 transport inside the capacity window,

@@ -32,7 +32,12 @@ from xllm.python.attention.kv_shard_layout import (  # noqa: E402
 from xllm.python.layers import moe_parallel
 from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.model_executor import cp_utils
-from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python.model_executor.forward_context import (
+    AclGraphCaptureContext,
+    AclGraphExecutionState,
+    ForwardContext,
+    forward_context,
+)
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.models import glm5_next
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
@@ -331,6 +336,8 @@ def _cp2_context(rank: int) -> SimpleNamespace:
         shard_gather_index=shard_index,
         shard_valid_mask=torch.ones(2, dtype=torch.bool),
         restore_index=torch.tensor([0, 2, 3, 1], dtype=torch.int64),
+        rank_major_index=torch.tensor([0, 3, 1, 2], dtype=torch.int64),
+        hccl_comm_name=None,
         query_index=torch.tensor([0, 1], dtype=torch.int64),
         q_cu_seqlens=[1, 2],
         q_cu_seqlens_tensor=torch.tensor([1, 2], dtype=torch.int32),
@@ -356,8 +363,27 @@ def _patch_cp_gather(monkeypatch, remote_by_local: dict[tuple[object, ...], torc
     return gather
 
 
-@pytest.mark.parametrize("head_sharded", [False, True])
-def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch, head_sharded: bool) -> None:
+@pytest.mark.parametrize(
+    ("head_sharded", "execution_phase", "mmrs_mode", "mmrs_ready"),
+    [
+        (False, "eager", None, False),
+        (False, "warmup", None, False),
+        (False, "capture", None, False),
+        (True, "eager", None, True),
+        (True, "warmup", None, False),
+        (True, "capture", None, False),
+        (True, "eager", "aiv", True),
+        (True, "eager", "ai_cpu", True),
+        (True, "capture", "aiv", True),
+    ],
+)
+def test_kda_cp_materializes_global_rows_and_reshards_output(
+    monkeypatch: pytest.MonkeyPatch,
+    head_sharded: bool,
+    execution_phase: str,
+    mmrs_mode: str | None,
+    mmrs_ready: bool,
+) -> None:
     attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
     nn.Module.__init__(attention)
     attention.layer_id = 0
@@ -370,6 +396,11 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch, head_s
     # The config-channel switch (the ctor normally stores it from
     # cfg.enable_kda_cp; the __new__-based stub pins it directly).
     attention.use_cp_head_sharding = head_sharded
+    config = {"cp_size": 2, "ep_size": 2}
+    if mmrs_mode is not None:
+        # FlashComm1's switch does not control KDA CP fusion.
+        config.update(enable_mmrs_fusion=False, mmrs_comm_mode=mmrs_mode)
+    attention.cfg = glm5_next.Glm5NextConfig.from_dict(config)
     attention.enable_kda_cp = False
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (hidden.expand(-1, -1, 3), hidden, hidden, hidden),
@@ -381,10 +412,17 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch, head_s
     attention._fg_b_weight = None
     attention.o_norm = MagicMock(side_effect=lambda core, gate: core + gate)
     attention.o_proj = nn.Identity()
+    attention.o_proj.use_w8a8 = False
+    attention.o_proj.bias = None
+    attention.o_proj.weight = nn.Parameter(torch.ones(1, 1, dtype=torch.bfloat16))
+    fused = MagicMock(side_effect=lambda value, weight, comm, size, **kwargs: (value @ weight)[:2] * size)
+    monkeypatch.setattr(glm5_next, "torch_npu", SimpleNamespace(npu_mm_reduce_scatter_base=fused))
 
     cp_context = _cp2_context(0)
-    local_hidden = torch.tensor([[[1.0], [4.0]]])
-    remote_hidden = torch.tensor([[2.0], [3.0]])
+    cp_context.hccl_comm_name = "cp-test" if mmrs_ready else None
+    dtype = torch.bfloat16 if head_sharded else torch.float32
+    local_hidden = torch.tensor([[[1.0], [4.0]]], dtype=dtype)
+    remote_hidden = torch.tensor([[2.0], [3.0]], dtype=dtype)
     remote_by_local = {
         (1.0, 1.0, 1.0, 4.0, 4.0, 4.0): remote_hidden.expand(-1, 3),
         (10.0, 40.0): remote_hidden.mul(10).unsqueeze(-1),
@@ -394,35 +432,70 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch, head_s
 
     reduce = MagicMock(side_effect=lambda value, **kwargs: value.mul_(2))
     monkeypatch.setattr(glm5_next.distributed, "all_reduce_", reduce)
+    scatter = MagicMock(side_effect=lambda value, size, group: value[: value.shape[0] // size] * size)
+    monkeypatch.setattr(glm5_next.distributed, "reduce_scatter", scatter, raising=False)
     backend = MagicMock()
     backend.execute_linear.side_effect = lambda mixed_qkv, _beta, _layer, *, raw_gate_proj, cp_context=None: (
         mixed_qkv[:, :1].transpose(1, 2).unsqueeze(2)
     )
-    with patch.object(
-        glm5_next,
-        "get_forward_context_or_none",
-        return_value=SimpleNamespace(layer_shared_cache={}, attention_backend=backend, cp_context=cp_context),
+    with forward_context(
+        ForwardContext(
+            backend,
+            local_hidden.device,
+            None,
+            [],
+            cp_context=cp_context,
+            execution_state=AclGraphExecutionState({}) if execution_phase != "eager" else None,
+            acl_graph=AclGraphCaptureContext(None, []) if execution_phase == "capture" else None,
+        )
     ):
         output = attention(local_hidden, torch.tensor([[0, 3]], dtype=torch.int32), torch.tensor([[True, True]]))
 
     mixed_qkv, beta, layer = backend.execute_linear.call_args.args
     raw_gate_proj = backend.execute_linear.call_args.kwargs["raw_gate_proj"]
     assert layer is attention
-    expected_hidden = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    expected_hidden = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=dtype)
     torch.testing.assert_close(mixed_qkv, expected_hidden.view(1, 1, 4).expand(1, 3, 4))
     torch.testing.assert_close(raw_gate_proj, expected_hidden.view(1, 4, 1, 1) * 10)
     torch.testing.assert_close(beta, expected_hidden.view(1, 4, 1))
     assert gather.call_count == (1 if head_sharded else 3)
     gate_hidden = expected_hidden.view(1, 4, 1) if head_sharded else local_hidden
     torch.testing.assert_close(attention.o_norm.call_args.args[1], gate_hidden.unsqueeze(-1) * 100)
-    expected = torch.tensor([[[101.0], [404.0]]]) * (2 if head_sharded else 1)
+    expected = torch.tensor([[[101.0], [404.0]]], dtype=dtype) * (2 if head_sharded else 1)
     torch.testing.assert_close(output, expected)
-    if head_sharded:
-        assert reduce.call_count == 1
-        assert reduce.call_args.kwargs == {"group_name": "cp"}
-        assert tuple(reduce.call_args.args[0].shape) == (1, 4, 1)
+    if mmrs_ready:
+        scatter.assert_not_called()
+        fused.assert_called_once()
+        assert fused.call_args.args[2:] == ("cp-test", 2)
+        assert fused.call_args.kwargs == {"comm_mode": mmrs_mode or "aiv"}
     else:
-        reduce.assert_not_called()
+        fused.assert_not_called()
+        if head_sharded:
+            scatter.assert_called_once()
+            assert scatter.call_args.args[1:] == (2, "cp")
+            torch.testing.assert_close(
+                scatter.call_args.args[0].flatten(), torch.tensor([101.0, 404.0, 202.0, 303.0], dtype=dtype)
+            )
+    reduce.assert_not_called()
+
+
+def test_kda_cp_mmrs_preparation_uses_loaded_projection_eligibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
+    nn.Module.__init__(attention)
+    attention.cfg = glm5_next.Glm5NextConfig.from_dict({"cp_size": 2, "ep_size": 2, "enable_mmrs_fusion": False})
+    attention.use_cp_head_sharding = True
+    attention.o_proj = SimpleNamespace(
+        use_w8a8=None,
+        bias=None,
+        weight=SimpleNamespace(dtype=torch.bfloat16, device=SimpleNamespace(type="npu")),
+    )
+    monkeypatch.setattr(glm5_next, "torch_npu", SimpleNamespace())
+
+    assert not attention.requires_cp_mmrs
+    attention.o_proj.use_w8a8 = False
+    assert attention.requires_cp_mmrs
+    attention.o_proj.weight.dtype = torch.float16
+    assert not attention.requires_cp_mmrs
 
 
 def test_kda_cp_one_keeps_full_postprocessing() -> None:

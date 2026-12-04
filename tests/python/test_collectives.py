@@ -173,6 +173,116 @@ def test_moe_ep_hccl_info_rejects_non_hccl_group() -> None:
         collectives.moe_ep_hccl_info("cpu")
 
 
+@pytest.mark.parametrize("case", ["valid", "missing", "rank", "size", "backend", "name", "name_type"])
+def test_cp_hccl_info_validates_existing_cp_group(case: str) -> None:
+    backend = SimpleNamespace(get_hccl_comm_name=lambda rank: "cp_test_group")
+    if case == "backend":
+        backend = object()
+    elif case in ("name", "name_type"):
+        backend = SimpleNamespace(get_hccl_comm_name=lambda rank: "" if case == "name" else 123)
+    if case != "missing":
+        collectives._groups[("cp", "cpu:0")] = SimpleNamespace(
+            rank=lambda: {"rank": 2, "size": 0}.get(case, 1),
+            size=lambda: 1 if case == "size" else 2,
+            _get_backend=lambda device: backend,
+        )
+    if case == "valid":
+        assert collectives.cp_hccl_info("cpu:0") == ("cp_test_group", 1, 2)
+    else:
+        expected = {
+            "missing": "cp process group was not initialized",
+            "rank": "multi-rank group",
+            "size": "multi-rank group",
+            "backend": "HCCL process group",
+            "name": "nonempty HCCL",
+            "name_type": "nonempty HCCL",
+        }
+        with pytest.raises(RuntimeError, match=expected[case]):
+            collectives.cp_hccl_info("cpu:0")
+
+
+@pytest.mark.parametrize("buffer_mib", [128, 200])
+def test_cp_mmrs_uses_actual_communicator_buffer(monkeypatch: pytest.MonkeyPatch, buffer_mib: int) -> None:
+    import ctypes
+
+    # No NPU device registration or extension import is needed in CPU CI.
+    monkeypatch.setattr(collectives, "torch", SimpleNamespace(device=lambda device: device))
+    monkeypatch.setenv("HCCL_BUFFSIZE", "200")
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: "Ascend910_9382"))
+    )
+
+    # Four visible devices, DP2/CP2/TP1: group ranks repeat across replicas.
+    def check_device(device_index: int) -> None:
+        device = SimpleNamespace(type="npu", index=device_index)
+        queried = []
+
+        def get_comm_name(index: int) -> str:
+            queried.append(("name", index))
+            assert index == device_index
+            return f"cp_{device_index // 2}_device_{index}"
+
+        def get_comm(index: int) -> int:
+            queried.append(("handle", index))
+            assert index == device_index
+            return 17 + index
+
+        backend = SimpleNamespace(get_hccl_comm_name=get_comm_name, get_hccl_comm=get_comm)
+        group = SimpleNamespace(rank=lambda: device_index % 2, size=lambda: 2, _get_backend=lambda device: backend)
+        monkeypatch.setattr(collectives, "cp_process_group", lambda device: group)
+
+        def get_buffer(comm: ctypes.c_void_p, buffer: object, size: object) -> int:
+            assert comm.value == 17 + device_index
+            # Match the combined send/receive allocation used by the pinned tiler.
+            ctypes.cast(size, ctypes.POINTER(ctypes.c_uint64))[0] = 2 * buffer_mib * 1024 * 1024
+            return 0
+
+        monkeypatch.setattr(collectives, "_cp_mmrs_buffer_query", lambda: get_buffer)
+        assert collectives.cp_hccl_info(device) == (
+            f"cp_{device_index // 2}_device_{device_index}",
+            device_index % 2,
+            2,
+        )
+        assert collectives.cp_mmrs_supported(device) is (buffer_mib >= 200)
+        assert queried == [("name", device_index), ("handle", device_index)]
+        # ai_cpu uses the legacy API even below the AIV minimum, and still
+        # declines fusion when that mode's operator is absent.
+        monkeypatch.setattr(collectives, "_cp_mmrs_opapi", lambda mode: object() if mode == "ai_cpu" else None)
+        assert collectives.cp_mmrs_supported(device, "ai_cpu")
+        monkeypatch.setattr(collectives, "_cp_mmrs_opapi", lambda mode: None)
+        assert not collectives.cp_mmrs_supported(device, "ai_cpu")
+        assert queried == [("name", device_index), ("handle", device_index)]
+
+    for device_index in range(4):
+        check_device(device_index)
+
+
+@pytest.mark.parametrize("failure", ["empty_handle", "buffer_query"])
+def test_cp_mmrs_probe_failure_keeps_unfused_context(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    from xllm.python.model_executor import cp_utils
+
+    device = SimpleNamespace(type="npu", index=2)
+    monkeypatch.setattr(collectives, "torch", SimpleNamespace(device=lambda device: device))
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: "Ascend910_9382"))
+    )
+    get_comm = MagicMock(return_value=0 if failure == "empty_handle" else 17)
+    backend = SimpleNamespace(get_hccl_comm_name=lambda index: "cp-test", get_hccl_comm=get_comm)
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2, _get_backend=lambda device: backend)
+    monkeypatch.setattr(collectives, "cp_process_group", lambda device: group)
+    get_buffer = MagicMock(return_value=1)
+    monkeypatch.setattr(collectives, "_cp_mmrs_buffer_query", lambda: get_buffer)
+    monkeypatch.setattr(cp_utils, "distributed", collectives)
+    context = SimpleNamespace(cp_rank=0, cp_size=2, hccl_comm_name=None)
+
+    assert cp_utils.prepare_cp_mmrs_context(context, device) is context
+    assert context.hccl_comm_name is None
+    get_comm.assert_called_once_with(2)
+    assert get_buffer.call_count == (0 if failure == "empty_handle" else 1)
+    with pytest.raises(ValueError, match="Unsupported CP MMRS communication mode"):
+        collectives.cp_mmrs_supported(device, "invalid")
+
+
 @pytest.fixture(autouse=True)
 def _clear_collective_state():
     def reset():

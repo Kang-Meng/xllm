@@ -266,6 +266,9 @@ class Glm5NextConfig:
     # forwarded via the model config dict; the two-pass scheme is the only
     # shipped implementation, so the default is true).
     enable_kda_cp: bool = True
+    # CP head projection uses MMRS whenever its operator and communicator
+    # support it, independently of FlashComm1's TP fusion switch.
+    mmrs_comm_mode: str = "aiv"
     mega_moe_context: torch.Tensor | None = None
     mega_moe_ccl_buffer_size: int = 0
     mega_moe_num_max_tokens_per_rank: int = 0
@@ -384,6 +387,7 @@ class Glm5NextConfig:
             expert_parallel_degree=degree,
             enable_mega_moe=bool(pick("enable_mega_moe", default=False)),
             enable_kda_cp=bool(pick("enable_kda_cp", default=True)),
+            mmrs_comm_mode=str(pick("mmrs_comm_mode", default="aiv")),
             mega_moe_context=pick("mega_moe_context", default=None),
             mega_moe_ccl_buffer_size=int(pick("mega_moe_ccl_buffer_size", default=0)),
             mega_moe_num_max_tokens_per_rank=int(pick("mega_moe_num_max_tokens_per_rank", default=0)),
@@ -679,6 +683,25 @@ class Glm5NextKdaAttention(Attention):
             row_parallel=True,
         )
 
+    def _cp_mmrs_static_eligible(self) -> bool:
+        """Share projection eligibility between HCCL preparation and execution."""
+        return (
+            self.o_proj.use_w8a8 is False
+            and self.o_proj.bias is None
+            and self.o_proj.weight.dtype == torch.bfloat16
+            and self.cfg.cp_size in (2, 4, 8)
+        )
+
+    @property
+    def requires_cp_mmrs(self) -> bool:
+        """Request pre-execution HCCL preparation only for fused CP projection."""
+        return (
+            self.use_cp_head_sharding
+            and torch_npu is not None
+            and self._cp_mmrs_static_eligible()
+            and self.o_proj.weight.device.type == "npu"
+        )
+
     def process_weights_after_loading(self) -> None:
         conv_weight = self.conv_weight.squeeze(1).t().to(self.in_proj_qkvbfg_a.weight.dtype).contiguous()
         self.conv_weight_t = _stable_pack(self.conv_weight_t, conv_weight)
@@ -775,14 +798,30 @@ class Glm5NextKdaAttention(Attention):
             ).unsqueeze(0)
         output = self.o_norm(core_attn_out, gate).reshape(batch_size, seq_len, -1)
         # KDA is head-sharded: each rank's o_proj (row-parallel, input
-        # qkv_dim_local) yields a partial hidden summed over its head-subset;
-        # all-reduce across ranks to assemble the full hidden (mirrors DSA
-        # o_proj). At tp==1 this is a no-op.
-        o = self.o_proj(output)
-        if self.use_cp_head_sharding:
-            distributed.all_reduce_(o, group_name="cp")
-            if cp_context is not None:
-                o = cp_shard_rows(o.reshape(-1, self.hidden_size), cp_context).unsqueeze(0)
+        # qkv_dim_local) yields a partial hidden summed over its head-subset.
+        # A CP token plan gives each rank only its output rows via GEMM+RS;
+        # without token sharding the replicated rows still need all-reduce.
+        if self.use_cp_head_sharding and cp_context is not None:
+            rank_major = output.reshape(-1, self.qkv_dim).index_select(0, cp_context.rank_major_index)
+            if (
+                torch_npu is not None
+                and rank_major.dtype == torch.bfloat16
+                and self._cp_mmrs_static_eligible()
+                and cp_context.hccl_comm_name is not None
+            ):
+                o = torch_npu.npu_mm_reduce_scatter_base(
+                    rank_major,
+                    self.o_proj.weight.t(),
+                    cp_context.hccl_comm_name,
+                    cp_context.cp_size,
+                    comm_mode=self.cfg.mmrs_comm_mode,
+                ).unsqueeze(0)
+            else:
+                o = distributed.reduce_scatter(self.o_proj(rank_major), cp_context.cp_size, "cp").unsqueeze(0)
+        else:
+            o = self.o_proj(output)
+            if self.use_cp_head_sharding:
+                distributed.all_reduce_(o, group_name="cp")
         if output_layout is not None:
             if cp_context is not None:
                 o = _zero_cp_padding(o, cp_context)
@@ -1391,6 +1430,10 @@ class Glm5NextIndexer(nn.Module):
         ).to(indices.dtype)
         tail_offsets = tail_start.clamp(max=self.topk)[:, None] + tail_columns[None]
         indices.scatter_(1, tail_offsets, tail_values)
+        # Real queries are already in local row order. A full local shard
+        # needs neither sentinel padding nor an extra copy of all top-k rows.
+        if local_output and query_rows.numel() == cp_context.total_local:
+            return indices.unsqueeze(1)
         output_rows = cp_context.query_index if local_output else query_rows
         output_tokens = cp_context.total_local if local_output else full_num_tokens
         scattered = torch.full((output_tokens, 1, self.topk_output_width), -1, dtype=torch.int32, device=qr.device)
