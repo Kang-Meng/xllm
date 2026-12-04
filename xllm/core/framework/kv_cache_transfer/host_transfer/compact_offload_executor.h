@@ -25,7 +25,9 @@ limitations under the License.
 #include <mutex>
 #include <vector>
 
+#include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/host_transfer/layout.h"
+#include "framework/kv_cache_transfer/host_transfer/transfer_utils.h"
 #include "platform/device.h"
 #include "platform/stream.h"
 
@@ -33,6 +35,12 @@ namespace xllm {
 
 class BatchMemcpy;
 
+// Compact D2H pipeline (dual-slot):
+//   1. Pack active layers on device (pack_blocks) into contiguous slot.packed.
+//   2. Submit async D2H batch: FULL_BLOCK_DIRECT -> Host block,
+//      SINGLE_SLICE_DIRECT -> Host slice, STAGED_REGIONS -> slot.host_staging.
+//   3. On slot reuse / final flush, sync D2H event and CPU-scatter staged
+//      regions into canonical Host blocks (skipping write_host=false).
 class CompactOffloadExecutor final {
  public:
   CompactOffloadExecutor(const HostKVLayout& layout,
@@ -59,21 +67,36 @@ class CompactOffloadExecutor final {
     std::vector<SourceState> sources;
     size_t block_bytes = 0;
     size_t packed_offset = 0;
-    size_t padded_bytes = 0;
+    size_t packed_bytes = 0;
+    size_t element_size = 1;
+    HostBlockAccessPlan access_plan;
+    std::vector<HostCacheCopyRegion> regions;
   };
 
   struct GroupState {
     std::vector<RoleState> roles;
     size_t packed_bytes = 0;
     int64_t blocks_per_tile = 0;
+    bool needs_zero_fill = false;
+    bool needs_host_staging = false;
+    bool all_roles_staged = false;
+  };
+
+  struct PendingScatter {
+    uint8_t* host = nullptr;
+    uint8_t* packed = nullptr;
+    const std::vector<HostCacheCopyRegion>* regions = nullptr;
   };
 
   struct SlotState {
     torch::Tensor packed;
+    HostPageAlignedRegion host_staging_region;
+    torch::Tensor host_staging;
     torch::Tensor host_block_ids;
     torch::Tensor device_block_ids;
     int32_t last_group_id = -1;
     StreamEventPtr d2h_complete;
+    std::vector<PendingScatter> pending_scatters;
   };
 
   void append_role(GroupState* group,
@@ -84,6 +107,7 @@ class CompactOffloadExecutor final {
                         const HostKVGroupLayout& layout_group);
   void init(const HostKVLayout& layout);
   SlotState& next_slot();
+  void complete_slot_scatters(SlotState& slot);
   void reuse_slot(SlotState& slot);
   void pack_blocks(const GroupState& group,
                    const torch::Tensor& block_ids,
@@ -101,10 +125,12 @@ class CompactOffloadExecutor final {
                   const std::vector<HostKVMapping>& mappings,
                   size_t mapping_offset,
                   size_t mapping_count);
+  void record_slot_scatters(SlotState& slot,
+                            const GroupState& group,
+                            const std::vector<HostKVMapping>& mappings,
+                            size_t mapping_offset,
+                            size_t mapping_count) const;
   void flush_slots();
-  void log_init(size_t slot_bytes,
-                size_t total_slot_bytes,
-                bool expanded_for_mapping) const;
 
   Device device_;
   BatchMemcpy& batch_memcpy_;

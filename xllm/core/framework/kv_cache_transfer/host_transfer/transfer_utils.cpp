@@ -19,8 +19,79 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace xllm {
+
+torch::Tensor byte_view(const torch::Tensor& tensor) {
+  return tensor.view({-1}).view(torch::kUInt8);
+}
+
+uint8_t* host_layer_ptr(const torch::Tensor& host_tensor,
+                        int64_t host_block_id,
+                        int64_t group_layer_slot) {
+  const int64_t element_size = static_cast<int64_t>(host_tensor.element_size());
+  const int64_t byte_offset = (host_block_id * host_tensor.stride(0) +
+                               group_layer_slot * host_tensor.stride(1)) *
+                              element_size;
+  return static_cast<uint8_t*>(host_tensor.data_ptr()) + byte_offset;
+}
+
+size_t align_up(size_t bytes, size_t alignment, const char* overflow_message) {
+  CHECK_GT(alignment, 0U) << overflow_message;
+  CHECK_LE(bytes, std::numeric_limits<size_t>::max() - (alignment - 1))
+      << overflow_message;
+  return ((bytes + alignment - 1) / alignment) * alignment;
+}
+
+HostBlockAccessPlan classify_host_block_access(
+    size_t host_layer_bytes,
+    size_t device_block_bytes,
+    const std::vector<HostCacheCopyRegion>& regions,
+    bool is_load) {
+  size_t active_count = 0;
+  const HostCacheCopyRegion* first_active = nullptr;
+  for (const HostCacheCopyRegion& region : regions) {
+    if (!is_load && !region.write_host) {
+      continue;
+    }
+    if (first_active == nullptr) {
+      first_active = &region;
+    }
+    ++active_count;
+  }
+
+  if (active_count == 0) {
+    CHECK(!is_load) << "load access requires at least one host copy region.";
+    return HostBlockAccessPlan{HostBlockAccessMode::NONE,
+                               /*host_offset=*/0,
+                               /*device_offset=*/0,
+                               /*bytes=*/0};
+  }
+
+  if (active_count == 1 && first_active->rows == 1) {
+    if (first_active->host_offset == 0 && first_active->device_offset == 0 &&
+        first_active->bytes == host_layer_bytes &&
+        first_active->bytes == device_block_bytes) {
+      return HostBlockAccessPlan{HostBlockAccessMode::FULL_BLOCK_DIRECT,
+                                 /*host_offset=*/0,
+                                 /*device_offset=*/0,
+                                 device_block_bytes};
+    }
+    if (!is_load || (first_active->device_offset == 0 &&
+                     first_active->bytes == device_block_bytes)) {
+      return HostBlockAccessPlan{HostBlockAccessMode::SINGLE_SLICE_DIRECT,
+                                 first_active->host_offset,
+                                 first_active->device_offset,
+                                 first_active->bytes};
+    }
+  }
+
+  return HostBlockAccessPlan{HostBlockAccessMode::STAGED_REGIONS,
+                             /*host_offset=*/0,
+                             /*device_offset=*/0,
+                             device_block_bytes};
+}
 
 void copy_host_block(uint8_t* host,
                      uint8_t* packed,

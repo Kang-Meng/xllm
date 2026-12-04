@@ -144,7 +144,7 @@ cc_test(
 target_link_libraries(kv_split_width_mismatch_test PRIVATE
   "$<LINK_GROUP:RESCAN,xllm_server>")
 
-if(USE_MLU)
+if(USE_NPU OR USE_MLU)
 cc_test(
   NAME
     compact_load_test

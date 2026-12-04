@@ -33,6 +33,7 @@ limitations under the License.
 
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "tests/core/common/scoped_environment_variable.h"
+#include "tests/core/framework/kv_cache_transfer/kv_cache_store_test_utils.h"
 
 namespace xllm {
 
@@ -214,6 +215,9 @@ std::vector<MooncakeReplicaTier> MooncakeStoreBackend::batch_query_tiers(
 
 namespace {
 
+using test::canonical_store_group;
+using test::make_store_config;
+
 KVCache make_attention_cache(int64_t host_blocks, int64_t width) {
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
@@ -226,8 +230,8 @@ KVCache make_linear_cache(int64_t host_blocks, int64_t width) {
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
   return KVCache(LinearAttentionKVCacheTensors{
-      torch::zeros({host_blocks, width}, options),
-      torch::zeros({host_blocks, width}, options)});
+      torch::zeros({host_blocks, 1, width}, options),
+      torch::zeros({host_blocks, 1, width}, options)});
 }
 
 KVCache make_compressed_kpool_cache(int64_t host_blocks,
@@ -256,22 +260,6 @@ BlockTransferInfo make_block_info(uint8_t hash_value,
                            block_type);
 }
 
-KVCacheStoreInitConfig make_store_config(
-    const std::string& model_id = "target-model",
-    uint32_t tp_rank = 1,
-    uint32_t tp_size = 2,
-    bool enable_mla = false,
-    int32_t cp_index_write_mode = kCpIndexWriteModeReplicated) {
-  KVCacheStoreInitConfig config;
-  config.model_id = model_id;
-  config.tp_rank = tp_rank;
-  config.tp_size = tp_size;
-  config.kv_split_full_domain_size = static_cast<int32_t>(tp_size);
-  config.enable_mla = enable_mla;
-  config.cp_index_write_mode = cp_index_write_mode;
-  return config;
-}
-
 std::string key_for_component(const std::vector<std::string>& keys,
                               const std::string& component) {
   const auto key =
@@ -281,226 +269,6 @@ std::string key_for_component(const std::vector<std::string>& keys,
   return key == keys.end() ? "" : *key;
 }
 
-TEST(KVCacheStoreTest, SplitPutElectsOneWriterPerStoreKey) {
-  struct SplitWriterCase {
-    int32_t cp_size;
-    int32_t cp_rank;
-    uint32_t tp_rank;
-    uint32_t tp_size;
-    int32_t full_domain_size;
-    int32_t split_size;
-    int32_t split_rank;
-    bool sharded_owner;
-    bool replicated_owner;
-  };
-  const std::vector<SplitWriterCase> writers = {
-      // kv_split_size < cp_size: elect one CP replica per split and TP shard.
-      {4, 0, 0, 2, 8, 2, 0, true, true},
-      {4, 1, 0, 2, 8, 2, 0, false, false},
-      {4, 2, 0, 2, 8, 2, 1, true, true},
-      {4, 3, 0, 2, 8, 2, 1, false, false},
-      {4, 0, 1, 2, 8, 2, 0, true, false},
-      {4, 2, 1, 2, 8, 2, 1, true, false},
-      // kv_split_size == cp_size: CP ranks are distinct, MLA TP ranks
-      // replicate.
-      {2, 1, 0, 2, 4, 2, 1, true, true},
-      {2, 1, 1, 2, 4, 2, 1, true, false},
-      // Full-domain DCP: split rank already distinguishes every CP/TP worker.
-      {2, 0, 0, 2, 4, 4, 0, true, true},
-      {2, 0, 1, 2, 4, 4, 1, true, true},
-      {2, 1, 0, 2, 4, 4, 2, true, true},
-      {2, 1, 1, 2, 4, 4, 3, true, true},
-      // Legacy Store TP coordinates spanning CP still select the first TP
-      // group per split, rather than publishing every unique sharded key.
-      {4, 0, 0, 8, 8, 2, 0, true, true},
-      {4, 0, 1, 8, 8, 2, 0, true, false},
-      {4, 1, 2, 8, 8, 2, 0, false, false},
-      {4, 2, 4, 8, 8, 2, 1, true, true},
-      {4, 3, 6, 8, 8, 2, 1, false, false},
-      // Full-domain remains unique when it equals CP and Store TP spans CP.
-      {4, 3, 3, 4, 4, 4, 3, true, true},
-  };
-  for (bool enable_mla : {false, true}) {
-    for (BlockType block_type : {BlockType::KV, BlockType::LINEAR}) {
-      KVCache cache = block_type == BlockType::KV
-                          ? make_attention_cache(/*host_blocks=*/2, /*width=*/8)
-                          : make_linear_cache(/*host_blocks=*/2, /*width=*/8);
-      for (const SplitWriterCase& writer : writers) {
-        SCOPED_TRACE(
-            ::testing::Message()
-            << "enable_mla=" << enable_mla
-            << " block_type=" << static_cast<int32_t>(block_type)
-            << " cp_size=" << writer.cp_size << " cp_rank=" << writer.cp_rank
-            << " tp_rank=" << writer.tp_rank << " tp_size=" << writer.tp_size
-            << " full_domain_size=" << writer.full_domain_size << " split_size="
-            << writer.split_size << " split_rank=" << writer.split_rank);
-        KVCacheStoreInitConfig config = make_store_config(
-            "split-writer-test", writer.tp_rank, writer.tp_size, enable_mla);
-        config.cp_size = writer.cp_size;
-        config.cp_rank = writer.cp_rank;
-        config.kv_split_full_domain_size = writer.full_domain_size;
-        config.kv_split_size = writer.split_size;
-        config.kv_split_rank = writer.split_rank;
-        HostCacheStoreIndex index;
-        index[block_type].emplace_back(
-            HostCacheStoreEntry{/*cache_handle=*/0,
-                                "main",
-                                std::nullopt,
-                                /*is_target=*/true,
-                                {host_cache_store_group(cache, block_type)}});
-        KVCacheStore store;
-        initialize_store(&store, config, std::move(index));
-
-        const std::vector<BlockTransferInfo> infos = {
-            make_block_info(94, block_type)};
-        const bool tp_replicated = enable_mla && block_type == BlockType::KV;
-        const bool linear_owner =
-            writer.cp_rank == 0 &&
-            (enable_mla || writer.split_size <= writer.cp_size ||
-             writer.tp_rank == 0);
-        const bool is_owner = block_type == BlockType::LINEAR
-                                  ? linear_owner
-                                  : (tp_replicated ? writer.replicated_owner
-                                                   : writer.sharded_owner);
-        EXPECT_EQ(store.batch_put(infos), 1U);
-        EXPECT_EQ(transport_for(store).last_put_keys_.empty(), !is_owner);
-      }
-    }
-  }
-}
-
-TEST(KVCacheStoreTest, PublishesTargetDraftAndLinearFromTheirOwnRankGroups) {
-  struct OwnerCase {
-    int32_t cp_size;
-    uint32_t store_tp_size;
-    int32_t domain_size;
-    int32_t split_size;
-    bool enable_mla;
-    std::vector<int32_t> target_kv_owners;
-    std::vector<int32_t> draft_linear_owners;
-  };
-  const std::vector<OwnerCase> cases = {
-      {4, 2, 8, 2, true, {0, 4}, {0, 1}},
-      {4, 2, 8, 2, false, {0, 1, 4, 5}, {0, 1}},
-      {1, 2, 2, 2, true, {0, 1}, {0, 1}},
-      // Non-MLA decode: two splits, each containing a complete TP2 group.
-      {1, 4, 4, 2, false, {0, 1, 2, 3}, {0, 1}},
-      {1, 4, 4, 1, true, {0}, {0, 1, 2, 3}},
-      {1, 4, 4, 1, false, {0, 1, 2, 3}, {0, 1, 2, 3}},
-  };
-  for (const OwnerCase& owner_case : cases) {
-    for (int32_t rank = 0; rank < owner_case.domain_size; ++rank) {
-      SCOPED_TRACE(::testing::Message()
-                   << "cp=" << owner_case.cp_size
-                   << " split=" << owner_case.split_size
-                   << " mla=" << owner_case.enable_mla << " rank=" << rank);
-      KVCache target_kv = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
-      KVCache draft_kv = make_attention_cache(/*host_blocks=*/2, /*width=*/4);
-      KVCache target_linear = make_linear_cache(/*host_blocks=*/2, /*width=*/8);
-      KVCache draft_linear = make_linear_cache(/*host_blocks=*/2, /*width=*/4);
-      HostCacheStoreIndex index;
-      index[BlockType::KV] = {
-          {0,
-           "main",
-           owner_case.enable_mla,
-           true,
-           {host_cache_store_group(target_kv, BlockType::KV)}},
-          {1,
-           "draft",
-           false,
-           false,
-           {host_cache_store_group(draft_kv, BlockType::KV)}}};
-      index[BlockType::LINEAR] = {
-          {0,
-           "main",
-           owner_case.enable_mla,
-           true,
-           {host_cache_store_group(target_linear, BlockType::LINEAR)}},
-          {1,
-           "draft",
-           false,
-           false,
-           {host_cache_store_group(draft_linear, BlockType::LINEAR)}}};
-      const int32_t workers_per_cp =
-          owner_case.domain_size / owner_case.cp_size;
-      KVCacheStoreInitConfig config =
-          make_store_config("owner-test",
-                            rank % owner_case.store_tp_size,
-                            owner_case.store_tp_size,
-                            owner_case.enable_mla);
-      config.cp_size = owner_case.cp_size;
-      config.cp_rank = rank / workers_per_cp;
-      config.kv_split_full_domain_size = owner_case.domain_size;
-      config.kv_split_size = owner_case.split_size;
-      config.kv_split_rank =
-          rank / (owner_case.domain_size / owner_case.split_size);
-      KVCacheStore store;
-      initialize_store(&store, config, std::move(index));
-      auto objects = std::make_shared<StoreObjects>();
-      use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
-      const std::vector<BlockTransferInfo> infos = {
-          make_block_info(96, BlockType::KV),
-          make_block_info(97, BlockType::LINEAR)};
-      ASSERT_EQ(store.batch_put(infos), 2U);
-      const bool target_owner =
-          std::find(owner_case.target_kv_owners.begin(),
-                    owner_case.target_kv_owners.end(),
-                    rank) != owner_case.target_kv_owners.end();
-      const bool draft_linear_owner =
-          std::find(owner_case.draft_linear_owners.begin(),
-                    owner_case.draft_linear_owners.end(),
-                    rank) != owner_case.draft_linear_owners.end();
-      for (const BlockTransferInfo& info : infos) {
-        const auto keys = observe_keys(store, {info});
-        EXPECT_EQ(objects->count(key_for_component(keys, "main")),
-                  info.block_type == BlockType::KV ? target_owner
-                                                   : draft_linear_owner);
-        EXPECT_EQ(objects->count(key_for_component(keys, "draft")),
-                  draft_linear_owner);
-      }
-    }
-  }
-}
-
-TEST(KVCacheStoreTest, UnsplitPutSkipsOnlySameKeyReplicas) {
-  for (bool enable_mla : {false, true}) {
-    for (BlockType block_type : {BlockType::KV, BlockType::LINEAR}) {
-      KVCache cache = block_type == BlockType::KV
-                          ? make_attention_cache(/*host_blocks=*/2, /*width=*/8)
-                          : make_linear_cache(/*host_blocks=*/2, /*width=*/8);
-      for (int32_t cp_rank : {0, 1}) {
-        for (uint32_t tp_rank : {0U, 1U}) {
-          SCOPED_TRACE(::testing::Message()
-                       << "enable_mla=" << enable_mla
-                       << " block_type=" << static_cast<int32_t>(block_type)
-                       << " cp_rank=" << cp_rank << " tp_rank=" << tp_rank);
-          KVCacheStoreInitConfig config = make_store_config(
-              "unsplit-writer-test", tp_rank, /*tp_size=*/2, enable_mla);
-          config.cp_size = 2;
-          config.cp_rank = cp_rank;
-          config.kv_split_full_domain_size = 4;
-          HostCacheStoreIndex index;
-          index[block_type].emplace_back(
-              HostCacheStoreEntry{/*cache_handle=*/0,
-                                  "main",
-                                  std::nullopt,
-                                  /*is_target=*/true,
-                                  {host_cache_store_group(cache, block_type)}});
-          KVCacheStore store;
-          initialize_store(&store, config, std::move(index));
-
-          const bool same_key_replica =
-              cp_rank != 0 ||
-              (enable_mla && block_type == BlockType::KV && tp_rank != 0);
-          EXPECT_EQ(store.batch_put({make_block_info(95, block_type)}), 1U);
-          EXPECT_EQ(transport_for(store).last_put_keys_.empty(),
-                    same_key_replica);
-        }
-      }
-    }
-  }
-}
-
 TEST(KVCacheStoreDeathTest, RejectsTransportResultCountMismatch) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   KVCacheStore store;
@@ -508,9 +276,7 @@ TEST(KVCacheStoreDeathTest, RejectsTransportResultCountMismatch) {
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/0,
                           "main",
-                          std::nullopt,
-                          /*is_target=*/true,
-                          {host_cache_store_group(cache, BlockType::KV)}});
+                          {canonical_store_group(cache, BlockType::KV)}});
   initialize_store(&store, make_store_config(), std::move(index));
   auto objects = std::make_shared<StoreObjects>();
   auto transport = std::make_unique<MemoryStoreTransport>(objects);
@@ -526,65 +292,22 @@ TEST(KVCacheStoreDeathTest, RejectsTransportResultCountMismatch) {
 }
 
 TEST(KVCacheStoreDeathTest, RejectsInvalidSplitTopologyBeforeStoreSetup) {
-  for (const auto& [size, rank] : std::vector<std::pair<int32_t, int32_t>>{
-           {0, 0}, {-1, 0}, {4, -1}, {4, 4}}) {
+  for (const int32_t size : {0, -1}) {
     KVCacheStoreInitConfig config = make_store_config();
     config.kv_split_size = size;
-    config.kv_split_rank = rank;
     EXPECT_DEATH(
         {
           KVCacheStore store;
           store.init(config, {});
         },
-        "kv_split");
+        "kv_split_size");
   }
-  for (const auto& [size, rank] : std::vector<std::pair<int32_t, int32_t>>{
-           {0, 0}, {-1, 0}, {2, -1}, {2, 2}}) {
-    KVCacheStoreInitConfig config = make_store_config();
-    config.cp_size = size;
-    config.cp_rank = rank;
-    EXPECT_DEATH(
-        {
-          KVCacheStore store;
-          store.init(config, {});
-        },
-        "cp_");
-  }
-  KVCacheStoreInitConfig nonfactor = make_store_config();
-  nonfactor.cp_size = 4;
-  nonfactor.kv_split_full_domain_size = 8;
-  nonfactor.kv_split_size = 3;
   EXPECT_DEATH(
       {
         KVCacheStore store;
-        store.init(nonfactor, {});
-      },
-      "kv_split_size must divide cp_size");
-
-  KVCacheStoreInitConfig overlapping_tp = make_store_config(
-      "target-model", /*tp_rank=*/7, /*tp_size=*/8, /*enable_mla=*/true);
-  overlapping_tp.cp_size = 4;
-  overlapping_tp.cp_rank = 3;
-  overlapping_tp.kv_split_full_domain_size = 8;
-  overlapping_tp.kv_split_size = 8;
-  overlapping_tp.kv_split_rank = 7;
-  EXPECT_DEATH(
-      {
-        KVCacheStore store;
-        store.init(overlapping_tp, {});
+        store.init(make_store_config(), {});
       },
       "requires Host caches");
-
-  KVCacheStoreInitConfig invalid_tp_domain = make_store_config(
-      "target-model", /*tp_rank=*/0, /*tp_size=*/4, /*enable_mla=*/true);
-  invalid_tp_domain.cp_size = 4;
-  invalid_tp_domain.kv_split_full_domain_size = 8;
-  EXPECT_DEATH(
-      {
-        KVCacheStore store;
-        store.init(invalid_tp_domain, {});
-      },
-      "Store TP ranks");
 }
 
 TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
@@ -596,9 +319,7 @@ TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
   target_only_index[BlockType::KV].emplace_back(HostCacheStoreEntry{
       /*cache_handle=*/0,
       "main",
-      std::nullopt,
-      /*is_target=*/true,
-      {host_cache_store_group(target_cache, BlockType::KV)}});
+      {canonical_store_group(target_cache, BlockType::KV)}});
   initialize_store(
       &target_only_store, make_store_config(), std::move(target_only_index));
 
@@ -607,15 +328,11 @@ TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
   speculative_index[BlockType::KV].emplace_back(HostCacheStoreEntry{
       /*cache_handle=*/0,
       "main",
-      std::nullopt,
-      /*is_target=*/true,
-      {host_cache_store_group(target_cache, BlockType::KV)}});
-  speculative_index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-      /*cache_handle=*/1,
-      "spec_draft::mtp::draft-model",
-      std::nullopt,
-      /*is_target=*/false,
-      {host_cache_store_group(draft_cache, BlockType::KV)}});
+      {canonical_store_group(target_cache, BlockType::KV)}});
+  speculative_index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{/*cache_handle=*/1,
+                          "spec_draft::mtp::draft-model",
+                          {canonical_store_group(draft_cache, BlockType::KV)}});
   initialize_store(
       &speculative_store, make_store_config(), std::move(speculative_index));
 
@@ -632,39 +349,6 @@ TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
       key_for_component(speculative_keys, "spec_draft::mtp::draft-model"));
 }
 
-TEST(KVCacheStoreTest, UsesPerCacheMlaLayoutForTargetAndDraft) {
-  KVCache target_cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
-  KVCache draft_cache = make_attention_cache(/*host_blocks=*/2, /*width=*/4);
-  KVCacheStore store;
-  HostCacheStoreIndex index;
-  index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-      /*cache_handle=*/0,
-      "main",
-      /*enable_mla=*/true,
-      /*is_target=*/true,
-      {host_cache_store_group(target_cache, BlockType::KV)}});
-  index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-      /*cache_handle=*/1,
-      "spec_draft::dflash2::draft-model",
-      /*enable_mla=*/false,
-      /*is_target=*/false,
-      {host_cache_store_group(draft_cache, BlockType::KV)}});
-  initialize_store(&store,
-                   make_store_config("target-model",
-                                     /*tp_rank=*/1,
-                                     /*tp_size=*/8,
-                                     /*enable_mla=*/true),
-                   std::move(index));
-
-  const auto keys = observe_keys(store, {make_block_info(7, BlockType::KV)});
-  const std::string target_key = key_for_component(keys, "main");
-  const std::string draft_key =
-      key_for_component(keys, "spec_draft::dflash2::draft-model");
-  EXPECT_NE(target_key.find("mla:"), std::string::npos);
-  EXPECT_NE(draft_key.find("8:1:"), std::string::npos);
-  EXPECT_EQ(draft_key.find("mla:"), std::string::npos);
-}
-
 TEST(KVCacheStoreTest, DraftKeyDependsOnTargetDraftAndAlgorithm) {
   KVCache draft_cache = make_attention_cache(/*host_blocks=*/2, /*width=*/4);
   const std::vector<BlockTransferInfo> block_info = {make_block_info(5)};
@@ -677,9 +361,7 @@ TEST(KVCacheStoreTest, DraftKeyDependsOnTargetDraftAndAlgorithm) {
     index[BlockType::KV].emplace_back(HostCacheStoreEntry{
         /*cache_handle=*/1,
         component,
-        std::nullopt,
-        /*is_target=*/false,
-        {host_cache_store_group(draft_cache, BlockType::KV)}});
+        {canonical_store_group(draft_cache, BlockType::KV)}});
     initialize_store(
         &store, make_store_config(target_model_id), std::move(index));
     return observe_keys(store, block_info).front();
@@ -699,34 +381,6 @@ TEST(KVCacheStoreTest, DraftKeyDependsOnTargetDraftAndAlgorithm) {
 // keys must separate the modes: a replicated reader scoring a sharded
 // writer's stale peer pages as valid is exactly the silent cross-mode hit
 // the schema field exists to prevent.
-TEST(KVCacheStoreTest, SchemaSeparatesCpIndexWriteModes) {
-  KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
-  const std::vector<BlockTransferInfo> block_info = {make_block_info(9)};
-
-  const auto build_key = [&cache, &block_info](int32_t cp_index_write_mode) {
-    KVCacheStore store;
-    HostCacheStoreIndex index;
-    index[BlockType::KV].emplace_back(
-        HostCacheStoreEntry{/*cache_handle=*/0,
-                            "main",
-                            std::nullopt,
-                            /*is_target=*/true,
-                            {host_cache_store_group(cache, BlockType::KV)}});
-    initialize_store(&store,
-                     make_store_config(/*model_id=*/"target-model",
-                                       /*tp_rank=*/1,
-                                       /*tp_size=*/2,
-                                       /*enable_mla=*/false,
-                                       cp_index_write_mode),
-                     std::move(index));
-    return observe_keys(store, block_info).front();
-  };
-
-  const std::string replicated = build_key(kCpIndexWriteModeReplicated);
-  EXPECT_NE(replicated, build_key(kCpIndexWriteModeSharded));
-  EXPECT_EQ(replicated, build_key(kCpIndexWriteModeReplicated));
-}
-
 TEST(KVCacheStoreTest, SchemaExcludesHostCapacity) {
   KVCache small_cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   KVCache large_cache = make_attention_cache(/*host_blocks=*/5, /*width=*/8);
@@ -740,9 +394,7 @@ TEST(KVCacheStoreTest, SchemaExcludesHostCapacity) {
     index[BlockType::KV].emplace_back(
         HostCacheStoreEntry{/*cache_handle=*/0,
                             "main",
-                            std::nullopt,
-                            /*is_target=*/true,
-                            {host_cache_store_group(*cache, BlockType::KV)}});
+                            {canonical_store_group(*cache, BlockType::KV)}});
     initialize_store(&store, make_store_config(), std::move(index));
     return observe_keys(store, block_info).front();
   };
@@ -754,25 +406,18 @@ TEST(KVCacheStoreTest, SchemaExcludesHostCapacity) {
 TEST(KVCacheStoreTest, KvOnlyStoreLeavesCompressedKPoolTailUntouched) {
   KVCache cache = make_compressed_kpool_cache(
       /*host_blocks=*/2, /*index_width=*/8, /*tail_blocks=*/3);
-  auto kv_group = host_cache_store_group(cache, BlockType::KV);
+  auto kv_group = canonical_store_group(cache, BlockType::KV);
   const BlockTypeTensorMap kv_tensors = kv_group.tensors;
   ASSERT_EQ(kv_tensors.size(), 3U);
   ASSERT_EQ(kv_tensors.count(KVCacheTensorRole::INDEX), 1U);
   ASSERT_EQ(kv_tensors.count(KVCacheTensorRole::INDEX_SCALE), 1U);
   EXPECT_EQ(kv_tensors.count(KVCacheTensorRole::KPOOL_TAIL), 0U);
   HostCacheStoreIndex index;
-  index[BlockType::KV].emplace_back(HostCacheStoreEntry{/*cache_handle=*/0,
-                                                        "main",
-                                                        std::nullopt,
-                                                        /*is_target=*/true,
-                                                        {std::move(kv_group)}});
+  index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{/*cache_handle=*/0, "main", {std::move(kv_group)}});
   KVCacheStore store;
-  initialize_store(&store,
-                   make_store_config("compressed-kpool",
-                                     /*tp_rank=*/0,
-                                     /*tp_size=*/2,
-                                     /*enable_mla=*/true),
-                   std::move(index));
+  initialize_store(
+      &store, make_store_config("compressed-kpool"), std::move(index));
 
   const std::vector<BlockTransferInfo> kv_info = {
       make_block_info(81, BlockType::KV)};
@@ -800,141 +445,43 @@ TEST(KVCacheStoreTest, KvOnlyStoreLeavesCompressedKPoolTailUntouched) {
   different_index_layout[BlockType::KV].emplace_back(HostCacheStoreEntry{
       /*cache_handle=*/0,
       "main",
-      std::nullopt,
-      /*is_target=*/true,
-      {host_cache_store_group(different_index, BlockType::KV)}});
+      {canonical_store_group(different_index, BlockType::KV)}});
   KVCacheStore different_store;
   initialize_store(&different_store,
-                   make_store_config("compressed-kpool",
-                                     /*tp_rank=*/0,
-                                     /*tp_size=*/2,
-                                     /*enable_mla=*/true),
+                   make_store_config("compressed-kpool"),
                    std::move(different_index_layout));
   EXPECT_NE(observe_keys(store, kv_info).front(),
             observe_keys(different_store, kv_info).front());
 }
 
-TEST(KVCacheStoreTest, MlaKeyExcludesTensorParallelTopology) {
+TEST(KVCacheStoreTest, CanonicalKeyUsesFullHostPrefixAndTracksSlotTokens) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   const std::vector<BlockTransferInfo> block_info = {make_block_info(8)};
 
-  const auto build_key = [&cache, &block_info](uint32_t tp_rank,
-                                               uint32_t tp_size,
-                                               bool enable_mla,
-                                               int32_t split_size = 1,
-                                               int32_t split_rank = 0) {
+  const auto build_key = [&cache, &block_info](int32_t split_size,
+                                               int64_t block_size) {
     KVCacheStore store;
     HostCacheStoreIndex index;
     index[BlockType::KV].emplace_back(
         HostCacheStoreEntry{/*cache_handle=*/0,
                             "main",
-                            std::nullopt,
-                            /*is_target=*/true,
-                            {host_cache_store_group(cache, BlockType::KV)}});
+                            {canonical_store_group(cache, BlockType::KV)},
+                            block_size});
     KVCacheStoreInitConfig config =
-        make_store_config("target-model", tp_rank, tp_size, enable_mla);
-    config.cp_size = split_size;
-    config.cp_rank = split_rank;
-    config.kv_split_full_domain_size =
-        split_size * static_cast<int32_t>(tp_size);
-    config.kv_split_size = split_size;
-    config.kv_split_rank = split_rank;
+        make_store_config("target-model", split_size);
     initialize_store(&store, config, std::move(index));
-    return observe_keys(store, block_info).front();
+    const auto keys = observe_keys(store, block_info);
+    EXPECT_EQ(keys.size(), 1U);
+    return keys.front();
   };
 
-  const std::string mla_key = build_key(/*tp_rank=*/0,
-                                        /*tp_size=*/1,
-                                        /*enable_mla=*/true);
-  for (bool enable_mla : {false, true}) {
-    const std::string split_key = build_key(/*tp_rank=*/0,
-                                            /*tp_size=*/8,
-                                            enable_mla,
-                                            /*split_size=*/4,
-                                            /*split_rank=*/0);
-    EXPECT_NE(split_key,
-              build_key(/*tp_rank=*/0,
-                        /*tp_size=*/8,
-                        enable_mla,
-                        /*split_size=*/4,
-                        /*split_rank=*/1));
-    EXPECT_NE(split_key,
-              build_key(/*tp_rank=*/0,
-                        /*tp_size=*/8,
-                        enable_mla,
-                        /*split_size=*/8,
-                        /*split_rank=*/0));
-  }
-  EXPECT_EQ(build_key(/*tp_rank=*/0,
-                      /*tp_size=*/8,
-                      /*enable_mla=*/true,
-                      /*split_size=*/4,
-                      /*split_rank=*/2),
-            build_key(/*tp_rank=*/7,
-                      /*tp_size=*/8,
-                      /*enable_mla=*/true,
-                      /*split_size=*/4,
-                      /*split_rank=*/2));
-  EXPECT_EQ(mla_key,
-            build_key(/*tp_rank=*/7,
-                      /*tp_size=*/8,
-                      /*enable_mla=*/true));
-  EXPECT_NE(mla_key,
-            build_key(/*tp_rank=*/0,
-                      /*tp_size=*/1,
-                      /*enable_mla=*/false));
-  EXPECT_NE(build_key(/*tp_rank=*/0,
-                      /*tp_size=*/8,
-                      /*enable_mla=*/false),
-            build_key(/*tp_rank=*/7,
-                      /*tp_size=*/8,
-                      /*enable_mla=*/false));
-}
-
-TEST(KVCacheStoreTest, NonSplitCachesUseCanonicalSplitZeroKeys) {
-  KVCache draft_cache = make_attention_cache(/*host_blocks=*/2, /*width=*/4);
-  KVCache linear_cache = make_linear_cache(/*host_blocks=*/2, /*width=*/4);
-  const std::vector<BlockTransferInfo> draft_info = {
-      make_block_info(11, BlockType::KV)};
-  const std::vector<BlockTransferInfo> linear_info = {
-      make_block_info(11, BlockType::LINEAR)};
-
-  const auto build_key = [&](BlockType block_type,
-                             bool is_target,
-                             uint32_t tp_rank,
-                             int32_t split_rank) {
-    KVCacheStore store;
-    HostCacheStoreIndex index;
-    KVCache* cache = block_type == BlockType::KV ? &draft_cache : &linear_cache;
-    index[block_type].emplace_back(
-        HostCacheStoreEntry{/*cache_handle=*/0,
-                            block_type == BlockType::KV ? "draft" : "main",
-                            /*enable_mla=*/false,
-                            is_target,
-                            {host_cache_store_group(*cache, block_type)}});
-    KVCacheStoreInitConfig config = make_store_config("non-split",
-                                                      tp_rank,
-                                                      /*tp_size=*/2,
-                                                      /*enable_mla=*/false);
-    config.cp_size = 2;
-    config.cp_rank = split_rank;
-    config.kv_split_full_domain_size = 4;
-    config.kv_split_size = 2;
-    config.kv_split_rank = split_rank;
-    initialize_store(&store, config, std::move(index));
-    return observe_keys(store,
-                        block_type == BlockType::KV ? draft_info : linear_info)
-        .front();
-  };
-
-  EXPECT_EQ(build_key(BlockType::KV, /*is_target=*/false, /*tp_rank=*/0, 0),
-            build_key(BlockType::KV, /*is_target=*/false, /*tp_rank=*/0, 1));
-  EXPECT_NE(build_key(BlockType::KV, /*is_target=*/false, /*tp_rank=*/0, 0),
-            build_key(BlockType::KV, /*is_target=*/false, /*tp_rank=*/1, 0));
-  EXPECT_EQ(build_key(BlockType::LINEAR, /*is_target=*/true, /*tp_rank=*/0, 0),
-            build_key(BlockType::LINEAR, /*is_target=*/true, /*tp_rank=*/0, 1));
-  EXPECT_NE(build_key(BlockType::LINEAR, /*is_target=*/true, /*tp_rank=*/0, 0),
-            build_key(BlockType::LINEAR, /*is_target=*/true, /*tp_rank=*/1, 0));
+  const std::string key_split2 = build_key(/*split_size=*/2, /*block_size=*/64);
+  const std::string key_split1 = build_key(/*split_size=*/1, /*block_size=*/64);
+  const std::string key_same_slot =
+      build_key(/*split_size=*/1, /*block_size=*/128);
+  EXPECT_EQ(key_split2.rfind("xllm-kv-full-host-v1:", 0), 0U);
+  EXPECT_NE(key_split2, key_split1);
+  EXPECT_NE(key_split2, key_same_slot);
 }
 
 TEST(KVCacheStoreTest, SelectsOnlyExplicitRdmaDevices) {
@@ -943,14 +490,11 @@ TEST(KVCacheStoreTest, SelectsOnlyExplicitRdmaDevices) {
   config.rdma_devices = "mlx5_0,mlx5_1";
   KVCache cache = make_attention_cache(2, 8);
   KVCacheStore explicit_store;
-  initialize_store(&explicit_store,
-                   config,
-                   {{BlockType::KV,
-                     {{0,
-                       "main",
-                       std::nullopt,
-                       true,
-                       {host_cache_store_group(cache, BlockType::KV)}}}}});
+  initialize_store(
+      &explicit_store,
+      config,
+      {{BlockType::KV,
+        {{0, "main", {canonical_store_group(cache, BlockType::KV)}}}}});
   EXPECT_EQ(transport_for(explicit_store).config_.rdma_devices,
             "mlx5_0,mlx5_1");
 
@@ -958,14 +502,11 @@ TEST(KVCacheStoreTest, SelectsOnlyExplicitRdmaDevices) {
   xllm::tests::ScopedEnvironmentVariable device_names("DEVICE_NAMES");
   ASSERT_TRUE(device_names.set("legacy_hca"));
   KVCacheStore automatic_store;
-  initialize_store(&automatic_store,
-                   config,
-                   {{BlockType::KV,
-                     {{0,
-                       "main",
-                       std::nullopt,
-                       true,
-                       {host_cache_store_group(cache, BlockType::KV)}}}}});
+  initialize_store(
+      &automatic_store,
+      config,
+      {{BlockType::KV,
+        {{0, "main", {canonical_store_group(cache, BlockType::KV)}}}}});
   EXPECT_TRUE(transport_for(automatic_store).config_.rdma_devices.empty());
 }
 
@@ -976,14 +517,11 @@ TEST(KVCacheStoreTest, TcpIgnoresRdmaDevices) {
 
   KVCache cache = make_attention_cache(2, 8);
   KVCacheStore store;
-  initialize_store(&store,
-                   config,
-                   {{BlockType::KV,
-                     {{0,
-                       "main",
-                       std::nullopt,
-                       true,
-                       {host_cache_store_group(cache, BlockType::KV)}}}}});
+  initialize_store(
+      &store,
+      config,
+      {{BlockType::KV,
+        {{0, "main", {canonical_store_group(cache, BlockType::KV)}}}}});
   EXPECT_TRUE(transport_for(store).config_.rdma_devices.empty());
 }
 
@@ -998,15 +536,11 @@ TEST(KVCacheStoreDeathTest, RejectsDuplicateKeyComponentsPerBlockType) {
         index[BlockType::KV].emplace_back(HostCacheStoreEntry{
             /*cache_handle=*/0,
             "main",
-            std::nullopt,
-            /*is_target=*/true,
-            {host_cache_store_group(target_cache, BlockType::KV)}});
+            {canonical_store_group(target_cache, BlockType::KV)}});
         index[BlockType::KV].emplace_back(HostCacheStoreEntry{
             /*cache_handle=*/1,
             "main",
-            std::nullopt,
-            /*is_target=*/false,
-            {host_cache_store_group(draft_cache, BlockType::KV)}});
+            {canonical_store_group(draft_cache, BlockType::KV)}});
         initialize_store(&store, make_store_config(), std::move(index));
       },
       "Duplicate KVCacheStore key component");
@@ -1020,15 +554,11 @@ TEST(KVCacheStoreTest, ObjectPresenceRequiresEveryComponentObject) {
   index[BlockType::KV].emplace_back(HostCacheStoreEntry{
       /*cache_handle=*/0,
       "main",
-      std::nullopt,
-      /*is_target=*/true,
-      {host_cache_store_group(target_cache, BlockType::KV)}});
-  index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-      /*cache_handle=*/1,
-      "spec_draft::mtp::draft-model",
-      std::nullopt,
-      /*is_target=*/false,
-      {host_cache_store_group(draft_cache, BlockType::KV)}});
+      {canonical_store_group(target_cache, BlockType::KV)}});
+  index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{/*cache_handle=*/1,
+                          "spec_draft::mtp::draft-model",
+                          {canonical_store_group(draft_cache, BlockType::KV)}});
   initialize_store(&store, make_store_config(), std::move(index));
 
   const std::vector<BlockTransferInfo> block_info = {
@@ -1054,14 +584,11 @@ TEST(KVCacheStoreTest, ObjectPresenceRequiresEveryComponentObject) {
 TEST(KVCacheStoreTest, RecordsGetVolumePerReplicaTier) {
   KVCache cache = make_attention_cache(3, 8);
   KVCacheStore store;
-  initialize_store(&store,
-                   make_store_config(),
-                   {{BlockType::KV,
-                     {{0,
-                       "main",
-                       std::nullopt,
-                       true,
-                       {host_cache_store_group(cache, BlockType::KV)}}}}});
+  initialize_store(
+      &store,
+      make_store_config(),
+      {{BlockType::KV,
+        {{0, "main", {canonical_store_group(cache, BlockType::KV)}}}}});
   std::vector<BlockTransferInfo> infos = {
       make_block_info(20),
       make_block_info(21, BlockType::KV, 1),
@@ -1096,9 +623,7 @@ TEST(KVCacheStoreTest, RestoresBatchBlocksWithIndependentMisses) {
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/0,
                           "main",
-                          std::nullopt,
-                          /*is_target=*/true,
-                          {host_cache_store_group(cache, BlockType::KV)}});
+                          {canonical_store_group(cache, BlockType::KV)}});
   initialize_store(&store, make_store_config(), std::move(index));
 
   const std::vector<BlockTransferInfo> sources = {
@@ -1138,21 +663,15 @@ TEST(KVCacheStoreTest, DeduplicatesPhysicalKeysAndRespectsBlockTypeEntries) {
   index[BlockType::KV].emplace_back(HostCacheStoreEntry{
       /*cache_handle=*/0,
       "main",
-      std::nullopt,
-      /*is_target=*/true,
-      {host_cache_store_group(target_cache, BlockType::KV)}});
-  index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-      /*cache_handle=*/1,
-      "spec_draft::mtp::draft-model",
-      std::nullopt,
-      /*is_target=*/false,
-      {host_cache_store_group(draft_cache, BlockType::KV)}});
+      {canonical_store_group(target_cache, BlockType::KV)}});
+  index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{/*cache_handle=*/1,
+                          "spec_draft::mtp::draft-model",
+                          {canonical_store_group(draft_cache, BlockType::KV)}});
   index[BlockType::LINEAR].emplace_back(HostCacheStoreEntry{
       /*cache_handle=*/0,
       "main",
-      std::nullopt,
-      /*is_target=*/true,
-      {host_cache_store_group(linear_cache, BlockType::LINEAR)}});
+      {canonical_store_group(linear_cache, BlockType::LINEAR)}});
   initialize_store(&store, make_store_config(), std::move(index));
 
   const std::vector<BlockTransferInfo> duplicate_kv = {
@@ -1173,9 +692,7 @@ TEST(KVCacheStoreTest, FailsDuplicateGetKeysWithoutStoreAccess) {
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/0,
                           "main",
-                          std::nullopt,
-                          /*is_target=*/true,
-                          {host_cache_store_group(cache, BlockType::KV)}});
+                          {canonical_store_group(cache, BlockType::KV)}});
   initialize_store(&store, make_store_config(), std::move(index));
 
   std::vector<BlockTransferInfo> block_info = {
@@ -1205,10 +722,8 @@ TEST(KVCacheStoreTest, RestoresIndexScaleWithoutAliasing) {
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/0,
                           "main",
-                          std::nullopt,
-                          /*is_target=*/true,
-                          {host_cache_store_group(c1, BlockType::KV, {0}),
-                           host_cache_store_group(c2, BlockType::KV, {1})},
+                          {canonical_store_group(c1, BlockType::KV, {0}),
+                           canonical_store_group(c2, BlockType::KV, {1})},
                           128});
   KVCacheStore store;
   auto objects = std::make_shared<StoreObjects>();
@@ -1246,21 +761,17 @@ TEST(KVCacheStoreTest, RestoresRoleBytesAndRequiresEveryRegisteredShard) {
   KVCache target(IndexedKVCacheTensors{
       KVCacheTensors{torch::zeros({3, 2, 8}, options), torch::Tensor()},
       torch::zeros({3, 2, 4}, options.dtype(torch::kInt8)),
-      torch::zeros({3, 2}, options)});
+      torch::zeros({3, 2, 1}, options)});
   KVCache draft = make_attention_cache(/*host_blocks=*/3, /*width=*/4);
   HostCacheStoreIndex index;
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/0,
                           "main",
-                          std::nullopt,
-                          /*is_target=*/true,
-                          {host_cache_store_group(target, BlockType::KV)}});
+                          {canonical_store_group(target, BlockType::KV)}});
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/1,
                           "draft",
-                          std::nullopt,
-                          /*is_target=*/false,
-                          {host_cache_store_group(draft, BlockType::KV)}});
+                          {canonical_store_group(draft, BlockType::KV)}});
   KVCacheStore store;
   initialize_store(&store, make_store_config(), std::move(index));
   auto objects = std::make_shared<StoreObjects>();

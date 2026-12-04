@@ -819,11 +819,8 @@ void VLMEngine::prefetch_from_storage(
     std::shared_ptr<const StoragePrefetchRequest> request,
     PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done) {
-  const auto worker_indices = storage_worker_indices(dp_rank,
-                                                     dp_size_,
-                                                     dp_local_size_,
-                                                     worker_clients_.size(),
-                                                     store_worker_by_dp_);
+  const auto worker_indices = storage_worker_indices(
+      dp_rank, worker_clients_.size(), store_worker_by_dp_);
   dispatch_storage_prefetch(worker_clients_,
                             worker_indices,
                             std::move(request),

@@ -30,10 +30,14 @@ limitations under the License.
 #include "Mooncake/mooncake-store/tests/test_server_helpers.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
+#include "tests/core/framework/kv_cache_transfer/kv_cache_store_test_utils.h"
 
 namespace xllm {
 
 namespace {
+
+using test::canonical_store_group;
+using test::make_store_config;
 
 KVCache make_attention_cache(int64_t host_blocks, int64_t width) {
   const torch::TensorOptions options =
@@ -55,30 +59,11 @@ BlockTransferInfo make_block_info(uint8_t hash_value,
                            block_type);
 }
 
-KVCacheStoreInitConfig make_store_config(
-    const std::string& model_id = "target-model",
-    uint32_t tp_rank = 1,
-    uint32_t tp_size = 2,
-    bool enable_mla = false,
-    int32_t cp_index_write_mode = kCpIndexWriteModeReplicated) {
-  KVCacheStoreInitConfig config;
-  config.model_id = model_id;
-  config.tp_rank = tp_rank;
-  config.tp_size = tp_size;
-  config.kv_split_full_domain_size = static_cast<int32_t>(tp_size);
-  config.enable_mla = enable_mla;
-  config.cp_index_write_mode = cp_index_write_mode;
-  return config;
-}
-
 class KVCacheStoreIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
     const char* master = std::getenv("XLLM_TEST_STORE_MASTER");
-    config_ = make_store_config("split-store-test",
-                                /*tp_rank=*/0,
-                                /*tp_size=*/8,
-                                /*enable_mla=*/true);
+    config_ = make_store_config("split-store-test");
     config_.model_id +=
         ":" + std::to_string(getpid()) + ":" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
@@ -102,9 +87,8 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
     index[BlockType::KV].emplace_back(
         HostCacheStoreEntry{/*cache_handle=*/0,
                             "main",
-                            std::nullopt,
-                            /*is_target=*/true,
-                            {host_cache_store_group(cache, BlockType::KV)}});
+                            {canonical_store_group(cache, BlockType::KV)},
+                            /*block_size=*/128});
     return store.init(config, std::move(index));
   }
 
@@ -121,45 +105,6 @@ class KVCacheStoreIntegrationTest : public ::testing::Test {
   MooncakeStoreBackend storage_node_;
   KVCacheStoreInitConfig config_;
 };
-
-TEST_F(KVCacheStoreIntegrationTest,
-       RestoresEachSplitLayoutWithoutKeyCollisions) {
-  constexpr int32_t split_size = 2;
-  const std::vector<BlockTransferInfo> infos = {make_block_info(91)};
-  for (int32_t rank = 0; rank < split_size; ++rank) {
-    KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
-    cache.get_k_cache().fill_(split_size * 10 + rank);
-    cache.get_v_cache().fill_(split_size * 10 + rank + 100);
-    config_.cp_size = split_size;
-    config_.cp_rank = rank;
-    config_.kv_split_full_domain_size =
-        split_size * static_cast<int32_t>(config_.tp_size);
-    config_.kv_split_size = split_size;
-    config_.kv_split_rank = rank;
-    KVCacheStore store;
-    ASSERT_TRUE(init_store(store, cache, config_));
-    ASSERT_EQ(store.batch_put(infos), 1U);
-  }
-  for (int32_t rank = 0; rank < split_size; ++rank) {
-    SCOPED_TRACE(::testing::Message() << "rank=" << rank);
-    KVCache cache = make_attention_cache(/*host_blocks=*/3, /*width=*/8);
-    config_.cp_size = split_size;
-    config_.cp_rank = rank;
-    config_.kv_split_full_domain_size =
-        split_size * static_cast<int32_t>(config_.tp_size);
-    config_.kv_split_size = split_size;
-    config_.kv_split_rank = rank;
-    KVCacheStore store;
-    ASSERT_TRUE(init_store(store, cache, config_));
-    ASSERT_EQ(store.batch_get(infos), 1U);
-    EXPECT_TRUE(torch::equal(
-        cache.get_k_cache()[0],
-        torch::full_like(cache.get_k_cache()[0], split_size * 10 + rank)));
-    EXPECT_TRUE(torch::equal(cache.get_v_cache()[0],
-                             torch::full_like(cache.get_v_cache()[0],
-                                              split_size * 10 + rank + 100)));
-  }
-}
 
 TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
   KVCache cache = make_attention_cache(/*host_blocks=*/5, /*width=*/8);
@@ -203,13 +148,10 @@ TEST_F(KVCacheStoreIntegrationTest, ReusesCanonicalBlocksAcrossTopologies) {
         {{KVCacheTensorRole::KEY, keys}},
         {{KVCacheTensorRole::KEY, {{"key", keys[0].nbytes()}}}}};
     HostCacheStoreIndex index;
-    index[BlockType::KV].emplace_back(HostCacheStoreEntry{
-        0, "main", std::nullopt, true, {std::move(group)}, kBlockSize});
+    index[BlockType::KV].emplace_back(
+        HostCacheStoreEntry{0, "main", {std::move(group)}, kBlockSize});
     return index;
   };
-  config_.canonical = true;
-  config_.cp_size = 4;
-  config_.tp_size = 2;
   config_.kv_split_size = 2;
   const std::vector<BlockTransferInfo> blocks = {make_block_info(98)};
   const torch::Tensor source = torch::arange(8).reshape({1, 1, 8});
@@ -218,8 +160,6 @@ TEST_F(KVCacheStoreIntegrationTest, ReusesCanonicalBlocksAcrossTopologies) {
     ASSERT_TRUE(writer.init(config_, make_index(source)));
     ASSERT_EQ(writer.batch_put(blocks), 1U);
   }
-  config_.cp_size = 1;
-  config_.tp_size = 8;
   torch::Tensor restored = torch::full_like(source, -1);
   {
     KVCacheStore reader;
@@ -239,12 +179,7 @@ TEST_F(KVCacheStoreIntegrationTest, MlaReplicaReadsTpZeroPublishedSplit) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   cache.get_k_cache().fill_(23);
   cache.get_v_cache().fill_(47);
-  config_.cp_size = 4;
-  config_.cp_rank = 2;
-  config_.kv_split_full_domain_size = 4 * static_cast<int32_t>(config_.tp_size);
   config_.kv_split_size = 4;
-  config_.kv_split_rank = 2;
-  config_.tp_rank = 0;
   const std::vector<BlockTransferInfo> infos = {make_block_info(92)};
   {
     KVCacheStore writer;
@@ -254,7 +189,6 @@ TEST_F(KVCacheStoreIntegrationTest, MlaReplicaReadsTpZeroPublishedSplit) {
   }
   cache.get_k_cache().zero_();
   cache.get_v_cache().zero_();
-  config_.tp_rank = 4;
   KVCacheStore replica;
   ASSERT_TRUE(init_store(replica, cache, config_));
   ASSERT_EQ(replica.batch_get(infos), 1U);
@@ -284,10 +218,8 @@ TEST_F(KVCacheStoreIntegrationTest, RestoresIndexScaleWithoutAliasing) {
   index[BlockType::KV].emplace_back(
       HostCacheStoreEntry{/*cache_handle=*/0,
                           "main",
-                          std::nullopt,
-                          /*is_target=*/true,
-                          {host_cache_store_group(c1, BlockType::KV, {0}),
-                           host_cache_store_group(c2, BlockType::KV, {1})},
+                          {canonical_store_group(c1, BlockType::KV, {0}),
+                           canonical_store_group(c2, BlockType::KV, {1})},
                           128});
   KVCacheStore store;
   KVCacheStoreInitConfig config = make_store_config("deepseek-v41");

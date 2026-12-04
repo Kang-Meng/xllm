@@ -15,6 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <torch/torch.h>
+
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -29,6 +32,38 @@ struct LayerRange {
 };
 
 using GroupedHostKVMappings = std::map<int32_t, std::vector<HostKVMapping>>;
+
+enum class HostBlockAccessMode : uint8_t {
+  NONE = 0,
+  FULL_BLOCK_DIRECT = 1,
+  SINGLE_SLICE_DIRECT = 2,
+  STAGED_REGIONS = 3,
+};
+
+struct HostBlockAccessPlan {
+  HostBlockAccessMode mode = HostBlockAccessMode::FULL_BLOCK_DIRECT;
+  size_t host_offset = 0;
+  size_t device_offset = 0;
+  size_t bytes = 0;
+};
+
+// Flatten a contiguous tensor to a 1D uint8 byte view.
+torch::Tensor byte_view(const torch::Tensor& tensor);
+
+// Byte pointer to host_tensor[host_block_id][group_layer_slot].
+uint8_t* host_layer_ptr(const torch::Tensor& host_tensor,
+                        int64_t host_block_id,
+                        int64_t group_layer_slot);
+
+// Round bytes up to the next multiple of alignment (checks overflow).
+size_t align_up(size_t bytes, size_t alignment, const char* overflow_message);
+
+// Classify how one local block maps onto its canonical Host layer block.
+HostBlockAccessPlan classify_host_block_access(
+    size_t host_layer_bytes,
+    size_t device_block_bytes,
+    const std::vector<HostCacheCopyRegion>& regions,
+    bool is_load);
 
 // Copy one local block to or from its ranges in the canonical Host block.
 void copy_host_block(uint8_t* host,

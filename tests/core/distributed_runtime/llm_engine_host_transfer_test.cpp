@@ -312,9 +312,7 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
   EXPECT_EQ(loaded, topology.expected_);
 
   info.transfer_type = TransferType::H2G;
-  const std::vector<uint32_t> store_workers =
-      Platform::is_npu() ? std::vector<uint32_t>{topology.expected_.front()}
-                         : topology.expected_;
+  const std::vector<uint32_t> store_workers = {topology.expected_.front()};
   auto puts = engine.transfer_kv_blocks(topology.rank_, {info});
   EXPECT_EQ(puts.target_count, store_workers.size());
   ASSERT_EQ(puts.replies.size(), store_workers.size());
@@ -380,9 +378,7 @@ TEST_P(EngineHostTransferTest, PrefetchIntersectsStoreReadersAtFirstMiss) {
       prefetched.emplace_back(i);
     }
   }
-  const std::vector<uint32_t> expected =
-      Platform::is_npu() ? std::vector<uint32_t>{topology.expected_.front()}
-                         : topology.expected_;
+  const std::vector<uint32_t> expected = {topology.expected_.front()};
   ASSERT_EQ(prefetched, expected);
   for (size_t i = 0; i < expected.size(); ++i) {
     const auto& worker = *workers[expected[i]];

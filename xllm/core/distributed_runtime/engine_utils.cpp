@@ -195,8 +195,7 @@ std::vector<uint32_t> build_store_worker_by_dp(
     const runtime::Options& options,
     uint32_t worker_count,
     const DistManager* dist_manager) {
-  if (!Platform::is_npu() || !options.host_cache_enabled() ||
-      worker_count == 0) {
+  if (!options.host_cache_enabled() || worker_count == 0) {
     return {};
   }
   if (dist_manager != nullptr && !dist_manager->host_cache_machines().empty()) {
@@ -243,14 +242,12 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
           type, static_cast<uint32_t>(count));
     }
   };
-  if (Platform::is_npu()) {
-    CHECK_EQ(store_worker_by_dp.size(), dp_size);
-  }
+  CHECK_EQ(store_worker_by_dp.size(), dp_size);
   CHECK_EQ(host_by_rank.size() % dp_size, 0U);
   const size_t dp_width = host_by_rank.size() / dp_size;
   for (uint32_t dp = 0; dp < dp_size; ++dp) {
     const size_t begin = dp * dp_width;
-    const size_t owner = Platform::is_npu() ? store_worker_by_dp[dp] : begin;
+    const size_t owner = store_worker_by_dp[dp];
     CHECK_LE(owner, begin);
     CHECK_EQ(owner % dp_width, 0U);
     const CacheBlockCounts& counts = host_by_rank[owner];
@@ -417,13 +414,8 @@ void Engine::register_host_restore(
 
 std::vector<uint32_t> storage_worker_indices(
     uint32_t dp_rank,
-    uint32_t dp_size,
-    uint32_t dp_width,
     size_t worker_count,
     std::span<const uint32_t> store_worker_by_dp) {
-  if (!Platform::is_npu()) {
-    return dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
-  }
   CHECK_LT(dp_rank, store_worker_by_dp.size());
   const uint32_t owner = store_worker_by_dp[dp_rank];
   CHECK_LT(owner, worker_count);
@@ -441,8 +433,7 @@ HostTransferDispatch dispatch_host_transfer(
   const size_t worker_count = worker_clients.size();
   const auto worker_indices =
       transfers.front().transfer_type == TransferType::H2G
-          ? storage_worker_indices(
-                dp_rank, dp_size, dp_width, worker_count, store_worker_by_dp)
+          ? storage_worker_indices(dp_rank, worker_count, store_worker_by_dp)
           : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
   std::vector<folly::SemiFuture<uint32_t>> futures;
   futures.reserve(worker_indices.size());

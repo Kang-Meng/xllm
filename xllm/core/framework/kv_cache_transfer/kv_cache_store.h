@@ -45,25 +45,8 @@ struct HostCacheStoreGroup {
 struct HostCacheStoreEntry {
   uint32_t cache_handle = 0;
   std::string key_component;
-  std::optional<bool> enable_mla;
-  // Cache registration supplies the role. Key component names do not.
-  // Draft KV omits the split rank from its Store key; target KV keeps it.
-  bool is_target = false;
   std::vector<HostCacheStoreGroup> groups;
   int64_t block_size = 0;
-};
-
-inline HostCacheStoreGroup host_cache_store_group(
-    const KVCache& cache,
-    BlockType block_type,
-    std::vector<int64_t> layer_ids = {}) {
-  return HostCacheStoreGroup{std::move(layer_ids),
-                             cache.get_block_type_tensors(block_type)};
-}
-
-enum class StoreTpLayout : uint8_t {
-  TP_REPLICATED,
-  TP_SHARDED,
 };
 
 using HostCacheStoreIndex =
@@ -78,22 +61,7 @@ struct KVCacheStoreInitConfig {
   std::string model_id;
   int32_t replica_num = 1;
   size_t global_segment_size = 0;
-  uint32_t tp_rank = 0;
-  uint32_t tp_size = 1;
-  int32_t cp_rank = 0;
-  int32_t cp_size = 1;
-  int32_t kv_split_full_domain_size = 1;
   int32_t kv_split_size = 1;
-  int32_t kv_split_rank = 0;
-  // The process's declared CP index write mode (XLLM_CP_INDEX_WRITE_MODE,
-  // resolved by declared_cp_index_write_mode()). Part of the object-key
-  // schema: INDEX objects written under different modes are not
-  // interchangeable even though their tensor shapes match. Defaults to the
-  // switch's own default so a construction site that forgets to wire it
-  // keys the same space as the majority (replicated) writers.
-  int32_t cp_index_write_mode = kCpIndexWriteModeReplicated;
-  bool enable_mla = false;
-  bool canonical = false;
 };
 
 class KVCacheStore final {
@@ -148,7 +116,6 @@ class KVCacheStore final {
     std::vector<StorePlane> planes;
     // Complete contiguous allocations backing possibly strided layer views.
     std::vector<torch::Tensor> registration_tensors;
-    bool is_put_owner = true;
   };
 
   struct PhysicalRequest {
@@ -171,17 +138,12 @@ class KVCacheStore final {
   KVCacheStore& operator=(const KVCacheStore&) = delete;
 
   void initialize_store_index(HostCacheStoreIndex store_index);
-  StoreTpLayout resolve_tp_layout(BlockType block_type, bool enable_mla) const;
-  bool is_put_owner(StoreTpLayout tp_layout, bool is_split_cache) const;
   std::string build_schema_hash(BlockType block_type,
                                 const std::vector<StorePlane>& planes,
-                                StoreTpLayout tp_layout,
                                 int64_t block_size) const;
   std::string build_key_prefix(const std::string& key_component,
                                BlockType block_type,
-                               const std::string& schema_hash,
-                               StoreTpLayout tp_layout,
-                               bool is_split_cache) const;
+                               const std::string& schema_hash) const;
   std::string build_key(const StoreEntry& entry,
                         const BlockTransferInfo& block_info) const;
   std::vector<PhysicalRequest> build_requests(

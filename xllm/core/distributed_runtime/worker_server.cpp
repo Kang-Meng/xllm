@@ -248,7 +248,7 @@ void WorkerServer::create_server(const runtime::Options& options,
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(worker_global_rank);
   std::optional<HostCacheRankRegistration> host_cache_registration;
-  if (Platform::is_npu() && options.host_cache_enabled()) {
+  if (options.host_cache_enabled()) {
     addr_info.set_host_cache_shm_domain(detect_host_cache_shm_domain());
     host_cache_registration.emplace(master_node_addr, worker_global_rank);
   }

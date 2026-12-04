@@ -230,13 +230,11 @@ HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
                                     const KVCacheShape& shape,
                                     const KVCacheCreateOptions& options,
                                     InstanceRole instance_role,
-                                    bool enable_mla,
                                     const HostCachePlan* target_plan) {
   HostCachePlan plan;
   plan.block_size = options.block_size();
   plan.window_size = options.window_size();
   plan.window_block_size = options.block_size();
-  plan.kv_tp_replicated = enable_mla;
   for (const KVCache& cache : caches) {
     for (const BlockType type :
          {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {
@@ -264,8 +262,6 @@ HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
         Platform::is_npu();
     plan.block_size = dsv4_kv_block_size(npu_dsv4);
     plan.window_block_size = dsv4_swa_block_size();
-    // Owned DSV KV was TP-sharded before logical resource unification.
-    plan.kv_tp_replicated = false;
   }
 
   if (instance_role == InstanceRole::DECODE) {

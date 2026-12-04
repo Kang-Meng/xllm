@@ -18,35 +18,126 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <array>
 #include <exception>
 #include <limits>
-#include <map>
-#include <memory>
-#include <mutex>
 #include <sstream>
 #include <utility>
-#include <vector>
 
-#include "framework/kv_cache/kv_cache_utils.h"
 #include "platform/batch_memcpy.h"
 #include "platform/layer_synchronizer.h"
-#include "platform/stream.h"
 
 namespace xllm {
 namespace {
 
-std::vector<int64_t> get_staging_shape(const torch::Tensor& host_tensor,
-                                       int64_t blocks_per_chunk,
-                                       int64_t layer_count) {
+std::vector<int64_t> make_staging_shape(
+    const std::vector<int64_t>& device_block_shape,
+    int64_t blocks_per_chunk,
+    int64_t layer_count) {
   std::vector<int64_t> shape;
-  shape.reserve(static_cast<size_t>(host_tensor.dim()));
+  shape.reserve(device_block_shape.size() + 2);
   shape.emplace_back(blocks_per_chunk);
   shape.emplace_back(layer_count);
-  for (int64_t dim = 2; dim < host_tensor.dim(); ++dim) {
-    shape.emplace_back(host_tensor.size(dim));
-  }
+  shape.insert(
+      shape.end(), device_block_shape.begin(), device_block_shape.end());
   return shape;
+}
+
+const torch::Tensor& find_ref_device_tensor(const HostKVGroupLayout& group,
+                                            KVCacheTensorRole::Value role) {
+  for (const HostKVLayerLayout& layer : group.layers) {
+    auto it = layer.device_roles.find(role);
+    if (it != layer.device_roles.end()) {
+      return it->second;
+    }
+  }
+  LOG(FATAL) << "Compact H2D active role is missing its device tensor.";
+}
+
+void append_direct_h2d(const torch::Tensor& host_tensor,
+                       const torch::Tensor& device_staging,
+                       int64_t host_block_id,
+                       int64_t mapping_offset,
+                       int64_t slot_begin,
+                       int64_t span_layers,
+                       std::vector<torch::Tensor>* sources,
+                       std::vector<torch::Tensor>* destinations) {
+  torch::Tensor source =
+      host_tensor[host_block_id].narrow(/*dim=*/0, slot_begin, span_layers);
+  torch::Tensor destination = device_staging[mapping_offset].narrow(
+      /*dim=*/0, /*start=*/0, span_layers);
+  if (source.sizes() != destination.sizes()) {
+    source = byte_view(source);
+    destination = byte_view(destination);
+  }
+  sources->emplace_back(std::move(source));
+  destinations->emplace_back(std::move(destination));
+}
+
+void append_slice_h2d(const torch::Tensor& host_tensor,
+                      const torch::Tensor& device_staging,
+                      const HostBlockAccessPlan& plan,
+                      int64_t host_block_id,
+                      int64_t mapping_offset,
+                      int64_t slot_begin,
+                      const std::vector<int64_t>& active_slots,
+                      std::vector<torch::Tensor>* sources,
+                      std::vector<torch::Tensor>* destinations) {
+  const int64_t host_offset = static_cast<int64_t>(plan.host_offset);
+  const int64_t slice_bytes = static_cast<int64_t>(plan.bytes);
+  for (int64_t layer_slot : active_slots) {
+    sources->emplace_back(byte_view(host_tensor[host_block_id][layer_slot])
+                              .narrow(/*dim=*/0, host_offset, slice_bytes));
+    destinations->emplace_back(
+        byte_view(device_staging[mapping_offset][layer_slot - slot_begin]));
+  }
+}
+
+void stage_and_append_h2d(const torch::Tensor& host_tensor,
+                          const torch::Tensor& host_staging,
+                          const torch::Tensor& device_staging,
+                          const std::vector<HostCacheCopyRegion>& regions,
+                          const std::vector<HostKVMapping>& mappings,
+                          size_t offset,
+                          size_t count,
+                          int64_t slot_begin,
+                          int64_t span_layers,
+                          int64_t max_span_layers,
+                          size_t block_bytes,
+                          const std::vector<int64_t>& active_slots,
+                          std::vector<torch::Tensor>* sources,
+                          std::vector<torch::Tensor>* destinations) {
+  const size_t span_bytes = static_cast<size_t>(span_layers) * block_bytes;
+  uint8_t* const staging_base = host_staging.data_ptr<uint8_t>();
+  for (size_t i = 0; i < count; ++i) {
+    const int64_t host_block_id = mappings[offset + i].host_block_id;
+    uint8_t* const staging_block = staging_base + i * span_bytes;
+    for (int64_t layer_slot : active_slots) {
+      const size_t staging_layer = static_cast<size_t>(layer_slot - slot_begin);
+      copy_host_block(host_layer_ptr(host_tensor, host_block_id, layer_slot),
+                      staging_block + staging_layer * block_bytes,
+                      regions,
+                      /*is_load=*/true);
+    }
+  }
+
+  if (span_layers == max_span_layers) {
+    const int64_t total_bytes = static_cast<int64_t>(count * span_bytes);
+    sources->emplace_back(
+        host_staging.narrow(/*dim=*/0, /*start=*/0, total_bytes));
+    destinations->emplace_back(byte_view(device_staging.narrow(
+        /*dim=*/0, /*start=*/0, static_cast<int64_t>(count))));
+    return;
+  }
+
+  for (size_t i = 0; i < count; ++i) {
+    sources->emplace_back(
+        host_staging.narrow(/*dim=*/0,
+                            static_cast<int64_t>(i * span_bytes),
+                            static_cast<int64_t>(span_bytes)));
+    destinations->emplace_back(
+        byte_view(device_staging[static_cast<int64_t>(i)].narrow(
+            /*dim=*/0, /*start=*/0, span_layers)));
+  }
 }
 
 }  // namespace
@@ -62,8 +153,7 @@ CompactLoadExecutor::CompactLoadExecutor(const HostKVLayout& layout,
           get_layers_per_event(layout.num_layers(), layer_copy_batches)),
       ranges_(build_layer_ranges(layout.num_layers(), layers_per_event_)),
       batch_memcpy_(batch_memcpy) {
-  CHECK_GT(target_bytes_, static_cast<size_t>(0))
-      << "compact H2D target bytes must be positive.";
+  CHECK_GT(target_bytes_, 0U) << "compact H2D target bytes must be positive.";
   device_.set_device();
   init(layout);
 }
@@ -90,24 +180,20 @@ bool CompactLoadExecutor::execute(
       return false;
     }
   }
-  const GroupedHostKVMappings draft_mappings_by_group =
-      group_mappings(request.draft_mappings);
-  for (size_t range_index = 0; range_index < ranges_.size(); ++range_index) {
-    for (const auto& [group_id, mappings] : draft_mappings_by_group) {
-      if (!submit_range(
-              group_id, groups_.at(group_id), range_index, mappings)) {
-        drain_or_die("draft cache H2D submission failed");
-        return false;
-      }
-    }
+  if (request.draft_mappings.empty()) {
+    return true;
   }
-  if (!request.draft_mappings.empty() &&
-      !synchronizer->record_stream(static_cast<int64_t>(ranges_.size()),
-                                   copy_stream_.get())) {
-    drain_or_die("draft cache completion event recording failed");
-    return false;
-  }
-  return true;
+  return submit_draft_locked(request.draft_mappings,
+                             synchronizer,
+                             static_cast<uint32_t>(ranges_.size()));
+}
+
+bool CompactLoadExecutor::execute_draft(
+    const std::vector<HostKVMapping>& draft_mappings,
+    const std::shared_ptr<LayerSynchronizer>& synchronizer,
+    uint32_t draft_event_index) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return submit_draft_locked(draft_mappings, synchronizer, draft_event_index);
 }
 
 void CompactLoadExecutor::drain() {
@@ -139,16 +225,25 @@ void CompactLoadExecutor::init(const HostKVLayout& layout) {
   for (SlotState& slot : slots_) {
     for (const auto& [group_id, group] : groups_) {
       for (const auto& [role, role_state] : group.roles) {
-        const std::vector<int64_t> shape =
-            get_staging_shape(role_state.host_tensor,
-                              group.blocks_per_chunk,
-                              role_state.max_span_layers);
-        slot.device_staging.emplace(
-            GroupRoleKey{group_id, role},
-            torch::empty(shape,
+        const GroupRoleKey key{group_id, role};
+        torch::Tensor device_staging =
+            torch::empty(make_staging_shape(role_state.device_block_shape,
+                                            group.blocks_per_chunk,
+                                            role_state.max_span_layers),
                          torch::TensorOptions()
                              .dtype(role_state.host_tensor.scalar_type())
-                             .device(device_.unwrap())));
+                             .device(device_.unwrap()));
+        const int64_t staging_bytes =
+            static_cast<int64_t>(device_staging.nbytes());
+        slot.device_staging.emplace(key, std::move(device_staging));
+        if (role_state.access_plan.mode ==
+            HostBlockAccessMode::STAGED_REGIONS) {
+          HostStagingSlot& host_slot = slot.host_staging[key];
+          create_host_page_aligned_tensor({staging_bytes},
+                                          torch::kUInt8,
+                                          &host_slot.tensor,
+                                          &host_slot.region);
+        }
       }
     }
     create_host_page_aligned_tensor({max_blocks_per_chunk},
@@ -174,10 +269,32 @@ CompactLoadExecutor::GroupState CompactLoadExecutor::init_group(
         layer.absolute_layer_id, layer.group_layer_slot, layer.device_roles});
   }
   for (KVCacheTensorRole::Value role : layout.active_roles(group.group_id)) {
-    state.roles.emplace(role,
-                        RoleState{group.host_roles.at(role),
-                                  layout.block_bytes(group.group_id, role),
-                                  0});
+    const torch::Tensor& host_tensor = group.host_roles.at(role);
+    const torch::Tensor& ref_device = find_ref_device_tensor(group, role);
+    const size_t block_bytes = layout.block_bytes(group.group_id, role);
+    const std::vector<HostCacheCopyRegion>& regions =
+        group.role_block_regions.at(role);
+    const HostBlockAccessPlan access_plan = classify_host_block_access(
+        static_cast<size_t>(host_tensor[0][0].nbytes()),
+        block_bytes,
+        regions,
+        /*is_load=*/true);
+    CHECK(access_plan.mode != HostBlockAccessMode::NONE);
+    if (access_plan.mode == HostBlockAccessMode::SINGLE_SLICE_DIRECT) {
+      CHECK_EQ(access_plan.device_offset, 0U);
+      CHECK_EQ(access_plan.bytes, block_bytes);
+    }
+
+    RoleState role_state;
+    role_state.host_tensor = host_tensor;
+    role_state.device_block_shape.assign(ref_device.sizes().begin() + 1,
+                                         ref_device.sizes().end());
+    role_state.block_bytes = block_bytes;
+    role_state.access_plan = access_plan;
+    if (access_plan.mode == HostBlockAccessMode::STAGED_REGIONS) {
+      role_state.regions = regions;
+    }
+    state.roles.emplace(role, std::move(role_state));
   }
 
   state.ranges.reserve(ranges_.size());
@@ -188,13 +305,13 @@ CompactLoadExecutor::GroupState CompactLoadExecutor::init_group(
       RoleState& role_state = state.roles.at(role);
       role_state.max_span_layers =
           std::max(role_state.max_span_layers, span_layers);
-      const size_t span_bytes =
-          static_cast<size_t>(span_layers) * role_state.block_bytes;
-      state.max_span_bytes = std::max(state.max_span_bytes, span_bytes);
+      state.max_span_bytes =
+          std::max(state.max_span_bytes,
+                   static_cast<size_t>(span_layers) * role_state.block_bytes);
     }
     state.ranges.emplace_back(std::move(range_state));
   }
-  CHECK_GT(state.max_span_bytes, static_cast<size_t>(0));
+  CHECK_GT(state.max_span_bytes, 0U);
   const size_t block_count =
       std::max(target_bytes_ / state.max_span_bytes, static_cast<size_t>(1));
   CHECK_LE(block_count,
@@ -220,11 +337,11 @@ CompactLoadExecutor::RangeState CompactLoadExecutor::init_range(
     last = &layer;
     for (const auto& [role, tensor] : layer.device_roles) {
       (void)tensor;
-      if (std::find(state.active_roles.begin(),
-                    state.active_roles.end(),
-                    role) == state.active_roles.end()) {
+      std::vector<int64_t>& slots = state.active_role_slots[role];
+      if (slots.empty()) {
         state.active_roles.emplace_back(role);
       }
+      slots.emplace_back(layer.group_layer_slot);
     }
   }
   std::sort(state.active_roles.begin(), state.active_roles.end());
@@ -245,16 +362,40 @@ CompactLoadExecutor::RangeState CompactLoadExecutor::init_range(
   }
   CHECK_EQ(expected_slot, state.slot_end)
       << "Compact H2D range requires a contiguous Host slice.";
-  for (const auto& [role, role_state] : group.roles) {
-    if (std::find(state.active_roles.begin(), state.active_roles.end(), role) !=
-        state.active_roles.end()) {
-      const torch::Tensor span = role_state.host_tensor[0].narrow(
-          /*dim=*/0, state.slot_begin, state.slot_end - state.slot_begin);
-      CHECK(span.is_contiguous())
+  for (KVCacheTensorRole::Value role : state.active_roles) {
+    const RoleState& role_state = group.roles.at(role);
+    if (role_state.access_plan.mode == HostBlockAccessMode::FULL_BLOCK_DIRECT) {
+      CHECK(role_state.host_tensor[0]
+                .narrow(/*dim=*/0,
+                        state.slot_begin,
+                        state.slot_end - state.slot_begin)
+                .is_contiguous())
           << "Compact H2D Host range slice must be contiguous.";
     }
   }
   return state;
+}
+
+bool CompactLoadExecutor::submit_draft_locked(
+    const std::vector<HostKVMapping>& draft_mappings,
+    const std::shared_ptr<LayerSynchronizer>& synchronizer,
+    uint32_t draft_event_index) {
+  const GroupedHostKVMappings draft_by_group = group_mappings(draft_mappings);
+  for (size_t range_index = 0; range_index < ranges_.size(); ++range_index) {
+    for (const auto& [group_id, mappings] : draft_by_group) {
+      if (!submit_range(
+              group_id, groups_.at(group_id), range_index, mappings)) {
+        drain_or_die("draft cache H2D submission failed");
+        return false;
+      }
+    }
+  }
+  if (!synchronizer->record_stream(static_cast<int64_t>(draft_event_index),
+                                   copy_stream_.get())) {
+    drain_or_die("draft cache completion event recording failed");
+    return false;
+  }
+  return true;
 }
 
 bool CompactLoadExecutor::submit_range(
@@ -304,8 +445,8 @@ void CompactLoadExecutor::fill_indices(
     size_t offset,
     size_t count) const {
   int64_t* ids = slot.host_indices.data_ptr<int64_t>();
-  for (size_t index = 0; index < count; ++index) {
-    ids[index] = mappings[offset + index].device_block_id;
+  for (size_t i = 0; i < count; ++i) {
+    ids[i] = mappings[offset + i].device_block_id;
   }
 }
 
@@ -322,22 +463,64 @@ bool CompactLoadExecutor::enqueue_h2d(
   std::vector<torch::Tensor> destinations;
   sources.reserve(count * range.active_roles.size() + 1);
   destinations.reserve(count * range.active_roles.size() + 1);
-  for (size_t mapping_offset = 0; mapping_offset < count; ++mapping_offset) {
-    const HostKVMapping& mapping = mappings[offset + mapping_offset];
+
+  for (size_t i = 0; i < count; ++i) {
+    const int64_t host_block_id = mappings[offset + i].host_block_id;
     for (KVCacheTensorRole::Value role : range.active_roles) {
-      // Sparse roles still use the contiguous Host window; scatter filters.
       const RoleState& role_state = group.roles.at(role);
-      sources.emplace_back(role_state.host_tensor[mapping.host_block_id].narrow(
-          /*dim=*/0, range.slot_begin, span_layers));
-      torch::Tensor& staging =
+      const torch::Tensor& device_staging =
           slot.device_staging.at(GroupRoleKey{group_id, role});
-      destinations.emplace_back(staging[mapping_offset].narrow(
-          /*dim=*/0, /*start=*/0, span_layers));
+      if (role_state.access_plan.mode ==
+          HostBlockAccessMode::FULL_BLOCK_DIRECT) {
+        append_direct_h2d(role_state.host_tensor,
+                          device_staging,
+                          host_block_id,
+                          static_cast<int64_t>(i),
+                          range.slot_begin,
+                          span_layers,
+                          &sources,
+                          &destinations);
+      } else if (role_state.access_plan.mode ==
+                 HostBlockAccessMode::SINGLE_SLICE_DIRECT) {
+        append_slice_h2d(role_state.host_tensor,
+                         device_staging,
+                         role_state.access_plan,
+                         host_block_id,
+                         static_cast<int64_t>(i),
+                         range.slot_begin,
+                         range.active_role_slots.at(role),
+                         &sources,
+                         &destinations);
+      }
     }
   }
-  sources.emplace_back(slot.host_indices.narrow(/*dim=*/0, /*start=*/0, count));
-  destinations.emplace_back(
-      slot.device_indices.narrow(/*dim=*/0, /*start=*/0, count));
+
+  for (KVCacheTensorRole::Value role : range.active_roles) {
+    const RoleState& role_state = group.roles.at(role);
+    if (role_state.access_plan.mode != HostBlockAccessMode::STAGED_REGIONS) {
+      continue;
+    }
+    const GroupRoleKey key{group_id, role};
+    stage_and_append_h2d(role_state.host_tensor,
+                         slot.host_staging.at(key).tensor,
+                         slot.device_staging.at(key),
+                         role_state.regions,
+                         mappings,
+                         offset,
+                         count,
+                         range.slot_begin,
+                         span_layers,
+                         role_state.max_span_layers,
+                         role_state.block_bytes,
+                         range.active_role_slots.at(role),
+                         &sources,
+                         &destinations);
+  }
+
+  sources.emplace_back(slot.host_indices.narrow(
+      /*dim=*/0, /*start=*/0, static_cast<int64_t>(count)));
+  destinations.emplace_back(slot.device_indices.narrow(
+      /*dim=*/0, /*start=*/0, static_cast<int64_t>(count)));
   return batch_memcpy_.submit_h2d(sources, destinations, copy_stream_.get());
 }
 
@@ -370,49 +553,21 @@ void CompactLoadExecutor::scatter(SlotState& slot,
 }
 
 void CompactLoadExecutor::log_init() const {
-  std::ostringstream summary;
-  summary << "Compact H2D initialized: ranges=" << ranges_.size()
-          << ", target_bytes=" << target_bytes_ << ", groups=[";
-  bool first = true;
-  for (const auto& [group_id, group] : groups_) {
-    if (!first) {
-      summary << ", ";
-    }
-    summary << "{group_id=" << group_id
-            << ", max_span_bytes=" << group.max_span_bytes
-            << ", blocks_per_chunk=" << group.blocks_per_chunk << ", roles=[";
-    bool first_role = true;
-    for (const auto& [role, role_state] : group.roles) {
-      if (!first_role) {
-        summary << ", ";
-      }
-      summary << "{role=" << static_cast<int32_t>(role) << ", spans=[";
-      for (size_t index = 0; index < group.ranges.size(); ++index) {
-        if (index > 0) {
-          summary << ",";
-        }
-        const RangeState& range = group.ranges[index];
-        const bool active = std::find(range.active_roles.begin(),
-                                      range.active_roles.end(),
-                                      role) != range.active_roles.end();
-        summary << (active ? static_cast<size_t>(range.slot_end -
-                                                 range.slot_begin) *
-                                 role_state.block_bytes
-                           : 0);
-      }
-      summary << "]}";
-      first_role = false;
-    }
-    summary << "]}";
-    first = false;
-  }
-  size_t staging_bytes = 0;
+  size_t device_bytes = 0;
   for (const auto& [key, tensor] : slots_.front().device_staging) {
     (void)key;
-    staging_bytes += tensor.nbytes();
+    device_bytes += tensor.nbytes();
   }
-  summary << "], dual_slot_staging_bytes=" << staging_bytes * slots_.size();
-  LOG(INFO) << summary.str();
+  size_t host_bytes = 0;
+  for (const auto& [key, host_slot] : slots_.front().host_staging) {
+    (void)key;
+    host_bytes += host_slot.tensor.nbytes();
+  }
+  LOG(INFO) << "Compact H2D initialized: ranges=" << ranges_.size()
+            << ", groups=" << groups_.size()
+            << ", target_bytes=" << target_bytes_
+            << ", dual_slot_device_bytes=" << device_bytes * slots_.size()
+            << ", dual_slot_host_bytes=" << host_bytes * slots_.size();
 }
 
 void CompactLoadExecutor::drain_or_die(const char* reason) {

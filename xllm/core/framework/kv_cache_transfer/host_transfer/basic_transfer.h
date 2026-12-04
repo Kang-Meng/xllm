@@ -44,6 +44,9 @@ class BasicHostKVTransfer final : public HostKVTransfer {
   uint32_t layers_per_event() const override;
   bool load_impl(const HostKVRequest& request,
                  const HostKVLoadHandle& handle) override;
+  bool load_draft_impl(const std::vector<HostKVMapping>& draft_mappings,
+                       const std::shared_ptr<LayerSynchronizer>& synchronizer,
+                       uint32_t draft_event_index) override;
   bool offload_impl(const HostKVRequest& request) override;
 
  private:

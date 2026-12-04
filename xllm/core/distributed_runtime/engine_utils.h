@@ -96,8 +96,6 @@ std::vector<uint32_t> dp_group_worker_indices(uint32_t dp_rank,
 
 std::vector<uint32_t> storage_worker_indices(
     uint32_t dp_rank,
-    uint32_t dp_size,
-    uint32_t dp_width,
     size_t worker_count,
     std::span<const uint32_t> store_worker_by_dp);
 

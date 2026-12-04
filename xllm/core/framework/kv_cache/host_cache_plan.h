@@ -31,7 +31,6 @@ struct HostCachePlan {
   int64_t block_size = 0;
   int64_t window_size = 0;
   int64_t window_block_size = 0;
-  bool kv_tp_replicated = false;
 };
 
 struct HostCacheBudget {
@@ -56,7 +55,6 @@ HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,
                                     const KVCacheShape& shape,
                                     const KVCacheCreateOptions& options,
                                     InstanceRole instance_role,
-                                    bool enable_mla,
                                     const HostCachePlan* target_plan = nullptr);
 
 }  // namespace xllm

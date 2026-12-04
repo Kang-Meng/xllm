@@ -27,7 +27,6 @@ limitations under the License.
 #include <unordered_set>
 #include <utility>
 
-#include "framework/config/parallel_config.h"
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "util/hash_util.h"
 #include "util/timer.h"
@@ -65,29 +64,8 @@ bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
   CHECK(!is_initialized_) << "KVCacheStore is already initialized.";
   CHECK(!config.model_id.empty())
       << "KVCacheStore requires a target model identity.";
-  CHECK_GT(config.tp_size, 0U);
-  CHECK_LT(config.tp_rank, config.tp_size);
-  CHECK_GT(config.cp_size, 0);
-  CHECK_GE(config.cp_rank, 0);
-  CHECK_LT(config.cp_rank, config.cp_size);
-  CHECK_GE(config.kv_split_full_domain_size, config.cp_size);
-  CHECK_EQ(config.kv_split_full_domain_size % config.cp_size, 0);
-  const int64_t workers_per_cp =
-      static_cast<int64_t>(config.kv_split_full_domain_size) / config.cp_size;
-  CHECK(static_cast<int64_t>(config.tp_size) == workers_per_cp ||
-        config.tp_size ==
-            static_cast<uint32_t>(config.kv_split_full_domain_size))
-      << "Store TP ranks must either repeat within each CP rank or span the "
-         "full DP-local domain.";
-  CHECK_GE(config.kv_split_size, 1);
-  CHECK_GE(config.kv_split_rank, 0);
-  CHECK_LT(config.kv_split_rank, config.kv_split_size);
-  CHECK(kv_split_fits_cp_topology(
-            config.cp_size, workers_per_cp, config.kv_split_size) ||
-        kv_split_spans_cp_tp(
-            config.cp_size, workers_per_cp, config.kv_split_size))
-      << "kv_split_size must divide cp_size, fit the TP group when cp_size is "
-         "1, or span the full CP x TP domain.";
+  CHECK_GE(config.kv_split_size, 1)
+      << "KVCacheStore requires a positive kv_split_size.";
   config_ = config;
   initialize_store_index(std::move(store_index));
 
@@ -156,28 +134,18 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
       CHECK(key_components.emplace(entry.key_component).second)
           << "Duplicate KVCacheStore key component for BlockType "
           << static_cast<int32_t>(block_type) << ": " << entry.key_component;
-      const StoreTpLayout tp_layout = resolve_tp_layout(
-          block_type, entry.enable_mla.value_or(config_.enable_mla));
-      // LINEAR state is not KV-split even when the entry belongs to target.
-      const bool is_split_cache =
-          entry.is_target && block_type != BlockType::LINEAR;
-      const bool put_owner =
-          config_.canonical || is_put_owner(tp_layout, is_split_cache);
       std::vector<StorePlane> planes;
       std::vector<torch::Tensor> registration_tensors;
       int64_t host_blocks = -1;
       for (HostCacheStoreGroup& group : entry.groups) {
         const BlockTypeTensorMap& tensors = group.tensors;
         CHECK(!tensors.empty()) << "Host Store group has no tensors.";
-        CHECK_EQ(group.logical_components.size(),
-                 config_.canonical ? tensors.size() : 0U);
-        planes.reserve(planes.size() +
-                       tensors.size() *
-                           std::max<size_t>(group.layer_ids.size(), 1));
+        CHECK_EQ(group.logical_components.size(), tensors.size());
+        planes.reserve(planes.size() + tensors.size());
         registration_tensors.reserve(registration_tensors.size() +
                                      tensors.size());
         for (const auto& [role, tensor] : tensors) {
-          CHECK(tensor.defined() && tensor.is_cpu() && tensor.dim() > 1 &&
+          CHECK(tensor.defined() && tensor.is_cpu() && tensor.dim() > 2 &&
                 tensor.is_contiguous());
           CHECK_GT(tensor.size(0), 0);
           if (host_blocks < 0) {
@@ -186,33 +154,16 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
             CHECK_EQ(host_blocks, tensor.size(0));
           }
           registration_tensors.emplace_back(tensor);
-          if (config_.canonical) {
-            auto& components = group.logical_components.at(role);
-            CHECK(!components.empty());
-            CHECK(!group.layer_ids.empty());
-            CHECK_GT(tensor.dim(), 2);
-            CHECK_EQ(tensor.size(1),
-                     static_cast<int64_t>(group.layer_ids.size()));
-            planes.emplace_back(StorePlane{group.layer_ids.front(),
-                                           role,
-                                           tensor,
-                                           std::move(components),
-                                           group.layer_ids});
-            continue;
-          }
-          if (group.layer_ids.empty()) {
-            planes.emplace_back(StorePlane{-1, role, tensor});
-            continue;
-          }
-          CHECK_GT(tensor.dim(), 2);
+          auto& components = group.logical_components.at(role);
+          CHECK(!components.empty());
+          CHECK(!group.layer_ids.empty());
           CHECK_EQ(tensor.size(1),
                    static_cast<int64_t>(group.layer_ids.size()));
-          for (size_t slot = 0; slot < group.layer_ids.size(); ++slot) {
-            CHECK_GE(group.layer_ids[slot], 0);
-            const int64_t layer_slot = static_cast<int64_t>(slot);
-            planes.emplace_back(StorePlane{
-                group.layer_ids[slot], role, tensor.select(1, layer_slot)});
-          }
+          planes.emplace_back(StorePlane{group.layer_ids.front(),
+                                         role,
+                                         tensor,
+                                         std::move(components),
+                                         group.layer_ids});
         }
       }
       std::sort(planes.begin(),
@@ -228,12 +179,9 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
             << "Duplicate Store source-layer/role plane.";
       }
       std::string schema_hash =
-          build_schema_hash(block_type, planes, tp_layout, entry.block_size);
-      std::string key_prefix = build_key_prefix(entry.key_component,
-                                                block_type,
-                                                schema_hash,
-                                                tp_layout,
-                                                is_split_cache);
+          build_schema_hash(block_type, planes, entry.block_size);
+      std::string key_prefix =
+          build_key_prefix(entry.key_component, block_type, schema_hash);
       uint64_t object_bytes = 0;
       for (const StorePlane& plane : planes) {
         object_bytes += plane.tensor.nbytes() / host_blocks;
@@ -251,79 +199,24 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
                                             block_type,
                                             std::move(key_prefix),
                                             std::move(planes),
-                                            std::move(registration_tensors),
-                                            put_owner});
+                                            std::move(registration_tensors)});
     }
   }
-}
-
-StoreTpLayout KVCacheStore::resolve_tp_layout(BlockType block_type,
-                                              bool enable_mla) const {
-  if (enable_mla && block_type == BlockType::KV) {
-    return StoreTpLayout::TP_REPLICATED;
-  }
-  return StoreTpLayout::TP_SHARDED;
-}
-
-bool KVCacheStore::is_put_owner(StoreTpLayout tp_layout,
-                                bool is_split_cache) const {
-  const uint32_t domain_size =
-      static_cast<uint32_t>(config_.kv_split_full_domain_size);
-  const uint32_t workers_per_cp = domain_size / config_.cp_size;
-  // Recover the DP-local physical rank even when Store TP spans the DP domain.
-  const uint32_t rank =
-      config_.cp_rank * workers_per_cp + config_.tp_rank % workers_per_cp;
-  // Non-MLA needs a complete TP group in every split. MLA can split the
-  // TP-replicated KV across cards of the same TP group (e.g. decode TP2/S2).
-  const uint32_t tp_group_size =
-      domain_size / (config_.enable_mla
-                         ? config_.cp_size
-                         : std::max(config_.cp_size, config_.kv_split_size));
-  // Draft and Linear publish only the first complete TP group of split0.
-  // Do not filter by target kv_split_rank: decode TP2/S2 needs both cards.
-  if (!is_split_cache) {
-    return rank < tp_group_size;
-  }
-  // Target MLA KV: first card of each split. Target non-MLA KV (and
-  // TP-sharded auxiliary caches): every card of the first TP group per split.
-  const uint32_t ranks_per_split = domain_size / config_.kv_split_size;
-  const uint32_t owner_count =
-      tp_layout == StoreTpLayout::TP_REPLICATED ? 1U : tp_group_size;
-  return rank % ranks_per_split < owner_count;
 }
 
 std::string KVCacheStore::build_schema_hash(
     BlockType block_type,
     const std::vector<StorePlane>& planes,
-    StoreTpLayout tp_layout,
     int64_t block_size) const {
-  std::string cache_schema = config_.canonical ? "full-host-v1"
-                             : tp_layout == StoreTpLayout::TP_REPLICATED
-                                 ? "parallel=mla"
-                                 : "tp=" + std::to_string(config_.tp_size);
-  cache_schema.append("|type=");
+  std::string cache_schema = "full-host-v1|type=";
   cache_schema.append(store_block_type_name(block_type));
-  // The CP index write mode decides which physical pages of an INDEX
-  // resource hold valid data (replicated persists every natural row;
-  // sharded keeps only page 0 of each page group), so objects written
-  // under different modes are not interchangeable even though the INDEX
-  // tensors' shapes are identical. Key the modes apart, or an instance
-  // reading replicated would score a sharded writer's stale peer pages as
-  // valid with no error signal. The constructor wires the process's
-  // declared mode (see hierarchy_kv_cache_transfer) into this config.
   cache_schema.append("|block_size=");
   cache_schema.append(std::to_string(block_size));
-  if (config_.canonical) {
-    CHECK_GT(config_.kv_split_size, 0);
-    CHECK_LE(block_size,
-             std::numeric_limits<int64_t>::max() / config_.kv_split_size);
-    cache_schema.append("|slot_tokens=");
-    cache_schema.append(std::to_string(block_size * config_.kv_split_size));
-  }
-  if (!config_.canonical) {
-    cache_schema.append("|cp_index_write_mode=");
-    cache_schema.append(std::to_string(config_.cp_index_write_mode));
-  }
+  CHECK_GT(config_.kv_split_size, 0);
+  CHECK_LE(block_size,
+           std::numeric_limits<int64_t>::max() / config_.kv_split_size);
+  cache_schema.append("|slot_tokens=");
+  cache_schema.append(std::to_string(block_size * config_.kv_split_size));
   for (const StorePlane& plane : planes) {
     const torch::Tensor& tensor = plane.tensor;
     CHECK(tensor[0].is_contiguous());
@@ -335,23 +228,16 @@ std::string KVCacheStore::build_schema_hash(
     cache_schema.append(
         std::to_string(static_cast<int32_t>(tensor.scalar_type())));
     cache_schema.append(",shape=");
-    if (config_.canonical) {
-      for (int64_t layer : plane.layer_ids) {
-        append_key_field(cache_schema, std::to_string(layer));
-      }
-      for (int64_t dim : tensor.sizes().slice(2)) {
-        cache_schema.append(std::to_string(dim));
-        cache_schema.push_back('x');
-      }
-      for (const HostCacheLogicalComponent& part : plane.logical_components) {
-        append_key_field(cache_schema, part.name);
-        append_key_field(cache_schema, std::to_string(part.bytes));
-      }
-    } else {
-      for (int64_t dim = 1; dim < tensor.dim(); ++dim) {
-        cache_schema.append(std::to_string(tensor.size(dim)));
-        cache_schema.push_back('x');
-      }
+    for (int64_t layer : plane.layer_ids) {
+      append_key_field(cache_schema, std::to_string(layer));
+    }
+    for (int64_t dim : tensor.sizes().slice(2)) {
+      cache_schema.append(std::to_string(dim));
+      cache_schema.push_back('x');
+    }
+    for (const HostCacheLogicalComponent& part : plane.logical_components) {
+      append_key_field(cache_schema, part.name);
+      append_key_field(cache_schema, std::to_string(part.bytes));
     }
   }
   const XXH3Key schema_hash = hash_string(cache_schema);
@@ -359,37 +245,15 @@ std::string KVCacheStore::build_schema_hash(
                      sizeof(schema_hash.data));
 }
 
-std::string KVCacheStore::build_key_prefix(const std::string& key_component,
-                                           BlockType block_type,
-                                           const std::string& schema_hash,
-                                           StoreTpLayout tp_layout,
-                                           bool is_split_cache) const {
-  std::string prefix =
-      config_.canonical ? "xllm-kv-full-host-v1:" : "xllm-kv-v5:";
+std::string KVCacheStore::build_key_prefix(
+    const std::string& key_component,
+    BlockType block_type,
+    const std::string& schema_hash) const {
+  std::string prefix = "xllm-kv-full-host-v1:";
   append_key_field(prefix, config_.model_id);
   append_key_field(prefix, key_component);
-  if (config_.canonical) {
-    append_key_field(prefix, store_block_type_name(block_type));
-    append_key_field(prefix, schema_hash);
-    return prefix;
-  }
-  if (tp_layout == StoreTpLayout::TP_REPLICATED) {
-    prefix.append("mla:");
-  } else {
-    prefix.append(std::to_string(config_.tp_size));
-    prefix.push_back(':');
-    prefix.append(std::to_string(config_.tp_rank));
-    prefix.push_back(':');
-  }
-  prefix.append(std::to_string(config_.kv_split_size));
-  prefix.push_back(':');
-  // Draft and LINEAR caches are TP-sharded but not KV-split. Every split
-  // rank addresses the canonical split-0 object for its TP shard.
-  prefix.append(std::to_string(is_split_cache ? config_.kv_split_rank : 0));
-  prefix.push_back(':');
-  prefix.append(store_block_type_name(block_type));
-  prefix.push_back(':');
-  prefix.append(schema_hash);
+  append_key_field(prefix, store_block_type_name(block_type));
+  append_key_field(prefix, schema_hash);
   return prefix;
 }
 
@@ -500,12 +364,6 @@ uint32_t KVCacheStore::batch_put(
   for (size_t group_index = 0; group_index < groups.size(); ++group_index) {
     const RequestGroup& group = groups[group_index];
     const PhysicalRequest& request = requests[group.request_indices.front()];
-    if (!request.entry->is_put_owner) {
-      for (size_t request_index : group.request_indices) {
-        physical_results[request_index] = 1;
-      }
-      continue;
-    }
     const std::optional<MultiBuffer> buffer = build_multi_buffer(
         *request.entry,
         block_transfer_info[request.logical_index].dst_block_id);

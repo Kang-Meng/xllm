@@ -420,15 +420,11 @@ TEST(CacheLayoutBuilderTest, Dsv4OwnedTensorAllocationsMatchPlannedBudget) {
         .kv_source_layer_ids(args.kv_source_layer_ids());
     std::vector<KVCache> caches;
     allocate_kv_caches(caches, shape, create);
-    const HostCachePlan host_plan = build_host_cache_plan(caches,
-                                                          shape,
-                                                          create,
-                                                          InstanceRole::PREFILL,
-                                                          /*enable_mla=*/true);
+    const HostCachePlan host_plan =
+        build_host_cache_plan(caches, shape, create, InstanceRole::PREFILL);
     EXPECT_EQ(host_plan.block_size, capacity.block_size());
     EXPECT_EQ(host_plan.window_size, args.window_size());
     EXPECT_EQ(host_plan.window_block_size, dsv4_swa_block_size());
-    EXPECT_FALSE(host_plan.kv_tp_replicated);
     EXPECT_EQ(host_plan.block_counts.at(BlockType::KV), capacity.n_blocks());
     EXPECT_EQ(host_plan.block_counts.at(BlockType::SWA), capacity.swa_count());
     int64_t allocated_bytes = 0;
@@ -565,35 +561,23 @@ TEST(CacheLayoutBuilderTest, DraftReportsItsOwnBaseSwaCapacity) {
   std::vector<KVCache> target_caches;
   target_caches.emplace_back(
       make_dsv4_cache(/*kv_blocks=*/4, /*swa_blocks=*/6));
-  const HostCachePlan target = build_host_cache_plan(target_caches,
-                                                     KVCacheShape{},
-                                                     options,
-                                                     InstanceRole::PREFILL,
-                                                     /*enable_mla=*/false);
+  const HostCachePlan target = build_host_cache_plan(
+      target_caches, KVCacheShape{}, options, InstanceRole::PREFILL);
   ASSERT_EQ(target.block_counts.at(BlockType::SWA), 6);
   ASSERT_EQ(target.block_counts.at(BlockType::KV), 4);
 
   std::vector<KVCache> draft_caches;
   draft_caches.emplace_back(make_dsv4_cache(/*kv_blocks=*/8, /*swa_blocks=*/3));
-  const HostCachePlan draft_with_target_swa =
-      build_host_cache_plan(draft_caches,
-                            KVCacheShape{},
-                            options,
-                            InstanceRole::PREFILL,
-                            /*enable_mla=*/false,
-                            &target);
+  const HostCachePlan draft_with_target_swa = build_host_cache_plan(
+      draft_caches, KVCacheShape{}, options, InstanceRole::PREFILL, &target);
   EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::SWA), 3);
   EXPECT_EQ(draft_with_target_swa.block_counts.at(BlockType::KV), 8);
 
   std::vector<KVCache> kv_only_caches;
   kv_only_caches.emplace_back(
       KVCacheTensors{torch::zeros({5, 2, 4}), torch::zeros({5, 2, 4})});
-  const HostCachePlan kv_only_target =
-      build_host_cache_plan(kv_only_caches,
-                            KVCacheShape{},
-                            options,
-                            InstanceRole::PREFILL,
-                            /*enable_mla=*/false);
+  const HostCachePlan kv_only_target = build_host_cache_plan(
+      kv_only_caches, KVCacheShape{}, options, InstanceRole::PREFILL);
   ASSERT_EQ(kv_only_target.block_counts.count(BlockType::SWA), 0u);
   ASSERT_EQ(kv_only_target.block_counts.at(BlockType::KV), 5);
   const HostCachePlan draft_without_target_swa =
@@ -601,7 +585,6 @@ TEST(CacheLayoutBuilderTest, DraftReportsItsOwnBaseSwaCapacity) {
                             KVCacheShape{},
                             options,
                             InstanceRole::PREFILL,
-                            /*enable_mla=*/false,
                             &kv_only_target);
   EXPECT_EQ(draft_without_target_swa.block_counts.at(BlockType::SWA), 3);
 }
@@ -612,35 +595,22 @@ TEST(CacheLayoutBuilderTest, DraftKvRequiresCompatibleLogicalBlocks) {
   caches.emplace_back(KVCacheTensors{torch::zeros({3, 2, 4}), {}});
   KVCacheCreateOptions options;
   options.block_size(128);
-  const HostCachePlan target = build_host_cache_plan(caches,
-                                                     KVCacheShape{},
-                                                     options,
-                                                     InstanceRole::PREFILL,
-                                                     /*enable_mla=*/false);
-  const HostCachePlan draft = build_host_cache_plan(caches,
-                                                    KVCacheShape{},
-                                                    options,
-                                                    InstanceRole::PREFILL,
-                                                    /*enable_mla=*/false,
-                                                    &target);
+  const HostCachePlan target = build_host_cache_plan(
+      caches, KVCacheShape{}, options, InstanceRole::PREFILL);
+  const HostCachePlan draft = build_host_cache_plan(
+      caches, KVCacheShape{}, options, InstanceRole::PREFILL, &target);
   EXPECT_EQ(target.block_counts, draft.block_counts);
   options.block_size(64);
-  EXPECT_DEATH(build_host_cache_plan(caches,
-                                     KVCacheShape{},
-                                     options,
-                                     InstanceRole::PREFILL,
-                                     /*enable_mla=*/false,
-                                     &target),
-               "share the block size");
+  EXPECT_DEATH(
+      build_host_cache_plan(
+          caches, KVCacheShape{}, options, InstanceRole::PREFILL, &target),
+      "share the block size");
   options.block_size(128);
   caches[0] = KVCache(KVCacheTensors{torch::zeros({2, 2, 4}), {}});
-  EXPECT_DEATH(build_host_cache_plan(caches,
-                                     KVCacheShape{},
-                                     options,
-                                     InstanceRole::PREFILL,
-                                     /*enable_mla=*/false,
-                                     &target),
-               "every target logical block ID");
+  EXPECT_DEATH(
+      build_host_cache_plan(
+          caches, KVCacheShape{}, options, InstanceRole::PREFILL, &target),
+      "every target logical block ID");
 }
 
 TEST(CacheLayoutBuilderTest, HostCheckpointKeepsScalesAndOmitsKPoolTail) {
@@ -887,7 +857,11 @@ TEST(CacheLayoutBuilderTest, PrefillRestoresLogicalDeviceFromIndependentHost) {
   HostKVGroupLayout group{0};
   for (const KVCacheTensorRole::Value role :
        {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
-    group.host_roles.emplace(role, torch::zeros({4, 2, 2, 1, 8}));
+    torch::Tensor host = torch::zeros({4, 2, 2, 1, 8});
+    const size_t bytes = static_cast<size_t>(host[0][0].nbytes());
+    group.role_block_regions[role] = {
+        HostCacheCopyRegion{0, 0, bytes, /*write_host=*/true, 1, 0}};
+    group.host_roles.emplace(role, std::move(host));
   }
   group.layers.reserve(2);
   for (int64_t layer = 0; layer < 2; ++layer) {

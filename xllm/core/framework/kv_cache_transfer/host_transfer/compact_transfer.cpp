@@ -90,6 +90,14 @@ bool CompactHostKVTransfer::load_impl(const HostKVRequest& request,
   return load_executor_->execute(request, handle.synchronizer);
 }
 
+bool CompactHostKVTransfer::load_draft_impl(
+    const std::vector<HostKVMapping>& draft_mappings,
+    const std::shared_ptr<LayerSynchronizer>& synchronizer,
+    uint32_t draft_event_index) {
+  return load_executor_->execute_draft(
+      draft_mappings, synchronizer, draft_event_index);
+}
+
 bool CompactHostKVTransfer::offload_impl(const HostKVRequest& request) {
   offload_executor_->execute(request, compute_stream_);
   return true;

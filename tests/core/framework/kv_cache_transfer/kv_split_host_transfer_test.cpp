@@ -19,7 +19,9 @@ limitations under the License.
 // logical block" so the host transfer's block-id-as-row contract holds.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -27,6 +29,7 @@ limitations under the License.
 
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache/kv_cache_shape.h"
@@ -109,6 +112,7 @@ class IndexedPool final {
     cache_shape = KVCacheShape(capacity, model_args, /*world_size=*/1);
     create_options.device(device.unwrap())
         .dtype(torch::kFloat32)
+        .block_size(kBlockSize)
         .num_layers(kLayerCount)
         .enable_lighting_indexer(true)
         .model_type("test_model");
@@ -141,6 +145,7 @@ class PlainPool final {
     cache_shape = KVCacheShape(capacity, model_args, /*world_size=*/1);
     create_options.device(device.unwrap())
         .dtype(torch::kFloat32)
+        .block_size(kBlockSize)
         .num_layers(kLayerCount)
         .model_type("test_model");
     allocate_kv_caches(caches, cache_shape, create_options);
@@ -148,11 +153,22 @@ class PlainPool final {
 };
 
 HierarchyKVCacheTransfer::Options make_transfer_options() {
+  static std::atomic<uint64_t> counter{0};
   HierarchyKVCacheTransfer::Options transfer_options;
-  transfer_options.layers(kLayerCount)
-      .host_block_counts({{BlockType::KV, 16}})
-      .layers_wise_copy_batchs(1);
+  transfer_options.host_block_counts({{BlockType::KV, 16}})
+      .layers_wise_copy_batchs(1)
+      .host_cache_token_stripe_by_rank({0})
+      .host_cache_instance_key("kv-split-test:" + std::to_string(::getpid()) +
+                               ":" + std::to_string(counter.fetch_add(1)));
   return transfer_options;
+}
+
+CacheTensorLayoutContext make_pool_layout(const KVCacheShape& shape) {
+  CacheTensorLayoutContext layout;
+  layout.block_token_capacity = kBlockSize;
+  layout.kv_head_count = 1;
+  apply_cache_shape_layout(shape, &layout);
+  return layout;
 }
 
 void run_kv_round_trip(HierarchyKVCacheTransfer& transfer, uint64_t batch_id) {
@@ -204,7 +220,8 @@ TEST(KvSplitHostTransferTest, BuildsIndexedLayoutUnderKvSplit) {
                                     compute_stream.get(),
                                     &pool.caches,
                                     pool.cache_shape,
-                                    pool.create_options);
+                                    pool.create_options,
+                                    make_pool_layout(pool.cache_shape));
   EXPECT_TRUE(transfer.registration_finalized());
   EXPECT_TRUE(transfer.supports_block_type(BlockType::KV));
 }
@@ -243,7 +260,8 @@ TEST(KvSplitHostTransferTest, RoundTripCopiesAllIndexPagesPerBlock) {
                                     compute_stream.get(),
                                     &pool.caches,
                                     pool.cache_shape,
-                                    pool.create_options);
+                                    pool.create_options,
+                                    make_pool_layout(pool.cache_shape));
   run_kv_round_trip(transfer, /*batch_id=*/11);
 
   for (KVCache& cache : pool.caches) {
@@ -293,6 +311,7 @@ TEST(KvSplitHostTransferTest, RoundTripReplicatedDraftPool) {
   target_registration.device_kv_caches = &target_pool.caches;
   target_registration.kv_cache_shape = target_pool.cache_shape;
   target_registration.create_options = target_pool.create_options;
+  target_registration.tensor_layout = make_pool_layout(target_pool.cache_shape);
   target_registration.producer_stream = compute_stream.get();
   target_registration.store_key_component = "main";
   transfer.register_cache(std::move(target_registration));
@@ -302,6 +321,7 @@ TEST(KvSplitHostTransferTest, RoundTripReplicatedDraftPool) {
   draft_registration.device_kv_caches = &draft_pool.caches;
   draft_registration.kv_cache_shape = draft_pool.cache_shape;
   draft_registration.create_options = draft_pool.create_options;
+  draft_registration.tensor_layout = make_pool_layout(draft_pool.cache_shape);
   draft_registration.producer_stream = compute_stream.get();
   draft_registration.store_key_component = "draft";
   transfer.register_cache(std::move(draft_registration));

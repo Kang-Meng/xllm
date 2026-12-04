@@ -408,7 +408,7 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   const KVCacheCreateOptions create_options =
       make_create_options(device_->unwrap());
   std::unique_ptr<Stream> stream = device_->current_stream();
-  const bool canonical = Platform::is_npu();
+  constexpr bool canonical = true;
   if (canonical) {
     cases.emplace_back(SplitCase{1, false, {1, 1, 1, 1, 1, 1, 1, 1}, 2});
   }

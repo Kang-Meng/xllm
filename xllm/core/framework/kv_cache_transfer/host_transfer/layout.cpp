@@ -66,7 +66,7 @@ void validate_role(const torch::Tensor& host_tensor,
                    const std::vector<HostKVLayerLayout>& layers,
                    KVCacheTensorRole::Value role,
                    const torch::Device& device,
-                   const std::vector<HostCacheCopyRegion>* segments) {
+                   const std::vector<HostCacheCopyRegion>& segments) {
   CHECK(ref_device_tensor.defined()) << "device tensor must be defined.";
   CHECK_GT(ref_device_tensor.dim(), 1)
       << "device tensor shape must be [blocks, ...block_dims].";
@@ -77,37 +77,30 @@ void validate_role(const torch::Tensor& host_tensor,
       << "device tensor is on the wrong device.";
   CHECK_EQ(host_tensor.scalar_type(), ref_device_tensor.scalar_type())
       << "host and device role dtypes must match.";
-  if (segments == nullptr) {
-    CHECK_EQ(host_tensor.dim(), ref_device_tensor.dim() + 1);
-    for (int64_t dim = 1; dim < ref_device_tensor.dim(); ++dim) {
-      CHECK_GT(ref_device_tensor.size(dim), 0);
-      CHECK_EQ(host_tensor.size(dim + 1), ref_device_tensor.size(dim))
-          << "host and device block shapes must match.";
+  CHECK(!segments.empty())
+      << "canonical host KV layout requires role_block_regions.";
+  const size_t host_bytes = host_tensor[0][0].nbytes();
+  size_t device_end = 0;
+  for (const HostCacheCopyRegion& region : segments) {
+    CHECK_EQ(region.device_offset, device_end);
+    CHECK_EQ(region.host_offset % host_tensor.element_size(), 0U);
+    CHECK_EQ(region.host_stride % host_tensor.element_size(), 0U);
+    CHECK_EQ(region.bytes % host_tensor.element_size(), 0U);
+    CHECK_GT(region.rows, 0U);
+    CHECK_GT(region.bytes, 0U);
+    CHECK_LE(region.host_offset, host_bytes);
+    CHECK_LE(region.bytes, host_bytes - region.host_offset);
+    if (region.rows > 1) {
+      CHECK_GE(region.host_stride, region.bytes);
+      CHECK_LE(region.rows - 1,
+               (host_bytes - region.host_offset - region.bytes) /
+                   region.host_stride);
     }
-  } else {
-    const size_t host_bytes = host_tensor[0][0].nbytes();
-    size_t device_end = 0;
-    for (const HostCacheCopyRegion& region : *segments) {
-      CHECK_EQ(region.device_offset, device_end);
-      CHECK_EQ(region.host_offset % host_tensor.element_size(), 0U);
-      CHECK_EQ(region.host_stride % host_tensor.element_size(), 0U);
-      CHECK_EQ(region.bytes % host_tensor.element_size(), 0U);
-      CHECK_GT(region.rows, 0U);
-      CHECK_GT(region.bytes, 0U);
-      CHECK_LE(region.host_offset, host_bytes);
-      CHECK_LE(region.bytes, host_bytes - region.host_offset);
-      if (region.rows > 1) {
-        CHECK_GE(region.host_stride, region.bytes);
-        CHECK_LE(region.rows - 1,
-                 (host_bytes - region.host_offset - region.bytes) /
-                     region.host_stride);
-      }
-      CHECK_LE(region.rows,
-               (ref_device_tensor[0].nbytes() - device_end) / region.bytes);
-      device_end += region.rows * region.bytes;
-    }
-    CHECK_EQ(device_end, ref_device_tensor[0].nbytes());
+    CHECK_LE(region.rows,
+             (ref_device_tensor[0].nbytes() - device_end) / region.bytes);
+    device_end += region.rows * region.bytes;
   }
+  CHECK_EQ(device_end, ref_device_tensor[0].nbytes());
 
   for (const HostKVLayerLayout& layer : layers) {
     CHECK_LT(layer.group_layer_slot, host_tensor.size(1))
@@ -246,14 +239,14 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
       CHECK(ref_tensor != nullptr)
           << "active role is missing its device tensor.";
       const auto segments = group.role_block_regions.find(role);
+      CHECK(segments != group.role_block_regions.end())
+          << "active role is missing canonical role_block_regions.";
       validate_role(host_it->second,
                     *ref_tensor,
                     group.layers,
                     role,
                     device,
-                    segments == group.role_block_regions.end()
-                        ? nullptr
-                        : &segments->second);
+                    segments->second);
       index.role_block_bytes.emplace(role, get_block_bytes(*ref_tensor));
     }
   }

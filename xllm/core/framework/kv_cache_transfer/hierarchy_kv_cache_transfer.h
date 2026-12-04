@@ -54,7 +54,6 @@ class HierarchyKVCacheTransfer final {
 
   struct CacheRegistration {
     CacheRole role = CacheRole::TARGET;
-    bool enable_mla = false;
     const std::vector<KVCache>* device_kv_caches = nullptr;
     bool host_backed_device = false;
     bool restore_owner = true;
@@ -66,20 +65,13 @@ class HierarchyKVCacheTransfer final {
   };
 
   struct Options {
-    PROPERTY(uint32_t, tp_rank);
-    PROPERTY(uint32_t, tp_size);
-    PROPERTY(int32_t, cp_rank) = 0;
-    PROPERTY(int32_t, cp_size) = 1;
     PROPERTY(int32_t, kv_split_full_domain_size) = 1;
     PROPERTY(int32_t, kv_split_size) = 1;
-    PROPERTY(int32_t, kv_split_rank) = 0;
-    PROPERTY(uint32_t, layers);
     PROPERTY(double, max_host_memory_utilization) = 0.0;
     PROPERTY(double, store_memory_utilization) = 0.0;
     PROPERTY(CacheBlockCounts, host_block_counts);
     PROPERTY(InstanceRole, instance_role) = InstanceRole::DEFAULT;
     PROPERTY(uint32_t, layers_wise_copy_batchs) = 1;
-    PROPERTY(bool, enable_mla) = false;
     PROPERTY(bool, enable_kvcache_store) = false;
     PROPERTY(std::string, store_protocol) = "rdma";
     PROPERTY(std::string, store_rdma_devices) = "";
@@ -101,7 +93,8 @@ class HierarchyKVCacheTransfer final {
                            const Stream* compute_stream,
                            std::vector<xllm::KVCache>* kv_caches_ptr,
                            const KVCacheShape& kv_cache_shape,
-                           const KVCacheCreateOptions& create_options);
+                           const KVCacheCreateOptions& create_options,
+                           CacheTensorLayoutContext tensor_layout = {});
   ~HierarchyKVCacheTransfer();
 
   CacheHandle register_cache(CacheRegistration registration);
@@ -140,7 +133,6 @@ class HierarchyKVCacheTransfer final {
   struct CacheDomain {
     CacheHandle handle = 0;
     CacheRole role = CacheRole::TARGET;
-    bool enable_mla = false;
     const std::vector<KVCache>* device_kv_caches = nullptr;
     bool host_backed_device = false;
     bool restore_owner = true;
@@ -151,7 +143,6 @@ class HierarchyKVCacheTransfer final {
     std::map<int32_t, BlockType> group_resources;
     std::map<int32_t, std::map<KVCacheTensorRole::Value, HostPlanePlan>>
         canonical_planes;
-    std::vector<HostPageAlignedRegion> host_regions;
     std::unique_ptr<HostKVLayout> host_layout;
     const Stream* producer_stream = nullptr;
     std::string store_key_component;
@@ -168,8 +159,6 @@ class HierarchyKVCacheTransfer final {
   HostKVRequest make_request(
       const std::vector<BlockTransferInfo>& block_transfer_info,
       TransferType transfer_type) const;
-  const CacheDomain* host_backed_device_domain() const;
-
   uint32_t offload(const std::vector<BlockTransferInfo>& block_transfer_info);
   uint32_t put_to_store(
       const std::vector<BlockTransferInfo>& block_transfer_info);

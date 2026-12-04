@@ -104,31 +104,31 @@ class BlockCopyBatch final {
 
   bool append(torch::Tensor host,
               torch::Tensor device,
-              const std::vector<HostCacheCopyRegion>* regions) {
-    if (regions != nullptr) {
-      const int64_t bytes = static_cast<int64_t>(device.nbytes());
-      const HostCacheCopyRegion& first = regions->front();
-      if (regions->size() == 1 && first.rows == 1) {
-        host = host.view({-1}).narrow(
-            0, first.host_offset / host.element_size(), device.numel());
-      } else {
-        // Flush before growing or reusing the staging allocation.
-        if (used_ > 0 && bytes > capacity_ - used_ && !flush()) {
-          return false;
-        }
-        torch::Tensor& staging = stream_.staging(bytes);
-        capacity_ = staging.numel();
-        torch::Tensor local = staging.narrow(0, used_, bytes);
-        auto* canonical = static_cast<uint8_t*>(host.data_ptr());
-        uint8_t* packed = local.data_ptr<uint8_t>();
-        if (is_load_) {
-          copy_host_block(canonical, packed, *regions, true);
-        } else {
-          scatters_.push_back({canonical, packed, regions});
-        }
-        host = std::move(local);
-        used_ += bytes;
+              const std::vector<HostCacheCopyRegion>& regions) {
+    const int64_t bytes = static_cast<int64_t>(device.nbytes());
+    const HostCacheCopyRegion& first = regions.front();
+    if (regions.size() == 1 && first.rows == 1 &&
+        (is_load_ || first.write_host) && first.device_offset == 0 &&
+        first.bytes == static_cast<size_t>(bytes)) {
+      host = host.view({-1}).narrow(
+          0, first.host_offset / host.element_size(), device.numel());
+    } else {
+      // Flush before growing or reusing the staging allocation.
+      if (used_ > 0 && bytes > capacity_ - used_ && !flush()) {
+        return false;
       }
+      torch::Tensor& staging = stream_.staging(bytes);
+      capacity_ = staging.numel();
+      torch::Tensor local = staging.narrow(0, used_, bytes);
+      auto* canonical = static_cast<uint8_t*>(host.data_ptr());
+      uint8_t* packed = local.data_ptr<uint8_t>();
+      if (is_load_) {
+        copy_host_block(canonical, packed, regions, true);
+      } else {
+        scatters_.push_back({canonical, packed, &regions});
+      }
+      host = std::move(local);
+      used_ += bytes;
     }
     host_.emplace_back(std::move(host));
     device_.emplace_back(std::move(device));
@@ -217,12 +217,10 @@ bool copy_blocks(const HostKVLayout& layout,
         torch::Tensor device_block = device_tensor[mapping.device_block_id];
         torch::Tensor host_block =
             host_it->second[mapping.host_block_id][layer.group_layer_slot];
-        const auto regions = group.role_block_regions.find(role);
-        if (!batch.append(std::move(host_block),
-                          std::move(device_block),
-                          regions == group.role_block_regions.end()
-                              ? nullptr
-                              : &regions->second)) {
+        const std::vector<HostCacheCopyRegion>& regions =
+            group.role_block_regions.at(role);
+        if (!batch.append(
+                std::move(host_block), std::move(device_block), regions)) {
           return false;
         }
       }
@@ -294,9 +292,28 @@ class BasicHostKVTransfer::Impl final {
     if (request.draft_mappings.empty()) {
       return true;
     }
+    const uint32_t draft_event = handle.draft_event_index.value_or(
+        static_cast<uint32_t>(ranges_.size()));
+    return load_draft_on_stream(
+        request.draft_mappings, handle.synchronizer, draft_event, stream);
+  }
+
+  bool load_draft(const std::vector<HostKVMapping>& draft_mappings,
+                  const std::shared_ptr<LayerSynchronizer>& synchronizer,
+                  uint32_t draft_event_index) {
+    CopyStreamLease stream(&streams_);
+    return load_draft_on_stream(
+        draft_mappings, synchronizer, draft_event_index, stream);
+  }
+
+  bool load_draft_on_stream(
+      const std::vector<HostKVMapping>& draft_mappings,
+      const std::shared_ptr<LayerSynchronizer>& synchronizer,
+      uint32_t draft_event_index,
+      CopyStreamLease& stream) {
     for (const LayerRange& range : ranges_) {
       if (!copy_blocks(layout_,
-                       request.draft_mappings,
+                       draft_mappings,
                        range,
                        /*is_load=*/true,
                        *batch_memcpy_,
@@ -304,8 +321,8 @@ class BasicHostKVTransfer::Impl final {
         return false;
       }
     }
-    if (!handle.synchronizer->record_stream(
-            static_cast<int64_t>(ranges_.size()), stream.get())) {
+    if (!synchronizer->record_stream(static_cast<int64_t>(draft_event_index),
+                                     stream.get())) {
       stream.drain_or_die("draft cache completion event recording failed");
       return false;
     }
@@ -389,6 +406,13 @@ uint32_t BasicHostKVTransfer::layers_per_event() const {
 bool BasicHostKVTransfer::load_impl(const HostKVRequest& request,
                                     const HostKVLoadHandle& handle) {
   return impl_->load(request, handle);
+}
+
+bool BasicHostKVTransfer::load_draft_impl(
+    const std::vector<HostKVMapping>& draft_mappings,
+    const std::shared_ptr<LayerSynchronizer>& synchronizer,
+    uint32_t draft_event_index) {
+  return impl_->load_draft(draft_mappings, synchronizer, draft_event_index);
 }
 
 bool BasicHostKVTransfer::offload_impl(const HostKVRequest& request) {

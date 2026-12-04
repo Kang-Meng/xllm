@@ -3134,30 +3134,21 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
   const uint32_t dp_local_size =
       static_cast<uint32_t>(options_.world_size() / options_.dp_size());
   CHECK_EQ(dp_local_size % options_.cp_size(), 0u);
-  const bool mlu_overlap = options_.cp_size() > 1 &&
-                           Platform::uses_model_cp_sharding() &&
-                           Platform::is_mlu();
-  const uint32_t tp_size =
-      mlu_overlap ? dp_local_size : dp_local_size / options_.cp_size();
-  CHECK_GT(tp_size, 0u);
   const auto& parallel_args = context_.get_parallel_args();
   const int32_t worker_rank = parallel_args.rank();
   CHECK_GE(worker_rank, 0);
   const uint32_t worker_id = static_cast<uint32_t>(worker_rank);
-  std::vector<int32_t> token_stripes;
-  std::string host_cache_instance_key;
-#if defined(USE_NPU)
   const int32_t host_cache_local_world_size =
       parallel_args.host_cache_local_world_size_;
   const int32_t host_cache_local_rank = parallel_args.host_cache_local_rank_;
   CHECK_GT(host_cache_local_world_size, 0);
   CHECK_GE(host_cache_local_rank, 0);
   CHECK_LT(host_cache_local_rank, host_cache_local_world_size);
+  std::vector<int32_t> token_stripes(dp_local_size);
   {
     const int32_t split_size = parallel_args.kv_split_size_effective();
     CHECK_GT(split_size, 0);
     CHECK_EQ(dp_local_size % split_size, 0U);
-    token_stripes.resize(dp_local_size);
     const bool adjacent_dcp = parallel_args.cp_size() == 1 &&
                               (parallel_args.dcp_topology_.has_value() ||
                                parallel_args.dcp_group_ != nullptr);
@@ -3171,42 +3162,21 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
   const std::string launch_address = options_.master_node_addr().value_or("");
   CHECK(!launch_address.empty())
       << "Shared Host cache requires the instance's launch address.";
-  host_cache_instance_key = options_.model_id() + ":" + launch_address;
+  std::string host_cache_instance_key =
+      options_.model_id() + ":" + launch_address;
   if (!options_.host_block_counts().empty()) {
     // Explicit-capacity callers can place independent arenas in one process.
     host_cache_instance_key += ":node=" + std::to_string(options_.node_rank());
   }
-#else
-  CHECK_GT(options_.nnodes(), 0);
-  CHECK_EQ(options_.world_size() % options_.nnodes(), 0);
-  const int32_t host_cache_local_world_size =
-      static_cast<int32_t>(options_.world_size() / options_.nnodes());
-  CHECK_GT(host_cache_local_world_size, 0);
-  const int32_t host_cache_local_rank =
-      worker_rank % host_cache_local_world_size;
-  if (host_cache_local_world_size > 1) {
-    char hostname[256] = {};
-    CHECK_EQ(gethostname(hostname, sizeof(hostname) - 1), 0)
-        << "Failed to get hostname for shared host cache.";
-    host_cache_instance_key = options_.model_id() + ":" + hostname + ":" +
-                              options_.store_master_server_address();
-  }
-#endif
   HierarchyKVCacheTransfer::Options transfer_options;
-  transfer_options.tp_rank(worker_id % tp_size)
-      .tp_size(tp_size)
-      .cp_rank(parallel_args.cp_rank())
-      .cp_size(parallel_args.cp_size())
+  transfer_options
       .kv_split_full_domain_size(static_cast<int32_t>(dp_local_size))
       .kv_split_size(parallel_args.kv_split_size_effective())
-      .kv_split_rank(parallel_args.kv_split_rank())
-      .layers(context_.get_model_args().n_layers())
       .max_host_memory_utilization(options_.max_host_memory_utilization())
       .store_memory_utilization(options_.store_memory_utilization())
       .host_block_counts(options_.host_block_counts())
       .instance_role(options_.instance_role())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.cache_store_enabled())
       .store_protocol(options_.store_protocol())
       .store_rdma_devices(options_.store_rdma_devices())
@@ -3246,7 +3216,6 @@ void WorkerImpl::register_hierarchy_kv_cache(
 
   HierarchyKVCacheTransfer::CacheRegistration registration;
   registration.role = role;
-  registration.enable_mla = context_.get_model_args().enable_mla();
   if (prefill_layerwise_kv_cache_ != nullptr) {
     registration.device_kv_caches = &prefill_layerwise_kv_cache_->host_caches();
     registration.host_backed_device = true;

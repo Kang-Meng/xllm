@@ -37,6 +37,11 @@ namespace xllm {
 class BatchMemcpy;
 class LayerSynchronizer;
 
+// Compact H2D pipeline (dual-slot):
+//   1. Gather/slice Host data per active role (FULL_BLOCK_DIRECT,
+//      SINGLE_SLICE_DIRECT, or STAGED_REGIONS via per-slot host_staging).
+//   2. Submit async H2D batch into slot.device_staging + slot.device_indices.
+//   3. Scatter on device (index_copy_) into per-layer device KV caches.
 class CompactLoadExecutor final {
  public:
   CompactLoadExecutor(const HostKVLayout& layout,
@@ -51,6 +56,9 @@ class CompactLoadExecutor final {
 
   bool execute(const HostKVRequest& request,
                const std::shared_ptr<LayerSynchronizer>& synchronizer);
+  bool execute_draft(const std::vector<HostKVMapping>& draft_mappings,
+                     const std::shared_ptr<LayerSynchronizer>& synchronizer,
+                     uint32_t draft_event_index);
   uint32_t event_count() const;
   uint32_t layers_per_event() const;
   void drain();
@@ -60,8 +68,11 @@ class CompactLoadExecutor final {
 
   struct RoleState {
     torch::Tensor host_tensor;
+    std::vector<int64_t> device_block_shape;
     size_t block_bytes = 0;
     int64_t max_span_layers = 0;
+    HostBlockAccessPlan access_plan;
+    std::vector<HostCacheCopyRegion> regions;
   };
 
   struct LayerState {
@@ -74,6 +85,7 @@ class CompactLoadExecutor final {
     int64_t slot_begin = 0;
     int64_t slot_end = 0;
     std::vector<KVCacheTensorRole::Value> active_roles;
+    std::map<KVCacheTensorRole::Value, std::vector<int64_t>> active_role_slots;
   };
 
   struct GroupState {
@@ -84,10 +96,16 @@ class CompactLoadExecutor final {
     std::vector<RangeState> ranges;
   };
 
+  struct HostStagingSlot {
+    HostPageAlignedRegion region;
+    torch::Tensor tensor;
+  };
+
   struct SlotState {
     std::map<GroupRoleKey, torch::Tensor> device_staging;
-    torch::Tensor host_indices;
+    std::map<GroupRoleKey, HostStagingSlot> host_staging;
     HostPageAlignedRegion index_region;
+    torch::Tensor host_indices;
     torch::Tensor device_indices;
     StreamEventPtr completion_event;
   };
@@ -96,6 +114,10 @@ class CompactLoadExecutor final {
   GroupState init_group(const HostKVLayout& layout,
                         const HostKVGroupLayout& group) const;
   RangeState init_range(const GroupState& group, const LayerRange& range) const;
+  bool submit_draft_locked(
+      const std::vector<HostKVMapping>& draft_mappings,
+      const std::shared_ptr<LayerSynchronizer>& synchronizer,
+      uint32_t draft_event_index);
   bool submit_range(int32_t group_id,
                     const GroupState& group,
                     size_t range_index,

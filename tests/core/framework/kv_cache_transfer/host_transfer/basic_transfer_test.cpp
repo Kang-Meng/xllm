@@ -31,6 +31,7 @@ limitations under the License.
 #include "platform/device.h"
 #include "platform/layer_synchronizer.h"
 #include "platform/platform.h"
+#include "tests/core/framework/kv_cache_transfer/host_transfer/host_transfer_test_utils.h"
 
 namespace xllm {
 namespace {
@@ -51,6 +52,7 @@ HostKVLayout make_layout(const Device& device, int64_t num_layers) {
         layer_id,
         {{KVCacheTensorRole::KEY, torch::zeros({1, 1}, device_options)}}});
   }
+  test::fill_full_block_regions(group);
   return HostKVLayout(num_layers, {std::move(group)}, device.unwrap());
 }
 
@@ -147,6 +149,7 @@ TEST(BasicHostKVTransferTest, RoundTripUsesConfiguredLayerEventGroups) {
                           layer_index,
                           {{KVCacheTensorRole::KEY, std::move(blocks)}}});
   }
+  test::fill_full_block_regions(group);
   HostKVLayout layout(/*num_layers=*/4, {std::move(group)}, device.unwrap());
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   BasicHostKVTransfer transfer(std::move(layout),
@@ -202,6 +205,7 @@ TEST(BasicHostKVTransferTest, OffloadCopiesOnlySelectedCompletedBlock) {
   group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
   group.layers.emplace_back(
       HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, device_key}}});
+  test::fill_full_block_regions(group);
   BasicHostKVTransfer transfer(
       HostKVLayout(/*num_layers=*/1, {std::move(group)}, device.unwrap()),
       device,
@@ -447,6 +451,7 @@ TEST(BasicHostKVTransferTest, OffloadAndRestoreLinearCheckpointRows) {
   layer.block_type = BlockType::LINEAR;
   group.layers.emplace_back(std::move(layer));
 
+  test::fill_full_block_regions(group);
   HostKVLayout layout(/*num_layers=*/1, {std::move(group)}, device.unwrap());
   std::unique_ptr<Stream> compute_stream = device.current_stream();
   BasicHostKVTransfer transfer(std::move(layout),

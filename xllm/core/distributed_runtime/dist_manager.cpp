@@ -301,7 +301,7 @@ void DistManager::setup_multi_node_workers(
             dp_local_process_group_num,
             world_size,
             devices[0].index(),
-            Platform::is_npu() && options.host_cache_enabled() ? dp_size : 0);
+            options.host_cache_enabled() ? dp_size : 0);
     XllmServer* collective_server =
         ServerRegistry::get_instance().register_server(server_name_);
     if (!collective_server->start(

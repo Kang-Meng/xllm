@@ -13,7 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#if defined(USE_MLU)
 #include <cnrt.h>
+#endif
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -31,8 +33,10 @@ limitations under the License.
 #include "framework/kv_cache_transfer/host_transfer/layout.h"
 #include "platform/batch_memcpy.h"
 #include "platform/device.h"
+#include "platform/layer_synchronizer.h"
 #include "platform/platform.h"
 #include "platform/stream.h"
+#include "tests/core/framework/kv_cache_transfer/host_transfer/host_transfer_test_utils.h"
 
 namespace xllm {
 namespace {
@@ -112,6 +116,20 @@ class BorrowedBatchMemcpy final : public BatchMemcpy {
   BatchMemcpy& delegate_;
 };
 
+HostKVLayout make_canonical_layout(HostKVLayoutInput layout,
+                                   const torch::Device& device) {
+  return HostKVLayout(test::with_full_block_regions(std::move(layout)), device);
+}
+
+HostKVLayout make_canonical_layout(int64_t num_layers,
+                                   std::vector<HostKVGroupLayout> groups,
+                                   const torch::Device& device) {
+  HostKVLayoutInput layout;
+  layout.num_layers = num_layers;
+  layout.groups = std::move(groups);
+  return make_canonical_layout(std::move(layout), device);
+}
+
 class CompactOffloadHarness final {
  public:
   CompactOffloadHarness(HostKVLayout layout,
@@ -144,6 +162,7 @@ class CompactOffloadHarness final {
   std::unique_ptr<CompactHostKVTransfer> transfer_;
 };
 
+#if defined(USE_MLU)
 void wait_for_queue_gate(void* user_data) {
   std::atomic<bool>* gate_open = static_cast<std::atomic<bool>*>(user_data);
   while (!gate_open->load(std::memory_order_acquire)) {
@@ -212,6 +231,7 @@ bool wait_for_gate_submission(const GatedD2HBatchMemcpy& batch_memcpy) {
   }
   return batch_memcpy.gate_submitted();
 }
+#endif
 
 torch::Tensor make_host_blocks(int64_t block_count, int64_t layer_count) {
   return torch::full(
@@ -272,7 +292,7 @@ TEST(CompactOffloadTest, CopiesPaddedRolesAcrossTiles) {
       make_device_blocks(device, kBlockCount, /*offset=*/20.0);
   torch::Tensor value_layer_two =
       make_device_blocks(device, kBlockCount, /*offset=*/30.0);
-  HostKVLayout layout(
+  HostKVLayout layout = make_canonical_layout(
       make_layout(
           host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
       device.unwrap());
@@ -362,7 +382,8 @@ TEST(CompactOffloadTest, SplitsLinearMappingsByAcceptedStage) {
   layer.block_type = BlockType::LINEAR;
   group.layers.emplace_back(std::move(layer));
 
-  HostKVLayout layout(/*num_layers=*/1, {std::move(group)}, device.unwrap());
+  HostKVLayout layout = make_canonical_layout(
+      /*num_layers=*/1, {std::move(group)}, device.unwrap());
   SynchronousD2HBatchMemcpy batch_memcpy;
   CompactOffloadHarness compact_offload(layout,
                                         device,
@@ -414,7 +435,7 @@ TEST(CompactOffloadTest, RejectsInvalidRequestsWithoutSubmittingOrScattering) {
       make_device_blocks(device, /*block_count=*/3, /*offset=*/20.0);
   torch::Tensor value_layer_two =
       make_device_blocks(device, /*block_count=*/3, /*offset=*/30.0);
-  HostKVLayout layout(
+  HostKVLayout layout = make_canonical_layout(
       make_layout(
           host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
       device.unwrap());
@@ -475,7 +496,7 @@ TEST(CompactOffloadTest, CopiesMultipleGroupsWithPartialLayerRoles) {
   second_group.layers = {
       HostKVLayerLayout{1, 0, {{KVCacheTensorRole::KEY, second_key_layer}}}};
   layout_input.groups.emplace_back(std::move(second_group));
-  HostKVLayout layout(layout_input, device.unwrap());
+  HostKVLayout layout = make_canonical_layout(layout_input, device.unwrap());
   SynchronousD2HBatchMemcpy batch_memcpy;
   CompactOffloadHarness compact_offload(layout,
                                         device,
@@ -528,7 +549,7 @@ TEST(CompactOffloadTest, ExpandsBothSlotsForOversizedMapping) {
       make_device_blocks(device, /*block_count=*/3, /*offset=*/20.0);
   torch::Tensor value_layer_two =
       make_device_blocks(device, /*block_count=*/3, /*offset=*/30.0);
-  HostKVLayout layout(
+  HostKVLayout layout = make_canonical_layout(
       make_layout(
           host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
       device.unwrap());
@@ -560,6 +581,7 @@ TEST(CompactOffloadTest, ExpandsBothSlotsForOversizedMapping) {
   compact_offload.drain();
 }
 
+#if defined(USE_MLU)
 TEST(CompactOffloadTest, FinalFlushWaitsForQueuedD2HBeforeReusingSlots) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "MLU device is required for compact D2H.";
@@ -584,7 +606,7 @@ TEST(CompactOffloadTest, FinalFlushWaitsForQueuedD2HBeforeReusingSlots) {
   create_host_page_aligned_tensor(
       {3, 2, 2}, torch::kFloat32, &host_value, &host_value_region);
   host_value.fill_(-1.0);
-  HostKVLayout layout(
+  HostKVLayout layout = make_canonical_layout(
       make_layout(
           host_key, host_value, key_layer_zero, key_layer_two, value_layer_two),
       device.unwrap());
@@ -637,6 +659,8 @@ TEST(CompactOffloadTest, FinalFlushWaitsForQueuedD2HBeforeReusingSlots) {
   }
 }
 
+#endif
+
 TEST(CompactOffloadTest, ClearsSharedSlotsWhenGroupsChange) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "MLU device is required for compact D2H.";
@@ -666,7 +690,7 @@ TEST(CompactOffloadTest, ClearsSharedSlotsWhenGroupsChange) {
   group_b.layers = {
       HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, layer_b_one}}},
   };
-  HostKVLayout layout(
+  HostKVLayout layout = make_canonical_layout(
       /*num_layers=*/3,
       {std::move(group_a), std::move(group_b)},
       device.unwrap());
@@ -699,6 +723,364 @@ TEST(CompactOffloadTest, ClearsSharedSlotsWhenGroupsChange) {
     EXPECT_TRUE(torch::equal(host_b[host_block][2],
                              torch::zeros_like(host_b[host_block][2])));
   }
+}
+
+TEST(CompactOffloadTest,
+     OffloadsCanonicalSingleSliceWithoutTouchingNeighborOrReplica) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "Accelerator device is required for compact D2H.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  constexpr int64_t kBlockCount = 3;
+  const torch::TensorOptions host_options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+  const torch::TensorOptions device_options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap());
+
+  // Canonical host: [blocks, layers=2, 8] float32 (32 bytes per layer).
+  // Device block: [blocks, 4] float32 (16 bytes per layer).
+  torch::Tensor host_key = torch::full({kBlockCount, 2, 8}, -1.0, host_options);
+  torch::Tensor dev_key_l0 = torch::empty({kBlockCount, 4}, device_options);
+  torch::Tensor dev_key_l1 = torch::empty({kBlockCount, 4}, device_options);
+  for (int64_t b = 0; b < kBlockCount; ++b) {
+    dev_key_l0[b].copy_(torch::tensor(
+        {10.0F + b, 11.0F + b, 12.0F + b, 13.0F + b}, host_options));
+    dev_key_l1[b].copy_(torch::tensor(
+        {20.0F + b, 21.0F + b, 22.0F + b, 23.0F + b}, host_options));
+  }
+
+  HostKVGroupLayout group;
+  group.group_id = 51;
+  group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
+  group.layers = {
+      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, dev_key_l0}}},
+      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, dev_key_l1}}},
+  };
+  // First 8 bytes (2 floats) are writable at host offset 8B (floats [2, 4));
+  // second 8 bytes are a non-writable replica at host offset 24B.
+  group.role_block_regions[KVCacheTensorRole::KEY] = {
+      HostCacheCopyRegion{8, 0, 8, /*write_host=*/true, /*rows=*/1, 0},
+      HostCacheCopyRegion{24, 8, 8, /*write_host=*/false, /*rows=*/1, 0},
+  };
+
+  HostKVLayout layout = make_canonical_layout(
+      /*num_layers=*/2, {std::move(group)}, device.unwrap());
+  SynchronousD2HBatchMemcpy batch_memcpy;
+  CompactOffloadHarness compact_offload(
+      std::move(layout), device, batch_memcpy, /*target_bytes=*/1024);
+  std::unique_ptr<Stream> compute_stream = device.current_stream();
+  ASSERT_NE(compute_stream, nullptr);
+
+  const HostKVRequest request{
+      {HostKVMapping{51, 2, 0}, HostKVMapping{51, 0, 1}}};
+  ASSERT_TRUE(compact_offload.execute(request, *compute_stream));
+
+  // SINGLE_SLICE_DIRECT: 2 mappings * 2 active layers = 4 descriptors.
+  EXPECT_EQ(batch_memcpy.submit_count(), 1U);
+  EXPECT_EQ(batch_memcpy.descriptor_count(), 4U);
+
+  for (const HostKVMapping& mapping : request.target_mappings) {
+    EXPECT_TRUE(torch::equal(
+        host_key[mapping.host_block_id][0].narrow(/*dim=*/0, 2, 2),
+        dev_key_l0[mapping.device_block_id].narrow(/*dim=*/0, 0, 2).cpu()));
+    EXPECT_TRUE(torch::equal(
+        host_key[mapping.host_block_id][1].narrow(/*dim=*/0, 2, 2),
+        dev_key_l1[mapping.device_block_id].narrow(/*dim=*/0, 0, 2).cpu()));
+    // Neighbor bytes [0, 2) and replica/other bytes [4, 8) stay untouched.
+    EXPECT_TRUE(
+        torch::equal(host_key[mapping.host_block_id][0].narrow(/*dim=*/0, 0, 2),
+                     torch::full({2}, -1.0, host_options)));
+    EXPECT_TRUE(
+        torch::equal(host_key[mapping.host_block_id][0].narrow(/*dim=*/0, 4, 4),
+                     torch::full({4}, -1.0, host_options)));
+  }
+  EXPECT_TRUE(
+      torch::equal(host_key[1], torch::full({2, 8}, -1.0, host_options)));
+  compact_offload.drain();
+}
+
+TEST(CompactOffloadTest,
+     OffloadsCanonicalStridedShardsAcrossTilesAndPreservesNeighbor) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "Accelerator device is required for compact D2H.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  constexpr int64_t kBlockCount = 5;
+  constexpr int64_t kTokens = 4;
+  constexpr int64_t kRowBytes = 8;
+  const torch::TensorOptions host_options =
+      torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
+  const torch::TensorOptions device_options =
+      torch::TensorOptions().dtype(torch::kUInt8).device(device.unwrap());
+
+  // Canonical host: [blocks, layers=2, tokens=4, tp=2, row_bytes=8].
+  torch::Tensor host_key =
+      torch::full({kBlockCount, 2, kTokens, 2, kRowBytes}, 255, host_options);
+  torch::Tensor dev_l0 =
+      torch::empty({kBlockCount, kTokens, kRowBytes}, device_options);
+  torch::Tensor dev_l1 =
+      torch::empty({kBlockCount, kTokens, kRowBytes}, device_options);
+  for (int64_t b = 0; b < kBlockCount; ++b) {
+    for (int64_t t = 0; t < kTokens; ++t) {
+      dev_l0[b][t].fill_(static_cast<uint8_t>(b * 20 + t + 1));
+      dev_l1[b][t].fill_(static_cast<uint8_t>(100 + b * 20 + t + 1));
+    }
+  }
+
+  HostKVGroupLayout group;
+  group.group_id = 53;
+  group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
+  group.layers = {
+      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, dev_l0}}},
+      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, dev_l1}}},
+  };
+  group.role_block_regions[KVCacheTensorRole::KEY] = {
+      HostCacheCopyRegion{/*host_offset=*/kRowBytes,
+                          /*device_offset=*/0,
+                          /*bytes=*/kRowBytes,
+                          /*write_host=*/true,
+                          /*rows=*/kTokens,
+                          /*host_stride=*/2 * kRowBytes}};
+
+  // Per mapping packed bytes = 2 layers * 32B = 64B.
+  // target_bytes = 128 => blocks_per_tile = 2 => 5 blocks -> 3 tiles (2+2+1).
+  HostKVLayout layout = make_canonical_layout(
+      /*num_layers=*/2, {std::move(group)}, device.unwrap());
+  SynchronousD2HBatchMemcpy batch_memcpy;
+  CompactOffloadHarness compact_offload(
+      std::move(layout), device, batch_memcpy, /*target_bytes=*/128);
+  std::unique_ptr<Stream> compute_stream = device.current_stream();
+  ASSERT_NE(compute_stream, nullptr);
+
+  const HostKVRequest request{{
+      HostKVMapping{53, 4, 0},
+      HostKVMapping{53, 1, 2},
+      HostKVMapping{53, 3, 4},
+      HostKVMapping{53, 0, 1},
+      HostKVMapping{53, 2, 3},
+  }};
+  ASSERT_TRUE(compact_offload.execute(request, *compute_stream));
+
+  // All roles in this group are STAGED_REGIONS => 1 coalesced D2H descriptor
+  // per tile across 3 tiles.
+  EXPECT_EQ(batch_memcpy.submit_count(), 3U);
+  EXPECT_EQ(batch_memcpy.descriptor_counts(),
+            (std::vector<size_t>{1U, 1U, 1U}));
+
+  for (const HostKVMapping& mapping : request.target_mappings) {
+    EXPECT_TRUE(
+        torch::equal(host_key[mapping.host_block_id][0].select(/*dim=*/1, 1),
+                     dev_l0[mapping.device_block_id].cpu()));
+    EXPECT_TRUE(
+        torch::equal(host_key[mapping.host_block_id][1].select(/*dim=*/1, 1),
+                     dev_l1[mapping.device_block_id].cpu()));
+  }
+  // TP rank 0 shard must remain untouched (all 255).
+  EXPECT_TRUE(host_key.select(/*dim=*/3, 0).eq(255).all().item<bool>());
+  compact_offload.drain();
+}
+
+TEST(CompactOffloadTest, OffloadsMixedModesAndSkipsReadOnlyRolesInOneGroup) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "Accelerator device is required for compact D2H.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  constexpr int64_t kBlockCount = 2;
+  const torch::TensorOptions u8_host =
+      torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
+  const torch::TensorOptions u8_dev =
+      torch::TensorOptions().dtype(torch::kUInt8).device(device.unwrap());
+  const torch::TensorOptions f32_host =
+      torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCPU);
+  const torch::TensorOptions f32_dev =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device.unwrap());
+
+  // KEY: STAGED_REGIONS (2D strided, odd 3-byte rows to test alignment before
+  // float32 INDEX).
+  torch::Tensor host_key = torch::full({kBlockCount, 1, 2, 2, 3}, 255, u8_host);
+  torch::Tensor dev_key = torch::full({kBlockCount, 2, 3}, 42, u8_dev);
+
+  // VALUE: explicitly listed in offload_read_only_roles.
+  torch::Tensor host_value = torch::full({kBlockCount, 1, 2}, -9.0, f32_host);
+  torch::Tensor dev_value = torch::full({kBlockCount, 2}, 7.0, f32_dev);
+
+  // INDEX: FULL_BLOCK_DIRECT.
+  torch::Tensor host_index = torch::full({kBlockCount, 1, 2}, -5.0, f32_host);
+  torch::Tensor dev_index = torch::full({kBlockCount, 2}, 19.0, f32_dev);
+
+  // INDEX_SCALE: only write_host=false region (not in offload_read_only_roles).
+  torch::Tensor host_scale = torch::full({kBlockCount, 1, 2}, -3.0, f32_host);
+  torch::Tensor dev_scale = torch::full({kBlockCount, 2}, 88.0, f32_dev);
+
+  HostKVGroupLayout group;
+  group.group_id = 59;
+  group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
+  group.host_roles.emplace(KVCacheTensorRole::VALUE, host_value);
+  group.host_roles.emplace(KVCacheTensorRole::INDEX, host_index);
+  group.host_roles.emplace(KVCacheTensorRole::INDEX_SCALE, host_scale);
+  group.layers = {
+      HostKVLayerLayout{0,
+                        0,
+                        {{KVCacheTensorRole::KEY, dev_key},
+                         {KVCacheTensorRole::VALUE, dev_value},
+                         {KVCacheTensorRole::INDEX, dev_index},
+                         {KVCacheTensorRole::INDEX_SCALE, dev_scale}}}};
+  group.role_block_regions[KVCacheTensorRole::KEY] = {
+      HostCacheCopyRegion{3, 0, 3, /*write_host=*/true, /*rows=*/2, 6}};
+  group.offload_read_only_roles.insert(KVCacheTensorRole::VALUE);
+  group.role_block_regions[KVCacheTensorRole::INDEX] = {
+      HostCacheCopyRegion{0, 0, 8, /*write_host=*/true, /*rows=*/1, 0}};
+  group.role_block_regions[KVCacheTensorRole::INDEX_SCALE] = {
+      HostCacheCopyRegion{0, 0, 8, /*write_host=*/false, /*rows=*/1, 0}};
+
+  HostKVLayout layout = make_canonical_layout(
+      /*num_layers=*/1, {std::move(group)}, device.unwrap());
+  SynchronousD2HBatchMemcpy batch_memcpy;
+  CompactOffloadHarness compact_offload(
+      std::move(layout), device, batch_memcpy, /*target_bytes=*/1024);
+  std::unique_ptr<Stream> compute_stream = device.current_stream();
+  ASSERT_NE(compute_stream, nullptr);
+
+  ASSERT_TRUE(compact_offload.execute(HostKVRequest{{HostKVMapping{59, 1, 0}}},
+                                      *compute_stream));
+  // 1 descriptor for KEY (staged) + 1 descriptor for INDEX (full direct).
+  EXPECT_EQ(batch_memcpy.submit_count(), 1U);
+  EXPECT_EQ(batch_memcpy.descriptor_count(), 2U);
+
+  EXPECT_TRUE(
+      torch::equal(host_key[1][0].select(/*dim=*/1, 1), dev_key[0].cpu()));
+  EXPECT_TRUE(host_key[1][0].select(/*dim=*/1, 0).eq(255).all().item<bool>());
+  EXPECT_TRUE(torch::equal(host_index[1][0], dev_index[0].cpu()));
+  // Read-only roles must remain untouched.
+  EXPECT_TRUE(torch::equal(host_value, torch::full_like(host_value, -9.0)));
+  EXPECT_TRUE(torch::equal(host_scale, torch::full_like(host_scale, -3.0)));
+  compact_offload.drain();
+}
+
+TEST(CompactOffloadTest, SkipsOffloadWhenAllRolesAreReadOnly) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "Accelerator device is required for compact D2H.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  torch::Tensor host_key =
+      make_host_blocks(/*block_count=*/2, /*layer_count=*/1);
+  torch::Tensor dev_key =
+      make_device_blocks(device, /*block_count=*/2, /*offset=*/15.0);
+
+  HostKVGroupLayout group;
+  group.group_id = 61;
+  group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
+  group.layers = {HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, dev_key}}}};
+  group.role_block_regions[KVCacheTensorRole::KEY] = {
+      HostCacheCopyRegion{0, 0, 8, /*write_host=*/false, /*rows=*/1, 0}};
+
+  HostKVLayout layout = make_canonical_layout(
+      /*num_layers=*/1, {std::move(group)}, device.unwrap());
+  SynchronousD2HBatchMemcpy batch_memcpy;
+  CompactOffloadHarness compact_offload(
+      std::move(layout), device, batch_memcpy, /*target_bytes=*/1024);
+  std::unique_ptr<Stream> compute_stream = device.current_stream();
+  ASSERT_NE(compute_stream, nullptr);
+
+  ASSERT_TRUE(compact_offload.execute(HostKVRequest{{HostKVMapping{61, 0, 1}}},
+                                      *compute_stream));
+  EXPECT_EQ(batch_memcpy.submit_count(), 0U);
+  EXPECT_TRUE(torch::equal(host_key, torch::full_like(host_key, -1.0)));
+  compact_offload.drain();
+}
+
+TEST(CompactOffloadTest,
+     RoundTripsCanonicalStridedShardsThroughCompactTransfer) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "Accelerator device is required for compact transfer.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  std::unique_ptr<Stream> compute_stream = device.current_stream();
+  ASSERT_NE(compute_stream, nullptr);
+
+  constexpr int64_t kBlockCount = 4;
+  constexpr int64_t kTokens = 16;
+  constexpr int64_t kRowBytes = 32;
+  const torch::TensorOptions u8_host =
+      torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
+  const torch::TensorOptions u8_dev =
+      torch::TensorOptions().dtype(torch::kUInt8).device(device.unwrap());
+
+  torch::Tensor host_key;
+  HostPageAlignedRegion host_region;
+  create_host_page_aligned_tensor({kBlockCount, 2, kTokens, 2, kRowBytes},
+                                  torch::kUInt8,
+                                  &host_key,
+                                  &host_region);
+  host_key.fill_(255);
+
+  torch::Tensor dev_l0 =
+      torch::zeros({kBlockCount, kTokens, kRowBytes}, u8_dev);
+  torch::Tensor dev_l1 =
+      torch::zeros({kBlockCount, kTokens, kRowBytes}, u8_dev);
+  torch::Tensor expected_l0 = torch::arange(kTokens, u8_host)
+                                  .view({kTokens, 1})
+                                  .expand({kTokens, kRowBytes})
+                                  .contiguous();
+  torch::Tensor expected_l1 = (expected_l0 + 50);
+  dev_l0[0].copy_(expected_l0.to(device.unwrap()));
+  dev_l1[0].copy_(expected_l1.to(device.unwrap()));
+  ASSERT_EQ(compute_stream->synchronize(), 0);
+
+  HostKVGroupLayout group;
+  group.group_id = 67;
+  group.host_roles.emplace(KVCacheTensorRole::KEY, host_key);
+  group.layers = {
+      HostKVLayerLayout{0, 0, {{KVCacheTensorRole::KEY, dev_l0}}},
+      HostKVLayerLayout{1, 1, {{KVCacheTensorRole::KEY, dev_l1}}},
+  };
+  group.role_block_regions[KVCacheTensorRole::KEY] = {
+      HostCacheCopyRegion{/*host_offset=*/kRowBytes,
+                          /*device_offset=*/0,
+                          /*bytes=*/kRowBytes,
+                          /*write_host=*/true,
+                          /*rows=*/kTokens,
+                          /*host_stride=*/2 * kRowBytes}};
+
+  CompactHostKVTransfer transfer(
+      make_canonical_layout(
+          /*num_layers=*/2, {std::move(group)}, device.unwrap()),
+      device,
+      *compute_stream,
+      /*layer_copy_batches=*/2);
+
+  ASSERT_TRUE(transfer.offload(HostKVRequest{{HostKVMapping{67, 2, 0}}}));
+  EXPECT_TRUE(torch::equal(host_key[2][0].select(/*dim=*/1, 1), expected_l0));
+  EXPECT_TRUE(torch::equal(host_key[2][1].select(/*dim=*/1, 1), expected_l1));
+  EXPECT_TRUE(host_key.select(/*dim=*/3, 0).eq(255).all().item<bool>());
+
+  HostKVLoadHandle handle = transfer.prepare_load();
+  ASSERT_NE(handle.synchronizer, nullptr);
+  ASSERT_TRUE(transfer.load(HostKVRequest{{HostKVMapping{67, 2, 3}}}, handle));
+  ASSERT_TRUE(handle.synchronizer->synchronize_layer(/*layer_index=*/0));
+  ASSERT_TRUE(handle.synchronizer->synchronize_layer(/*layer_index=*/1));
+  EXPECT_TRUE(torch::equal(dev_l0[3].cpu(), expected_l0));
+  EXPECT_TRUE(torch::equal(dev_l1[3].cpu(), expected_l1));
+  transfer.drain();
 }
 
 }  // namespace
