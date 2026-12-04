@@ -276,7 +276,17 @@ class DsaKvOffloadMixin:
         else:
             if len(state.active_rows) != rows:
                 raise ValueError("KV offloading live query rows disagree with the prepared request identities.")
-            if metadata.is_spec_verify:
+            # Non-recurrent targets such as GLM-5.3 verify with one Decode
+            # attention row per token and a separate request-scoped width.
+            packed_verify_width = getattr(metadata, "num_speculative_tokens", 0) + 1
+            packed_verify = packed_verify_width > 1 and not metadata.is_spec_verify
+            if packed_verify and (
+                any(width != packed_verify_width for width in state.query_lens)
+                or kv_len.numel() != rows
+                or block_table.shape[0] != rows
+            ):
+                raise ValueError("KV offloading expanded target-verify metadata disagrees with the request widths.")
+            if metadata.is_spec_verify or packed_verify:
                 descriptor, row_map = build_verify_layout(kv_len, state.query_lens, table_rows=block_table.shape[0])
             else:
                 if any(width != 1 for width in state.query_lens) or block_table.shape[0] != rows:

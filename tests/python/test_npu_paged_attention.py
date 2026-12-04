@@ -1240,6 +1240,25 @@ def test_kv_offload_opt_in_keeps_existing_host_and_device_attention_paths(
     assert result is query and seen[0] is key and seen[1] is topk
 
 
+def test_kv_offload_eager_accepts_expanded_dflash2_verify(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_offload_cpu_oracle(monkeypatch)
+    backend = _offload_backend(rope=True, capacity=4, num_blocks=5)
+    # The DFlash2 target sends a Decode row per token and keeps widths and
+    # sequence identities request-scoped. Request 100 crosses a page boundary.
+    metadata = _offload_metadata((1, 1, 1, 1), (128, 129, 5, 6), (255, 384, 260, 261))
+    metadata.num_speculative_tokens = 1
+    metadata.block_table = torch.tensor([[1, 0], [1, 3], [2, 0], [2, 0]], dtype=torch.int32)
+    backend.prepare_kv_offload_requests((100, 200), (2, 2))
+    backend.prepare(metadata)
+    descriptor, row_map, _ = backend._offload_state.step_descriptor
+    assert descriptor[:, :3].tolist() == [[0, 1, 128], [1, 2, 129], [2, 1, 5], [3, 2, 6]]
+    assert row_map.tolist() == [[0, 1, 0, 0], [0, 1, 0, 0], [2, 3, 2, 2], [2, 3, 2, 2]]
+
+    backend.prepare_kv_offload_requests((100, 200), (1, 3))
+    with pytest.raises(ValueError, match="expanded target-verify metadata"):
+        backend.prepare(metadata)
+
+
 def test_kv_offload_rejects_unsafe_metadata_and_graph_before_kv_or_selection_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
