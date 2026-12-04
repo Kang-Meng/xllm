@@ -316,9 +316,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       } else if (!input.input_params.meta.batch_forward_type.is_decode() &&
                  !is_spec_draft_) {
         selected_hidden_for_target_cache = select_hidden_rows(
-            has_aux_hidden_states ? model_output.aux_hidden_states
-                                  : model_output.hidden_states,
-            lm_head_selected_token_idxes);
+            model_output.hidden_states, lm_head_selected_token_idxes);
       }
     } else {
       logits = model_->logits(model_output.hidden_states,
@@ -368,12 +366,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
 
   if (options_.enable_speculative_decode()) {
-    torch::Tensor embeddings;
-    if (has_aux_hidden_states) {
-      embeddings = model_output.aux_hidden_states;
-    } else {
-      embeddings = model_output.hidden_states;
-    }
+    const torch::Tensor& embeddings =
+        get_hidden_states_for_drafter(model_output);
     if (!input.input_params.meta.batch_forward_type.is_decode() &&
         !is_spec_draft_) {
       output.sample_output.embeddings = embeddings;

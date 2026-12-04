@@ -43,15 +43,11 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   ~MTPWorkerImpl() override;
 
  protected:
-  // For derived classes (e.g. Eagle3WorkerImpl) that need custom options for
-  // target and draft models. `options` is passed to WorkerImpl (preserves
-  // enable_schedule_overlap etc.), `target_options` / `draft_options` are used
-  // to create the respective workers.
+  static runtime::Options draft_options(const runtime::Options& options);
   MTPWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options,
-                const runtime::Options& target_options,
-                const runtime::Options& draft_options,
+                runtime::Options draft_options,
                 WorkerType worker_type);
 
  public:

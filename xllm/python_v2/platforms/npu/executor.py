@@ -131,7 +131,7 @@ def _layer_cache(cache: object) -> LayerCache:
 
 def _query_width(config: dict[str, object]) -> int:
     """Resolve the fixed execution query width from the runtime contract."""
-    explicit = config.get("query_width", config.get("draft_query_width"))
+    explicit = config.get("decode_tokens_per_req", config.get("query_width", config.get("draft_query_width")))
     if explicit is not None:
         width = int(explicit)
         if width <= 0:

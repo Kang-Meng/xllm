@@ -30,14 +30,10 @@ namespace xllm {
 struct ModelInputParams;
 struct ForwardInput;
 
-struct DecodeBuildMeta {
-  int32_t kv_max_seq_len = 0;
-};
-
 // Aggregated output vectors produced by row builders.
 // Callers convert these vectors to tensors and write back to input params.
 struct DecodeBuildBuffers {
-  DecodeBuildMeta meta;
+  int32_t kv_max_seq_len = 0;
   std::vector<int32_t> out_token_ids;
   std::vector<int32_t> out_positions;
   std::vector<int32_t> out_kv_seq_lens;
@@ -149,18 +145,16 @@ void update_kv_seq_lens_and_max(std::vector<int32_t>& kv_seq_lens_vec,
                                 int32_t kv_len,
                                 int32_t& kv_max_seq_len);
 
-// Updates common decode-side ModelInputParams fields from built buffers.
+void update_decode_kv_metadata(ModelInputParams& input_params,
+                               DecodeBuildBuffers& buf);
+
 void update_decode_attention_metadata(ModelInputParams& input_params,
                                       DecodeBuildBuffers& buf,
                                       int32_t q_max_seq_len,
-                                      std::vector<int32_t> q_seq_lens_vec,
-                                      std::vector<int32_t> q_cu_seq_lens_vec,
-                                      int32_t kv_max_seq_len,
-                                      std::vector<int32_t> kv_seq_lens_vec,
-                                      bool update_block_tables = false);
+                                      bool update_block_tables);
 
 struct DecodeInputOptions {
-  int32_t num_speculative_tokens = 0;
+  int32_t query_width_ = 1;
   bool per_request = false;
   bool causal = true;
 };
@@ -183,25 +177,8 @@ void build_decode_input(ForwardInput& input,
                         const DecodeInputOptions& options,
                         bool materialize_tokens = true);
 
-// Rebuilds request-scoped execution metadata after speculative validation
-// expands each logical request to one or more execution tokens.
-void update_execution_batch_metadata(ModelInputParams& input_params,
-                                     std::vector<int32_t> num_scheduled_tokens);
-
-// A draft executes one decode token per built row, independent of the target's
-// request geometry or the attention batch-forward label.
-void update_draft_execution_batch_metadata(ModelInputParams& input_params,
-                                           int64_t num_rows);
-
-// Packs a host int32 vector into a pinned CPU tensor for async H2D staging.
-torch::Tensor make_cpu_int_tensor(const std::vector<int32_t>& values);
-
-// Stages token_ids/positions into both the host and device tensors of `input`
-// with async H2D copies, toggling device_tensors_ready around the write.
 void set_token_position_tensors(ForwardInput& input,
                                 const std::vector<int32_t>& token_ids,
-                                const std::vector<int32_t>& positions,
-                                const torch::TensorOptions& token_options,
-                                const torch::TensorOptions& position_options);
+                                const std::vector<int32_t>& positions);
 
 }  // namespace xllm

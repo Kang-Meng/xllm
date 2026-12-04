@@ -16,15 +16,14 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xllm {
 
 struct ModelArgs;
-namespace runtime {
-class Options;
-}
 
 class JsonReader;
 
@@ -41,14 +40,16 @@ std::vector<int32_t> read_capture_layer_ids(
 // present, for the caller to validate.
 int32_t read_mask_token_id(const JsonReader& reader);
 
-void configure_block_diffusion_target(ModelArgs& args,
-                                      const runtime::Options& options);
+void configure_block_diffusion_target(
+    ModelArgs& args,
+    const std::optional<std::string>& draft_model_path);
 
 // Apply before model construction so draft layers and dummy inputs agree.
 void configure_block_diffusion_draft(ModelArgs& args,
-                                     const runtime::Options& options);
+                                     std::string_view algorithm,
+                                     int32_t num_speculative_tokens);
 
 void configure_mtp_family_draft(ModelArgs& args,
-                                const runtime::Options& options);
+                                int32_t num_speculative_tokens);
 
 }  // namespace xllm

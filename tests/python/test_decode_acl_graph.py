@@ -29,7 +29,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python import distributed
-from xllm.python.attention.backend import LayerCache
+from xllm.python.attention.backend import AttentionMetadata, LayerCache
 from xllm.python.attention.csa2_attention import _v41_compressor_swa_gate
 from xllm.python.attention.csa2_block_metadata import (
     Csa2BlockAttentionMetadata,
@@ -41,7 +41,7 @@ from xllm.python.attention.dsa_metadata import (
     build_cache_specs,
     build_cache_specs_v41,
 )
-from xllm.python.attention.expanded_decode_metadata import ExpandedDecodeMetadata
+from xllm.python.attention.expanded_decode_metadata import ExpandedDecodeMetadata, resolve_expanded_decode_metadata
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.model_output import ModelOutput
@@ -58,6 +58,10 @@ from xllm.python.model_executor.sampling_metadata import (
 )
 from xllm.python.models.engram_config import EngramConfig
 from xllm.python.models.multimodal import MultimodalInputs
+
+
+def _expand_for_graph(runner: DecodeAclGraphRunner, metadata: AttentionMetadata) -> ExpandedDecodeMetadata | None:
+    return resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size)
 
 
 class _SamplingModel(nn.Module):
@@ -128,7 +132,6 @@ def test_custom_capture_selects_buckets_and_preserves_actual_sequence_capacity()
     metadata.is_spec_verify = False
     metadata.linear_state_indices = None
     assert runner.can_execute(ModelInput(torch.arange(9), torch.arange(9), metadata))
-    runner.warmup(torch.arange(9), torch.arange(9), metadata)
     assert not runner.can_execute(ModelInput(torch.arange(11), torch.arange(11), metadata))
 
 
@@ -196,9 +199,17 @@ def test_draft_graph_uses_same_whole_block_plan_for_active_and_empty_dp_shards(
         raw_dp_execution_token_counts=(num_tokens, 0),
         dp_is_decode=(True, True),
     )
-    assert runner._shared_graph_plan(metadata, num_tokens) == (False, 1, num_sequences)
+    assert runner._shared_graph_plan(metadata, num_tokens, resolve_expanded_decode_metadata(metadata) is not None) == (
+        False,
+        1,
+        num_sequences,
+    )
     runner.dp_rank = 1
-    assert runner._shared_graph_plan(metadata, query_width) == (False, 1, num_sequences)
+    assert runner._shared_graph_plan(metadata, query_width, resolve_expanded_decode_metadata(metadata) is not None) == (
+        False,
+        1,
+        num_sequences,
+    )
     padded_rows = runner._padded_token_rows(max(metadata.dp_execution_token_counts))
     assert padded_rows >= num_tokens and padded_rows % query_width == 0
 
@@ -248,7 +259,11 @@ def test_expanded_draft_proposal_has_shared_plan_with_empty_dp(query_width: int)
         metadata.raw_dp_execution_token_counts = (2 * query_width, 0)
         metadata.dp_is_decode = (True, True)
         assert runner.can_execute(ModelInput(batch.input_ids, batch.input_ids, metadata, input_batch=batch))
-        plans.append(runner._shared_graph_plan(metadata, batch.num_tokens))
+        plans.append(
+            runner._shared_graph_plan(
+                metadata, batch.num_tokens, resolve_expanded_decode_metadata(metadata) is not None
+            )
+        )
     assert plans == [(True, query_width, 2)] * 2
 
 
@@ -319,7 +334,13 @@ def test_csa2_ring_paging_admission_and_dummy_replay(
             dp_size=dp_size,
         )
         assert target_runner._normalize_dsa_metadata(metadata) is metadata
-    entry = runner._allocate_entry(8, batch.input_ids, batch.positions, normalized, batch)
+    entry = runner._allocate_entry(
+        8,
+        batch.input_ids,
+        normalized,
+        batch,
+        expanded=_expand_for_graph(runner, normalized),
+    )
     target = entry.execution_contexts[Csa2BlockAttentionMetadata]
     addresses = tuple(tensor.data_ptr() for tensor in (target.context_lengths, target.block_table, target.slot_mapping))
 
@@ -339,7 +360,9 @@ def test_csa2_ring_paging_admission_and_dummy_replay(
     dummy.paged_kv_last_page_len = torch.ones(query_width, dtype=torch.int32)
     dummy.raw_dp_execution_token_counts = ((0, query_width) + (0,) * (dp_size - 2)) if dp_size > 1 else (0,)
     assert runner.can_execute(ModelInput(empty_batch.input_ids, empty_batch.input_ids, dummy, input_batch=empty_batch))
-    assert runner._shared_graph_plan(metadata, query_width) == runner._shared_graph_plan(dummy, query_width)
+    assert runner._shared_graph_plan(
+        metadata, query_width, resolve_expanded_decode_metadata(metadata) is not None
+    ) == runner._shared_graph_plan(dummy, query_width, resolve_expanded_decode_metadata(dummy) is not None)
     normalized_dummy = runner._normalize_dsa_metadata(dummy)
     assert normalized_dummy.multi_block_tables[0].shape == (query_width, 1)
     assert builder.build(empty_batch, dummy).slot_mapping.tolist() == [-1] * query_width
@@ -364,9 +387,9 @@ def test_csa2_ring_paging_admission_and_dummy_replay(
                 current_batch.input_ids,
                 current_batch.positions,
                 current_metadata,
-                query_width,
                 None,
                 current_batch,
+                expanded=_expand_for_graph(runner, current_metadata),
             )
             assert target.context_lengths.tolist() == expected_lengths
             if current_batch.is_dummy:
@@ -476,7 +499,12 @@ def test_legacy_paged_buffer_covers_target_and_draft_token_rows(
     )
     input_ids = torch.arange(4, dtype=torch.int32)
     metadata = _metadata(input_ids)
-    entry = runner._allocate_entry(4, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        4,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     assert runner._paged_kv_indices_buffer.numel() == expected_capacity
     assert entry.static_metadata.paged_kv_indices is runner._paged_kv_indices_buffer
 
@@ -504,7 +532,13 @@ def test_csa2_builder_updates_alongside_legacy_buffers_and_protects_capture() ->
     metadata.paged_kv_indices = torch.tensor([5, 5, 6, 6], dtype=torch.int32)
     metadata.slot_mapping = torch.tensor([20, 21, 26, 27], dtype=torch.int32)
     metadata.new_cache_slots_host_values = [20, 21, 26, 27]
-    entry = runner._allocate_entry(8, batch.input_ids, batch.positions, metadata, batch)
+    entry = runner._allocate_entry(
+        8,
+        batch.input_ids,
+        metadata,
+        batch,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     target = entry.execution_contexts[Csa2BlockAttentionMetadata]
     buffers = (target.context_lengths, target.block_table, target.slot_mapping)
     addresses = tuple(tensor.data_ptr() for tensor in buffers)
@@ -522,14 +556,30 @@ def test_csa2_builder_updates_alongside_legacy_buffers_and_protects_capture() ->
         side_effect=copy_legacy_inputs,
         create=True,
     ) as legacy_update:
-        runner._fill_entry(entry, batch.input_ids, batch.positions, _CaptureAttentionMetadata(metadata), 4, None, batch)
+        runner._fill_entry(
+            entry,
+            batch.input_ids,
+            batch.positions,
+            _CaptureAttentionMetadata(metadata),
+            None,
+            batch,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert target.context_lengths.tolist() == [0, 0, 0, 0]
         assert target.block_table.tolist() == [[0, 0]] * 4
         assert target.slot_mapping.tolist() == [-1] * 8
         assert not batch.is_dummy
         assert not entry.static_metadata.is_dummy
 
-        runner._fill_entry(entry, batch.input_ids, batch.positions, metadata, 4, None, batch)
+        runner._fill_entry(
+            entry,
+            batch.input_ids,
+            batch.positions,
+            metadata,
+            None,
+            batch,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert legacy_update.call_count == 2
 
     assert target.query_lens == (2, 2, 2, 2)
@@ -729,7 +779,13 @@ def test_sampling_graph_metadata_does_not_require_host_cached_counts() -> None:
         side_effect=copy_inputs,
         create=True,
     ):
-        entry = runner._allocate_entry(8, input_ids, positions, metadata, input_batch)
+        entry = runner._allocate_entry(
+            8,
+            input_ids,
+            metadata,
+            input_batch,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         persistent = entry.execution_contexts[ModelSamplingMetadata]
         assert persistent.sampling is first_sampling
         input_address = entry.static_input_ids.data_ptr()
@@ -747,9 +803,9 @@ def test_sampling_graph_metadata_does_not_require_host_cached_counts() -> None:
                 input_ids,
                 positions,
                 metadata,
-                batch_size=4,
                 input_embedding=None,
                 input_batch=input_batch,
+                expanded=_expand_for_graph(runner, metadata),
             )
             assert entry.execution_contexts[ModelSamplingMetadata] is persistent
             assert persistent.sampling is sampling
@@ -802,7 +858,12 @@ def test_full_attention_graph_ignores_accepted_token_metadata() -> None:
     metadata.num_accepted_tokens = accepted
     metadata.is_dummy = True
     metadata.slot_mapping.fill_(-1)
-    entry = runner._allocate_entry(7, input_ids, positions, metadata)
+    entry = runner._allocate_entry(
+        7,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     assert entry.static_metadata.num_accepted_tokens is None
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         for is_dummy, counts in ((True, accepted), (False, None), (False, accepted)):
@@ -813,7 +874,14 @@ def test_full_attention_graph_ignores_accepted_token_metadata() -> None:
             metadata.slot_mapping = metadata.block_table[:, 0] * 4
             if is_dummy:
                 metadata.slot_mapping.fill_(-1)
-            runner._fill_entry(entry, input_ids, positions, metadata, batch_size=4, input_embedding=None)
+            runner._fill_entry(
+                entry,
+                input_ids,
+                positions,
+                metadata,
+                input_embedding=None,
+                expanded=_expand_for_graph(runner, metadata),
+            )
             assert entry.static_metadata.num_accepted_tokens is None
 
 
@@ -851,21 +919,40 @@ def test_accepted_tokens_use_live_per_sequence_graph_buffer() -> None:
     runner = _runner(num_speculative_tokens=1)
     runner.bind_layer_caches([LayerCache(None, None, conv=torch.zeros(8, 1, 2), ssm=torch.zeros(16, 1, 1, 1))])
     batch, metadata = _verify_batch_metadata(2, 2)
-    entry = runner._allocate_entry(8, batch.input_ids, batch.positions, metadata)
+    entry = runner._allocate_entry(
+        8,
+        batch.input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     static_counts = entry.static_metadata.num_accepted_tokens
     address = static_counts.data_ptr()
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         for sequences, counts in ((2, [2, 1]), (2, [1, 2]), (1, [2])):
             batch, metadata = _verify_batch_metadata(sequences, 2)
             metadata.num_accepted_tokens = torch.tensor(counts, dtype=torch.int32)
-            runner._fill_entry(entry, batch.input_ids, batch.positions, metadata, batch.num_tokens, None)
+            runner._fill_entry(
+                entry,
+                batch.input_ids,
+                batch.positions,
+                metadata,
+                None,
+                expanded=_expand_for_graph(runner, metadata),
+            )
             assert static_counts.tolist() == counts + [1] * (8 - sequences)
             assert static_counts.data_ptr() == address
         dummy = _aligned_dp_decode_metadata(1)
         dummy.is_dummy = True
         dummy.slot_mapping.fill_(-1)
         dummy.num_accepted_tokens = None
-        runner._fill_entry(entry, torch.zeros(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32), dummy, 1, None)
+        runner._fill_entry(
+            entry,
+            torch.zeros(1, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            dummy,
+            None,
+            expanded=_expand_for_graph(runner, dummy),
+        )
     assert static_counts.data_ptr() == address
     assert static_counts.tolist() == [1] * 8
 
@@ -908,7 +995,12 @@ def test_host_dsa_fill_preserves_live_inputs_without_generic_paging(monkeypatch:
         return metadata
 
     initial = source(4)
-    entry = runner._allocate_entry(8, torch.arange(4), initial.kv_seq_lens - 1, initial)
+    entry = runner._allocate_entry(
+        8,
+        torch.arange(4),
+        initial,
+        expanded=_expand_for_graph(runner, initial),
+    )
     monkeypatch.setattr(runner, "_decode_metadata", lambda *_: pytest.fail("unused paged metadata was rebuilt"))
     addresses = (entry.static_input_ids.data_ptr(), entry.static_positions.data_ptr())
     paging = entry.static_metadata.paged_kv_indices.clone()
@@ -916,7 +1008,14 @@ def test_host_dsa_fill_preserves_live_inputs_without_generic_paging(monkeypatch:
         metadata = source(rows, dummy)
         ids = torch.zeros(rows, dtype=torch.int64) if dummy else torch.arange(rows) + 100
         positions = metadata.kv_seq_lens - 1
-        runner._fill_entry(entry, ids, positions, metadata, rows, None)
+        runner._fill_entry(
+            entry,
+            ids,
+            positions,
+            metadata,
+            None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert (entry.static_input_ids.data_ptr(), entry.static_positions.data_ptr()) == addresses
         assert torch.equal(entry.static_input_ids[:rows], ids)
         assert torch.equal(entry.static_positions[:rows], positions)
@@ -965,14 +1064,26 @@ def test_accepted_tokens_reject_missing_or_invalid_replay_metadata(
     metadata.is_dummy = True
     metadata.num_accepted_tokens = None
     metadata.slot_mapping.fill_(-1)
-    entry = runner._allocate_entry(8, batch.input_ids, batch.positions, metadata)
+    entry = runner._allocate_entry(
+        8,
+        batch.input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     batch, metadata = _verify_batch_metadata(2, 2)
     metadata.num_accepted_tokens = accepted_counts
     with (
         patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True),
         pytest.raises(error_type, match="accepted-token metadata"),
     ):
-        runner._fill_entry(entry, batch.input_ids, batch.positions, metadata, batch.num_tokens, None)
+        runner._fill_entry(
+            entry,
+            batch.input_ids,
+            batch.positions,
+            metadata,
+            None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
 
 
 def test_slice_output_preserves_aux_hidden_tuple() -> None:
@@ -1001,7 +1112,12 @@ def test_linear_state_graph_buffers_are_stable() -> None:
     )
     batch, metadata = _verify_batch_metadata(2, 2)
     metadata.kpool_query_lens = [2, 2]
-    entry = runner._allocate_entry(8, batch.input_ids, batch.positions, metadata)
+    entry = runner._allocate_entry(
+        8,
+        batch.input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     static_indices = entry.static_metadata.linear_state_indices
     static_counts = entry.static_metadata.num_accepted_tokens
     pointers = (
@@ -1015,7 +1131,14 @@ def test_linear_state_graph_buffers_are_stable() -> None:
         for slots, counts in (([1, 2], [2, 1]), ([3, 4], [1, 2])):
             metadata.linear_state_indices = torch.tensor(slots, dtype=torch.int32)
             metadata.num_accepted_tokens = torch.tensor(counts, dtype=torch.int32)
-            runner._fill_entry(entry, batch.input_ids, batch.positions, metadata, batch.num_tokens, None)
+            runner._fill_entry(
+                entry,
+                batch.input_ids,
+                batch.positions,
+                metadata,
+                None,
+                expanded=_expand_for_graph(runner, metadata),
+            )
             assert static_indices.tolist() == [slot for slot in slots for _ in range(2)] + [0] * 4
             assert static_counts.tolist() == counts + [1] * 6
             assert (
@@ -1093,7 +1216,14 @@ def test_kda_graph_refreshes_request_metadata_in_place() -> None:
     runner.bind_execution_metadata_builders((builder,))
     runner.bind_layer_caches(caches)
     batch, metadata = _verify_batch_metadata(2, width)
-    entry = runner._allocate_entry(8, batch.input_ids, batch.positions, metadata, batch, verify_width=width)
+    entry = runner._allocate_entry(
+        8,
+        batch.input_ids,
+        metadata,
+        batch,
+        verify_width=width,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     verify = entry.execution_contexts[KdaMetadata].spec_verify
     assert verify is not None
     assert verify.tail_padding == 2
@@ -1107,7 +1237,14 @@ def test_kda_graph_refreshes_request_metadata_in_place() -> None:
             metadata.linear_state_indices = torch.tensor(slots, dtype=torch.int32)
             metadata.num_accepted_tokens = torch.tensor(accepted, dtype=torch.int32)
             runner._fill_entry(
-                entry, batch.input_ids, batch.positions, metadata, batch.num_tokens, None, batch, verify_width=width
+                entry,
+                batch.input_ids,
+                batch.positions,
+                metadata,
+                None,
+                batch,
+                verify_width=width,
+                expanded=_expand_for_graph(runner, metadata),
             )
             expected_slots = slots + [0] * (2 - len(slots))
             assert verify.slot_indices.tolist() == expected_slots
@@ -1132,7 +1269,14 @@ def test_kda_graph_refreshes_request_metadata_in_place() -> None:
         metadata = _aligned_dp_decode_metadata(1)
         metadata.is_dummy = True
         runner._fill_entry(
-            entry, batch.input_ids, batch.positions, metadata, batch.num_tokens, None, batch, verify_width=width
+            entry,
+            batch.input_ids,
+            batch.positions,
+            metadata,
+            None,
+            batch,
+            verify_width=width,
+            expanded=_expand_for_graph(runner, metadata),
         )
         assert verify.slot_indices.tolist() == [0, 0]
         assert verify.num_accepted_tokens.tolist() == [1, 1]
@@ -1285,19 +1429,31 @@ def test_explicit_verify_reuses_row_aligned_paging_metadata() -> None:
         "_build_row_aligned_paged_kv_metadata",
         side_effect=AssertionError("row-aligned paging must come from C++"),
     ):
-        resolved = runner._decode_metadata(metadata)
+        resolved = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
 
     assert resolved[3] is metadata.paged_kv_indptr
     assert resolved[4] is metadata.paged_kv_indices
     assert resolved[5] is metadata.paged_kv_last_page_len
     input_ids = torch.arange(4, dtype=torch.int32)
     assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     assert entry.static_metadata.is_spec_verify
     assert entry.static_metadata.q_seq_lens.tolist() == [2, 2, 2, 2]
     assert entry.static_metadata.q_seq_lens_host_values == [2, 2, 2, 2]
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
     assert entry.static_metadata.num_accepted_tokens.tolist() == [4, 2, 1, 1, 1, 1, 1, 1]
     assert entry.static_metadata.linear_state_indices.tolist() == [1, 1, 2, 2, 0, 0, 0, 0]
 
@@ -1331,8 +1487,8 @@ def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
     entry = runner._allocate_entry(
         padded_batch_size=8,
         input_ids=input_ids,
-        positions=positions,
         metadata=metadata,
+        expanded=_expand_for_graph(runner, metadata),
     )
     mask = entry.static_metadata.mega_moe_token_mask
     data_ptr = mask.data_ptr()
@@ -1343,7 +1499,14 @@ def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
     ):
         for remote_count in (3, 1):
             metadata.dp_execution_token_counts = (4, remote_count)[:dp_size]
-            runner._fill_entry(entry, input_ids, positions, metadata, batch_size=4, input_embedding=None)
+            runner._fill_entry(
+                entry,
+                input_ids,
+                positions,
+                metadata,
+                input_embedding=None,
+                expanded=_expand_for_graph(runner, metadata),
+            )
             expected = [True] * 4 + [False] * 4
             if dp_size == 2:
                 expected += [True] * remote_count + [False] * (8 - remote_count)
@@ -1697,7 +1860,12 @@ def test_fill_entry_uses_scheduler_slots_for_dsv4_decode() -> None:
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     metadata.slot_mapping = torch.empty(0, dtype=torch.int32)
     metadata.new_cache_slots_host_values = [301, 302, 401, 402]
-    entry = runner._allocate_entry(8, input_ids, positions, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
 
     with patch(
         "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
@@ -1708,8 +1876,8 @@ def test_fill_entry_uses_scheduler_slots_for_dsv4_decode() -> None:
             input_ids,
             positions,
             metadata,
-            batch_size=4,
             input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
         )
 
     assert update_metadata.call_args.args[2].tolist() == [301, 302, 401, 402]
@@ -1930,8 +2098,8 @@ def test_dp_expanded_verify_and_dummy_rank_share_graph_decision() -> None:
                 dummy,
             )
         )
-        busy_plan = runners[0]._shared_graph_plan(active, 4)
-        empty_plan = runners[1]._shared_graph_plan(dummy, 1)
+        busy_plan = runners[0]._shared_graph_plan(active, 4, resolve_expanded_decode_metadata(active) is not None)
+        empty_plan = runners[1]._shared_graph_plan(dummy, 1, resolve_expanded_decode_metadata(dummy) is not None)
         assert busy_plan == empty_plan == (True, 4, 1)
 
     wide_runners = [
@@ -1993,8 +2161,16 @@ def test_dp_plain_decode_with_empty_rank_keeps_width_one() -> None:
         "_has_compatible_decode_metadata",
         return_value=True,
     ):
-        assert runners[0]._shared_graph_plan(active, 4) == (False, 1, 4)
-        assert runners[1]._shared_graph_plan(dummy, 1) == (False, 1, 4)
+        assert runners[0]._shared_graph_plan(active, 4, resolve_expanded_decode_metadata(active) is not None) == (
+            False,
+            1,
+            4,
+        )
+        assert runners[1]._shared_graph_plan(dummy, 1, resolve_expanded_decode_metadata(dummy) is not None) == (
+            False,
+            1,
+            4,
+        )
         assert (
             runners[0].can_execute(
                 ModelInput(
@@ -2045,8 +2221,8 @@ def test_dp_empty_spec_rank_matches_busy_verify_graph_key() -> None:
         "_has_compatible_decode_metadata",
         return_value=True,
     ):
-        busy_plan = runners[0]._shared_graph_plan(active, 4)
-        empty_plan = runners[1]._shared_graph_plan(dummy, 1)
+        busy_plan = runners[0]._shared_graph_plan(active, 4, resolve_expanded_decode_metadata(active) is not None)
+        empty_plan = runners[1]._shared_graph_plan(dummy, 1, resolve_expanded_decode_metadata(dummy) is not None)
         assert busy_plan == (True, 4, 1)
         assert empty_plan == busy_plan
         busy_key = DecodeAclGraphRunner._graph_key(4, busy_plan[0], None, (), verify_width=busy_plan[1])
@@ -2072,7 +2248,7 @@ def test_dp_empty_spec_rank_matches_busy_verify_graph_key() -> None:
         unmarked.raw_dp_execution_token_counts = (4, 0)
         unmarked.is_spec_verify = False
         with pytest.raises(RuntimeError, match="group-wide spec verify"):
-            runners[0]._shared_graph_plan(unmarked, 4)
+            runners[0]._shared_graph_plan(unmarked, 4, resolve_expanded_decode_metadata(unmarked) is not None)
 
 
 def test_dflash_draft_graph_capacity_uses_sequence_count() -> None:
@@ -2104,8 +2280,16 @@ def test_dflash_draft_graph_capacity_uses_sequence_count() -> None:
         "_has_compatible_decode_metadata",
         return_value=True,
     ):
-        assert runners[0]._shared_graph_plan(active, 16) == (False, 1, 2)
-        assert runners[1]._shared_graph_plan(dummy, 1) == (False, 1, 2)
+        assert runners[0]._shared_graph_plan(active, 16, resolve_expanded_decode_metadata(active) is not None) == (
+            False,
+            1,
+            2,
+        )
+        assert runners[1]._shared_graph_plan(dummy, 1, resolve_expanded_decode_metadata(dummy) is not None) == (
+            False,
+            1,
+            2,
+        )
         assert runners[0].can_execute(
             ModelInput(
                 torch.zeros(16, dtype=torch.int32),
@@ -2211,7 +2395,11 @@ def test_dp_spec_verify_width_six_pads_to_bucket_eight() -> None:
         "_has_compatible_decode_metadata",
         return_value=True,
     ):
-        assert runners[0]._shared_graph_plan(active, 6) == (True, 6, 1)
+        assert runners[0]._shared_graph_plan(active, 6, resolve_expanded_decode_metadata(active) is not None) == (
+            True,
+            6,
+            1,
+        )
         assert runners[0].can_execute(
             ModelInput(
                 torch.zeros(6, dtype=torch.int32),
@@ -2255,8 +2443,16 @@ def test_dp_spec_verify_refuses_bucket_not_divisible_by_width() -> None:
         "_has_compatible_decode_metadata",
         return_value=True,
     ):
-        assert runners[0]._shared_graph_plan(active, 2) == (True, 3, None)
-        assert runners[1]._shared_graph_plan(dummy, 1) == (True, 3, None)
+        assert runners[0]._shared_graph_plan(active, 2, resolve_expanded_decode_metadata(active) is not None) == (
+            True,
+            3,
+            None,
+        )
+        assert runners[1]._shared_graph_plan(dummy, 1, resolve_expanded_decode_metadata(dummy) is not None) == (
+            True,
+            3,
+            None,
+        )
         assert (
             runners[0].can_execute(
                 ModelInput(
@@ -2307,8 +2503,16 @@ def test_dp_verification_shares_token_count_across_ranks() -> None:
         "_has_compatible_decode_metadata",
         return_value=True,
     ):
-        assert runners[0]._shared_graph_plan(active, 8) == (True, 8, 1)
-        assert runners[1]._shared_graph_plan(dummy, 1) == (True, 8, 1)
+        assert runners[0]._shared_graph_plan(active, 8, resolve_expanded_decode_metadata(active) is not None) == (
+            True,
+            8,
+            1,
+        )
+        assert runners[1]._shared_graph_plan(dummy, 1, resolve_expanded_decode_metadata(dummy) is not None) == (
+            True,
+            8,
+            1,
+        )
 
 
 def test_dp_spec_verify_rejects_measured_width_mismatch() -> None:
@@ -2329,7 +2533,7 @@ def test_dp_spec_verify_rejects_measured_width_mismatch() -> None:
     active.is_spec_verify = True
 
     with pytest.raises(RuntimeError, match="does not match verify_width"):
-        runner._shared_graph_plan(active, 4)
+        runner._shared_graph_plan(active, 4, resolve_expanded_decode_metadata(active) is not None)
 
 
 def test_dp_spec_verify_stays_eager_when_active_count_is_not_a_multiple() -> None:
@@ -2898,8 +3102,10 @@ def test_xfia_graph_accepts_device_only_lengths() -> None:
     runner.attention_backend.requires_host_kv_lengths = False
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     metadata.kv_seq_lens_host_values = None
-    assert runner._has_compatible_decode_metadata(torch.arange(4), metadata)
-    table, lengths, host_lengths, *_ = runner._decode_metadata(metadata)
+    assert runner._has_compatible_decode_metadata(
+        torch.arange(4), metadata, expanded=resolve_expanded_decode_metadata(metadata)
+    )
+    table, lengths, host_lengths, *_ = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
     assert table is metadata.block_table
     assert lengths is metadata.kv_seq_lens
     assert host_lengths is None
@@ -2937,7 +3143,7 @@ def test_xfia_draft_proposal_graph_accepts_request_scoped_metadata(num_sequences
     metadata.kv_cu_seq_lens = torch.arange(1, num_sequences + 1, dtype=torch.int32) * 129
     input_ids = torch.zeros(num_tokens, dtype=torch.int32)
     assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
-    table, lengths, host_lengths, *_ = runner._decode_metadata(metadata)
+    table, lengths, host_lengths, *_ = runner._decode_metadata(metadata, _expand_for_graph(runner, metadata))
     assert table.shape == (num_tokens, 2)
     assert lengths.tolist() == [129] * num_tokens
     assert host_lengths is None
@@ -3241,19 +3447,19 @@ def _engram_execute_harness(
     runner._graphs = graphs
 
     def fake_allocate_entry(
-        padded_batch_size,
-        input_ids,
-        positions,
-        metadata,
-        input_batch=None,
-        verify_width=1,
-        slot_variant=0,
-        adapter_signature=None,
-    ):
+        padded_batch_size: int,
+        input_ids: torch.Tensor,
+        metadata: Any,
+        input_batch: InputBatch | None = None,
+        *,
+        expanded: ExpandedDecodeMetadata | None,
+        verify_width: int = 1,
+        slot_variant: int = 0,
+    ) -> SimpleNamespace:
         return SimpleNamespace(
             static_metadata=SimpleNamespace(),
             static_input_ids=input_ids,
-            static_positions=positions,
+            static_positions=torch.zeros_like(input_ids, dtype=torch.int32),
             execution_state=object(),
             execution_contexts={},
             eplb=None,
@@ -3590,27 +3796,60 @@ def test_v41_engram_lookback_refreshes_graph_buffer_without_changing_address() -
     metadata.engram_lookback_token_ids = torch.tensor([[4, 3], [8, 7], [12, 11], [16, 15]], dtype=torch.int32)
     metadata.engram_lookback_positions = torch.tensor([5, 9, 13, 17], dtype=torch.int32)
     input_ids = torch.arange(4, dtype=torch.int32)
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     history = entry.static_metadata.engram_lookback_token_ids
     assert history is not None
     address = history.data_ptr()
     history_positions = entry.static_metadata.engram_lookback_positions
     positions_address = history_positions.data_ptr()
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         torch.testing.assert_close(history[:4], metadata.engram_lookback_token_ids)
         torch.testing.assert_close(history_positions[:4], metadata.engram_lookback_positions)
         assert torch.all(history_positions[4:] == -1)
         assert torch.all(history[4:] == -1)
         metadata.engram_lookback_token_ids = torch.full((4, 2), 42, dtype=torch.int32)
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert torch.all(history[:4] == 42)
         assert torch.all(history[4:] == -1)
         metadata.engram_lookback_positions = torch.tensor([7, 11, 15, 19], dtype=torch.int32)
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         torch.testing.assert_close(history_positions[:4], metadata.engram_lookback_positions)
         del metadata.engram_lookback_positions
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert torch.all(history_positions == -1)
     assert history.data_ptr() == address
     assert history_positions.data_ptr() == positions_address
@@ -3623,12 +3862,24 @@ def test_v41_engram_graph_replay_rejects_misaligned_history_positions(shape: tup
     metadata.engram_lookback_token_ids = torch.ones(4, 2, dtype=torch.int32)
     metadata.engram_lookback_positions = torch.ones(shape, dtype=torch.int32)
     input_ids = torch.arange(4, dtype=torch.int32)
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     with (
         patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True),
         pytest.raises(ValueError, match="one position per history row"),
     ):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
 
 
 @pytest.mark.parametrize("rows", [8, 9])
@@ -3637,14 +3888,33 @@ def test_v41_engram_graph_replay_checks_history_batch_capacity(rows: int) -> Non
     runner.model.cfg = SimpleNamespace(engram_layer_ids=[1], engram_max_ngram_size=3)
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     input_ids = torch.arange(4, dtype=torch.int32)
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     metadata.engram_lookback_token_ids = torch.full((rows, 2), 42, dtype=torch.int32)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         if rows > 8:
             with pytest.raises(ValueError, match="Engram lookback batch exceeds the captured graph batch"):
-                runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+                runner._fill_entry(
+                    entry,
+                    input_ids,
+                    input_ids,
+                    metadata,
+                    input_embedding=None,
+                    expanded=_expand_for_graph(runner, metadata),
+                )
         else:
-            runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+            runner._fill_entry(
+                entry,
+                input_ids,
+                input_ids,
+                metadata,
+                input_embedding=None,
+                expanded=_expand_for_graph(runner, metadata),
+            )
             torch.testing.assert_close(
                 entry.static_metadata.engram_lookback_token_ids, metadata.engram_lookback_token_ids
             )
@@ -3656,7 +3926,12 @@ def test_v41_engram_graph_warmup_without_history_allocates_only_when_enabled(eng
     runner.model.cfg = SimpleNamespace(engram_layer_ids=[1] if engram_enabled else [], engram_max_ngram_size=3)
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     input_ids = torch.arange(4, dtype=torch.int32)
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     history = entry.static_metadata.engram_lookback_token_ids
     if not engram_enabled:
         assert history is None
@@ -3664,10 +3939,24 @@ def test_v41_engram_graph_warmup_without_history_allocates_only_when_enabled(eng
     assert history is not None and history.shape == (8, 2)
     address = history.data_ptr()
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert torch.all(history == -1)
         metadata.engram_lookback_token_ids = torch.full((4, 2), 42, dtype=torch.int32)
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
         assert torch.all(history[:4] == 42) and torch.all(history[4:] == -1)
     assert history.data_ptr() == address
 
@@ -3680,7 +3969,12 @@ def test_v41_engram_graph_allocation_rejects_invalid_history_shape(shape: tuple[
     metadata.engram_lookback_token_ids = torch.zeros(shape, dtype=torch.int32)
     input_ids = torch.arange(4, dtype=torch.int32)
     with pytest.raises(ValueError, match="Engram lookback"):
-        runner._allocate_entry(8, input_ids, input_ids, metadata)
+        runner._allocate_entry(
+            8,
+            input_ids,
+            metadata,
+            expanded=_expand_for_graph(runner, metadata),
+        )
 
 
 @pytest.mark.parametrize("shape", [(4,), (4, 1), (4, 3)])
@@ -3689,13 +3983,25 @@ def test_v41_engram_graph_replay_rejects_invalid_history_shape(shape: tuple[int,
     runner.model.cfg = SimpleNamespace(engram_layer_ids=[1], engram_max_ngram_size=3)
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     input_ids = torch.arange(4, dtype=torch.int32)
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     metadata.engram_lookback_token_ids = torch.zeros(shape, dtype=torch.int32)
     with (
         patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True),
         pytest.raises(ValueError, match="Engram lookback depth"),
     ):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=4, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
 
 
 def test_metadata_uses_async_upload() -> None:
@@ -3820,7 +4126,12 @@ def test_host_dsa_fill_rejects_expanded_kv_length_beyond_table_capacity() -> Non
     runner = _runner()
     metadata = _metadata(torch.ones(4, dtype=torch.int32))
     input_ids = torch.arange(4)
-    entry = runner._allocate_entry(8, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(
+        8,
+        input_ids,
+        metadata,
+        expanded=_expand_for_graph(runner, metadata),
+    )
     runner.supports_draft_to_target_overlap = True
     runner.attention_backend.graph_uses_dsa_metadata = lambda _: True
     metadata.expanded_decode_metadata = ExpandedDecodeMetadata(
@@ -3834,7 +4145,14 @@ def test_host_dsa_fill_rejects_expanded_kv_length_beyond_table_capacity() -> Non
         kv_seq_lens_host_values=[5] * 4,
     )
     with pytest.raises(RuntimeError, match="page count exceeds block-table capacity"):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, 4, None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            None,
+            expanded=_expand_for_graph(runner, metadata),
+        )
 
 
 def test_multimodal_rejection_skips_graph_layout_but_participates_in_dp(

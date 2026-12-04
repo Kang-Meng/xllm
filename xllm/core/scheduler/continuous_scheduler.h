@@ -97,7 +97,8 @@ class CancelRequestQueue final {
 
 class ContinuousScheduler : public Scheduler {
  public:
-  struct Options {
+  class Options final {
+   public:
     // the maximum number of tokens per batch
     PROPERTY(int32_t, max_tokens_per_batch) = 20000;
 
@@ -109,6 +110,8 @@ class ContinuousScheduler : public Scheduler {
 
     // the number of speculative tokens per step
     PROPERTY(int32_t, num_speculative_tokens) = 0;
+
+    PROPERTY(std::string, speculative_algorithm) = "MTP";
 
     // the number of tp*dp*cp nodes
     PROPERTY(int32_t, nnodes) = 1;

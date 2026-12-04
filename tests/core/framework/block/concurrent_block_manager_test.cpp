@@ -48,8 +48,7 @@ TEST(ConcurrentBlockManagerTest,
   const std::vector<int32_t> token_ids = {11, 12};
   std::vector<Block> first = manager.allocate(/*num_blocks=*/1);
   ASSERT_EQ(first.size(), 1u);
-  PrefixCache::compute_hash_keys(token_ids, first);
-  manager.cache(first);
+  manager.cache(token_ids, first);
   std::vector<Block> second = manager.allocate_shared(token_ids);
   ASSERT_EQ(second.size(), 1u);
   EXPECT_EQ(first.front().id(), second.front().id());
@@ -82,7 +81,10 @@ TEST(ConcurrentBlockManagerTest, ContinuesPrefixCacheFromExistingBlocks) {
   std::vector<int32_t> token_ids = {11, 12, 13, 14};
   std::vector<Block> seed_blocks = manager.allocate(/*num_blocks=*/2);
   ASSERT_EQ(seed_blocks.size(), 2);
-  PrefixCache::compute_hash_keys(token_ids, seed_blocks);
+  std::vector<XXH3Key> hashes;
+  extend_prefix_hashes(MMData(), token_ids, block_size, hashes);
+  seed_blocks.front().set_hash_value(hashes.front().data);
+  seed_blocks.back().set_hash_value(hashes.back().data);
 
   const int32_t first_block_id = seed_blocks[0].id();
   const int32_t second_block_id = seed_blocks[1].id();
@@ -124,11 +126,10 @@ TEST(ConcurrentBlockManagerTest, ReadOnlyProbeDoesNotPinEvictableBlocks) {
       std::make_unique<BlockManagerImpl>(options));
   const std::vector<int32_t> tokens{11, 12, 13, 14};
   auto blocks = manager.allocate(2);
-  PrefixCache::compute_hash_keys(tokens, blocks);
-  manager.cache(blocks);
+  manager.cache(tokens, blocks);
   blocks.clear();
   std::vector<XXH3Key> hashes;
-  extend_prefix_hashes(BlockHasherType::TEXT, MMData(), tokens, 2, 2, hashes);
+  extend_prefix_hashes(MMData(), tokens, /*block_size=*/2, hashes);
   const size_t evictable = manager.num_evictable_blocks();
   EXPECT_EQ(manager.probe_prefix_hits(hashes), (std::vector<uint8_t>{1, 1}));
   EXPECT_EQ(manager.num_evictable_blocks(), evictable);
@@ -154,8 +155,7 @@ TEST(ConcurrentBlockManagerTest, AvailableCapacityDuringPrefixChurn) {
   std::thread writer([&] {
     for (int32_t iteration = 0; iteration < kIterations; ++iteration) {
       auto blocks = leaf->allocate(total);
-      PrefixCache::compute_hash_keys(token_ids, blocks);
-      leaf->cache(blocks);
+      leaf->cache(token_ids, blocks);
     }
     finished.store(true, std::memory_order_release);
   });
@@ -239,8 +239,7 @@ TEST(ConcurrentBlockManagerTest, PrefixCacheSharedBlockLifecycleLeak) {
   std::vector<int32_t> token_ids = {11, 12, 13, 14, 15, 16, 17, 18};
   std::vector<Block> seed = manager.allocate(/*num_blocks=*/4);
   ASSERT_EQ(seed.size(), 4u);
-  PrefixCache::compute_hash_keys(token_ids, seed);
-  manager.cache(seed);
+  manager.cache(token_ids, seed);
   seed.clear();
   ASSERT_EQ(manager.num_blocks_in_prefix_cache(), 4u);
 

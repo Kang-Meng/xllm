@@ -37,14 +37,6 @@ AttentionMask::AttentionMask(at::Device device,
                           .to(device);
 }
 
-torch::Tensor AttentionMask::get_decode_attn_mask(torch::Tensor input_lengths,
-                                                  int64_t max_s,
-                                                  torch::Dtype dtype,
-                                                  torch::Device device) {
-  update_attn_cache(dtype, device, max_s);
-  return atten_mask_cache_.index_select(0, input_lengths).view({-1, 1, max_s});
-}
-
 torch::Tensor AttentionMask::get_attn_mask(int64_t max_s,
                                            torch::Dtype dtype,
                                            torch::Device device) {

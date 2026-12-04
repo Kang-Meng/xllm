@@ -20,7 +20,6 @@ import torch
 
 from xllm.python import registry
 from xllm.python.attention.backend import LayerCache
-from xllm.python.model_executor.executor import _is_deepseek_v4_model_type
 from xllm.python.models import deepseek_v4
 from xllm.python.models.deepseek_v4_dspark import (
     DeepseekV4DSparkConfig,
@@ -135,11 +134,10 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
     synchronizer.record_event.assert_called_once_with(0)
 
 
-def test_dspark_registration_and_backend_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dspark_registration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep DSpark checkpoints loadable through the Ascend model registry."""
     monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
     assert get_model_class("deepseek_v4_dspark") is DeepseekV4DSparkForCausalLM
-    assert _is_deepseek_v4_model_type("deepseek_v4_dspark")
-    assert _is_deepseek_v4_model_type("deepseek_v4_mtp")
 
 
 def test_dspark_confidence_head_supports_bias_free_checkpoints() -> None:

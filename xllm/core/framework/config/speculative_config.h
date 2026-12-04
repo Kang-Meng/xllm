@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
@@ -42,6 +43,10 @@ class SpeculativeConfig final {
   static bool is_eagle3_algorithm(std::string_view algorithm);
 
   static bool is_suffix_algorithm(std::string_view algorithm);
+
+  static std::size_t num_lookahead_tokens(int32_t num_speculative_tokens,
+                                          std::string_view algorithm,
+                                          bool is_draft_engine);
 
   static bool uses_ssm_engine(std::string_view draft_model_path,
                               std::string_view algorithm,
@@ -191,12 +196,13 @@ class SpeculativeConfig final {
     return boost::iequals(algorithm, "DSpark");
   }
 
-  // True for the block-diffusion draft algorithms (DFlash, DSpark) that record
-  // validate metrics inline per-seq and drive the adaptive per-seq varlen
-  // prune. Case-insensitive so it matches however the flag was cased. MTP is
-  // classified separately via is_mtp_algorithm; callers that also accept MTP
-  // must OR the two.
+  static bool is_dflash_family(std::string_view algorithm);
+
   static bool is_block_diffusion_algorithm(std::string_view algorithm);
+
+  static int64_t num_decode_tokens_per_req(int32_t num_speculative_tokens,
+                                           std::string_view algorithm = {},
+                                           bool is_draft_engine = false);
 
   // Standalone drafters own a full-attention KV pool built from their own
   // architecture instead of running inside the target's KV. GLM-5.3-Flash's
@@ -218,7 +224,7 @@ class SpeculativeConfig final {
   }
 
   // MTP and Eagle3 resume their draft from the target hidden state.
-  static bool requires_bootstrap_hidden(std::string_view algorithm);
+  static bool is_eagle_family(std::string_view algorithm);
   static bool supports_host_kv_cache(std::string_view algorithm);
 
   void from_flags();

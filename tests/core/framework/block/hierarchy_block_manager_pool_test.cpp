@@ -708,7 +708,6 @@ TEST(HierarchyBlockManagerPoolTest,
     SCOPED_TRACE(is_v41 ? "deepseek_v41" : "deepseek_v4");
     const uint32_t unit = is_v41 ? kDsv4FixedBlockSize : kUnitTokens;
     auto options = make_v41_options(unit);
-    options.hasher_type(BlockHasherType::MM);
     FakePrefetchEngine engine(2);
     HierarchyBlockManagerPool pool(options, &engine);
     auto shutdown =
@@ -1618,7 +1617,7 @@ TEST(HierarchyBlockManagerPoolTest,
     SCOPED_TRACE(hbm_prefix_tokens);
     auto options = make_flat_kv_options();
     options.block_size(kBlockSize)
-        .hasher_type(BlockHasherType::MTP_TEXT)
+        .num_lookahead_tokens(/*value=*/1)
         .enable_kvcache_store(true);
     FakePrefetchEngine engine(2);
     HierarchyBlockManagerPool pool(options, &engine);
@@ -2947,7 +2946,6 @@ TEST(HierarchyBlockManagerPoolTest,
 
   Sequence hash_sequence = make_test_sequence(
       /*index=*/0, std::vector<int32_t>(kPromptTokens, 17));
-  hash_sequence.update_block_hashes(kKvBlockSize, BlockHasherType::TEXT);
   std::vector<Block> tail_blocks = host.at(BlockType::LINEAR).leaf->allocate(1);
   ASSERT_EQ(tail_blocks.size(), 1u);
   tail_blocks.front().set_hash_value(
@@ -3014,8 +3012,6 @@ TEST_P(LinearTailHostPrefetchTest,
   seed_host_prefix(host.at(BlockType::KV).leaf.get(), tokens);
 
   Sequence hash_sequence = make_test_sequence(/*index=*/0, tokens);
-  hash_sequence.update_block_hashes(test_case.kv_block_size,
-                                    BlockHasherType::TEXT);
   std::vector<int32_t> regular_block_ids;
   regular_block_ids.reserve(checkpoint_count);
   if (test_case.seed_regular_checkpoints) {
@@ -3136,7 +3132,6 @@ TEST(HierarchyBlockManagerPoolTest,
   BlockManager& host_linear =
       *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::LINEAR).leaf;
   Sequence first = make_test_sequence(/*index=*/0, tokens);
-  first.update_block_hashes(kBlockSize, BlockHasherType::TEXT);
   const XXH3Key key = first.block_hashes(kBlockSize).front();
 
   ASSERT_TRUE(pool.allocate(&first, tokens.size()));
@@ -3186,7 +3181,6 @@ TEST(HierarchyBlockManagerPoolTest,
 
   // LINEAR and KV can evict independently. Seed only the already published
   // LINEAR checkpoint, so Store will fetch a second physical copy of the key.
-  sequence->update_block_hashes(kBlockSize, BlockHasherType::TEXT);
   const XXH3Key key = sequence->block_hashes(kBlockSize).front();
   BlockManager& host_linear =
       *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::LINEAR).leaf;
@@ -3246,7 +3240,7 @@ TEST(HierarchyBlockManagerPoolTest,
   constexpr uint32_t kBlockSize = 128;
   constexpr size_t kTailTokens = 2 * kBlockSize;
   constexpr size_t kPromptTokens = kTailTokens + 1;
-  constexpr BlockHasherType kHasher = BlockHasherType::MTP_TEXT;
+  constexpr size_t kLookahead = 1;
 
   BlockManagerPool::Options options = make_flat_kv_options();
   options.block_size(kBlockSize)
@@ -3254,7 +3248,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .linear_state_num_slots(64)
       .enable_disagg_pd(true)
       .enable_schedule_overlap(true)
-      .hasher_type(kHasher)
+      .num_lookahead_tokens(kLookahead)
       .num_speculative_tokens(1)
       .num_embedding_blocks(64)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
@@ -3266,8 +3260,7 @@ TEST(HierarchyBlockManagerPoolTest,
   const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
   BlockManager& host_kv = *host_leaves.at(BlockType::KV).leaf;
   BlockManager& host_linear = *host_leaves.at(BlockType::LINEAR).leaf;
-  sequence.update_block_hashes(kBlockSize, kHasher);
-  const Slice<XXH3Key> hashes = sequence.block_hashes(kBlockSize);
+  const Slice<XXH3Key> hashes = sequence.block_hashes(kBlockSize, kLookahead);
   ASSERT_EQ(hashes.size(), 2u);
   const XXH3Key restore_key = hashes.front();
   const XXH3Key tail_key = hashes.back();
@@ -3305,7 +3298,7 @@ TEST(HierarchyBlockManagerPoolTest,
      PrefillHandoffSavesTailWithoutOverwritingHostRestoreBlock) {
   constexpr uint32_t kBlockSize = 128;
   constexpr size_t kPromptTokens = 2 * kBlockSize;
-  constexpr BlockHasherType kHasher = BlockHasherType::MTP_TEXT;
+  constexpr size_t kLookahead = 1;
   int32_t& chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
   const auto restore_chunk_size = folly::makeGuard(
@@ -3318,7 +3311,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .linear_state_num_slots(64)
       .enable_disagg_pd(true)
       .enable_schedule_overlap(true)
-      .hasher_type(kHasher)
+      .num_lookahead_tokens(kLookahead)
       .num_speculative_tokens(1)
       .num_embedding_blocks(64)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}});
@@ -3330,9 +3323,8 @@ TEST(HierarchyBlockManagerPoolTest,
   const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
   BlockManager& host_kv = *host_leaves.at(BlockType::KV).leaf;
   BlockManager& host_linear = *host_leaves.at(BlockType::LINEAR).leaf;
-  sequence.update_block_hashes(kBlockSize, kHasher);
-  ASSERT_EQ(sequence.block_hashes(kBlockSize).size(), 1u);
-  const XXH3Key old_key = sequence.block_hashes(kBlockSize).front();
+  ASSERT_EQ(sequence.block_hashes(kBlockSize, kLookahead).size(), 1u);
+  const XXH3Key old_key = sequence.block_hashes(kBlockSize, kLookahead).front();
   int32_t restore_block_id = -1;
   for (BlockManager* leaf : {&host_kv, &host_linear}) {
     std::vector<Block> blocks = leaf->allocate(1);
@@ -3367,9 +3359,9 @@ TEST(HierarchyBlockManagerPoolTest,
   sequence.append_token(-1);
   sequence.update_last_step_token(Token(23), /*token_offset=*/0);
   ASSERT_EQ(sequence.stage(), SequenceStage::DECODE);
-  const auto next_key = sequence.block_hash_at(kHasher, 1, kBlockSize);
-  ASSERT_TRUE(next_key.has_value());
-  const XXH3Key new_key = **next_key;
+  const auto next_hashes = sequence.block_hashes(kBlockSize, kLookahead);
+  ASSERT_GT(next_hashes.size(), 1u);
+  const XXH3Key new_key = next_hashes[1];
   ASSERT_NE(old_key.to_hex(), new_key.to_hex());
   pool.deallocate(&sequence);
 
@@ -4083,7 +4075,7 @@ TEST(HierarchyBlockManagerPoolTest,
       .linear_state_num_slots(64)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}})
       .enable_prefix_cache(false)
-      .hasher_type(BlockHasherType::MTP_TEXT)
+      .num_lookahead_tokens(/*value=*/1)
       .enable_disagg_pd(true)
       .instance_is_decode(true)
       .enable_kvcache_store(true)
@@ -4163,9 +4155,11 @@ TEST(HierarchyBlockManagerPoolTest,
         return info.block_type == BlockType::KV;
       });
   ASSERT_NE(checkpoint_kv, infos.end());
-  EXPECT_EQ(XXH3Key(checkpoint_kv->hash_key),
-            sequence.block_hashes(
-                kKvBlockSize)[kPrefillChunkSize / kKvBlockSize - 1]);
+  EXPECT_EQ(
+      XXH3Key(checkpoint_kv->hash_key),
+      sequence.block_hashes(
+          kKvBlockSize,
+          /*num_lookahead_tokens=*/1)[kPrefillChunkSize / kKvBlockSize - 1]);
   const auto linear = std::find_if(
       infos.begin(), infos.end(), [](const BlockTransferInfo& info) {
         return info.block_type == BlockType::LINEAR;
@@ -4174,9 +4168,11 @@ TEST(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(linear->src_block_id, hbm_live_id);
   EXPECT_GT(linear->dst_block_id, 0);
   EXPECT_EQ(linear->checkpoint_row, kAcceptedLength);
-  EXPECT_EQ(XXH3Key(linear->hash_key),
-            sequence.block_hashes(
-                kKvBlockSize)[kPrefillChunkSize / kKvBlockSize - 1]);
+  EXPECT_EQ(
+      XXH3Key(linear->hash_key),
+      sequence.block_hashes(
+          kKvBlockSize,
+          /*num_lookahead_tokens=*/1)[kPrefillChunkSize / kKvBlockSize - 1]);
 
   SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
       original_chunk_stride;
@@ -4191,7 +4187,7 @@ TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
       .enable_linear_state(true)
       .linear_state_num_slots(16)
       .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 16}})
-      .hasher_type(BlockHasherType::MTP_TEXT)
+      .num_lookahead_tokens(/*value=*/1)
       .enable_disagg_pd(true)
       .instance_is_decode(true)
       .enable_kvcache_store(true)
@@ -4243,7 +4239,8 @@ TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
         });
     ASSERT_NE(kv, infos.end());
     EXPECT_EQ(kv->src_block_id, kv_id);
-    EXPECT_EQ(XXH3Key(kv->hash_key), sequence.block_hashes(kBlockSize)[2]);
+    EXPECT_EQ(XXH3Key(kv->hash_key),
+              sequence.block_hashes(kBlockSize, /*num_lookahead_tokens=*/1)[2]);
     EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), kCheckpoint);
   }
   HierarchyPoolTestPeer::collect_offload_pairs(pool, &sequence);
@@ -4387,8 +4384,7 @@ TEST(HierarchyBlockManagerPoolTest,
   for (const bool enable_disagg_pd : {false, true}) {
     SCOPED_TRACE(enable_disagg_pd ? "PD Decode" : "standalone decode");
     auto options = make_v41_options();
-    options.hasher_type(BlockHasherType::MM)
-        .instance_is_decode(enable_disagg_pd)
+    options.instance_is_decode(enable_disagg_pd)
         .enable_disagg_pd(enable_disagg_pd)
         .swa_blocks_per_seq(2);
     FakePrefetchEngine engine(2);

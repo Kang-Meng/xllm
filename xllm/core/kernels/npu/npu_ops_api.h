@@ -122,16 +122,6 @@ void npu_fused_infer_attention_decode_out_cached(
     int64_t block_size,
     torch::Tensor& output);
 
-void batch_chunked_paged_prefill(const torch::Tensor& query,
-                                 const torch::Tensor& k_cache,
-                                 const torch::Tensor& v_cache,
-                                 float scale,
-                                 const torch::Tensor& block_table,
-                                 const torch::Tensor& seq_lens,
-                                 const torch::Tensor& attn_mask,
-                                 const torch::Tensor& q_seq_lens,
-                                 torch::Tensor& output);
-
 torch::Tensor matmul(const torch::Tensor& a,
                      const torch::Tensor& b,
                      const std::optional<torch::Tensor>& bias);

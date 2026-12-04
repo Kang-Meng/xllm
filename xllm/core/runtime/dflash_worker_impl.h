@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
@@ -36,12 +37,6 @@ limitations under the License.
 namespace xllm {
 
 namespace dflash_detail {
-
-inline int32_t decode_draft_width(int32_t num_speculative_tokens,
-                                  bool sample_from_anchor) {
-  return sample_from_anchor ? num_speculative_tokens
-                            : num_speculative_tokens + 1;
-}
 
 inline void reset_draft_model_metadata(ModelInputParams& input_params) {
   input_params.clear_linear_attention_state();
@@ -125,13 +120,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& input) const;
   void commit_pending_context();
   void retire_async_output();
-
-  // Block layout hook: false (DFlash) -> query_width N+1, slot 0 is the
-  // un-selected anchor; true (DSpark) -> query_width N, every position predicts
-  // and slot 0 predicts the first draft token. prepare_query_inputs and the
-  // query row builder read this so the whole (helper-heavy) query-build logic
-  // stays here and a subclass flips one bit.
-  virtual bool sample_from_anchor() const { return false; }
 
   // DFlash/DFlash2 drafts are standalone full-attention models, so they cannot
   // follow the target's kv_split sharding: every rank keeps a full replica of
@@ -226,11 +214,14 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                                       ForwardInput& validate_input);
 
  protected:
-  int32_t mask_token_id_ = -1;
   int64_t expected_context_hidden_size_ = 0;
   // Whether the target model owns recurrent (linear attention) layers.
   bool target_is_hybrid_recurrent_ = false;
+  int32_t draft_mask_token_id() const;
   bool uses_block_parallel_draft_decode() const;
+
+ private:
+  DecodeExpansionOptions draft_decode_options_;
 };
 
 }  // namespace xllm

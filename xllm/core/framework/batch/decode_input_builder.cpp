@@ -38,14 +38,6 @@ void push_cumsum(std::vector<int32_t>& vec, int32_t len) {
   vec.emplace_back(vec.back() + len);
 }
 
-Slice<int32_t> tensor_slice(const torch::Tensor& tensor) {
-  return {tensor.data_ptr<int32_t>(), static_cast<size_t>(tensor.numel())};
-}
-
-Slice<int32_t> get_kv_seq_lens(const ForwardInput& input) {
-  return input.input_params.attention.host.kv_seq_lens;
-}
-
 Slice<int32_t> get_block_table_slice(const DecodeBatchContext& ctx,
                                      int32_t seq_id) {
   CHECK_GE(seq_id, 0) << "invalid seq_id=" << seq_id;
@@ -369,15 +361,16 @@ DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   CHECK(input.positions_host.defined())
       << "positions_host must be defined for decode row build";
   CHECK(input.positions_host.is_contiguous());
-  ctx.num_rope_axes =
-      input.positions_host.dim() == 2 ? input.positions_host.size(0) : 1;
+  ctx.num_rope_axes = input.positions_host.dim() == 2
+                          ? input.positions_host.sizes().front()
+                          : 1;
   CHECK(ctx.num_rope_axes == 1 || ctx.num_rope_axes == 3);
   ctx.positions = tensor_slice(input.positions_host);
   CHECK_GE(static_cast<int32_t>(ctx.positions.size()), ctx.num_requests)
       << "positions size is smaller than num_sequences, positions_size="
       << ctx.positions.size() << ", num_sequences=" << ctx.num_requests;
 
-  ctx.kv_seq_lens = get_kv_seq_lens(input);
+  ctx.kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
   if (!input.input_params.multi_block_tables.empty()) {
     ctx.multi_block_tables_owner.reserve(
         input.input_params.multi_block_tables.size());
@@ -436,7 +429,7 @@ void append_decode_token(const DecodeBatchContext& ctx,
         row.kv_len_offset.value_or(row.position_offset);
     row_kv_seq_len = calc_kv_len(ctx.kv_seq_lens, row.req_id, kv_len_offset);
     update_kv_seq_lens_and_max(
-        buf.out_kv_seq_lens, *row_kv_seq_len, buf.meta.kv_max_seq_len);
+        buf.out_kv_seq_lens, *row_kv_seq_len, buf.kv_max_seq_len);
   }
 
   if (ctx.model_managed_multiblock) {
@@ -525,23 +518,24 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
   return {token_id, position_offset};
 }
 
+void update_decode_kv_metadata(ModelInputParams& input_params,
+                               DecodeBuildBuffers& buf) {
+  input_params.meta.kv_max_seq_len = buf.kv_max_seq_len;
+  input_params.attention.host.kv_seq_lens = std::move(buf.out_kv_seq_lens);
+  input_params.attention.host.new_cache_slots =
+      std::move(buf.out_new_cache_slots);
+}
+
 void update_decode_attention_metadata(ModelInputParams& input_params,
                                       DecodeBuildBuffers& buf,
                                       int32_t q_max_seq_len,
-                                      std::vector<int32_t> q_seq_lens_vec,
-                                      std::vector<int32_t> q_cu_seq_lens_vec,
-                                      int32_t kv_max_seq_len,
-                                      std::vector<int32_t> kv_seq_lens_vec,
                                       bool update_block_tables) {
-  CHECK_EQ(q_seq_lens_vec.empty(), q_cu_seq_lens_vec.empty())
+  CHECK_EQ(buf.out_q_seq_lens.empty(), buf.out_q_cu_seq_lens.empty())
       << "q_seq_lens and q_cu_seq_lens must be provided together";
   input_params.meta.q_max_seq_len = q_max_seq_len;
-  input_params.attention.host.q_seq_lens = std::move(q_seq_lens_vec);
-  input_params.attention.host.q_cu_seq_lens = std::move(q_cu_seq_lens_vec);
-  input_params.meta.kv_max_seq_len = kv_max_seq_len;
-  input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens_vec);
-  input_params.attention.host.new_cache_slots =
-      std::move(buf.out_new_cache_slots);
+  input_params.attention.host.q_seq_lens = std::move(buf.out_q_seq_lens);
+  input_params.attention.host.q_cu_seq_lens = std::move(buf.out_q_cu_seq_lens);
+  update_decode_kv_metadata(input_params, buf);
   if (update_block_tables) {
     if (!buf.out_multi_block_tables.empty()) {
       input_params.multi_block_tables.clear();
@@ -551,15 +545,15 @@ void update_decode_attention_metadata(ModelInputParams& input_params,
            buf.out_multi_block_tables) {
         pad_2d_vector(manager_tables, /*pad_value=*/-1);
         input_params.multi_block_tables.emplace_back(
-            create_2d_tensor(manager_tables, torch::kInt));
+            create_2d_tensor(manager_tables));
       }
       input_params.attention.host.block_tables = torch::Tensor();
       input_params.attention.device.paged_kv_indptr =
-          make_cpu_int_tensor(buf.out_paged_kv_indptr);
+          make_pinned_cpu_tensor(buf.out_paged_kv_indptr);
       input_params.attention.device.paged_kv_indices =
-          make_cpu_int_tensor(buf.out_paged_kv_indices);
+          make_pinned_cpu_tensor(buf.out_paged_kv_indices);
       input_params.attention.device.paged_kv_last_page_len =
-          make_cpu_int_tensor(buf.out_paged_kv_last_page_len);
+          make_pinned_cpu_tensor(buf.out_paged_kv_last_page_len);
     } else {
       input_params.attention.host.block_tables =
           create_flat_2d_tensor(buf.out_block_tables,
@@ -574,11 +568,11 @@ void update_decode_attention_metadata(ModelInputParams& input_params,
         CHECK_EQ(buf.out_paged_kv_indptr.back(),
                  static_cast<int32_t>(buf.out_paged_kv_indices.size()));
         input_params.attention.device.paged_kv_indptr =
-            make_cpu_int_tensor(buf.out_paged_kv_indptr);
+            make_pinned_cpu_tensor(buf.out_paged_kv_indptr);
         input_params.attention.device.paged_kv_indices =
-            make_cpu_int_tensor(buf.out_paged_kv_indices);
+            make_pinned_cpu_tensor(buf.out_paged_kv_indices);
         input_params.attention.device.paged_kv_last_page_len =
-            make_cpu_int_tensor(buf.out_paged_kv_last_page_len);
+            make_pinned_cpu_tensor(buf.out_paged_kv_last_page_len);
       }
     }
   }
@@ -603,8 +597,8 @@ void prepare_decode_buffers(DecodeBuildBuffers& buf,
 
 DecodeBuildBuffers expand_decode_inputs(const DecodeBatchContext& ctx,
                                         const DecodeExpansionOptions& options) {
-  CHECK_LT(options.num_speculative_tokens, std::numeric_limits<int32_t>::max());
-  const int32_t decode_width = options.num_speculative_tokens + 1;
+  const int32_t decode_width = options.query_width_;
+  CHECK_GT(decode_width, 0);
   CHECK_LE(ctx.num_requests,
            std::numeric_limits<int32_t>::max() / decode_width);
   CHECK_GE(ctx.token_ids.size(), static_cast<size_t>(ctx.num_requests));
@@ -634,7 +628,7 @@ DecodeBuildBuffers expand_decode_inputs(const DecodeBatchContext& ctx,
       const int32_t kv_len =
           calc_kv_len(ctx.kv_seq_lens, req_id, decode_width - 1);
       update_kv_seq_lens_and_max(
-          buf.out_kv_seq_lens, kv_len, buf.meta.kv_max_seq_len);
+          buf.out_kv_seq_lens, kv_len, buf.kv_max_seq_len);
       append_q_seq_len(buf.out_q_seq_lens, buf.out_q_cu_seq_lens, decode_width);
     }
   }
@@ -648,16 +642,12 @@ void build_decode_input(ForwardInput& input,
   CHECK_EQ(buf.out_new_cache_slots.size(), buf.out_token_ids.size());
   CHECK_EQ(buf.out_positions.size(), buf.out_token_ids.size());
   auto& params = input.input_params;
-  const int32_t decode_width = options.num_speculative_tokens + 1;
+  const int32_t decode_width = options.query_width_;
+  params.execution_batch.set_scheduled_tokens(
+      std::vector<int32_t>(params.meta.num_sequences, decode_width));
   if (materialize_tokens) {
-    set_token_position_tensors(input,
-                               buf.out_token_ids,
-                               buf.out_positions,
-                               input.token_ids.options(),
-                               input.positions.options());
+    set_token_position_tensors(input, buf.out_token_ids, buf.out_positions);
   }
-  update_execution_batch_metadata(
-      params, std::vector<int32_t>(params.meta.num_sequences, decode_width));
   // ATB and recurrent attention still dispatch grouped queries via this tag.
   params.meta.batch_forward_type = options.per_request
                                        ? BatchForwardType::CHUNKED_PREFILL
@@ -669,71 +659,19 @@ void build_decode_input(ForwardInput& input,
       params,
       buf,
       options.per_request ? decode_width : 1,
-      std::move(buf.out_q_seq_lens),
-      std::move(buf.out_q_cu_seq_lens),
-      buf.meta.kv_max_seq_len,
-      std::move(buf.out_kv_seq_lens),
       /*update_block_tables=*/!options.per_request);
-}
-
-void update_execution_batch_metadata(
-    ModelInputParams& input_params,
-    std::vector<int32_t> num_scheduled_tokens) {
-  ExecutionBatchMetadata& metadata = input_params.execution_batch;
-  CHECK_EQ(num_scheduled_tokens.size(), static_cast<size_t>(metadata.num_reqs))
-      << "speculative execution widths must remain request-scoped";
-
-  std::vector<int32_t> query_start_loc;
-  query_start_loc.reserve(num_scheduled_tokens.size() + 1);
-  query_start_loc.emplace_back(0);
-  for (int32_t num_tokens : num_scheduled_tokens) {
-    CHECK_GT(num_tokens, 0)
-        << "each speculative request must execute at least one token";
-    CHECK_LE(num_tokens,
-             std::numeric_limits<int32_t>::max() - query_start_loc.back())
-        << "speculative execution token count exceeds int32 range";
-    query_start_loc.emplace_back(query_start_loc.back() + num_tokens);
-  }
-
-  metadata.num_tokens = query_start_loc.back();
-  metadata.num_scheduled_tokens = std::move(num_scheduled_tokens);
-  metadata.query_start_loc = std::move(query_start_loc);
-}
-
-void update_draft_execution_batch_metadata(ModelInputParams& input_params,
-                                           int64_t num_rows) {
-  CHECK_GT(num_rows, 0) << "a draft step must execute at least one row";
-  CHECK_LE(num_rows, std::numeric_limits<int32_t>::max())
-      << "draft execution token count exceeds int32 range";
-  ExecutionBatchMetadata& metadata = input_params.execution_batch;
-  metadata.num_reqs = static_cast<int32_t>(num_rows);
-  metadata.num_computed_tokens.assign(static_cast<size_t>(num_rows), 0);
-  metadata.is_prefilling.assign(static_cast<size_t>(num_rows), 0);
-  metadata.sequence_instance_ids.clear();
-  update_execution_batch_metadata(
-      input_params, std::vector<int32_t>(static_cast<size_t>(num_rows), 1));
-}
-
-torch::Tensor make_cpu_int_tensor(const std::vector<int32_t>& values) {
-  return torch::tensor(values,
-                       torch::TensorOptions()
-                           .dtype(torch::kInt)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
 }
 
 void set_token_position_tensors(ForwardInput& input,
                                 const std::vector<int32_t>& token_ids,
-                                const std::vector<int32_t>& positions,
-                                const torch::TensorOptions& token_options,
-                                const torch::TensorOptions& position_options) {
+                                const std::vector<int32_t>& positions) {
   input.device_tensors_ready = false;
-  input.token_ids_host = make_cpu_int_tensor(token_ids);
-  input.positions_host = make_cpu_int_tensor(positions);
+  input.token_ids_host = make_pinned_cpu_tensor(token_ids);
+  input.positions_host = make_pinned_cpu_tensor(positions);
   input.token_ids =
-      safe_to(input.token_ids_host, token_options, /*non_blocking=*/true);
+      input.token_ids_host.to(input.token_ids.options(), /*non_blocking=*/true);
   input.positions =
-      safe_to(input.positions_host, position_options, /*non_blocking=*/true);
+      input.positions_host.to(input.positions.options(), /*non_blocking=*/true);
   input.device_tensors_ready = true;
 }
 

@@ -62,12 +62,6 @@ SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
         static_cast<int64_t>(dist_manager_->get_worker_clients().size()));
     draft_engine_ =
         std::make_unique<LLMEngine>(draft_engine_options, dist_manager_);
-
-    // Currently target and draft engines must use the same device list.
-    if (options.devices() != options.draft_devices()) {
-      LOG(FATAL) << "Current only support target and draft engine using the "
-                    "same devices";
-    }
   }
 }
 

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -27,6 +28,9 @@ from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
     DFlashQwen3Model,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import LayerCacheInput
 
 
 @dataclass
@@ -158,7 +162,7 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         cache_slots: torch.Tensor,
-        kv_caches: list[tuple[torch.Tensor | None, ...]],
+        kv_caches: list[LayerCacheInput],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
         return self.model.backbone.write_context_kv(

@@ -57,10 +57,9 @@ BlockManagerImpl::BlockManagerImpl(const Options& options)
   if (options_.enable_prefix_cache()) {
     PrefixCache::Options prefix_cache_options;
     prefix_cache_options.block_size(block_size())
-        .hasher_type(options.hasher_type())
+        .num_lookahead_tokens(options.num_lookahead_tokens())
         .block_type(options.block_type());
     prefix_cache_ = create_prefix_cache(prefix_cache_options);
-    CHECK(prefix_cache_) << "Failed to create prefix cache!";
   }
 
   size_t total_blocks = options_.num_blocks();
@@ -171,8 +170,7 @@ std::vector<Block> BlockManagerImpl::allocate_shared(
   // gap-tolerant cache, so a partial shared prefix is not a resume point.
   // LINEAR also drops the last token: that token is the live write, not a
   // finished checkpoint.
-  if (!options_.enable_prefix_cache() || prefix_cache_ == nullptr ||
-      block_size_ == 0) {
+  if (!options_.enable_prefix_cache() || prefix_cache_ == nullptr) {
     return {};
   }
   if (block_type() == BlockType::LINEAR && token_ids.empty()) {
@@ -281,9 +279,6 @@ std::optional<std::vector<Block>> BlockManagerImpl::allocate_for_sequence(
   if (seq == nullptr) {
     return std::nullopt;
   }
-  if (block_size_ == 0) {
-    return std::vector<Block>{};
-  }
   const size_t held = seq->kv_state().num_blocks(block_type());
   const size_t num_blocks_needed = (num_tokens + block_size_ - 1) / block_size_;
   if (num_blocks_needed <= held) {
@@ -298,7 +293,7 @@ std::optional<std::vector<Block>> BlockManagerImpl::allocate_for_sequence(
 }
 
 bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
-  if (seq == nullptr || block_size_ == 0) {
+  if (seq == nullptr) {
     return false;
   }
 
@@ -312,10 +307,8 @@ bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
   CHECK_LE(blocks.size(), cached_blocks);
   blocks.resize(target_blocks);
 
-  seq->update_block_hashes(static_cast<uint32_t>(block_size_),
-                           options_.hasher_type());
-  const Slice<XXH3Key> hashes =
-      seq->block_hashes(static_cast<uint32_t>(block_size_));
+  const Slice<XXH3Key> hashes = seq->block_hashes(
+      static_cast<uint32_t>(block_size_), options_.num_lookahead_tokens());
   CHECK_GE(hashes.size(), target_blocks);
 
   const size_t needed = target_blocks - cached_blocks;
@@ -340,7 +333,7 @@ bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
 
 void BlockManagerImpl::trim_prefetch_blocks(Sequence* seq,
                                             size_t max_hit_tokens) {
-  if (seq == nullptr || block_size_ == 0) {
+  if (seq == nullptr) {
     return;
   }
 
@@ -360,13 +353,12 @@ void BlockManagerImpl::trim_prefetch_blocks(Sequence* seq,
   // Store prefetch owns newly materialized Host blocks until this point. Once
   // the gate boundary is known, publish exactly the retained range and make
   // both state cursors describe that published logical range.
-  seq->update_block_hashes(static_cast<uint32_t>(block_size_),
-                           options_.hasher_type());
-  cache(seq->hash_tokens(options_.hasher_type()),
+  cache(seq->hash_tokens(),
         blocks,
         /*existed_shared_blocks_num=*/0,
         seq->mm_data(),
-        seq->block_hashes(static_cast<uint32_t>(block_size_)));
+        seq->block_hashes(static_cast<uint32_t>(block_size_),
+                          options_.num_lookahead_tokens()));
   host_state.replace_composite_blocks(
       block_type(), std::move(blocks), keep, keep);
 }

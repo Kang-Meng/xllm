@@ -21,19 +21,14 @@ limitations under the License.
 #include <numeric>
 #include <utility>
 
+#include "core/util/seq_lens.h"
+
 namespace xllm::layer::mlu_v4_cp {
 namespace {
 
 torch::Tensor make_cu_seq_lens(const std::vector<int32_t>& seq_lens,
                                const torch::TensorOptions& options) {
-  std::vector<int32_t> cu_seq_lens = {0};
-  cu_seq_lens.reserve(seq_lens.size() + 1);
-  int32_t total_tokens = 0;
-  for (int32_t seq_len : seq_lens) {
-    total_tokens += seq_len;
-    cu_seq_lens.emplace_back(total_tokens);
-  }
-  return torch::tensor(cu_seq_lens, options);
+  return torch::tensor(util::query_start_loc(seq_lens), options);
 }
 
 }  // namespace

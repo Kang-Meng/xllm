@@ -44,7 +44,7 @@ def test_pd_history_restore_ownership_follows_execution_path(runner_kind: str, o
     executor = ModelExecutor.__new__(ModelExecutor)
     executor._mtp_topk_reuse = None
     executor._static_kernel = None
-    executor._kv_bound = True
+    executor._layer_caches = []  # noqa: SLF001
     executor.layerwise_split_size = 1
     executor._execution_metadata_builders = []
     executor._is_spec_draft = False

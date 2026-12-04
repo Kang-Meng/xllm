@@ -95,19 +95,6 @@ std::vector<int32_t> build_q_cu_seq_lens_vec(
   return q_cu_seq_lens;
 }
 
-std::vector<int32_t> build_query_start_loc(
-    const std::vector<int32_t>& num_scheduled_tokens) {
-  std::vector<int32_t> query_start_loc;
-  query_start_loc.reserve(num_scheduled_tokens.size() + 1);
-  query_start_loc.emplace_back(0);
-  for (int32_t num_tokens : num_scheduled_tokens) {
-    CHECK_GT(num_tokens, 0)
-        << "each scheduled request must execute at least one token";
-    query_start_loc.emplace_back(query_start_loc.back() + num_tokens);
-  }
-  return query_start_loc;
-}
-
 struct BlockCopyKernelInputData {
   std::vector<int32_t> src_indices;
   std::vector<int32_t> dst_indices;
@@ -191,8 +178,12 @@ BatchInputBuilder::BatchInputBuilder(
     BatchForwardType batch_forward_type,
     int32_t cp_size,
     ThreadPool* thread_pool,
-    bool commit_sequence_state)
+    bool commit_sequence_state,
+    std::string_view speculative_algorithm)
     : commit_sequence_state_(commit_sequence_state),
+      block_table_padding_(
+          SpeculativeConfig::is_dflash2_algorithm(speculative_algorithm) ? -1
+                                                                         : 0),
       sequences_(sequences),
       allowed_max_tokens_(allowed_max_tokens),
       input_embeddings_vec_(input_embeddings_vec),
@@ -1378,14 +1369,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   input_params.execution_batch.num_reqs = num_reqs;
   input_params.execution_batch.sequence_instance_ids =
       std::move(state_.sequence_instance_ids);
-  input_params.execution_batch.num_scheduled_tokens =
-      std::move(state_.num_scheduled_tokens);
-  CHECK_EQ(input_params.execution_batch.num_scheduled_tokens.size(),
-           static_cast<size_t>(num_reqs));
-  input_params.execution_batch.query_start_loc =
-      build_query_start_loc(input_params.execution_batch.num_scheduled_tokens);
-  input_params.execution_batch.num_tokens =
-      input_params.execution_batch.query_start_loc.back();
+  input_params.execution_batch.set_scheduled_tokens(
+      std::move(state_.num_scheduled_tokens));
   input_params.execution_batch.num_computed_tokens =
       std::move(state_.num_computed_tokens);
   input_params.embedding.engram_lookback_token_ids =
@@ -1459,22 +1444,16 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   // Setup block tables
   // DFlash2 checks future capacity before prelaunch. Keep a missing page
   // distinct from the valid physical block 0.
-  const int32_t block_table_padding =
-      SpeculativeConfig::is_dflash2_algorithm(
-          SpeculativeConfig::get_instance().speculative_algorithm())
-          ? -1
-          : 0;
-  util::pad_2d_vector(state_.block_tables_vec, block_table_padding);
+  util::pad_2d_vector(state_.block_tables_vec, block_table_padding_);
   input_params.attention.device.block_tables =
-      create_2d_tensor(state_.block_tables_vec, torch::kInt);
+      create_2d_tensor(state_.block_tables_vec);
   input_params.attention.host.block_tables =
       input_params.attention.device.block_tables;
 
   // Setup grouped cache block tables.
   for (auto& mgr_tables : state_.multi_block_tables) {
     util::pad_2d_vector(mgr_tables, /*pad_value=*/-1);
-    input_params.multi_block_tables.push_back(
-        create_2d_tensor(mgr_tables, torch::kInt));
+    input_params.multi_block_tables.push_back(create_2d_tensor(mgr_tables));
   }
 
   if (input_embeddings_vec_.size() != 0) {

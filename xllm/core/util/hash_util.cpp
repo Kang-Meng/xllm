@@ -19,17 +19,6 @@ limitations under the License.
 
 namespace xllm {
 
-XXH3Key hash_tensor(const torch::Tensor& tensor) {
-  XXH3Key key;
-  torch::Tensor contiguous_tensor = tensor.contiguous();
-  XXH128_hash_t hash = XXH3_128bits_withSeed(
-      reinterpret_cast<const void*>(contiguous_tensor.data_ptr()),
-      tensor.numel() * tensor.element_size(),
-      KVCacheConfig::get_instance().xxh3_128bits_seed());
-  std::memcpy(key.data, &hash, sizeof(hash));
-  return key;
-}
-
 XXH3Key hash_string(const std::string& str) {
   XXH3Key key;
   XXH128_hash_t hash =

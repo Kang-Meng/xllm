@@ -42,6 +42,14 @@ def draft_tokens_per_sequence(model_type: str, num_speculative_tokens: int) -> i
     return 1
 
 
+def draft_query_width(config: dict[str, Any]) -> int:
+    """Use the native request width when the executor supplied it."""
+    decode_tokens_per_req = config.get("decode_tokens_per_req")
+    if config.get("is_draft_engine") and decode_tokens_per_req is not None:
+        return int(decode_tokens_per_req)
+    return draft_tokens_per_sequence(str(config.get("model_type", "")), int(config.get("num_speculative_tokens", 0)))
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     device: torch.device
@@ -152,6 +160,7 @@ class Runner:
                 is_spec_draft=is_spec_draft,
                 model_type=str(config.get("model_type", "")) if is_spec_draft else "",
                 capture_sizes=config.get("graph_capture_sizes", ()),
+                decode_tokens_per_req=config.get("decode_tokens_per_req"),
                 **eplv2_graph_kwargs,
             )
         return None

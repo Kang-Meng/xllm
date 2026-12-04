@@ -287,9 +287,10 @@ bool VLMEngine::initialize_kv_cache() {
   BlockManagerPool::Options block_options;
   block_options
       .block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
-      .hasher_type(mtp_hasher_type(BlockHasherType::MM,
-                                   options_.num_speculative_tokens(),
-                                   options_.speculative_algorithm()))
+      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
+          options_.num_speculative_tokens(),
+          options_.speculative_algorithm(),
+          options_.is_draft_engine()))
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.cache_store_enabled())
@@ -638,7 +639,10 @@ std::vector<PreparedForwardInput> VLMEngine::prepare_inputs(
     } else {
       batched_inputs.emplace_back(
           batch[dp_rank].prepare_forward_input_candidate(
-              args_, threadpool_.get(), static_cast<int32_t>(cp_size_)));
+              args_,
+              threadpool_.get(),
+              static_cast<int32_t>(cp_size_),
+              options_.speculative_algorithm()));
     }
     dp_global_token_nums[dp_rank] = static_cast<int32_t>(
         batched_inputs[dp_rank].input().host_token_ids().numel());

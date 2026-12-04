@@ -32,6 +32,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 from xllm.python.model_executor.runners.decode_cuda_graph import _decode_bucket
@@ -159,7 +160,12 @@ def test_query_pack_row_mismatch_falls_back_without_raising() -> None:
     metadata.kv_seq_lens_host_values = [1]
     tokens = torch.zeros(5, dtype=torch.int32)
 
-    assert runner._has_compatible_decode_metadata(tokens, metadata, dp_all_decode=True) is False
+    assert (
+        runner._has_compatible_decode_metadata(
+            tokens, metadata, dp_all_decode=True, expanded=resolve_expanded_decode_metadata(metadata)
+        )
+        is False
+    )
 
 
 # --------------------------------------------------------------------------
@@ -212,7 +218,9 @@ def test_v41_verify_bucket_is_shared_with_empty_dp_ranks() -> None:
         runner = _runner(dp_size=4, dp_rank=rank)
         runner._model_decode_graph_bucket = DeepseekV41Model.decode_graph_token_bucket
         metadata = _metadata(rows, counts=counts, dp_size=4)
-        _, width, admission = runner._shared_graph_plan(metadata, rows)
+        _, width, admission = runner._shared_graph_plan(
+            metadata, rows, resolve_expanded_decode_metadata(metadata) is not None
+        )
         assert admission == 3
         buckets.append(runner._padded_token_rows(max(counts), width))
     assert buckets == [18] * 4
@@ -228,7 +236,7 @@ def test_v41_verify_window_admission_uses_the_capture_bucket(limit: int, expecte
         runner._model_decode_graph_bucket = DeepseekV41Model.decode_graph_token_bucket
         runner._eplv2_graph_token_limit = limit
         metadata = _metadata(rows, num_speculative_tokens=4, counts=counts, dp_size=dp_size)
-        _, width, _ = runner._shared_graph_plan(metadata, rows)
+        _, width, _ = runner._shared_graph_plan(metadata, rows, resolve_expanded_decode_metadata(metadata) is not None)
         assert runner._padded_token_rows(max(counts), width) == 20
         assert _decode_bucket(max(counts)) == 32
         tokens = torch.zeros(rows, dtype=torch.int32)
@@ -281,7 +289,9 @@ def test_v41_draft_active_and_empty_ranks_share_the_same_bucket() -> None:
         runner._model_decode_graph_bucket = DeepseekV41DSparkModel.decode_graph_token_bucket
         metadata = _metadata(rows, num_speculative_tokens=0, counts=counts, dp_size=4)
         metadata.raw_dp_execution_token_counts = (30, 0, 18, 12)
-        expanded, width, admission = runner._shared_graph_plan(metadata, rows)
+        expanded, width, admission = runner._shared_graph_plan(
+            metadata, rows, resolve_expanded_decode_metadata(metadata) is not None
+        )
         assert not expanded
         assert width == 1
         assert admission == 5

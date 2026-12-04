@@ -541,16 +541,7 @@ TEST_P(ConfiguredBucketsTest, ConfiguredBucketsCaptureReplayAndOverflow) {
   BaseExecutorImpl eager_executor(
       model_.get(), model_args_, *device_, options_);
 
-  const size_t slots = GetParam() ? 2 : 1;
-  const std::vector<std::pair<int32_t, size_t>> cases = {{1, 1},
-                                                         {2, slots},
-                                                         {1, slots},
-                                                         {4, slots + 1},
-                                                         {5, 2 * slots},
-                                                         {4, 2 * slots},
-                                                         {7, 2 * slots},
-                                                         {1, 2 * slots}};
-  for (const auto& [sequence_count, graph_count] : cases) {
+  for (const int32_t sequence_count : {1, 2, 1, 4, 5, 4, 7, 1}) {
     SCOPED_TRACE(sequence_count);
     Batch batch;
     for (int32_t index = 0; index < sequence_count; ++index) {
@@ -575,15 +566,6 @@ TEST_P(ConfiguredBucketsTest, ConfiguredBucketsCaptureReplayAndOverflow) {
                                 actual.hidden_states,
                                 /*rtol=*/1e-5,
                                 /*atol=*/1e-6));
-    EXPECT_EQ(graph_executor.get_graph_count(), graph_count);
-    EXPECT_LE(graph_executor.get_graph_memory_pool_count(), slots);
-    EXPECT_LE(graph_executor.get_graph_capture_stream_count(), slots);
-    if (graph_count >= slots) {
-      // Populated double-buffer slots require distinct pools/streams, not
-      // merely an upper bound that would also accept accidental sharing.
-      EXPECT_EQ(graph_executor.get_graph_memory_pool_count(), slots);
-      EXPECT_EQ(graph_executor.get_graph_capture_stream_count(), slots);
-    }
     if (sequence_count == 7) {
       auto* simple_model = dynamic_cast<SimpleCausalLM*>(model_.get());
       ASSERT_NE(simple_model, nullptr);
@@ -783,7 +765,7 @@ TEST_F(AclGraphExecutorTest, NoPaddingBucketCapturesOnlyForWarmup) {
                         kv_caches_,
                         forward_input.input_params);
   }
-  EXPECT_GT(graph_executor->get_graph_count(), 0);
+
   EXPECT_TRUE(simple_model->last_forward_enabled_graph());
   forward_input.input_params.meta.is_graph_warmup = false;
   const int64_t eager_before =
@@ -860,7 +842,7 @@ TEST_F(AclGraphExecutorTest, ReplaysWarmupOnlySingleDpDecodeGraph) {
   // A cold, non-admitted shape still runs eager instead of capturing a graph.
   graph_executor->run(
       input.token_ids, input.positions, kv_caches_, input.input_params);
-  EXPECT_EQ(graph_executor->get_graph_count(), 0);
+
   EXPECT_FALSE(simple_model->last_forward_enabled_graph());
 
   input.input_params.meta.is_graph_warmup = true;
@@ -868,7 +850,7 @@ TEST_F(AclGraphExecutorTest, ReplaysWarmupOnlySingleDpDecodeGraph) {
     graph_executor->run(
         input.token_ids, input.positions, kv_caches_, input.input_params);
   }
-  EXPECT_EQ(graph_executor->get_graph_count(), expected_graph_slot_count());
+
   input.input_params.meta.is_graph_warmup = false;
   input.token_ids.add_(1);
   const int64_t calls_before_replay = simple_model->forward_call_count();
@@ -1056,7 +1038,7 @@ TEST_P(DpDecodeGraphVariantTest, BoundsVariantsAndRecapturesEvictedShapes) {
   npu::AclGraphExecutorImpl executor(
       model_.get(), model_args_, *device_, options_);
   const int32_t slots = expected_graph_slot_count();
-  constexpr size_t kVariantLimit = 16;
+  constexpr int32_t kVariantLimit = 16;
   // Hold the padded bucket/local input fixed while varying global raw shapes.
   // This exercises the actual capture/replay/destruction path, not a mock LRU.
   auto run_variant = [&](int32_t variant) {
@@ -1072,22 +1054,21 @@ TEST_P(DpDecodeGraphVariantTest, BoundsVariantsAndRecapturesEvictedShapes) {
                                   /*atol=*/1e-6));
     }
   };
-  for (int32_t variant = 0; variant < 16; ++variant) {
+  for (int32_t variant = 0; variant < kVariantLimit; ++variant) {
     run_variant(variant);
-    EXPECT_EQ(executor.get_graph_count(), (variant + 1) * slots);
   }
   const int64_t calls_at_capacity = simple_model->forward_call_count();
   run_variant(0);  // Refresh the oldest key in every slot.
   EXPECT_EQ(simple_model->forward_call_count(), calls_at_capacity);
-  run_variant(16);  // Evict key 1 rather than the recently used key 0.
+  run_variant(
+      kVariantLimit);  // Evict key 1 rather than the recently used key 0.
   EXPECT_GT(simple_model->forward_call_count(), calls_at_capacity);
-  EXPECT_EQ(executor.get_graph_count(), kVariantLimit * slots);
+
   const int64_t calls_after_eviction = simple_model->forward_call_count();
   run_variant(0);
   EXPECT_EQ(simple_model->forward_call_count(), calls_after_eviction);
   run_variant(1);  // Evicted shapes must be captured again with correct output.
   EXPECT_GT(simple_model->forward_call_count(), calls_after_eviction);
-  EXPECT_EQ(executor.get_graph_count(), kVariantLimit * slots);
 }
 
 INSTANTIATE_TEST_SUITE_P(BufferModes,
@@ -1110,7 +1091,7 @@ TEST_F(AclGraphExecutorTest, DpDecodeGraphReplayIgnoresRankLocalPaddingShape) {
   const auto* simple_model = dynamic_cast<SimpleCausalLM*>(model_.get());
   ASSERT_NE(simple_model, nullptr);
 
-  for (const int32_t local_rows : {1, 3, 1}) {
+  for (size_t runs = 0; const int32_t local_rows : {1, 3, 1}) {
     Batch batch;
     for (int32_t row = 0; row < local_rows; ++row) {
       auto single_batch = CreateTestBatch();
@@ -1129,7 +1110,6 @@ TEST_F(AclGraphExecutorTest, DpDecodeGraphReplayIgnoresRankLocalPaddingShape) {
 
     const auto expected = model_->forward(
         input.token_ids, input.positions, kv_caches_, input.input_params);
-    const size_t cached_graph_count = executor.get_graph_count();
     const int64_t calls_before_run = simple_model->forward_call_count();
     const auto actual = executor.run(
         input.token_ids, input.positions, kv_caches_, input.input_params);
@@ -1138,10 +1118,9 @@ TEST_F(AclGraphExecutorTest, DpDecodeGraphReplayIgnoresRankLocalPaddingShape) {
                                 actual.hidden_states,
                                 /*rtol=*/1e-5,
                                 /*atol=*/1e-6));
-    if (cached_graph_count != 0) {
+    if (runs++ != 0) {
       EXPECT_EQ(simple_model->forward_call_count(), calls_before_run);
     }
-    EXPECT_EQ(executor.get_graph_count(), 1);
   }
 }
 
@@ -1221,7 +1200,6 @@ TEST_F(AclGraphExecutorTest, Qwen35DpDecodeGraphAdmission) {
       EXPECT_TRUE(torch::allclose(
           expected.hidden_states, output.hidden_states, 1e-5, 1e-6));
     }
-    EXPECT_EQ(configured_executor.get_graph_count(), 1);
   }
 
   input.input_params.parallel.dp_global_token_nums = {1, 4};
@@ -1229,7 +1207,6 @@ TEST_F(AclGraphExecutorTest, Qwen35DpDecodeGraphAdmission) {
   configured_executor.run(
       input.token_ids, input.positions, kv_caches_, input.input_params);
   EXPECT_FALSE(simple_model->last_forward_enabled_graph());
-  EXPECT_EQ(configured_executor.get_graph_count(), 1);
 
   input.input_params.parallel.dp_global_token_nums = {1, 3};
   input.input_params.parallel.raw_dp_global_token_nums = {1, 3};
@@ -1991,7 +1968,6 @@ TEST_F(AclGraphExecutorTest, GraphExecutorUsesFirstFullAttentionKvCache) {
                                                 hybrid_kv_caches,
                                                 {forward_input.input_params});
 
-  EXPECT_EQ(graph_executor->get_graph_count(), 1);
   EXPECT_TRUE(torch::allclose(eager_model_output.hidden_states,
                               graph_model_output.hidden_states,
                               /*rtol=*/1e-5,

@@ -35,7 +35,8 @@ class BlockManagerPool : public KVCacheManager {
  public:
   using HostBlockCounts = std::map<BlockType, uint32_t>;
 
-  struct Options {
+  class Options final {
+   public:
     PROPERTY(int32_t, dp_size) = 1;
     PROPERTY(uint32_t, num_blocks) = 0;
     PROPERTY(uint32_t, host_num_blocks) = 0;
@@ -81,7 +82,7 @@ class BlockManagerPool : public KVCacheManager {
     PROPERTY(std::vector<uint32_t>, manager_types) = {};
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
-    PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
+    PROPERTY(size_t, num_lookahead_tokens) = 0;
     PROPERTY(uint32_t, num_embedding_blocks) = 0;
     PROPERTY(uint32_t, num_speculative_tokens) = 0;
     // Role flag: true on the DECODE side of disaggregated PD. Forwarded to

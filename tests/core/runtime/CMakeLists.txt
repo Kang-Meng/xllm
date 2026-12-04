@@ -111,7 +111,7 @@ cc_test(
   CPU_ONLY
   SRCS
     draft_model_config_test.cpp
-    ${PROJECT_SOURCE_DIR}/xllm/core/runtime/draft_model_config.cpp
+    ${PROJECT_SOURCE_DIR}/xllm/core/framework/speculative/draft_config.cpp
   DEPS
     :util
     :platform
@@ -154,6 +154,7 @@ cc_test(
     ${PROJECT_SOURCE_DIR}/xllm/core/runtime/decode_graph_bucket.cpp
     ${PROJECT_SOURCE_DIR}/xllm/core/scheduler/profile/decode_graph_warmup_plan.cpp
   DEPS
+    :config
     :platform
     GTest::gtest_main
 )

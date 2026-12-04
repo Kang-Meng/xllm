@@ -27,14 +27,6 @@ SlidingWindowBlockManager::SlidingWindowBlockManager(const Options& options)
     : BlockManagerImpl(options) {
   CHECK_GT(options_.swa_blocks_per_seq(), 0u)
       << "swa_blocks_per_seq must be positive";
-  if (options_.enable_prefix_cache()) {
-    // TEXT/MTP_TEXT keep the LLM hash chain; MM adds multimodal item identity
-    // to the SWA chain. MTP_MM is not supported by this layout.
-    CHECK(options_.hasher_type() == BlockHasherType::TEXT ||
-          options_.hasher_type() == BlockHasherType::MTP_TEXT ||
-          options_.hasher_type() == BlockHasherType::MM)
-        << "SWA prefix cache supports TEXT/MM hashers only";
-  }
 }
 
 std::optional<std::vector<Block>>
@@ -143,10 +135,8 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
     used += take;
   }
 
-  seq->update_block_hashes(static_cast<uint32_t>(block_size),
-                           options_.hasher_type());
-  const Slice<XXH3Key> hashes =
-      seq->block_hashes(static_cast<uint32_t>(block_size));
+  const Slice<XXH3Key> hashes = seq->block_hashes(
+      static_cast<uint32_t>(block_size), options_.num_lookahead_tokens());
   CHECK_GE(hashes.size(), blocks.size());
   for (size_t index = cached_blocks; index < blocks.size(); ++index) {
     if (!blocks[index].is_valid()) {
@@ -182,10 +172,8 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence* seq,
   blocks.resize(keep);
   std::vector<Block> retained(keep);
   std::vector<Block> published;
-  seq->update_block_hashes(static_cast<uint32_t>(block_size()),
-                           options_.hasher_type());
-  const Slice<XXH3Key> hashes =
-      seq->block_hashes(static_cast<uint32_t>(block_size()));
+  const Slice<XXH3Key> hashes = seq->block_hashes(
+      static_cast<uint32_t>(block_size()), options_.num_lookahead_tokens());
   for (size_t index = window_begin; index < keep; ++index) {
     if (!blocks[index].is_valid()) {
       continue;

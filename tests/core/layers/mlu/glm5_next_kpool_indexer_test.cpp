@@ -1758,12 +1758,8 @@ TEST(Glm5NextKPoolIndexerTest,
   params.meta.num_sequences = 9;
   update_decode_attention_metadata(params,
                                    buffers,
-                                   1,
-                                   std::move(buffers.out_q_seq_lens),
-                                   std::move(buffers.out_q_cu_seq_lens),
-                                   buffers.meta.kv_max_seq_len,
-                                   std::move(buffers.out_kv_seq_lens),
-                                   true);
+                                   /*q_max_seq_len=*/1,
+                                   /*update_block_tables=*/true);
   params.attention.host.kpool_query_lens = query_lens;
   params.enable_graph = false;
   params.attention.rebuild_device_buffer(device);

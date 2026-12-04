@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
@@ -113,6 +114,16 @@ bool SpeculativeConfig::is_suffix_algorithm(std::string_view algorithm) {
   return boost::iequals(algorithm, /*Input=*/"Suffix");
 }
 
+std::size_t SpeculativeConfig::num_lookahead_tokens(
+    int32_t num_speculative_tokens,
+    std::string_view algorithm,
+    bool is_draft_engine) {
+  return !is_draft_engine && num_speculative_tokens > 0 &&
+                 is_eagle_family(algorithm)
+             ? 1
+             : 0;
+}
+
 bool SpeculativeConfig::drives_constraint_channel(std::string_view algorithm) {
   return is_mtp_algorithm(algorithm) ||
          is_block_diffusion_algorithm(algorithm) ||
@@ -132,23 +143,40 @@ bool SpeculativeConfig::requires_aux_hidden_capture(
          is_block_diffusion_algorithm(algorithm);
 }
 
-bool SpeculativeConfig::is_block_diffusion_algorithm(
-    std::string_view algorithm) {
-  return is_dflash_algorithm(algorithm) || is_dflash2_algorithm(algorithm) ||
-         is_dspark_algorithm(algorithm);
-}
-
-bool SpeculativeConfig::owns_replicated_kv_cache(std::string_view algorithm) {
+bool SpeculativeConfig::is_dflash_family(std::string_view algorithm) {
   return is_dflash_algorithm(algorithm) || is_dflash2_algorithm(algorithm);
 }
 
-bool SpeculativeConfig::requires_bootstrap_hidden(std::string_view algorithm) {
+bool SpeculativeConfig::is_block_diffusion_algorithm(
+    std::string_view algorithm) {
+  return is_dflash_family(algorithm) || is_dspark_algorithm(algorithm);
+}
+
+int64_t SpeculativeConfig::num_decode_tokens_per_req(
+    int32_t num_speculative_tokens,
+    std::string_view algorithm,
+    bool is_draft_engine) {
+  if (is_draft_engine) {
+    if (is_dspark_algorithm(algorithm)) {
+      return num_speculative_tokens;
+    }
+    if (!is_dflash_family(algorithm)) {
+      return 1;
+    }
+  }
+  return static_cast<int64_t>(num_speculative_tokens) + 1;
+}
+
+bool SpeculativeConfig::owns_replicated_kv_cache(std::string_view algorithm) {
+  return is_dflash_family(algorithm);
+}
+
+bool SpeculativeConfig::is_eagle_family(std::string_view algorithm) {
   return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm);
 }
 
 bool SpeculativeConfig::supports_host_kv_cache(std::string_view algorithm) {
-  return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm) ||
-         is_block_diffusion_algorithm(algorithm);
+  return is_eagle_family(algorithm) || is_block_diffusion_algorithm(algorithm);
 }
 
 const OptionCategory& SpeculativeConfig::option_category() {
@@ -246,6 +274,8 @@ void SpeculativeConfig::initialize() {
 }
 
 void SpeculativeConfig::validate() const {
+  CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
+      << "speculative verification width exceeds int32 range";
   if (enable_probabilistic_draft()) {
     const std::string& algorithm = speculative_algorithm();
     CHECK(is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm) ||

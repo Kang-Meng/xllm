@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -187,6 +188,13 @@ def test_common_executor_preserves_opaque_data_and_delegates(monkeypatch: pytest
     caches = [object()]
     adapter.bind_kv_caches(caches)
     assert platform_executor.caches is caches
+
+    hidden, positions, slots = torch.zeros(1, 4), torch.tensor([0]), torch.tensor([0])
+    synchronizer = object()
+    write_context_kv = Mock(return_value=hidden)
+    monkeypatch.setattr(model, "write_context_kv", write_context_kv, raising=False)
+    assert adapter.write_context_kv(hidden, positions, slots, synchronizer)
+    write_context_kv.assert_called_once_with(hidden, positions, slots, caches, synchronizer)
     assert adapter.supports_device_only_decode_inputs(16)
     adapter.set_device_only_decode_inputs(True)
     assert platform_executor.device_only_enabled

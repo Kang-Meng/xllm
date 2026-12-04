@@ -157,7 +157,6 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
                 head_dim_,
                 scaling_,
                 num_kv_heads_,
-                args.sliding_window(),
                 /*enable_fia_decode=*/
                 should_enable_qwen3_5_fia_decode(args.model_type()),
                 /*dcp_group=*/parallel_args.dcp_group_,

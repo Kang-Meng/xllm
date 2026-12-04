@@ -485,6 +485,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             (source / "tests/npu_test_environment.cpp").touch()
             for relative_source in (
                 "speculative/mtp_async_state.cpp",
+                "speculative/draft_config.cpp",
                 "speculative/speculative_cache_utils.cpp",
                 "speculative/mtp_execution_policy.cpp",
                 "speculative/dflash_async_input_builder.cpp",
@@ -496,7 +497,6 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
                 "encoder_executor.cpp",
                 "embedding_send_pool.cpp",
                 "dit_executor.cpp",
-                "draft_model_config.cpp",
                 "decode_graph_bucket.cpp",
             ):
                 runtime_source = source / "xllm/core/runtime" / relative_source

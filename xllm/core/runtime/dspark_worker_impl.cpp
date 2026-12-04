@@ -96,8 +96,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
 
 ForwardOutput DSparkWorkerImpl::run_decode_draft(const ForwardInput& input,
                                                  ForwardInput& validate_input) {
-  // Same input build as DFlash, but sample_from_anchor()==true makes the query
-  // block N-wide and every position predicts a draft token.
+  // DSpark samples from all query rows, including the anchor.
   ForwardInput query_input;
   prepare_query_inputs(input, query_input);
   query_input.input_params.use_dflash_proposal_attention = true;
@@ -113,7 +112,7 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
     ForwardInput query_input,
     bool prepared,
     ForwardInput* validate_input) {
-  Timer timer;
+  Timer draft_timer;
   const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   query_input.skip_sampling_for_logits_only = true;
@@ -203,7 +202,7 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
     draft_output->logits.reset();
   }
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              timer.elapsed_seconds());
+              draft_timer.elapsed_seconds());
   return std::move(*draft_output);
 }
 
@@ -296,7 +295,7 @@ ForwardOutput DSparkWorkerImpl::run_decode_draft_from_pending(
       dflash_async::prepare_next_draft(accepted,
                                        base_positions,
                                        block_table,
-                                       mask_token_id_,
+                                       draft_mask_token_id(),
                                        options_.block_size(),
                                        options_.num_speculative_tokens());
   prepared.token_ids.copy_(next.query_tokens);

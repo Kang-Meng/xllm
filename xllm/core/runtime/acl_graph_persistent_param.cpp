@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/speculative/mtp_async_state.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
@@ -59,8 +60,8 @@ int64_t get_decode_graph_token_capacity(const runtime::Options& options,
   }
   int64_t token_capacity = options.max_seqs_per_batch();
   if (options.enable_speculative_decode() && !options.is_draft_engine()) {
-    token_capacity *=
-        static_cast<int64_t>(options.num_speculative_tokens()) + 1;
+    token_capacity *= SpeculativeConfig::num_decode_tokens_per_req(
+        options.num_speculative_tokens());
   }
   return runtime::get_decode_graph_token_bucket(
       token_capacity, options.enable_graph_mode_decode_no_padding());
@@ -79,9 +80,9 @@ int64_t get_hybrid_metadata_capacity(const runtime::Options& options,
                                      int32_t capture_token_limit) {
   const int64_t seq_capacity = options.max_seqs_per_batch();
   const int64_t query_width =
-      options.is_draft_engine()
-          ? 1
-          : static_cast<int64_t>(options.num_speculative_tokens()) + 1;
+      options.is_draft_engine() ? 1
+                                : SpeculativeConfig::num_decode_tokens_per_req(
+                                      options.num_speculative_tokens());
   if (capture_token_limit > 0) {
     return (capture_token_limit + query_width - 1) / query_width;
   }

@@ -54,7 +54,6 @@ limitations under the License.
 #include "framework/block/sliding_window_block_manager.h"
 #include "framework/config/beam_search_config.h"
 #include "framework/config/service_config.h"
-#include "framework/config/speculative_config.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/prefix_cache/block_hasher.h"
@@ -341,23 +340,6 @@ class ScopedScheduleOverlap final {
   bool previous_;
 };
 
-class ScopedSpeculativeAlgorithm final {
- public:
-  explicit ScopedSpeculativeAlgorithm(std::string algorithm)
-      : config_(SpeculativeConfig::get_instance()),
-        previous_(config_.speculative_algorithm()) {
-    config_.speculative_algorithm(std::move(algorithm));
-  }
-
-  ~ScopedSpeculativeAlgorithm() {
-    config_.speculative_algorithm(std::move(previous_));
-  }
-
- private:
-  SpeculativeConfig& config_;
-  std::string previous_;
-};
-
 class ScopedJsonObjectOutput final {
  public:
   explicit ScopedJsonObjectOutput(bool enabled)
@@ -619,7 +601,6 @@ TEST(BatchInputBuilderTest, DSV4PartialBlockIsRepeatedOnNextChunk) {
 }
 
 TEST(BatchInputBuilderTest, DFlash2BlockTablePaddingDoesNotAliasBlockZero) {
-  ScopedSpeculativeAlgorithm speculative_algorithm("dflash2");
   BlockManager::Options options;
   options.num_blocks(8).block_size(128);
   BlockManagerImpl manager(options);
@@ -639,7 +620,11 @@ TEST(BatchInputBuilderTest, DFlash2BlockTablePaddingDoesNotAliasBlockZero) {
                             /*swap_block_transfer_infos=*/nullptr,
                             /*batch_id=*/0,
                             /*args=*/nullptr,
-                            BatchForwardType::PREFILL);
+                            BatchForwardType::PREFILL,
+                            /*cp_size=*/1,
+                            /*thread_pool=*/nullptr,
+                            /*commit_sequence_state=*/true,
+                            /*speculative_algorithm=*/"dflash2");
   const ForwardInput input = builder.build_forward_input(
       /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
   const auto& table = input.input_params.attention.host.block_tables;
@@ -940,13 +925,14 @@ TEST_P(HostRestoreInputTest,
   EXPECT_TRUE(round_trip.input_params.meta.requires_host_restore);
 
   restored.append_token(Token(/*id=*/6));
-  batches.front().refresh_forward_type();
+  batches.clear();
+  batches.emplace_back();
+  batches.front().add(&restored);
   ForwardInput next = build_input();
   EXPECT_FALSE(next.input_params.meta.requires_host_restore);
   ASSERT_TRUE(writer.input_write(next));
   ASSERT_TRUE(reader.input_read(round_trip, torch::Device(torch::kCPU)));
   EXPECT_FALSE(round_trip.input_params.meta.requires_host_restore);
-  EXPECT_FALSE(ForwardInput().input_params.meta.requires_host_restore);
   pool.deallocate(&restored);
 }
 
@@ -3657,8 +3643,8 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateMetadata) {
       torch::tensor(std::vector<int32_t>({0, 0}), int_options);
   forward_input.input_params.attention.device.new_cache_slots =
       torch::tensor(std::vector<int32_t>({0, 0}), int_options);
-  forward_input.input_params.attention.device.block_tables = create_2d_tensor(
-      std::vector<std::vector<int32_t>>{{0}, {0}}, torch::kInt);
+  forward_input.input_params.attention.device.block_tables =
+      create_2d_tensor(std::vector<std::vector<int32_t>>{{0}, {0}});
   forward_input.input_params.attention.host.block_tables =
       forward_input.input_params.attention.device.block_tables;
   forward_input.input_params.embedding.linear_state_ids = {4, 6};

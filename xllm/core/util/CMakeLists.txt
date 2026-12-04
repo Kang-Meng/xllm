@@ -35,6 +35,7 @@ cc_library(
     pybind_helper.h
     registered_slab_pool.h
     scope_guard.h
+    seq_lens.h
     slice.h
     spin_lock.h
     spin_rw_lock.h

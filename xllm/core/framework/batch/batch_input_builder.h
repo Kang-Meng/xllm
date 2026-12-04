@@ -23,6 +23,7 @@ limitations under the License.
 #include <functional>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -74,7 +75,8 @@ class BatchInputBuilder {
       BatchForwardType batch_forward_type,
       int32_t cp_size = 1,
       ThreadPool* thread_pool = nullptr,
-      bool commit_sequence_state = true);
+      bool commit_sequence_state = true,
+      std::string_view speculative_algorithm = {});
 
   ForwardInput build_forward_input(uint32_t num_decoding_tokens,
                                    uint32_t min_decoding_batch_size);
@@ -85,6 +87,7 @@ class BatchInputBuilder {
   friend class BatchInputBuilderTestPeer;
 
   bool commit_sequence_state_ = true;
+  int32_t block_table_padding_ = 0;
 
   // Core building methods
   void process_sequences();

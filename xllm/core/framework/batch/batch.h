@@ -23,6 +23,7 @@ limitations under the License.
 #include <functional>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -58,8 +59,6 @@ class Batch {
 
   void update_forward_type(Sequence* sequence);
 
-  void refresh_forward_type();
-
   void set_swap_block_transfer_infos(
       std::vector<BlockTransferInfo> swap_block_transfer_infos) {
     swap_block_transfer_infos_ = std::move(swap_block_transfer_infos);
@@ -86,22 +85,28 @@ class Batch {
   Sequence* operator[](size_t i) { return sequences_[i]; }
 
   // prepare forward inputs
-  ForwardInput prepare_forward_input(uint32_t num_decoding_tokens,
-                                     uint32_t min_decoding_bach_size,
-                                     const ModelArgs& args,
-                                     int32_t cp_size = 1);
+  ForwardInput prepare_forward_input(
+      uint32_t num_decoding_tokens,
+      uint32_t min_decoding_batch_size,
+      const ModelArgs& args,
+      int32_t cp_size = 1,
+      std::string_view speculative_algorithm = {});
 
   // Prepare ForwardInput for distributed transport.
-  ForwardInput prepare_forward_input(const ModelArgs& args,
-                                     ThreadPool* thread_pool,
-                                     int32_t cp_size = 1);
+  ForwardInput prepare_forward_input(
+      const ModelArgs& args,
+      ThreadPool* thread_pool,
+      int32_t cp_size = 1,
+      std::string_view speculative_algorithm = {});
 
   // Prepare on a candidate Batch; commit only after all ranks pass capacity.
   // This updates the candidate's ordering/output targets. Its input may contain
   // metadata-only multimodal tensors and must not be dispatched before commit.
-  PreparedForwardInput prepare_forward_input_candidate(const ModelArgs& args,
-                                                       ThreadPool* thread_pool,
-                                                       int32_t cp_size = 1);
+  PreparedForwardInput prepare_forward_input_candidate(
+      const ModelArgs& args,
+      ThreadPool* thread_pool,
+      int32_t cp_size = 1,
+      std::string_view speculative_algorithm = {});
   ForwardInput commit_forward_input(PreparedForwardInput prepared);
 
   // Preserve each request (including its beams) as one scheduling unit.

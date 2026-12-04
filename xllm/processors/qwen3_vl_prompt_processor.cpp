@@ -33,7 +33,7 @@ struct VisionGrid {
 
 std::optional<VisionGrid> read_vision_grid(const MMDataItem& item,
                                            int32_t merge_size) {
-  const bool image = item.is_type(MMType::IMAGE);
+  const bool image = item.type() == MMType::IMAGE;
   const auto it = item.data().find(image ? "image_grid_thw" : "video_grid_thw");
   if (it == item.data().end() || merge_size <= 0 ||
       item.has(image ? "video_grid_thw" : "image_grid_thw")) {
@@ -101,7 +101,7 @@ bool Qwen3VLPromptProcessor::process(std::string& prompt,
   std::vector<VisionGrid> grids;
   grids.reserve(items.size());
   for (const auto& item : items) {
-    if (!item.is_type(MMType::IMAGE) && !item.is_type(MMType::VIDEO)) {
+    if (item.type() != MMType::IMAGE && item.type() != MMType::VIDEO) {
       return false;
     }
     const auto grid = read_vision_grid(item, merge_size_);
@@ -130,7 +130,7 @@ bool Qwen3VLPromptProcessor::process(std::string& prompt,
     const auto& grid = grids[item_index];
     const auto& item = items[item_index++];
     const bool is_image = pair.first == TokenType::IMAGE;
-    if (!item.is_type(is_image ? MMType::IMAGE : MMType::VIDEO)) {
+    if (item.type() != (is_image ? MMType::IMAGE : MMType::VIDEO)) {
       return false;
     }
     if (is_image) {
@@ -220,8 +220,8 @@ bool Qwen3VLPromptProcessor::find_mm_spans(
   };
   auto cursor = token_ids.begin();
   for (auto& item : mm_data.items<MMItemVec>()) {
-    const bool is_image = item.is_type(MMType::IMAGE);
-    if (!is_image && !item.is_type(MMType::VIDEO)) {
+    const bool is_image = item.type() == MMType::IMAGE;
+    if (!is_image && item.type() != MMType::VIDEO) {
       return false;
     }
     const auto grid = read_vision_grid(item, merge_size_);

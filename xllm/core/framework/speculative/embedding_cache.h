@@ -76,8 +76,8 @@ class EmbeddingCache final {
   DISALLOW_COPY_AND_ASSIGN(EmbeddingCache);
 
   // Writes target prefill output after target model generates the first token.
-  // Draft prefill output is intentionally ignored and must not be written here.
-  void write_prefill_target_context(
+  // The returned tensor may alias embeddings. Cached rows own their storage.
+  torch::Tensor write_prefill_target_context(
       const std::vector<int32_t>& embedding_ids,
       const std::vector<std::string>& request_ids,
       const torch::Tensor& next_tokens,

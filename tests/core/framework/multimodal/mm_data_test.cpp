@@ -201,26 +201,6 @@ TEST(MMCodecTest, TensorsAndMetadata) {
   EXPECT_EQ(reused.state().mm_token_num(), 0);
 }
 
-TEST(MMCodecTest, DictAndItemOrder) {
-  MMData first = make_codec_media();
-  MMDataItem second = first.items<MMItemVec>().front();
-  second.mutable_state().mutable_token_pos() = {7, 5};
-  first.items<MMItemVec>().emplace_back(second);
-  const MMData dict(MMType::AUDIO, MMDict{{"audio", torch::tensor({4, 5})}});
-  MMBatchData batch(std::vector<MMData>{first, dict});
-  proto::MMData wire;
-  ASSERT_TRUE(mmdata_to_proto(batch, &wire));
-  MMBatchData restored;
-  ASSERT_TRUE(proto_to_mmdata(wire, &restored));
-  ASSERT_EQ(restored.mm_data_vec().size(), 2u);
-  const auto& items = restored.mm_data_vec().front().items<MMItemVec>();
-  ASSERT_EQ(items.size(), 2u);
-  EXPECT_TRUE(restored.mm_data_vec()[1].hold<MMDict>());
-  EXPECT_TRUE(
-      torch::equal(*restored.mm_data_vec()[1].get<torch::Tensor>("audio"),
-                   torch::tensor({4, 5})));
-}
-
 TEST(MMCodecTest, SourceWireGolden) {
   // Frozen source mm_data_entry_test.cpp:PreservesExistingWireFields.
   const std::string wire = std::string(

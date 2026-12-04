@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/config/speculative_config.h"
 #include "runtime/acl_graph_bucket_policy.h"
 
 namespace xllm {
@@ -102,9 +103,8 @@ DecodeGraphWarmupPlan build_decode_graph_warmup_plan(
     }
     return plan;
   }
-  const int64_t verify_width =
-      static_cast<int64_t>(warmup_config.num_speculative_tokens) + 1;
-  CHECK_GT(verify_width, 0);
+  const int64_t verify_width = SpeculativeConfig::num_decode_tokens_per_req(
+      warmup_config.num_speculative_tokens);
   if (!warmup_config.graph_capture_sizes.empty()) {
     if (max_global_batch_size <= 0 || dp_size <= 0) {
       return plan;

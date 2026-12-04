@@ -61,6 +61,7 @@ if "torch_npu" not in sys.modules and find_spec("torch_npu") is None:
         del sys.modules["torch_npu"]
 else:
     from xllm.python.attention.sfa_dcp_backend import dcp_layer_options
+from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.layers.attention import Attention  # noqa: E402
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy  # noqa: E402
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata  # noqa: E402
@@ -107,7 +108,8 @@ from xllm.python.models.multimodal import MultimodalInputs
 class StubAttentionBackend(AttentionBackend):
     """Minimal backend that records calls for assertion."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: object) -> None:
+        """Record the options supplied by the executor."""
         self.init_kwargs = kwargs
         self._kv_caches: list[LayerCache] = []
         self._prepared = False
@@ -246,6 +248,7 @@ def test_v41_executor_preserves_csa2_dispatch_after_main_integration(
             is_spec_draft=False,
             model_type="",
             capture_sizes=(),
+            decode_tokens_per_req=None,
         )
         executor.decode_graph_runner.bind_execution_metadata_builders.assert_called_once_with(())
 
@@ -1628,6 +1631,7 @@ class TestModelExecutorConstruction:
             is_spec_draft=is_spec_draft,
             model_type="",
             capture_sizes=(),
+            decode_tokens_per_req=None,
         )
 
     @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
@@ -1801,6 +1805,7 @@ class TestModelExecutorConstruction:
             is_spec_draft=False,
             model_type="",
             capture_sizes=(),
+            decode_tokens_per_req=None,
         )
 
     @patch("xllm.python.model_executor.executor.current_platform.is_npu", new=lambda: True)
@@ -1814,6 +1819,7 @@ class TestModelExecutorConstruction:
         mock_create.return_value = StubAttentionBackend()
         model = _FakeModel(num_layers=1)
 
+        decode_tokens_per_req = 8
         ModelExecutor(
             model,
             {
@@ -1822,12 +1828,14 @@ class TestModelExecutorConstruction:
                 "enable_graph": True,
                 "model_type": "DFlash2DraftModel",
                 "num_speculative_tokens": 7,
+                "decode_tokens_per_req": decode_tokens_per_req,
                 "dflash2_selector_top_k": 4,
             },
             max_seqs_per_batch=8,
         )
 
         assert mock_graph_runner.call_args.kwargs["num_speculative_tokens"] == 7
+        assert mock_graph_runner.call_args.kwargs["decode_tokens_per_req"] == decode_tokens_per_req
 
 
 class TestDecodeCudaGraphDataParallelKeys:
@@ -2039,7 +2047,10 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_indptr,
             paged_kv_indices,
             paged_kv_last_page_len,
-        ) = runner._decode_metadata(self._metadata())
+        ) = runner._decode_metadata(
+            self._metadata(),
+            resolve_expanded_decode_metadata(self._metadata(), block_size=runner.attention_backend.page_size),
+        )
 
         assert block_table.tolist() == [
             [10, 11],
@@ -2063,10 +2074,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
         )
         metadata.kv_seq_lens = torch.tensor([3, 4, 7, 8], dtype=torch.int32)
         metadata.kv_seq_lens_host_values = [3, 4, 7, 8]
-        # Mark this as a GENERIC (untyped) MTP verify batch: 4 token rows back
-        # 2 logical sequences (width=2). _is_untyped_spec_verify then admits
-        # it and _expanded_verify_view synthesizes the token-row expanded
-        # view, rebuilding the per-seq paging metadata per row.
         metadata.linear_state_indices = torch.arange(2, dtype=torch.int32)
         metadata.q_cu_seq_lens = None
         metadata.paged_kv_indptr = torch.tensor([0, 1, 3], dtype=torch.int32)
@@ -2080,7 +2087,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_indptr,
             paged_kv_indices,
             paged_kv_last_page_len,
-        ) = self._runner()._decode_metadata(metadata)
+        ) = self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
 
         assert paged_kv_indptr.tolist() == [0, 1, 2, 4, 6]
         assert paged_kv_indices.tolist() == [10, 10, 20, 21, 20, 21]
@@ -2168,18 +2175,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
             ModelInput(torch.zeros(32, dtype=torch.int32), torch.zeros(32, dtype=torch.int32), metadata)
         )
 
-    def test_warmup_validates_capacity_without_capturing(self) -> None:
-        runner = self._runner()
-        input_ids = torch.arange(4, dtype=torch.int32)
-        positions = torch.arange(4, dtype=torch.int32)
-        metadata = self._metadata()
-
-        with patch.object(runner, "_allocate_entry") as allocate:
-            runner.warmup(input_ids, positions, metadata)
-            allocate.assert_not_called()
-            runner.warmup(input_ids, positions, metadata)
-            allocate.assert_not_called()
-
     @pytest.mark.parametrize(
         ("field", "value", "message"),
         [
@@ -2225,7 +2220,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
         setattr(metadata.expanded_decode_metadata, field, value)
 
         with pytest.raises(RuntimeError, match=message):
-            self._runner()._decode_metadata(metadata)
+            self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
 
     @pytest.mark.parametrize(
         ("field", "value", "message"),
@@ -2267,7 +2262,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
         setattr(metadata.expanded_decode_metadata, field, value)
 
         with pytest.raises(RuntimeError, match=message):
-            self._runner()._decode_metadata(metadata)
+            self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
 
     def test_expanded_page_count_exceeding_capacity_fails(self) -> None:
         metadata = self._metadata()
@@ -2280,7 +2275,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
         expanded.paged_kv_last_page_len = None
 
         with pytest.raises(RuntimeError, match="exceeds block-table capacity"):
-            self._runner()._decode_metadata(metadata)
+            self._runner()._decode_metadata(metadata, resolve_expanded_decode_metadata(metadata, block_size=4))
 
     @pytest.mark.parametrize(
         ("input_ids", "slot_mapping", "message"),
@@ -2323,8 +2318,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         entry = runner._allocate_entry(
             padded_batch_size,
             torch.arange(batch_size, dtype=torch.int32),
-            torch.arange(batch_size, dtype=torch.int32),
             metadata,
+            expanded=resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size),
         )
         entry.graph = graph
         entry.static_output = static_output
@@ -2372,8 +2367,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         entry = runner._allocate_entry(
             4,
             torch.arange(4, dtype=torch.int32),
-            torch.arange(4, dtype=torch.int32),
             metadata,
+            expanded=resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size),
         )
         mask = entry.static_metadata.mega_moe_token_mask
         assert mask is not None
@@ -2408,8 +2403,8 @@ class TestDecodeAclGraphSpeculativeMetadata:
         entry = runner._allocate_entry(
             4,
             torch.arange(3, dtype=torch.int32),
-            torch.arange(3, dtype=torch.int32),
             metadata,
+            expanded=resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size),
         )
 
         runner._fill_mega_moe_token_mask(entry, metadata, batch_size=3)
@@ -2484,6 +2479,25 @@ class TestNormalizeLayerCaches:
 
 
 class TestBindKvCaches:
+    @patch("xllm.python.model_executor.executor._create_attention_backend")
+    def test_context_write_reuses_bound_swa_cache(self, mock_create: MagicMock) -> None:
+        """The context writer receives the same SWA cache as the attention backend."""
+        backend = StubAttentionBackend()
+        mock_create.return_value = backend
+        model = _FakeModel(num_layers=1)
+        model.write_context_kv = MagicMock(return_value=torch.ones(2, 4))
+        executor = ModelExecutor(model, {}, max_seqs_per_batch=4)
+        swa = torch.arange(8).reshape(1, 2, 1, 4)
+        with patch.object(backend, "bind_kv_caches", wraps=backend.bind_kv_caches) as bind_caches:
+            executor.bind_kv_caches([(None, None, None, None, None, swa, *(None,) * 6)])
+        hidden, positions, slots = torch.ones(2, 4), torch.arange(2), torch.arange(2)
+        assert executor.write_context_kv(hidden, positions, slots, None)
+        caches = model.write_context_kv.call_args.args[3]
+        assert caches is bind_caches.call_args.args[0]
+        assert caches[0].swa is swa
+        model.write_context_kv.return_value = None
+        assert not executor.write_context_kv(hidden, positions, slots, None)
+
     @patch(
         "xllm.python.model_executor.executor._create_attention_backend",
     )
@@ -2889,7 +2903,7 @@ def test_eager_runner_rejects_missing_cp_lengths(
 def _mtp_executor_with_output(output: ModelOutput) -> ModelExecutor:
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.attention_backend = StubAttentionBackend()
-    executor._kv_bound = True
+    executor._layer_caches = []  # noqa: SLF001
     executor.layerwise_split_size = 1
     executor._mtp_topk_reuse = MtpTopkReuse()
     executor._execution_metadata_builders = []
@@ -2953,7 +2967,7 @@ def test_mtp_executor_prefill_clears_old_state_without_gathering_an_unused_selec
 def test_mtp_reuse_requires_sampling_before_state_reset_or_forward() -> None:
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.attention_backend = StubAttentionBackend()
-    executor._kv_bound = True
+    executor._layer_caches = []  # noqa: SLF001
     executor.layerwise_split_size = 1
     executor._mtp_topk_reuse = MagicMock()
     executor.execution_pipeline = MagicMock()

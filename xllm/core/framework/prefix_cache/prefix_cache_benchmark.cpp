@@ -47,21 +47,10 @@ namespace {
 using HitMap = std::
     unordered_map<XXH3Key, int32_t, FixedStringKeyHash, FixedStringKeyEqual>;
 
-// Build the chained block hashes for `tokens`, identical to the chain produced
-// by xxh3_128bits_hash() in prefix_cache.cpp.
 std::vector<XXH3Key> build_chained_hashes(const std::vector<int32_t>& tokens,
                                           uint32_t block_size) {
-  const size_t n_blocks = tokens.size() / block_size;
   std::vector<XXH3Key> hashes;
-  hashes.reserve(n_blocks);
-  const Slice<int32_t> slice(tokens);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    XXH3Key key;
-    const uint8_t* pre = (b == 0) ? nullptr : hashes.back().data;
-    xxh3_128bits_hash(
-        pre, slice.slice(b * block_size, (b + 1) * block_size), key.data);
-    hashes.emplace_back(key);
-  }
+  extend_prefix_hashes(MMData(), tokens, block_size, hashes);
   return hashes;
 }
 
@@ -128,7 +117,9 @@ static void BM_HashSearch(benchmark::State& state) {
   options.num_blocks(n_blocks + 1).block_size(block_size);
   BlockManagerImpl block_manager(options);
 
-  PrefixCache prefix_cache(block_size);
+  PrefixCache::Options prefix_options;
+  prefix_options.block_size(block_size);
+  PrefixCache prefix_cache(prefix_options);
 
   std::random_device rd;
   std::mt19937 gen(rd());
@@ -214,7 +205,7 @@ static void BM_XXH3_128bits_withSeed(benchmark::State& state) {
 
 // --------------- Chain-hash: simulate prefix-cache usage ---------------
 // Hash block_size tokens one block at a time, chaining the previous hash
-// result as a prefix (same pattern as xxh3_128bits_hash() in prefix_cache.cpp).
+// result as a prefix (same pattern as BlockHasher).
 // state.range(0) = number of int32_t tokens per block (block_size)
 // state.range(1) = total number of blocks to hash
 

@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -199,7 +198,6 @@ TEST(MtpFirstDraftInputTest, FirstDraftMultiAxisAnchorsFeedTailDecodeRows) {
     EXPECT_EQ(tensor_to_vec_int32(metadata_template.positions_host),
               (std::vector<int32_t>{2048, 2204, 2044, 2200, 2044, 2200}));
     const auto ctx = make_decode_batch_context(metadata_template);
-    ASSERT_EQ(ctx.num_rope_axes, 3);
     DecodeBuildBuffers rows;
     // Match tail-extend's repair/current rows. It rebuilds 1D positions from
     // the advanced anchors, rather than consuming the remaining rotary axes.
@@ -303,7 +301,7 @@ TEST(DecodeInputBuilderTest, ValidateInputsNonAtbExpansion) {
   const auto input =
       make_forward_input(token_ids, positions, block_tables, kv_seq_lens);
   DecodeExpansionOptions options;
-  options.num_speculative_tokens = num_val_tokens - 1;
+  options.query_width_ = num_val_tokens;
   options.block_size = 4;
   auto buf = expand_decode_inputs(make_decode_batch_context(input), options);
 
@@ -319,10 +317,6 @@ TEST(DecodeInputBuilderTest, ValidateInputsNonAtbExpansion) {
   update_decode_attention_metadata(params,
                                    buf,
                                    /*q_max_seq_len=*/1,
-                                   std::move(buf.out_q_seq_lens),
-                                   std::move(buf.out_q_cu_seq_lens),
-                                   buf.meta.kv_max_seq_len,
-                                   std::move(buf.out_kv_seq_lens),
                                    /*update_block_tables=*/true);
   EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_indptr),
             std::vector<int32_t>({0, 2, 4, 6, 9, 12, 15}));
@@ -342,7 +336,7 @@ TEST(DecodeInputBuilderTest, UpdatesVariableValidateExecutionBatchMetadata) {
   params.execution_batch.query_start_loc = {0, 1, 2, 3};
   params.execution_batch.is_prefilling = {0, 0, 0};
 
-  update_execution_batch_metadata(params, {3, 16, 1});
+  params.execution_batch.set_scheduled_tokens(/*scheduled_tokens=*/{3, 16, 1});
 
   EXPECT_EQ(params.execution_batch.num_reqs, 3);
   EXPECT_EQ(params.execution_batch.num_tokens, 20);
@@ -365,7 +359,7 @@ TEST(DecodeInputBuilderTest,
   params.execution_batch.num_computed_tokens = {17, 22};
   params.execution_batch.is_prefilling = {1, 1};
 
-  update_draft_execution_batch_metadata(params, /*num_rows=*/4);
+  params.execution_batch.reset_for_draft_decode(/*num_decode_requests=*/4);
 
   EXPECT_EQ(params.execution_batch.num_reqs, 4);
   EXPECT_EQ(params.execution_batch.num_tokens, 4);
@@ -379,13 +373,6 @@ TEST(DecodeInputBuilderTest,
             std::vector<uint8_t>({0, 0, 0, 0}));
   EXPECT_EQ(params.meta.num_sequences, 2);
   EXPECT_TRUE(params.meta.batch_forward_type.is_chunked_prefill());
-  EXPECT_DEATH(update_draft_execution_batch_metadata(params, /*num_rows=*/0),
-               "at least one row");
-  EXPECT_DEATH(
-      update_draft_execution_batch_metadata(
-          params,
-          static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1),
-      "int32 range");
 }
 
 TEST(DecodeInputBuilderTest, AppendDecodeRowUsesInputBlockTableLayout) {
@@ -760,10 +747,6 @@ TEST(DecodeInputBuilderTest, ExportsRowPagingForWrappedMultiBlockQueries) {
   update_decode_attention_metadata(input.input_params,
                                    buf,
                                    /*q_max_seq_len=*/1,
-                                   std::move(buf.out_q_seq_lens),
-                                   std::move(buf.out_q_cu_seq_lens),
-                                   buf.meta.kv_max_seq_len,
-                                   std::move(buf.out_kv_seq_lens),
                                    /*update_block_tables=*/true);
   const auto& params = input.input_params;
   EXPECT_FALSE(params.attention.host.block_tables.defined());

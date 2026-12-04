@@ -129,25 +129,22 @@ TEST(SequenceHashTest, DirectHashingUsesAdapterAndRestoresAmbientScope) {
   Sequence base = make_decode_ready_sequence(false);
   Sequence adapter = make_decode_ready_sequence(false, 42);
   Sequence nested = make_decode_ready_sequence(false, 42);
-  base.update_block_hashes(2, BlockHasherType::TEXT);
-  adapter.update_block_hashes(2, BlockHasherType::TEXT);
-  {
-    PrefixCacheAdapterIdScope unrelated_scope(777);
-    nested.update_block_hashes(2, BlockHasherType::TEXT);
-    EXPECT_EQ(get_prefix_cache_adapter_id(), 777u);
-  }
-  const auto base_hashes = base.block_hashes(2);
-  const auto adapter_hashes = adapter.block_hashes(2);
-  const auto nested_hashes = nested.block_hashes(2);
+  const auto base_hashes = base.block_hashes(/*block_size=*/2);
+  const auto adapter_hashes = adapter.block_hashes(/*block_size=*/2);
   ASSERT_EQ(base_hashes.size(), 1u);
   ASSERT_EQ(adapter_hashes.size(), 1u);
+  EXPECT_NE(base_hashes[0], adapter_hashes[0]);
+
+  const std::vector<int32_t> tokens{1, 2};
+  PrefixCacheAdapterIdScope ambient_scope(/*adapter_id=*/777);
+  std::vector<XXH3Key> before;
+  extend_prefix_hashes(MMData(), tokens, /*block_size=*/2, before);
+  const auto nested_hashes = nested.block_hashes(/*block_size=*/2);
   ASSERT_EQ(nested_hashes.size(), 1u);
-  EXPECT_NE(
-      std::memcmp(base_hashes[0].data, adapter_hashes[0].data, sizeof(XXH3Key)),
-      0);
-  EXPECT_EQ(std::memcmp(
-                adapter_hashes[0].data, nested_hashes[0].data, sizeof(XXH3Key)),
-            0);
+  EXPECT_EQ(nested_hashes[0], adapter_hashes[0]);
+  std::vector<XXH3Key> after;
+  extend_prefix_hashes(MMData(), tokens, /*block_size=*/2, after);
+  EXPECT_EQ(after, before);
 }
 
 class UsageTokenizer final : public Tokenizer {
@@ -230,8 +227,7 @@ TEST_P(RequestCommittedUsageTest, StreamingExcludesPendingPlaceholders) {
     sequence.append_token(Token(-1));
   }
   UsageTokenizer tokenizer;
-  const auto output =
-      sequence.generate_streaming_output(sequence.num_tokens(), tokenizer);
+  const auto output = sequence.generate_streaming_output(tokenizer);
   ASSERT_TRUE(output.has_value());
   EXPECT_EQ(output->token_ids.size(), max_tokens);
   EXPECT_EQ(output->text.size(), max_tokens);

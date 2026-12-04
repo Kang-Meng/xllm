@@ -162,7 +162,6 @@ class HybridConv1dMockLM final : public CausalLM {
                                                   kAttentionHeadDim,
                                                   kAttentionScale,
                                                   kAttentionNumKvHeads,
-                                                  /*sliding_window=*/-1,
                                                   enable_fia_decode,
                                                   dcp_group));
 
@@ -1856,8 +1855,6 @@ TEST_F(AclGraphTaskUpdateTest, AtbWorkspaceReusesBucketsAndIsolatesSlots) {
                                 /*atol=*/1e-2));
     ++step;
   }
-  ASSERT_EQ(executor.get_graph_count(), 6);
-  ASSERT_EQ(executor.get_graph_memory_pool_count(), 2);
   ASSERT_EQ(model_->capture_forward_count(), 6);
   const auto& scratch = model_->captured_scratch();
   ASSERT_EQ(scratch.size(), 6);

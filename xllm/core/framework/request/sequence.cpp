@@ -191,8 +191,7 @@ Sequence::Sequence(const Sequence& other, size_t index)
       num_tokens_(other.num_tokens_),
       token_to_count_map_(other.token_to_count_map_),
       num_prompt_tokens_(other.num_prompt_tokens_),
-      block_hashes_by_stride_(other.block_hashes_by_stride_),
-      hash_type_(other.hash_type_),
+      block_hashes_(other.block_hashes_),
       linear_prefix_checkpoint_(other.linear_prefix_checkpoint_),
       // Beam candidates diverge: copy the matcher state, never share it.
       json_object_state_(other.json_object_state_ == nullptr
@@ -520,7 +519,7 @@ void Sequence::update_token(size_t index, const Token& token) {
   const int32_t token_id = static_cast<int32_t>(token.id);
   tokens_[index] = token_id;
   // A rewritten token invalidates the cached hash of its block and all
-  // subsequent blocks; recompute lazily on the next update_block_hashes().
+  // subsequent blocks; recompute lazily on the next block_hashes().
   invalidate_block_hashes_from(index);
   if (need_unique_tokens_) {
     --token_to_count_map_[origin_token_id];
@@ -600,12 +599,9 @@ void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
 }
 
 std::optional<SequenceOutput> Sequence::generate_streaming_output(
-    size_t size,
     const Tokenizer& tokenizer) {
-  // figure out the valid generated token
-  // because there might be fake token -1 if enable_schedule_overlap
-  size = num_valid_tokens();
-  CHECK_LE(size, num_tokens_);
+  // Delayed callbacks can drain tokens accumulated across multiple steps.
+  const size_t size = num_valid_tokens();
   if (size < stream_output_token_offset_) {
     return std::nullopt;
   }
@@ -622,37 +618,6 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
 
   const size_t token_start = stream_output_token_offset_;
   auto delta = decoder_.decode(decodable_ids, tokenizer);
-  // NOTE:
-  // There is a incomprehensible logic here: we use a thread pool to handle
-  // request callbacks in response handler, which means that the main thread and
-  // the tasks processing callbacks execute concurrently. This gives rise to a
-  // scenario where the main thread finish forwarding, but the callbacks of some
-  // previous steps have not yet been executed. However, the main thread
-  // forwarding operation modifies sequence information such as um_tokens, which
-  // may cause callback handle a previous step to process all accumulated tokens
-  // directly when executing "generate_streaming_output" in a streaming
-  // scenario. Example: output-1:
-  // - step1: data:
-  // {"id":"1","object":"text_completion","created":1,"model":"model","choices":[{"index":0,"text":",
-  //   I'm"}]}
-  // - step2: data:
-  // {"id":"1","object":"text_completion","created":1,"model":"model","choices":[{"index":0,"text":",
-  //   trying"}]}
-  // - step3: data:
-  // {"id":"1","object":"text_completion","created":1,"model":"model","choices":[{"index":0,"text":",
-  //   to"}]}
-  // output-2:
-  // - step1: data:
-  // {"id":"1","object":"text_completion","created":1,"model":"model","choices":[{"index":0,"text":",
-  //   I'm trying to"}]}
-  // - step2: data:
-  // {"id":"1","object":"text_completion","created":1,"model":"model","choices":[{"index":0,"text":"","finish_reason":"length"}]}
-  // - step3: data:
-  // {"id":"1","object":"text_completion","created":1,"model":"model","choices":[{"index":0,"text":"","finish_reason":"length"}]}
-  //
-  // We consider both of these cases to be valid,
-  // subsequent callbacks only need to skip to return tokens.
-  //
   const size_t token_end = size;
   if (delta.empty() && token_start == token_end) {
     return std::nullopt;
@@ -965,15 +930,7 @@ void Sequence::add_shared_host_blocks(BlockType type,
   host_kv_state_.add_shared_blocks(type, std::move(blocks), num_tokens_);
 }
 
-Slice<XXH3Key> Sequence::block_hashes(uint32_t block_size) const {
-  const auto it = block_hashes_by_stride_.find(block_size);
-  if (it == block_hashes_by_stride_.end()) {
-    return {};
-  }
-  return it->second;
-}
-
-Slice<int32_t> Sequence::hash_tokens(BlockHasherType hasher_type) const {
+Slice<int32_t> Sequence::hash_tokens() const {
   if (!sequence_params_.enable_schedule_overlap) {
     return tokens();
   }
@@ -981,58 +938,23 @@ Slice<int32_t> Sequence::hash_tokens(BlockHasherType hasher_type) const {
       0, std::min(num_tokens_, static_cast<size_t>(cur_generated_token_idx_)));
 }
 
-void Sequence::update_block_hashes(uint32_t block_size,
-                                   BlockHasherType hasher_type) {
-  // The sequence owns adapter identity. Seed every hash-producing path here,
-  // including direct leaf prefetch/offload calls outside composite scopes.
+Slice<XXH3Key> Sequence::block_hashes(uint32_t block_size,
+                                      size_t num_lookahead_tokens) {
+  if (block_size == 0) {
+    return {};
+  }
   PrefixCacheAdapterIdScope adapter_scope(adapter_id());
-  if (block_size == 0) {
-    return;
-  }
-  if (hash_type_ != hasher_type) {
-    block_hashes_by_stride_.clear();
-    hash_type_ = hasher_type;
-  }
-  // Admission can probe KV and SWA with different block sizes.
-  // Each stride keeps its own chain in
-  // `block_hashes_by_stride_`, so switching strides extends that stride's chain
-  // incrementally instead of discarding and rebuilding the whole prompt chain
-  // every probe.
-  const Slice<int32_t> tokens = hash_tokens(hasher_type);
-  extend_prefix_hashes(hasher_type,
-                       mm_data_,
-                       tokens,
-                       block_size,
-                       num_hash_blocks(hasher_type, tokens.size(), block_size),
-                       block_hashes_by_stride_[block_size]);
-}
-
-const std::optional<const XXH3Key*> Sequence::block_hash_at(
-    BlockHasherType hasher_type,
-    size_t block_index,
-    uint32_t block_size) {
-  if (block_size == 0) {
-    return std::nullopt;
-  }
-  update_block_hashes(block_size, hasher_type);
-  const auto it = block_hashes_by_stride_.find(block_size);
-  if (it == block_hashes_by_stride_.end() || block_index >= it->second.size()) {
-    return std::nullopt;
-  }
-  return &it->second[block_index];
+  auto& hashes = block_hashes_[{block_size, num_lookahead_tokens}];
+  extend_prefix_hashes(
+      mm_data_, hash_tokens(), block_size, hashes, num_lookahead_tokens);
+  return hashes;
 }
 
 void Sequence::invalidate_block_hashes_from(size_t token_index) {
-  const size_t lookahead = block_hash_lookahead(hash_type_);
-  const size_t stale_token =
-      token_index > lookahead ? token_index - lookahead : 0;
-  // Truncate every stride's chain at the first block the rewrite touched; each
-  // stride recomputes lazily on its next update_block_hashes().
-  for (auto& [block_size, hashes] : block_hashes_by_stride_) {
-    if (hashes.empty() || block_size == 0) {
-      continue;
-    }
-    const size_t first_stale_block = stale_token / block_size;
+  for (auto& [key, hashes] : block_hashes_) {
+    const auto [block_size, num_lookahead_tokens] = key;
+    const size_t first_stale_block =
+        num_hash_blocks(num_lookahead_tokens, token_index, block_size);
     if (first_stale_block < hashes.size()) {
       hashes.resize(first_stale_block);
     }

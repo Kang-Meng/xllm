@@ -37,7 +37,6 @@ class AttentionImpl : public torch::nn::Module {
                 int64_t head_size,
                 float scale,
                 int64_t num_kv_heads,
-                int64_t sliding_window,
                 bool enable_fia_decode = false,
                 ProcessGroup* dcp_group = nullptr,
                 bool bidirectional_prompt = false);
@@ -68,7 +67,6 @@ class AttentionImpl : public torch::nn::Module {
   int64_t head_size_;
   float scale_;
   int64_t num_kv_heads_;
-  int64_t sliding_window_;
   bool enable_fia_decode_ = false;
   bool bidirectional_prompt_ = false;
   ProcessGroup* dcp_group_ = nullptr;

@@ -68,12 +68,7 @@ bool should_run_speculative_decode(const ModelInputParams& params) {
 
 void scale_speculative_parallel_token_counts(ModelInputParams& params,
                                              int32_t multiplier) {
-  for (int32_t& token_num : params.parallel.dp_global_token_nums) {
-    token_num *= multiplier;
-  }
-  for (int32_t& token_num : params.parallel.raw_dp_global_token_nums) {
-    token_num *= multiplier;
-  }
+  scale_parallel_token_counts(params.parallel, multiplier);
   params.expert.eplb_decode_token_mask = eplb::expand_decode_token_mask(
       params.expert.eplb_decode_token_mask, multiplier);
 }
@@ -206,11 +201,9 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   validate_input.skip_sampling_for_logits_only = true;
   validate_input.device_tensors_ready = false;
   const int32_t num_val_tokens = options_.num_speculative_tokens() + 1;
-  const int32_t total_num_val_tokens =
-      input.input_params.meta.num_sequences * num_val_tokens;
   // Recurrent targets keep the verification tokens in one query per request.
   DecodeExpansionOptions decode_options;
-  decode_options.num_speculative_tokens = options_.num_speculative_tokens();
+  decode_options.query_width_ = num_val_tokens;
   decode_options.block_size = block_size();
   decode_options.per_request = input.input_params.is_spec_verify;
   auto rows =
@@ -221,11 +214,12 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     params.meta.num_speculative_tokens = options_.num_speculative_tokens();
   }
   params.attention.rebuild_device_buffer(device_);
-  spec_verify::expand_verify_sampling_params(validate_input.sampling_params,
-                                             num_val_tokens,
-                                             total_num_val_tokens,
-                                             device_,
-                                             repeat_unique_history);
+  spec_verify::expand_verify_sampling_params(
+      validate_input.sampling_params,
+      num_val_tokens,
+      static_cast<int32_t>(params.execution_batch.num_tokens),
+      device_,
+      repeat_unique_history);
   scale_speculative_parallel_token_counts(params, num_val_tokens);
   validate_input.device_tensors_ready = true;
 }

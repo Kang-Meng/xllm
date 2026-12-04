@@ -18,7 +18,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string_view>
 #include <vector>
 
 #include "core/framework/multimodal/mm_data.h"
@@ -27,131 +26,44 @@ limitations under the License.
 
 namespace xllm {
 
-// LoRA prefix cache isolation: set a thread-local adapter_id used by
-// xxh3_128bits_hash to seed the first block's hash. adapter_id == 0 means
-// base (no seeding, byte-identical to pre-patch behavior). Callers (typically
-// BlockManagerPool::allocate_shared/cache) must reset to 0 after each
-// match/insert to avoid cross-request contamination.
-void set_prefix_cache_adapter_id(uint64_t adapter_id);
-
-// Read the current thread-local adapter seed (used by the RAII scope to
-// save/restore across nesting).
-uint64_t get_prefix_cache_adapter_id();
-
-// RAII scope guard around the thread-local adapter seed: sets the seed on
-// construction and restores the PREVIOUS value on destruction, so an early
-// return or a thrown CHECK between set and reset cannot leak the seed into
-// unrelated hash operations on the same thread. Saving/restoring the prior
-// value (rather than unconditionally clearing to 0) makes the guard safe to
-// nest: an inner scope restores its enclosing scope's seed, not base.
-class PrefixCacheAdapterIdScope {
- public:
-  explicit PrefixCacheAdapterIdScope(uint64_t adapter_id)
-      : prev_(get_prefix_cache_adapter_id()) {
-    set_prefix_cache_adapter_id(adapter_id);
-  }
-  PrefixCacheAdapterIdScope(const PrefixCacheAdapterIdScope&) = delete;
-  PrefixCacheAdapterIdScope& operator=(const PrefixCacheAdapterIdScope&) =
-      delete;
-  ~PrefixCacheAdapterIdScope() { set_prefix_cache_adapter_id(prev_); }
-
- private:
-  uint64_t prev_;
-};
-
-void xxh3_128bits_hash(const uint8_t* pre_hash_value,
-                       const Slice<int32_t>& token_ids,
-                       uint8_t* hash_value);
-
-void mm_xxh3_128bits_hash(const std::vector<const uint8_t*>& mm_hash_values,
-                          const uint8_t* pre_hash_value,
-                          const Slice<int32_t>& token_ids,
-                          uint8_t* hash_value);
-
-// Engine-bound identity policy. MTP variants cover the next confirmed token
-// as well as the block itself.
-enum class BlockHasherType {
-  TEXT,
-  MM,
-  MTP_TEXT,
-  MTP_MM,
-};
-
-// Select the MTP identity variant only when MTP speculation is enabled.
-BlockHasherType mtp_hasher_type(BlockHasherType base,
-                                int32_t num_speculative_tokens,
-                                std::string_view algorithm);
-
-size_t block_hash_lookahead(BlockHasherType type);
-
-// Number of complete blocks whose token dependencies are available.
-size_t num_hash_blocks(BlockHasherType type,
+size_t num_hash_blocks(size_t num_lookahead_tokens,
                        size_t num_tokens,
                        size_t block_size);
 
-class BlockHasher {
+class PrefixCacheAdapterIdScope final {
  public:
-  virtual ~BlockHasher() = default;
-
-  virtual void compute(const Slice<int32_t>& token_ids,
-                       int32_t start_token_idx,
-                       int32_t end_token_idx,
-                       const uint8_t* pre_hash_value,
-                       XXH3Key& hash_key) = 0;
-
-  // Factory: pick the implementation by engine-bound type.
-  // mm_data is consumed only by MM hasher and ignored by TEXT hasher.
-  static std::unique_ptr<BlockHasher> create(BlockHasherType type,
-                                             const MMData& mm_data,
-                                             int32_t start_token_idx = 0);
-};
-
-class TextBlockHasher : public BlockHasher {
- public:
-  TextBlockHasher() = default;
-
-  void compute(const Slice<int32_t>& token_ids,
-               int32_t start_token_idx,
-               int32_t end_token_idx,
-               const uint8_t* pre_hash_value,
-               XXH3Key& hash_key) override;
-};
-
-class MMBlockHasher : public BlockHasher {
- public:
-  explicit MMBlockHasher(const MMData& mm_data, int32_t start_token_idx);
-
-  void compute(const Slice<int32_t>& token_ids,
-               int32_t start_token_idx,
-               int32_t end_token_idx,
-               const uint8_t* pre_hash_value,
-               XXH3Key& hash_key) override;
+  explicit PrefixCacheAdapterIdScope(uint64_t adapter_id);
+  PrefixCacheAdapterIdScope(const PrefixCacheAdapterIdScope&) = delete;
+  PrefixCacheAdapterIdScope& operator=(const PrefixCacheAdapterIdScope&) =
+      delete;
+  ~PrefixCacheAdapterIdScope();
 
  private:
-  int32_t find_overlapping_mm_idx(int32_t start_token_idx);
-
-  std::vector<const uint8_t*> get_block_mm_hash_values(int32_t start_token_idx,
-                                                       int32_t end_token_idx);
-
-  const MMData& mm_data_;
-  int32_t next_item_idx_;
+  uint64_t previous_;
 };
 
-// Incrementally extend a chained prefix hash shared by both hash domains: KV
-// hashes one entry per KV block, linear-state one entry per prefill chunk. The
-// only real difference is the digest, so the chaining loop lives here once and
-// the per-block digest is delegated to the engine-bound hasher (TEXT vs MM)
-// built from |type| and |mm_data|. Hashes already present in |hashes| are kept;
-// only blocks from hashes.size() up to |boundary_blocks| are appended, resuming
-// the chain from the last present hash. A no-op when nothing new is covered, so
-// it is safe to call before every match()/save. |boundary_blocks| *
-// |block_size| plus the policy's lookahead must be within |token_ids|;
-// boundary_blocks is capped to that available range.
-void extend_prefix_hashes(BlockHasherType type,
-                          const MMData& mm_data,
+class BlockHasher final {
+ public:
+  BlockHasher(const Slice<int32_t>& token_ids,
+              const MMData& mm_data,
+              size_t block_size,
+              size_t num_lookahead_tokens);
+
+  void compute(size_t block_idx, XXH3Key& chain_hash);
+
+ private:
+  Slice<int32_t> token_ids_;
+  Slice<MMDataItem> mm_items_;
+  size_t block_size_;
+  size_t hash_window_size_;
+  std::unique_ptr<uint8_t[]> hash_input_;
+  size_t next_item_idx_ = 0;
+};
+
+void extend_prefix_hashes(const MMData& mm_data,
                           const Slice<int32_t>& token_ids,
                           size_t block_size,
-                          size_t boundary_blocks,
-                          std::vector<XXH3Key>& hashes);
+                          std::vector<XXH3Key>& hashes,
+                          size_t num_lookahead_tokens = 0);
 
 }  // namespace xllm

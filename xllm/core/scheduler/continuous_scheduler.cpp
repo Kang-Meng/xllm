@@ -170,7 +170,8 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
   const int32_t chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
   LinearPrefixAdmissionPolicy::Options admission_options{
-      .chunk_size = chunk_size, .hasher_type = cache_options.hasher_type()};
+      .chunk_size = chunk_size,
+      .num_lookahead_tokens_ = cache_options.num_lookahead_tokens()};
   const bool admission_enabled =
       enable_prefix_cache_ && cache_options.enable_prefix_cache() &&
       batch_mode_.enable_chunked_prefill &&
@@ -257,8 +258,7 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
     // for the next first draft, including the verifier bonus. Use this
     // conservative bound independently of model/backend execution admission.
     if (options_.num_speculative_tokens() > 0 &&
-        SpeculativeConfig::is_mtp_algorithm(
-            SpeculativeConfig::get_instance().speculative_algorithm())) {
+        SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())) {
       CHECK_LE(options_.num_speculative_tokens(),
                (std::numeric_limits<int32_t>::max() - 1) / 2);
       min_speculative_tokens_required_ =
@@ -278,8 +278,7 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
     // Match DFlash2WorkerImpl::prelaunch_enabled_ for the conditions visible
     // to the scheduler. The worker additionally checks its local NPU device.
     if (::xllm::SpeculativeConfig::is_dflash2_algorithm(
-            ::xllm::SpeculativeConfig::get_instance()
-                .speculative_algorithm()) &&
+            options_.speculative_algorithm()) &&
         is_ascend_a3 &&
         ModelConfig::is_python_model_impl(
             ModelConfig::get_instance().model_impl()) &&

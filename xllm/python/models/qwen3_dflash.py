@@ -26,7 +26,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
-from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
+from xllm.python.attention.backend import (
+    AttentionBackend,
+    AttentionMetadata,
+    LayerCacheInput,
+    normalize_layer_caches,
+)
 from xllm.python.layers import RMSNorm
 from xllm.python.model_executor.execution_context import ExecutionMetadataBuilder
 from xllm.python.model_executor.execution_pipeline import ExecutionPipeline
@@ -306,7 +311,7 @@ class DFlashQwen3Model(Qwen3Model):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         cache_slots: torch.Tensor,
-        kv_caches: list[tuple[torch.Tensor | None, ...]],
+        kv_caches: list[LayerCacheInput],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
         # Accept worker-produced int32 and existing int64 positions. RoPE
@@ -345,8 +350,8 @@ class DFlashQwen3Model(Qwen3Model):
         )
         all_values = all_kv[1].contiguous()
 
-        for layer_id, cache in enumerate(kv_caches):
-            key_cache, value_cache = cache[0], cache[1]
+        for layer_id, cache in enumerate(normalize_layer_caches(kv_caches)):
+            key_cache, value_cache = cache.key, cache.value
             if key_cache is None or value_cache is None:
                 raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
             kernels.reshape_paged_cache(
@@ -460,7 +465,7 @@ class DFlashQwen3ForCausalLM(PyModelBase):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         cache_slots: torch.Tensor,
-        kv_caches: list[tuple[torch.Tensor | None, ...]],
+        kv_caches: list[LayerCacheInput],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
         return self.model.write_context_kv(

@@ -39,7 +39,7 @@ class LinearPrefixAdmissionPolicy final {
 
   struct Options {
     int32_t chunk_size = 0;
-    BlockHasherType hasher_type = BlockHasherType::TEXT;
+    size_t num_lookahead_tokens_ = 0;
     size_t max_entries = 65536;
     size_t min_distinct_successors = 4;
     std::chrono::seconds observation_ttl = std::chrono::minutes(10);

@@ -22,7 +22,6 @@
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "distributed_runtime/engine.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -383,9 +382,6 @@ TEST(ContinuousSchedulerTest, ReservesUniformMtpOverlapUpperBound) {
     SCOPED_TRACE(test_case.algorithm);
     SCOPED_TRACE(test_case.draft_tokens);
     SCOPED_TRACE(test_case.dp_size);
-    ScopedConfigValue<std::string> algorithm(
-        SpeculativeConfig::get_instance().speculative_algorithm(),
-        test_case.algorithm);
     FakeEngine engine(/*num_blocks=*/64, /*block_size=*/128);
     ContinuousScheduler::Options options =
         create_scheduler_options(/*max_tokens_per_batch=*/64,
@@ -393,7 +389,8 @@ TEST(ContinuousSchedulerTest, ReservesUniformMtpOverlapUpperBound) {
                                  test_case.draft_tokens,
                                  /*max_tokens_per_chunk_for_prefill=*/16,
                                  test_case.dp_size);
-    options.enable_schedule_overlap(test_case.overlap);
+    options.enable_schedule_overlap(test_case.overlap)
+        .speculative_algorithm(test_case.algorithm);
     TestContinuousScheduler scheduler(&engine, options);
     EXPECT_EQ(scheduler.reserved_speculative_tokens(),
               test_case.expected_reservation);

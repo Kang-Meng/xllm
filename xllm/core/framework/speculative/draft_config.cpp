@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/draft_model_config.h"
+#include "core/framework/speculative/draft_config.h"
 
 #include <absl/strings/str_join.h>
 #include <glog/logging.h>
@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_args.h"
 #include "core/platform/platform.h"
-#include "core/runtime/options.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
 #if defined(USE_NPU)
@@ -193,12 +192,12 @@ int32_t read_mask_token_id(const JsonReader& reader) {
   return mask_token_id;
 }
 
-void configure_block_diffusion_target(ModelArgs& args,
-                                      const runtime::Options& options) {
-  CHECK(options.draft_model_path().has_value())
+void configure_block_diffusion_target(
+    ModelArgs& args,
+    const std::optional<std::string>& draft_model_path) {
+  CHECK(draft_model_path.has_value())
       << "block-diffusion speculative decoding requires --draft_model.";
-  std::vector<int32_t> capture_ids =
-      read_capture_layer_ids(*options.draft_model_path());
+  std::vector<int32_t> capture_ids = read_capture_layer_ids(*draft_model_path);
   std::unordered_set<int32_t> unique_ids;
   for (const int32_t layer_id : capture_ids) {
     CHECK_GE(layer_id, 0) << "Invalid target capture layer.";
@@ -211,12 +210,11 @@ void configure_block_diffusion_target(ModelArgs& args,
 }
 
 void configure_block_diffusion_draft(ModelArgs& args,
-                                     const runtime::Options& options) {
-  const std::string& algorithm = options.speculative_algorithm();
+                                     std::string_view algorithm,
+                                     int32_t num_speculative_tokens) {
   CHECK(supports_block_diffusion_draft(algorithm, args.model_type()))
       << algorithm << " block-diffusion draft is not supported on "
       << Platform::type_str() << ".";
-  const int32_t num_speculative_tokens = options.num_speculative_tokens();
   const bool is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm);
   const bool is_deepseek_v4_dspark =
       is_dspark && util::is_deepseek_v4_model_type(args.model_type());
@@ -278,12 +276,11 @@ void configure_block_diffusion_draft(ModelArgs& args,
 }
 
 void configure_mtp_family_draft(ModelArgs& args,
-                                const runtime::Options& options) {
+                                int32_t num_speculative_tokens) {
 #if !defined(USE_NPU)
-  args.num_speculative_tokens(options.num_speculative_tokens());
+  args.num_speculative_tokens(num_speculative_tokens);
 #endif
-  if (options.num_speculative_tokens() != 0 ||
-      args.num_nextn_predict_layers() == 0) {
+  if (num_speculative_tokens != 0 || args.num_nextn_predict_layers() == 0) {
     return;
   }
   const std::string& current_type = args.model_type();

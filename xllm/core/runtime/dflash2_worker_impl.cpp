@@ -138,7 +138,7 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
     const torch::Tensor& gumbel_noise,
     bool prepared) {
   Stream& stream = *compute_stream_;
-  Timer timer;
+  Timer draft_timer;
   const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   query_input.skip_sampling_for_logits_only = true;
@@ -184,7 +184,7 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
   CHECK(draft_output.has_value());
   if (draft_output->draft_token_ids.defined()) {
     COUNTER_ADD(speculative_execution_latency_seconds_draft,
-                timer.elapsed_seconds());
+                draft_timer.elapsed_seconds());
     return std::move(*draft_output);
   }
   CHECK(draft_output->logits.defined());
@@ -219,7 +219,7 @@ ForwardOutput DFlash2WorkerImpl::execute_draft_query(
   }();
 
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              timer.elapsed_seconds());
+              draft_timer.elapsed_seconds());
   draft_output->draft_token_ids = std::move(draft_token_ids);
   draft_output->draft_logits = std::move(draft_logits);
   draft_output->logits.reset();

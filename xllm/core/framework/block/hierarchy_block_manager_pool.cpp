@@ -421,8 +421,8 @@ std::vector<OffloadSource> kv_offload_sources(Sequence& sequence,
                                               size_t kv_begin,
                                               size_t kv_limit) {
   const uint32_t stride = static_cast<uint32_t>(leaf.block_size());
-  sequence.update_block_hashes(stride, leaf.options().hasher_type());
-  const Slice<XXH3Key> hashes = sequence.block_hashes(stride);
+  const Slice<XXH3Key> hashes =
+      sequence.block_hashes(stride, leaf.options().num_lookahead_tokens());
   const size_t kv_end = std::min(kv_limit, hashes.size());
   if (kv_end <= kv_begin || kv_end > blocks.size()) {
     return {};
@@ -445,8 +445,8 @@ std::vector<OffloadSource> swa_offload_sources(Sequence& sequence,
   const uint32_t stride = static_cast<uint32_t>(leaf.block_size());
   CHECK_GT(stride, 0u);
   CHECK_EQ(checkpoint_tokens % stride, 0u);
-  sequence.update_block_hashes(stride, leaf.options().hasher_type());
-  const Slice<XXH3Key> hashes = sequence.block_hashes(stride);
+  const Slice<XXH3Key> hashes =
+      sequence.block_hashes(stride, leaf.options().num_lookahead_tokens());
   const size_t end = checkpoint_tokens / stride;
   const size_t tail = swa_tail_blocks(end, leaf.options().swa_blocks_per_seq());
   if (end > std::min(blocks.size(), hashes.size())) {
@@ -485,15 +485,16 @@ std::vector<OffloadSource> linear_offload_sources(Sequence& sequence,
   if (!src.is_valid() || !row.has_value()) {
     return {};
   }
-  const auto hash =
-      sequence.block_hash_at(leaf.options().hasher_type(),
-                             checkpoint_index,
-                             static_cast<uint32_t>(leaf.block_size()));
-  if (!hash.has_value() ||
-      !leaf.probe_prefix_hits(Slice<XXH3Key>(*hash, 1)).empty()) {
+  const Slice<XXH3Key> hashes =
+      sequence.block_hashes(static_cast<uint32_t>(leaf.block_size()),
+                            leaf.options().num_lookahead_tokens());
+  if (checkpoint_index >= hashes.size() ||
+      !leaf.probe_prefix_hits(
+               hashes.slice(checkpoint_index, checkpoint_index + 1))
+           .empty()) {
     return {};
   }
-  return {{&src, *hash, *row}};
+  return {{&src, &hashes[checkpoint_index], *row}};
 }
 
 }  // namespace
@@ -930,10 +931,18 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
     XXH3Key hash;
   };
   std::vector<PendingLoad> pending;
+  const auto& groups = host_state.blocks();
+  pending.reserve(std::accumulate(groups.begin(),
+                                  groups.end(),
+                                  size_t{0},
+                                  [](size_t count, const auto& group) {
+                                    return count + group.second.size();
+                                  }));
   for (const auto& [type, entry] : host_manager->leaf_entries()) {
     const size_t block_size = entry.leaf->block_size();
     CHECK_GT(block_size, 0u);
-    const BlockHasherType hasher_type = entry.leaf->options().hasher_type();
+    const size_t num_lookahead_tokens =
+        entry.leaf->options().num_lookahead_tokens();
     auto& host_blocks = *host_state.mutable_blocks(type);
     auto& hbm_blocks = *hbm_state.mutable_blocks(type);
     if (type == BlockType::LINEAR) {
@@ -944,13 +953,15 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
         return;
       }
       const size_t checkpoint_index = host_cached_tokens / block_size - 1;
-      const auto checkpoint_hash = sequence->block_hash_at(
-          hasher_type, checkpoint_index, static_cast<uint32_t>(block_size));
-      if (!checkpoint_hash.has_value()) {
+      const Slice<XXH3Key> hashes = sequence->block_hashes(
+          static_cast<uint32_t>(block_size), num_lookahead_tokens);
+      if (checkpoint_index >= hashes.size()) {
         return;
       }
-      pending.push_back(
-          {type, &host_blocks.front(), &hbm_blocks.front(), **checkpoint_hash});
+      pending.push_back({type,
+                         &host_blocks.front(),
+                         &hbm_blocks.front(),
+                         hashes[checkpoint_index]});
       continue;
     }
 
@@ -962,6 +973,8 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
                   swa_tail_blocks(end_block,
                                   entry.leaf->options().swa_blocks_per_seq())
             : begin_block;
+    const Slice<XXH3Key> hashes = sequence->block_hashes(
+        static_cast<uint32_t>(block_size), num_lookahead_tokens);
     for (size_t block_index = begin_block; block_index < end_block;
          ++block_index) {
       if (block_index >= host_blocks.size() ||
@@ -973,15 +986,13 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
         }
         continue;
       }
-      const auto block_hash = sequence->block_hash_at(
-          hasher_type, block_index, static_cast<uint32_t>(block_size));
-      if (!block_hash.has_value()) {
+      if (block_index >= hashes.size()) {
         return;
       }
       pending.push_back({type,
                          &host_blocks[block_index],
                          &hbm_blocks[block_index],
-                         **block_hash});
+                         hashes[block_index]});
     }
   }
   if (pending.empty()) {

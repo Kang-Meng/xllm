@@ -367,7 +367,6 @@ TEST(CompositeBlockManagerTest, ExplicitPublicationEnablesHostOnlySharedMatch) {
   Sequence source = MakeTestSequence(0, std::vector<int32_t>(9, 7));
   source.host_kv_state().add_blocks(BlockType::KV,
                                     host.allocate_blocks(BlockType::KV, 2));
-  source.update_block_hashes(4, BlockHasherType::TEXT);
   auto& blocks = *source.host_kv_state().mutable_blocks(BlockType::KV);
   ASSERT_EQ(blocks.size(), 2u);
   for (size_t index = 0; index < blocks.size(); ++index) {
@@ -1716,7 +1715,6 @@ TEST_P(LinearStateWindowTest,
 
   ASSERT_TRUE(allocated.has_value());
   EXPECT_TRUE(allocated->empty());
-  EXPECT_TRUE(sequence.block_hashes(4).empty());
   // Both slots are exclusive and this step does not predict a checkpoint,
   // so the window swaps. The previous write becomes the read source.
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
@@ -3402,7 +3400,6 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheHitsSameImageAndTextOnly) {
   for (const bool with_image : {false, true}) {
     SCOPED_TRACE(with_image);
     BlockManager::Options options = make_v41_prefix_options();
-    options.hasher_type(BlockHasherType::MM);
     CompositeBlockManager manager(build_composite_leaves(options), options);
     const std::vector<int32_t> tokens(769, /*value=*/7);
     const MMData mm_data =
@@ -3435,7 +3432,6 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheUsesImageIdentityAtBlockBoundary) {
                           Case{512, 128, 512}}) {
     SCOPED_TRACE(test.offset);
     BlockManager::Options options = make_v41_prefix_options();
-    options.hasher_type(BlockHasherType::MM);
     CompositeBlockManager manager(build_composite_leaves(options), options);
     const std::vector<int32_t> tokens(769, /*value=*/7);
     publish_v41_prompt(
@@ -3460,7 +3456,6 @@ TEST_F(V41PrefixCacheTest, V41MMPrefixCacheUsesImageIdentityAtBlockBoundary) {
 
 TEST_F(V41PrefixCacheTest, V41MMPrefixCacheStillHashesTextSuffix) {
   BlockManager::Options options = make_v41_prefix_options();
-  options.hasher_type(BlockHasherType::MM);
   CompositeBlockManager manager(build_composite_leaves(options), options);
   const std::vector<int32_t> tokens(769, /*value=*/7);
   const MMData mm_data = make_image_mm_data(/*offset=*/0, /*length=*/512, 3);
@@ -3516,21 +3511,6 @@ TEST_F(V41SpecPrefixCacheTest, SpecKeepsAllPrefixLeavesEnabled) {
   for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
     EXPECT_TRUE(
         block_test::leaf_of(manager, type)->options().enable_prefix_cache());
-  }
-}
-
-TEST_F(V41SpecPrefixCacheTest, SpecAllowsMMWithoutLookahead) {
-  BlockManager::Options options = make_v41_prefix_options();
-  options.num_speculative_tokens(5).hasher_type(BlockHasherType::MM);
-  CompositeBlockManager manager(build_composite_leaves(options), options);
-  EXPECT_EQ(manager.leaf_combination(),
-            CompositeBlockManager::LeafCombination::SWA_KV);
-  ASSERT_EQ(manager.leaf_entries().size(), 2u);
-  for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
-    const BlockManager* leaf = block_test::leaf_of(manager, type);
-    ASSERT_NE(leaf, nullptr);
-    EXPECT_TRUE(leaf->options().enable_prefix_cache());
-    EXPECT_EQ(leaf->options().hasher_type(), BlockHasherType::MM);
   }
 }
 

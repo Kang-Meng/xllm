@@ -333,9 +333,10 @@ bool LLMEngine::initialize_kv_cache() {
   BlockManagerPool::Options block_options;
   block_options
       .block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
-      .hasher_type(mtp_hasher_type(BlockHasherType::TEXT,
-                                   options_.num_speculative_tokens(),
-                                   options_.speculative_algorithm()))
+      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
+          options_.num_speculative_tokens(),
+          options_.speculative_algorithm(),
+          options_.is_draft_engine()))
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.cache_store_enabled())
@@ -835,7 +836,7 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     // LINEAR leaf inside allocate_for_sequence (scheduler-side), so the builder
     // below already sees the rotated live slot -- no apply step is needed here.
     batched_inputs.emplace_back(std::move(batch[dp_rank].prepare_forward_input(
-        args_, threadpool_.get(), cp_size_)));
+        args_, threadpool_.get(), cp_size_, options_.speculative_algorithm())));
     const BatchForwardType& current_batch_forward_type =
         batched_inputs[dp_rank].input_params.meta.batch_forward_type;
     dp_global_token_nums[dp_rank] =

@@ -164,23 +164,11 @@ void scatter_rows_by_prepared_slot(torch::Tensor& cache,
   const int64_t cache_rows = cache_2d.size(0);
   const int64_t max_slot = valid_slots.max().item<int64_t>();
   CHECK_LT(max_slot, cache_rows)
-      << "scatter_rows_by_slot slot index out of range: max_slot=" << max_slot
-      << ", cache_rows=" << cache_rows << ", value_shape=" << value.sizes();
+      << "scatter_rows_by_prepared_slot index out of range: max_slot="
+      << max_slot << ", cache_rows=" << cache_rows
+      << ", value_shape=" << value.sizes();
   // Write the valid rows into the flattened cache view.
   cache_2d.index_copy_(/*dim=*/0, valid_slots, valid_values);
-}
-
-void scatter_rows_by_slot(torch::Tensor& cache,
-                          const torch::Tensor& slot_mapping,
-                          const torch::Tensor& value) {
-  if (!cache.defined() || !slot_mapping.defined() || !value.defined()) {
-    return;
-  }
-
-  torch::Tensor value_2d = value.reshape({-1, value.size(value.dim() - 1)});
-  SlotScatterPlan plan =
-      prepare_slot_scatter_plan(slot_mapping, value_2d.size(0), cache.device());
-  scatter_rows_by_prepared_slot(cache, plan, value);
 }
 
 torch::Tensor apply_partial_rope(torch::Tensor q,

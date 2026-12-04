@@ -18,13 +18,16 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from xllm.python.model_executor.model_output import ModelOutput
+
+if TYPE_CHECKING:
+    from xllm.python.model_executor.forward_context import LayerSynchronizer
 
 
 @dataclass
@@ -112,6 +115,7 @@ class RuntimeTestExecutor:
         del args, kwargs
         self.model = model
         self.config = config
+        self.caches: Any = None
 
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         del kv_page_size
@@ -121,7 +125,18 @@ class RuntimeTestExecutor:
         del enabled
 
     def bind_kv_caches(self, caches: Any) -> None:
-        del caches
+        self.caches = caches
+
+    def write_context_kv(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        synchronizer: LayerSynchronizer | None,
+    ) -> bool:
+        """Drive the test model's synchronous context-cache trace."""
+        self.model.write_context_kv(hidden, positions, slots, self.caches, synchronizer)
+        return True
 
     def execute(self, tokens: torch.Tensor, positions: torch.Tensor, *args: Any, **kwargs: Any) -> ModelOutput:
         del args, kwargs

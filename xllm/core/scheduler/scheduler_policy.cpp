@@ -1530,8 +1530,8 @@ bool SchedulerPolicy::should_wait_for_decode_restore(
   }
 
   return state.options.num_speculative_tokens() == 0 ||
-         ::xllm::SpeculativeConfig::get_instance().speculative_algorithm() ==
-             "MTP";
+         SpeculativeConfig::is_mtp_algorithm(
+             state.options.speculative_algorithm());
 }
 
 bool SchedulerPolicy::requires_multimodal_recompute(Request& request) const {

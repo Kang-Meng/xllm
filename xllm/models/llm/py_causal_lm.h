@@ -89,12 +89,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                        const torch::Tensor& seleted_idxes,
                        torch::Tensor& out_hidden) override;
 
-  ModelOutput write_context_kv(const torch::Tensor& target_hidden,
-                               const torch::Tensor& positions,
-                               const torch::Tensor& device_cache_slots,
-                               std::vector<KVCache>& kv_caches,
-                               const ModelInputParams& input_params) override;
-
   DFlash2CandidateOutput dflash2_candidates(
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,
@@ -153,9 +147,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   pybind11::dict build_config_dict(
       const ParallelArgs& parallel_args,
       const SpeculativeRuntimeConfig& speculative_runtime_config) const;
-  const pybind11::object& get_or_build_python_kv_caches(
-      std::vector<KVCache>& kv_caches);
-
   ModelArgs model_args_;
   torch::TensorOptions options_;
   torch::Device device_;
@@ -188,7 +179,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
   pybind11::object py_model_;
   pybind11::object config_dict_;
-  pybind11::object python_kv_caches_;
   std::unordered_map<int32_t, bool> last_prepare_expert_weight_ok_;
   c10::intrusive_ptr<c10d::Work> eplb_p2p_work_;
 

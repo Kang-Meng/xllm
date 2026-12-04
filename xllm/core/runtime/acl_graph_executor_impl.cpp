@@ -1188,7 +1188,8 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
     const int64_t query_width =
         options_.is_draft_engine()
             ? 1
-            : static_cast<int64_t>(options_.num_speculative_tokens()) + 1;
+            : SpeculativeConfig::num_decode_tokens_per_req(
+                  options_.num_speculative_tokens());
     graph_capture_sizes_ =
         runtime::get_decode_graph_capture_sizes(options_, query_width);
     LOG(INFO) << "ACL graph effective capture token rows="
@@ -1212,46 +1213,6 @@ AclGraphExecutorImpl::AclGraphExecutorImpl(CausalLM* model,
     slot.graph_pool = c10_npu::graph_pool_handle();
     slot.atb_workspace = std::make_unique<AtbGraphWorkspace>(device_);
   }
-}
-
-size_t AclGraphExecutorImpl::get_graph_count() const {
-  size_t graph_count = 0;
-  for (int32_t slot_idx = 0; slot_idx < graph_slot_count_; ++slot_idx) {
-    graph_count += graph_slots_[slot_idx].graphs.size();
-  }
-  return graph_count;
-}
-
-size_t AclGraphExecutorImpl::get_graph_memory_pool_count() {
-  std::vector<c10_npu::MempoolId_t> memory_pools;
-  memory_pools.reserve(graph_slot_count_);
-  for (int32_t slot_idx = 0; slot_idx < graph_slot_count_; ++slot_idx) {
-    for (auto& [graph_key, graph] : graph_slots_[slot_idx].graphs) {
-      (void)graph_key;
-      const c10_npu::MempoolId_t memory_pool = graph->memory_pool();
-      if (std::find(memory_pools.begin(), memory_pools.end(), memory_pool) ==
-          memory_pools.end()) {
-        memory_pools.emplace_back(memory_pool);
-      }
-    }
-  }
-  return memory_pools.size();
-}
-
-size_t AclGraphExecutorImpl::get_graph_capture_stream_count() const {
-  std::vector<int64_t> stream_ids;
-  stream_ids.reserve(graph_slot_count_);
-  for (int32_t slot_idx = 0; slot_idx < graph_slot_count_; ++slot_idx) {
-    for (const auto& [graph_key, graph] : graph_slots_[slot_idx].graphs) {
-      (void)graph_key;
-      const int64_t stream_id = graph->capture_stream_id();
-      if (std::find(stream_ids.begin(), stream_ids.end(), stream_id) ==
-          stream_ids.end()) {
-        stream_ids.emplace_back(stream_id);
-      }
-    }
-  }
-  return stream_ids.size();
 }
 
 // Main execution method with graph optimization for decode phase
@@ -1380,9 +1341,10 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   // Keep actual n_tokens for replay output slicing.
   const uint32_t n_tokens = tokens_tensor.size(/*dim=*/0);
   const uint32_t query_width =
-      static_cast<uint32_t>(
-          options_.is_draft_engine() ? 0 : options_.num_speculative_tokens()) +
-      1;
+      options_.is_draft_engine()
+          ? 1
+          : static_cast<uint32_t>(SpeculativeConfig::num_decode_tokens_per_req(
+                options_.num_speculative_tokens()));
   const uint32_t local_batch_size = n_tokens / query_width;
   const uint32_t max_local_batch_size = max_local_num_tokens / query_width;
 

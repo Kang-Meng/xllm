@@ -288,7 +288,6 @@ void AsyncResponseProcessor::process_stream_request(
   CHECK(request->state().stream) << "request is not a streaming request";
 
   std::vector<size_t> indexes;
-  std::vector<size_t> num_tokens;
   bool is_all_seqs_closed = true;
   for (size_t i = 0; i < request->sequences().size(); ++i) {
     auto& seq = request->sequences()[i];
@@ -301,7 +300,6 @@ void AsyncResponseProcessor::process_stream_request(
     // check if the sequence has enough tokens to output
     if (seq->has_new_tokens_generated() || seq->finished()) {
       indexes.push_back(i);
-      num_tokens.push_back(seq->num_tokens());
     }
 
     // close the sequence after sending finish reason
@@ -311,22 +309,17 @@ void AsyncResponseProcessor::process_stream_request(
   }
 
   if (!is_all_seqs_closed) {
-    // output the delta text til the end of the sequence to the client
-
     auto runnable = [cancel_request = cancel_request_,
                      request,
                      this,
-                     indexes = std::move(indexes),
-                     num_tokens = std::move(num_tokens)]() {
+                     indexes = std::move(indexes)]() {
       AUTO_COUNTER(responsing_latency_seconds_stream);
 
       RequestOutput req_output;
       req_output.request_id = request->request_id();
-      for (size_t i = 0; i < indexes.size(); ++i) {
-        const size_t index = indexes[i];
-        const size_t size = num_tokens[i];
+      for (const size_t index : indexes) {
         auto& seq = request->sequences()[index];
-        auto seq_output = seq->generate_streaming_output(size, *tokenizer_);
+        auto seq_output = seq->generate_streaming_output(*tokenizer_);
         if (seq_output.has_value()) {
           req_output.outputs.push_back(std::move(seq_output.value()));
         }
@@ -352,7 +345,6 @@ void AsyncResponseProcessor::batch_process_stream_requests(
     CHECK(request->state().stream) << "request is not a streaming request";
 
     std::vector<size_t> indexes;
-    std::vector<size_t> num_tokens;
     for (size_t i = 0; i < request->sequences().size(); ++i) {
       auto& seq = request->sequences()[i];
       if (seq->is_closed()) {
@@ -363,7 +355,6 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       // check if the sequence has enough tokens to output
       if (seq->has_new_tokens_generated() || seq->finished()) {
         indexes.push_back(i);
-        num_tokens.push_back(seq->num_tokens());
       }
 
       // close the sequence after sending finish reason
@@ -372,26 +363,21 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       }
     }
 
-    // output the delta text til the end of the sequence to the client
     auto runnable = [this,
                      counter,
                      request,
                      indexes = std::move(indexes),
-                     num_tokens = std::move(num_tokens),
                      req_output = &request_outputs[i]]() mutable {
       AUTO_COUNTER(responsing_latency_seconds_stream);
       const absl::Time response_start_time = absl::Now();
 
-      // RequestOutput req_output;
       req_output->request_id = request->request_id();
       req_output->service_request_id = request->service_request_id();
       req_output->target_xservice_addr = request->source_xservice_addr();
-      for (size_t i = 0; i < indexes.size(); ++i) {
-        const size_t index = indexes[i];
-        const size_t size = num_tokens[i];
+      for (const size_t index : indexes) {
         auto& seq = request->sequences()[index];
 
-        auto seq_output = seq->generate_streaming_output(size, *tokenizer_);
+        auto seq_output = seq->generate_streaming_output(*tokenizer_);
         if (seq_output.has_value()) {
           req_output->outputs.push_back(std::move(seq_output.value()));
         }

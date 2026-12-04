@@ -17,17 +17,14 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
-#include "executor.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
-#include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
 #include "framework/parallel_state/parallel_args.h"
-#include "framework/quant_args.h"
-#include "framework/state_dict/state_dict.h"
 #include "options.h"
 #include "platform/device.h"
 #include "runtime/worker_impl.h"
@@ -98,16 +95,10 @@ class LLMWorkerImpl : public WorkerImpl {
         hidden_states, unary_logits, anchor_token_ids);
   }
 
-  // DFlash-specific delegate: eagerly project target hidden into the draft's
-  // per-layer KV cache. Runs outside the executor because the pass has no
-  // attention and its shape doesn't match the decode graph. See CausalLM.
-  ModelOutput write_context_kv(const torch::Tensor& target_hidden,
-                               const torch::Tensor& positions,
-                               const torch::Tensor& device_cache_slots,
-                               const ModelInputParams& input_params) {
-    return model_->write_context_kv(
-        target_hidden, positions, device_cache_slots, kv_caches_, input_params);
-  }
+  bool write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const ModelInputParams& params);
 
  protected:
   std::unique_ptr<BeamSearcher> beam_searcher_;

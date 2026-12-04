@@ -292,7 +292,7 @@ class MPMCThreadPool final {
   moodycamel::ConcurrentQueue<Runnable> global_queue_;
 
   // Wakeup carrier: one semaphore per worker. `schedule` broadcasts to all.
-  std::vector<std::unique_ptr<moodycamel::LightweightSemaphore>> sems_;
+  std::vector<std::unique_ptr<moodycamel::LightweightSemaphore>> semaphores_;
 
   // Flips to true in the destructor to make idle workers exit.
   std::atomic<bool> stopped_{false};

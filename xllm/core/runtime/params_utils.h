@@ -100,20 +100,6 @@ bool proto_to_storage_prefetch_request(
     const proto::PrefetchRequest& proto_request,
     StoragePrefetchRequest* request);
 
-bool dit_forward_input_to_proto(const DiTForwardInput& dit_inputs,
-                                proto::DiTForwardInput* pb_dit_inputs);
-
-bool generation_params_to_proto(
-    const DiTGenerationParams& dit_generation_params,
-    proto::DiTGenerationParams* pb_dit_generation_params);
-
-bool proto_to_dit_forward_input(const proto::DiTForwardInput& pb_dit_inputs,
-                                DiTForwardInput& dit_inputs);
-
-bool proto_to_generation_params(
-    const proto::DiTGenerationParams& pb_dit_generation_params,
-    DiTGenerationParams& dit_generation_params);
-
 bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
                                  DiTForwardOutput& dit_outputs);
 

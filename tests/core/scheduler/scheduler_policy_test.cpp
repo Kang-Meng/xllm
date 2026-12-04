@@ -41,7 +41,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/speculative/mtp_async_input_builder.h"
 #include "core/scheduler/async_response_processor.h"
@@ -1512,8 +1511,6 @@ TEST(SchedulerPolicyTest, LinearTailPrefillPreservesKvSplitBoundaries) {
           const Slice<Block> linear_blocks =
               sequence->kv_state().blocks(BlockType::LINEAR);
           ASSERT_EQ(linear_blocks.size(), 2u);
-          sequence->update_block_hashes(kEffectiveBlockSize,
-                                        BlockHasherType::TEXT);
           const size_t hash_index = cached_tokens / kEffectiveBlockSize - 1;
           const Slice<XXH3Key> hashes =
               sequence->block_hashes(kEffectiveBlockSize);
@@ -1947,8 +1944,6 @@ TEST(SchedulerPolicyTest, MtpOverlapReservationControlsAdmissionAndPages) {
                             {kDecodeBudget, 1},
                             {2 * kDecodeBudget - 1, 2},
                             {2 * kDecodeBudget, 2}};
-  ScopedConfigValue<std::string> algorithm(
-      SpeculativeConfig::get_instance().speculative_algorithm(), "MTP");
   for (const TestCase& test_case : cases) {
     SCOPED_TRACE(test_case.token_budget);
     ResourceTestEngine engine(/*num_blocks=*/64, kPageSize);
@@ -1958,7 +1953,8 @@ TEST(SchedulerPolicyTest, MtpOverlapReservationControlsAdmissionAndPages) {
                                  kDraftTokens,
                                  /*max_tokens_per_chunk_for_prefill=*/16,
                                  /*dp_size=*/1);
-    options.enable_schedule_overlap(true);
+    options.enable_schedule_overlap(/*value=*/true)
+        .speculative_algorithm(/*value=*/"MTP");
     scheduler_test::ContinuousSchedulerAdapter scheduler(&engine, options);
     auto requests = generate_request(
         std::vector<int32_t>(test_case.request_count, kScheduledTokens - 1),
@@ -4579,14 +4575,13 @@ void check_best_of_schedule(int32_t prompt_length,
                             int32_t media_end,
                             bool metadata_only,
                             bool finished_source) {
-  for (BlockHasherType hasher :
-       {BlockHasherType::MM, BlockHasherType::MTP_MM}) {
+  for (size_t num_lookahead_tokens : {0u, 1u}) {
     BlockManagerPool::Options pool_options;
     pool_options.num_blocks(32)
         .block_size(4)
         .max_seqs_per_batch(16)
         .enable_prefix_cache(true)
-        .hasher_type(hasher);
+        .num_lookahead_tokens(num_lookahead_tokens);
     const int32_t dp_size = metadata_only ? 2 : 1;
     const int32_t rank = dp_size - 1;
     BlockManagerPool pool(pool_options.dp_size(dp_size));

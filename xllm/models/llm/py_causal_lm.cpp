@@ -97,37 +97,6 @@ int64_t python_qwen3_5_mega_moe_max_num_tokens_per_rank(
 
 }  // namespace detail
 
-namespace {
-
-// Positional tuple form of a ``LayerCache`` (see
-// xllm/python/attention/backend.py::_LAYER_CACHE_SLOTS). The order is a
-// cross-language contract: every slot must be passed through, otherwise a model
-// that reads a trailing slot sees ``None`` and silently skips its cache (the
-// DSpark draft reads its SWA pool from slot 5). Getters a cache does not own
-// return an empty tensor, which ``optional_tensor`` maps back to ``None``, so
-// models using only the leading slots keep the exact same Python objects.
-py::list build_python_kv_caches(std::vector<KVCache>& kv_caches) {
-  py::list python_caches;
-  for (KVCache& kv_cache : kv_caches) {
-    python_caches.append(py::make_tuple(
-        optional_tensor(kv_cache.get_k_cache()),
-        optional_tensor(kv_cache.get_v_cache()),
-        optional_tensor(kv_cache.get_index_cache()),
-        optional_tensor(kv_cache.get_conv_cache()),
-        optional_tensor(kv_cache.get_ssm_cache()),
-        optional_tensor(kv_cache.get_swa_cache()),
-        optional_tensor(kv_cache.get_compress_kv_state()),
-        optional_tensor(kv_cache.get_compress_score_state()),
-        optional_tensor(kv_cache.get_compress_index_kv_state()),
-        optional_tensor(kv_cache.get_compress_index_score_state()),
-        optional_tensor(kv_cache.get_indexer_cache_scale()),
-        optional_tensor(kv_cache.get_kpool_tail())));
-  }
-  return python_caches;
-}
-
-}  // namespace
-
 PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
     : model_args_(context.get_model_args()),
       options_(context.get_tensor_options()),
@@ -544,7 +513,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
 }
 
 PyCausalLM::~PyCausalLM() {
-  clear_python_object(python_kv_caches_);
   // Deterministic release of a DP-shared Engram host table before the Python
   // model is dropped. The Python side owns the shared segments and exposes
   // ``close_host_offload``; it runs no collective, so it is safe here.
@@ -571,14 +539,6 @@ PyCausalLM::~PyCausalLM() {
 #if defined(USE_NPU)
   mega_moe_comm_resource_.reset();
 #endif
-}
-
-const py::object& PyCausalLM::get_or_build_python_kv_caches(
-    std::vector<KVCache>& kv_caches) {
-  if (!python_kv_caches_) {
-    python_kv_caches_ = build_python_kv_caches(kv_caches);
-  }
-  return python_kv_caches_;
 }
 
 py::dict PyCausalLM::build_config_dict(
@@ -781,32 +741,6 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   }
   out_hidden = hidden_states;
   return logits(hidden_states, seleted_idxes);
-}
-
-ModelOutput PyCausalLM::write_context_kv(
-    const torch::Tensor& target_hidden,
-    const torch::Tensor& positions,
-    const torch::Tensor& device_cache_slots,
-    std::vector<KVCache>& kv_caches,
-    const ModelInputParams& input_params) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  py::object layer_synchronizer = py::none();
-#if defined(USE_NPU)
-  if (input_params.parallel.layer_synchronizer != nullptr) {
-    layer_synchronizer = py::cast(input_params.parallel.layer_synchronizer);
-  }
-#endif
-  const py::object& python_kv_caches = get_or_build_python_kv_caches(kv_caches);
-  py::object output = py_model_.attr("write_context_kv")(target_hidden,
-                                                         positions,
-                                                         device_cache_slots,
-                                                         python_kv_caches,
-                                                         layer_synchronizer);
-  if (output.is_none()) {
-    return ModelOutput();
-  }
-  return ModelOutput(output.cast<torch::Tensor>());
 }
 
 torch::Tensor PyCausalLM::dspark_markov_bias(

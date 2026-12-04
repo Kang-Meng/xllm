@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstring>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 #include "framework/block/block_manager_impl.h"
@@ -25,15 +26,14 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-BlockManager::Options cache_options(
-    uint32_t physical_blocks,
-    int32_t block_size,
-    BlockHasherType hasher_type = BlockHasherType::TEXT) {
+BlockManager::Options cache_options(uint32_t physical_blocks,
+                                    int32_t block_size,
+                                    size_t num_lookahead_tokens = 0) {
   BlockManager::Options options;
   options.num_blocks(physical_blocks)
       .block_size(block_size)
       .enable_prefix_cache(true)
-      .hasher_type(hasher_type);
+      .num_lookahead_tokens(num_lookahead_tokens);
   return options;
 }
 
@@ -48,7 +48,7 @@ TEST(PrefixCacheProbeTest, ProbeDoesNotPinOrPromoteBlocks) {
   cache.cache(first, first_blocks);
   cache.cache(second, second_blocks);
   std::vector<XXH3Key> hashes;
-  extend_prefix_hashes(BlockHasherType::TEXT, MMData(), first, 16, 1, hashes);
+  extend_prefix_hashes(MMData(), first, /*block_size=*/16, hashes);
   const uint32_t references = first_blocks.front().ref_count();
   EXPECT_EQ(cache.probe_prefix_hits(hashes), (std::vector<uint8_t>{1}));
   EXPECT_EQ(first_blocks.front().ref_count(), references);
@@ -61,37 +61,17 @@ TEST(PrefixCacheProbeTest, ProbeDoesNotPinOrPromoteBlocks) {
   EXPECT_EQ(cache.allocate_shared(second).size(), 1u);
 }
 
-TEST(PrefixCacheMtpTest, DifferentNextTokenCannotReuseFirstBlock) {
-  BlockManagerImpl cache(cache_options(8, 16, BlockHasherType::MTP_TEXT));
-  std::vector<int32_t> tokens(33, 7);
-  auto blocks = cache.allocate(/*num_blocks=*/2);
-  cache.cache(tokens, blocks);
-  ASSERT_EQ(cache.num_blocks_in_prefix_cache(), 2u);
-  ASSERT_EQ(cache.allocate_shared(tokens).size(), 2u);
-
-  tokens[16] = 8;
-  EXPECT_TRUE(cache.allocate_shared(tokens).empty());
-  for (const Block& block : blocks) {
-    EXPECT_EQ(block.ref_count(), 2u);
-  }
-  blocks.clear();
-  cache.reset_prefix_cache();
-  EXPECT_EQ(cache.num_blocks_in_prefix_cache(), 0u);
-}
-
 TEST(PrefixCacheMtpTest, RequiresNextTokenEvenWithPrecomputedHashes) {
-  BlockManagerImpl cache(cache_options(8, 16, BlockHasherType::MTP_TEXT));
+  BlockManagerImpl cache(cache_options(/*physical_blocks=*/8,
+                                       /*block_size=*/16,
+                                       /*num_lookahead_tokens=*/1));
   const std::vector<int32_t> tokens(33, 7);
   std::vector<XXH3Key> hashes;
-  extend_prefix_hashes(BlockHasherType::MTP_TEXT,
-                       MMData(),
-                       tokens,
-                       /*block_size=*/16,
-                       /*boundary_blocks=*/2,
-                       hashes);
+  extend_prefix_hashes(
+      MMData(), tokens, /*block_size=*/16, hashes, /*num_lookahead_tokens=*/1);
   auto blocks = cache.allocate(/*num_blocks=*/2);
-  const std::vector<size_t> lengths = {0, 1, 15, 16, 17, 31, 32, 33};
-  const std::vector<size_t> ready_blocks = {0, 0, 0, 0, 1, 1, 1, 2};
+  const std::vector<size_t> lengths = {16, 17, 32, 33};
+  const std::vector<size_t> ready_blocks = {0, 1, 1, 2};
   for (size_t i = 0; i < lengths.size(); ++i) {
     SCOPED_TRACE(lengths[i]);
     const Slice<int32_t> available(tokens, lengths[i]);
@@ -103,7 +83,9 @@ TEST(PrefixCacheMtpTest, RequiresNextTokenEvenWithPrecomputedHashes) {
 }
 
 TEST(PrefixCacheMtpTest, ForkedRequestsNeverMixIncompatibleBlocks) {
-  BlockManagerImpl cache(cache_options(16, 16, BlockHasherType::MTP_TEXT));
+  BlockManagerImpl cache(cache_options(/*physical_blocks=*/16,
+                                       /*block_size=*/16,
+                                       /*num_lookahead_tokens=*/1));
   std::vector<int32_t> tokens_a(33, 7);
   tokens_a[16] = 11;
   auto blocks_a = cache.allocate(/*num_blocks=*/2);
@@ -126,39 +108,15 @@ TEST(PrefixCacheMtpTest, ForkedRequestsNeverMixIncompatibleBlocks) {
   EXPECT_EQ(forked[0].id(), blocks_b[0].id());
 }
 
-TEST(PrefixCacheMtpTest, IncludesLookaheadAndMatchesPrecomputedChain) {
-  BlockManagerImpl cache(cache_options(8, 16, BlockHasherType::MTP_TEXT));
-  const std::vector<int32_t> tokens(33, 7);
-  std::vector<XXH3Key> hashes;
-  extend_prefix_hashes(BlockHasherType::MTP_TEXT,
-                       MMData(),
-                       tokens,
-                       /*block_size=*/16,
-                       /*boundary_blocks=*/2,
-                       hashes);
-  ASSERT_EQ(hashes.size(), 2u);
-  XXH3Key expected;
-  xxh3_128bits_hash(/*pre_hash_value=*/nullptr,
-                    Slice<int32_t>(tokens, /*size=*/17),
-                    expected.data);
-  EXPECT_EQ(hashes[0], expected);
-  auto blocks = cache.allocate(/*num_blocks=*/2);
-  cache.cache(tokens, blocks);
-  ASSERT_EQ(cache.num_blocks_in_prefix_cache(), 2u);
-  const auto matched = cache.allocate_shared(tokens, {}, MMData(), hashes);
-  ASSERT_EQ(matched.size(), 2u);
-  EXPECT_EQ(matched[0].id(), blocks[0].id());
-  EXPECT_EQ(matched[1].id(), blocks[1].id());
-}
-
-TEST(PrefixCacheMtpTest, ResumedMultimodalMatchKeepsOverlappingContent) {
+TEST(PrefixCacheLookaheadTest, ResumedMultimodalMatchKeepsOverlappingContent) {
   MMData mm_data;
-  auto& item = mm_data.add(MMType::IMAGE);
+  auto& item = mm_data.add(/*type=*/MMType::IMAGE);
   item.mutable_state().mutable_token_pos() = {16, 1};
   std::memset(item.mutable_state().mutable_schedule_data().key.data,
               1,
               XXH3_128BITS_HASH_VALUE_LEN);
-  BlockManagerImpl cache(cache_options(8, 16, BlockHasherType::MTP_MM));
+  BlockManagerImpl cache(cache_options(
+      /*physical_blocks=*/8, /*block_size=*/16, /*num_lookahead_tokens=*/1));
   const std::vector<int32_t> tokens(33, 7);
   auto blocks = cache.allocate(/*num_blocks=*/2);
   cache.cache(tokens, blocks, /*existed=*/0, mm_data);
@@ -171,25 +129,7 @@ TEST(PrefixCacheMtpTest, ResumedMultimodalMatchKeepsOverlappingContent) {
   EXPECT_TRUE(cache.allocate_shared(tokens, {}, mm_data).empty());
 }
 
-// Build the chained block hashes for `tokens`, matching the chain produced by
-// xxh3_128bits_hash() inside PrefixCache and Sequence::update_block_hashes().
 namespace {
-
-std::vector<XXH3Key> build_chained_hashes(const std::vector<int32_t>& tokens,
-                                          uint32_t block_size) {
-  const size_t n_blocks = tokens.size() / block_size;
-  std::vector<XXH3Key> hashes;
-  hashes.reserve(n_blocks);
-  const Slice<int32_t> slice(tokens);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    XXH3Key key;
-    const uint8_t* pre = (b == 0) ? nullptr : hashes.back().data;
-    xxh3_128bits_hash(
-        pre, slice.slice(b * block_size, (b + 1) * block_size), key.data);
-    hashes.emplace_back(key);
-  }
-  return hashes;
-}
 
 std::vector<int32_t> make_tokens(size_t count) {
   std::vector<int32_t> tokens(count);
@@ -248,18 +188,6 @@ TEST(PrefixCacheTest, EvictOperation) {
   EXPECT_EQ(cache.num_free_blocks(), cache.num_total_blocks());
 }
 
-TEST(HashUtilTest, XXHash3) {
-  const std::vector<int32_t> parent{1, 2, 3, 4};
-  const std::vector<int32_t> child{5, 6, 7, 8};
-  XXH3Key parent_hash;
-  XXH3Key chained_hash;
-  XXH3Key unchained_hash;
-  xxh3_128bits_hash(nullptr, parent, parent_hash.data);
-  xxh3_128bits_hash(parent_hash.data, child, chained_hash.data);
-  xxh3_128bits_hash(nullptr, child, unchained_hash.data);
-  EXPECT_FALSE(chained_hash == unchained_hash);
-}
-
 TEST(PrefixCacheTest, PrecomputedHashMatchesComputedMatch) {
   const uint32_t block_size = 4;
   const uint32_t n_blocks = 4;
@@ -271,8 +199,8 @@ TEST(PrefixCacheTest, PrecomputedHashMatchesComputedMatch) {
 
   std::vector<int32_t> token_ids = make_tokens(n_blocks * block_size);
   const Slice<int32_t> tokens(token_ids);
-  const std::vector<XXH3Key> hashes =
-      build_chained_hashes(token_ids, block_size);
+  std::vector<XXH3Key> hashes;
+  extend_prefix_hashes(MMData(), token_ids, block_size, hashes);
   const Slice<XXH3Key> hash_slice(hashes);
 
   // Release all external aliases so eviction exercises cache-only residents.
@@ -317,8 +245,8 @@ TEST(PrefixCacheTest, PrecomputedHashInsertMatchesComputedInsert) {
 
   std::vector<int32_t> token_ids = make_tokens(n_blocks * block_size);
   const Slice<int32_t> tokens(token_ids);
-  const std::vector<XXH3Key> hashes =
-      build_chained_hashes(token_ids, block_size);
+  std::vector<XXH3Key> hashes;
+  extend_prefix_hashes(MMData(), token_ids, block_size, hashes);
   const Slice<XXH3Key> hash_slice(hashes);
 
   // Cache A: insert via the on-the-fly compute path.

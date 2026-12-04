@@ -45,15 +45,8 @@ using Clock = LinearPrefixAdmissionPolicy::Clock;
 
 std::vector<XXH3Key> prompt_hashes(const std::vector<int32_t>& tokens,
                                    size_t block_size = 4) {
-  const size_t blocks = tokens.size() / block_size;
   std::vector<XXH3Key> hashes;
-  hashes.reserve(blocks);
-  extend_prefix_hashes(BlockHasherType::TEXT,
-                       MMData(),
-                       Slice<int32_t>(tokens),
-                       block_size,
-                       blocks,
-                       hashes);
+  extend_prefix_hashes(MMData(), tokens, block_size, hashes);
   return hashes;
 }
 
@@ -1206,72 +1199,36 @@ TEST_F(LinearPrefixCheckpointTest,
   EXPECT_EQ(probe.linear_prefix_checkpoint_tokens().value(), 0u);
 }
 
-TEST_F(LinearPrefixCheckpointTest,
-       HotFrontUsesInjectedHasherWithoutClearingOtherStrides) {
-  for (BlockHasherType hasher_type : {BlockHasherType::TEXT,
-                                      BlockHasherType::MM,
-                                      BlockHasherType::MTP_TEXT,
-                                      BlockHasherType::MTP_MM}) {
-    policy_ = std::make_unique<LinearPrefixAdmissionPolicy>(
-        4,
-        LinearPrefixAdmissionPolicy::Options{.chunk_size = 16,
-                                             .hasher_type = hasher_type});
-    std::vector<int32_t> tokens(20, 2);
-    std::fill_n(tokens.begin(), 9, 1);
-    Sequence first = make_sequence(0, tokens);
-    std::fill(tokens.begin() + 9, tokens.end(), 3);
-    Sequence second = make_sequence(1, tokens);
-    std::fill(tokens.begin() + 9, tokens.end(), 4);
-    Sequence third = make_sequence(2, tokens);
-    std::fill(tokens.begin() + 9, tokens.end(), 5);
-    Sequence fourth = make_sequence(3, tokens);
-    first.update_block_hashes(8, hasher_type);
-    ASSERT_EQ(first.block_hashes(8).size(), 2u);
-    const XXH3Key original_hash = first.block_hashes(8)[0];
-    for (Sequence* observed : {&first, &second, &third, &fourth}) {
-      policy_->plan_checkpoint(observed);
-      observed->kv_state().set_kv_cache_tokens_num(tokens.size());
-    }
-    ASSERT_EQ(first.block_hashes(8).size(), 2u);
-    EXPECT_TRUE(FixedStringKeyEqual{}(first.block_hashes(8)[0], original_hash));
-    std::fill(tokens.begin() + 9, tokens.end(), 6);
-    Sequence probe = make_sequence(4, tokens);
-    probe.update_block_hashes(8, hasher_type);
-    EXPECT_EQ(policy_->plan_checkpoint(&probe), 8u);
-    ASSERT_EQ(probe.block_hashes(8).size(), 2u);
-    EXPECT_TRUE(FixedStringKeyEqual{}(probe.block_hashes(8)[0], original_hash));
-  }
-}
-
 TEST_F(LinearPrefixCheckpointTest, MtpHotFrontExcludesUnavailableLookahead) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
-  for (BlockHasherType hasher_type :
-       {BlockHasherType::MTP_TEXT, BlockHasherType::MTP_MM}) {
-    BlockManagerPool::Options options = make_linear_state_pool_options(32);
-    options.hasher_type(hasher_type);
-    block_test::TestBlockManagerPool pool(options);
-    policy_ = std::make_unique<LinearPrefixAdmissionPolicy>(
-        4,
-        LinearPrefixAdmissionPolicy::Options{.chunk_size = 16,
-                                             .hasher_type = hasher_type});
-    Sequence first = make_sequence(0, std::vector<int32_t>(8, 1));
-    Sequence second = make_sequence(1, std::vector<int32_t>(8, 1));
-    for (Sequence* observed : {&first, &second}) {
-      policy_->plan_checkpoint(observed);
-      ASSERT_TRUE(pool.allocate(observed, 8));
-      observed->kv_state().set_kv_cache_tokens_num(8);
-      pool.cache(observed);
-      EXPECT_EQ(observed->block_hashes(4).size(), 1u);
-    }
-    Sequence probe = make_sequence(2, std::vector<int32_t>(8, 1));
-    EXPECT_EQ(policy_->plan_checkpoint(&probe), 0u);
-    EXPECT_EQ(probe.block_hashes(4).size(), 1u);
-    policy_->plan_checkpoint(&first);
-    pool.deallocate(&first);
-    policy_->plan_checkpoint(&second);
-    pool.deallocate(&second);
+  constexpr size_t kLookahead = 1;
+  constexpr uint32_t kBlockSize = 4;
+  const std::vector<int32_t> prompt(2 * kBlockSize, /*value=*/1);
+  BlockManagerPool::Options options =
+      make_linear_state_pool_options(/*num_blocks=*/32);
+  options.num_lookahead_tokens(kLookahead);
+  block_test::TestBlockManagerPool pool(options);
+  policy_ = std::make_unique<LinearPrefixAdmissionPolicy>(
+      kBlockSize,
+      LinearPrefixAdmissionPolicy::Options{
+          .chunk_size = 16, .num_lookahead_tokens_ = kLookahead});
+  Sequence first = make_sequence(/*index=*/0, prompt);
+  Sequence second = make_sequence(/*index=*/1, prompt);
+  for (Sequence* observed : {&first, &second}) {
+    policy_->plan_checkpoint(observed);
+    ASSERT_TRUE(pool.allocate(observed, prompt.size()));
+    observed->kv_state().set_kv_cache_tokens_num(prompt.size());
+    pool.cache(observed);
+    EXPECT_EQ(observed->block_hashes(kBlockSize, kLookahead).size(), 1u);
   }
+  Sequence probe = make_sequence(/*index=*/2, prompt);
+  EXPECT_EQ(policy_->plan_checkpoint(&probe), 0u);
+  EXPECT_EQ(probe.block_hashes(kBlockSize, kLookahead).size(), 1u);
+  policy_->plan_checkpoint(&first);
+  pool.deallocate(&first);
+  policy_->plan_checkpoint(&second);
+  pool.deallocate(&second);
 }
 
 TEST_F(LinearPrefixCheckpointTest,

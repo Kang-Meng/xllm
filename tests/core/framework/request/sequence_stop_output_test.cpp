@@ -155,12 +155,11 @@ TEST_F(SequenceStopOutputTest,
              /*logprobs=*/true);
   ByteFallbackTokenizer tokenizer;
   sequence_->enable_checking_prefill_token(/*prefill_text_withheld=*/false);
-  EXPECT_FALSE(sequence_->generate_streaming_output(1, tokenizer).has_value());
+  EXPECT_FALSE(sequence_->generate_streaming_output(tokenizer).has_value());
   append_token(ByteFallbackTokenizer::kFirstByteTokenId, -0.1f);
   append_token(ByteFallbackTokenizer::kLastByteTokenId, -0.2f);
 
-  auto output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer);
+  auto output = sequence_->generate_streaming_output(tokenizer);
   ASSERT_TRUE(output.has_value());
   EXPECT_EQ(output->text, "\xE4\xBD\xA0");
   ASSERT_EQ(output->token_ids.size(), 1);
@@ -194,15 +193,12 @@ TEST_F(SequenceStopOutputTest, DecodeReleasesTextWithheldByPrefillStopWindow) {
   // Decode consumes P's flag even when its physical token count includes a
   // pending overlap slot. The placeholder must not release P's stop suffix.
   sequence_->enable_checking_prefill_token(prefill_text_withheld);
-  EXPECT_FALSE(
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_)
-          .has_value());
+  EXPECT_FALSE(sequence_->generate_streaming_output(tokenizer_).has_value());
   Token second_token('B');
   second_token.logprob = -0.2f;
   sequence_->update_last_step_token(second_token);
   append_token(-1);
-  auto output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto output = sequence_->generate_streaming_output(tokenizer_);
   ASSERT_TRUE(output.has_value());
   EXPECT_EQ(output->text, "A");
   EXPECT_EQ(output->token_ids, (std::vector<int32_t>{'B'}));
@@ -213,7 +209,7 @@ TEST_F(SequenceStopOutputTest, DecodeReleasesTextWithheldByPrefillStopWindow) {
   third_token.logprob = -0.3f;
   sequence_->update_last_step_token(third_token);
   sequence_->finish();
-  auto terminal = sequence_->generate_streaming_output(4, tokenizer_);
+  auto terminal = sequence_->generate_streaming_output(tokenizer_);
   ASSERT_TRUE(terminal.has_value());
   EXPECT_EQ(terminal->text, "BC");
   EXPECT_EQ(terminal->token_ids, (std::vector<int32_t>{'C'}));
@@ -306,15 +302,13 @@ TEST_F(SequenceStopOutputTest, StreamingDoesNotEmitStopTokenDelta) {
   append_token('A');
   EXPECT_FALSE(sequence_->finished());
 
-  auto first_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto first_output = sequence_->generate_streaming_output(tokenizer_);
   ASSERT_TRUE(first_output.has_value());
   EXPECT_EQ(first_output->text, "A");
 
   append_token(StopAwareTokenizer::kStopTokenId);
   ASSERT_TRUE(sequence_->finished());
-  auto stop_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto stop_output = sequence_->generate_streaming_output(tokenizer_);
 
   ASSERT_TRUE(stop_output.has_value());
   EXPECT_TRUE(stop_output->text.empty());
@@ -349,15 +343,13 @@ TEST_F(SequenceStopOutputTest, StreamingIncludesStopTokenWhenRequested) {
   append_token('A');
   EXPECT_FALSE(sequence_->finished());
 
-  auto first_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto first_output = sequence_->generate_streaming_output(tokenizer_);
   ASSERT_TRUE(first_output.has_value());
   EXPECT_EQ(first_output->text, "A");
 
   append_token(StopAwareTokenizer::kStopTokenId);
   ASSERT_TRUE(sequence_->finished());
-  auto stop_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto stop_output = sequence_->generate_streaming_output(tokenizer_);
 
   ASSERT_TRUE(stop_output.has_value());
   EXPECT_EQ(stop_output->text, "<|observation|>");
@@ -481,8 +473,7 @@ TEST_F(SequenceStopOutputTest, StreamingBuffersPotentialStopSequence) {
   append_token('S');
   EXPECT_FALSE(sequence_->finished());
 
-  auto prefix_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto prefix_output = sequence_->generate_streaming_output(tokenizer_);
   ASSERT_TRUE(prefix_output.has_value());
   EXPECT_EQ(prefix_output->text, "A");
   ASSERT_EQ(prefix_output->token_ids.size(), 3);
@@ -492,8 +483,7 @@ TEST_F(SequenceStopOutputTest, StreamingBuffersPotentialStopSequence) {
 
   append_token('>');
   ASSERT_TRUE(sequence_->finished());
-  auto stop_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto stop_output = sequence_->generate_streaming_output(tokenizer_);
 
   ASSERT_TRUE(stop_output.has_value());
   EXPECT_TRUE(stop_output->text.empty());
@@ -513,15 +503,13 @@ TEST_F(SequenceStopOutputTest, StreamingDoesNotBufferStopSequenceWhenIncluded) {
   append_token('S');
   EXPECT_FALSE(sequence_->finished());
 
-  auto prefix_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto prefix_output = sequence_->generate_streaming_output(tokenizer_);
   ASSERT_TRUE(prefix_output.has_value());
   EXPECT_EQ(prefix_output->text, "A<S");
 
   append_token('>');
   ASSERT_TRUE(sequence_->finished());
-  auto stop_output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto stop_output = sequence_->generate_streaming_output(tokenizer_);
 
   ASSERT_TRUE(stop_output.has_value());
   EXPECT_EQ(stop_output->text, ">");
@@ -606,8 +594,7 @@ TEST_F(SequenceStopOutputTest, LengthFinishFlushesStreamingStopBuffer) {
   append_token('B');
   ASSERT_TRUE(sequence_->finished());
 
-  auto output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto output = sequence_->generate_streaming_output(tokenizer_);
 
   ASSERT_TRUE(output.has_value());
   EXPECT_EQ(output->text, "AB");
@@ -642,8 +629,7 @@ TEST_F(SequenceStopOutputTest, PrefillTokenCheckToleratesWithheldStopSuffix) {
   // The only generated token is withheld, so the decoder gets a slice of length
   // num_prompt_tokens and has no token to inspect. Prefill already emitted the
   // token metadata, so there is no new output.
-  auto output =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto output = sequence_->generate_streaming_output(tokenizer_);
 
   EXPECT_FALSE(output.has_value());
 }
@@ -660,16 +646,14 @@ TEST_F(SequenceStopOutputTest, PrefillTokenCheckRunsOnceTokenIsVisible) {
   sequence_->enable_checking_prefill_token(/*prefill_text_withheld=*/false);
 
   // Call 1: 'A' is withheld, so the check is deferred and nothing is emitted.
-  auto first =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto first = sequence_->generate_streaming_output(tokenizer_);
   EXPECT_FALSE(first.has_value());
 
   // Call 2: appending 'B' and 'C' releases 'A', so the deferred check runs and
   // skips the prefill token 'A'.
   append_token('B');
   append_token('C');
-  auto second =
-      sequence_->generate_streaming_output(sequence_->num_tokens(), tokenizer_);
+  auto second = sequence_->generate_streaming_output(tokenizer_);
 
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(second->text, "B");

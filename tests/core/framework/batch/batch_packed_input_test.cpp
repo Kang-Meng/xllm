@@ -36,7 +36,6 @@ limitations under the License.
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/forward_shared_memory_manager.h"
-#include "core/runtime/params_utils.h"
 
 namespace xllm {
 
@@ -417,32 +416,6 @@ TEST(BatchPackedInputTest, PackedProtoPreservesDiTGenerationParams) {
                 .parameters);
   EXPECT_TRUE(torch::equal(*unpacked_dit_input.tensor_sources.get("latent"),
                            *dit_input.tensor_sources.get("latent")));
-
-  proto::DiTForwardInput proto_input;
-  ASSERT_TRUE(dit_forward_input_to_proto(dit_input, &proto_input));
-  DiTForwardInput proto_input_round_trip;
-  ASSERT_TRUE(proto_to_dit_forward_input(proto_input, proto_input_round_trip));
-  ASSERT_EQ(proto_input_round_trip.media_sources.size(), 3u);
-  EXPECT_EQ(proto_input_round_trip.media_sources.at(2).name, "mask_image");
-  EXPECT_EQ(proto_input_round_trip.media_sources.at(2).modality, "image");
-  EXPECT_TRUE(torch::equal(proto_input_round_trip.media_sources.at(1).tensor,
-                           dit_input.media_sources.at(1).tensor));
-  EXPECT_EQ(proto_input_round_trip.media_sources.at(0).parameters,
-            dit_input.media_sources.at(0).parameters);
-  EXPECT_TRUE(
-      torch::equal(*proto_input_round_trip.tensor_sources.get("prompt_embed"),
-                   *dit_input.tensor_sources.get("prompt_embed")));
-  EXPECT_EQ(
-      proto_input_round_trip.tensor_sources.get_named_tensor("prompt_embed")
-          ->get()
-          .parameters,
-      dit_input.tensor_sources.get_named_tensor("prompt_embed")
-          ->get()
-          .parameters);
-  EXPECT_TRUE(torch::equal(*proto_input_round_trip.tensor_sources.get("latent"),
-                           *dit_input.tensor_sources.get("latent")));
-
-  expect_text_params(proto_input_round_trip.generation_params);
 }
 
 TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {

@@ -10,6 +10,7 @@ cc_library(
     mtp_async_state.h
     dflash_async_input_builder.h
     mtp_execution_policy.h
+    draft_config.h
     draft_vocab_mapping.h
     embedding_cache.h
     rejection_sampler.h
@@ -24,6 +25,7 @@ cc_library(
     mtp_async_state.cpp
     dflash_async_input_builder.cpp
     mtp_execution_policy.cpp
+    draft_config.cpp
     draft_vocab_mapping.cpp
     embedding_cache.cpp
     rejection_sampler.cpp
@@ -35,6 +37,8 @@ cc_library(
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
     :common
+    :config
+    :platform
     :decode_input_builder
     :util
     :sampler

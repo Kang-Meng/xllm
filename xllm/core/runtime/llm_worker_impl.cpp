@@ -15,7 +15,7 @@ limitations under the License.
 
 #include "llm_worker_impl.h"
 
-#include <c10/core/DeviceGuard.h>
+#include <c10/core/StreamGuard.h>
 #include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -42,6 +42,7 @@ limitations under the License.
 #if defined(USE_CUDA) || defined(USE_ILU)
 #include "layers/cuda/flashinfer_workspace.h"
 #endif
+#include "core/runtime/executor.h"
 #include "models/model_registry.h"
 #include "runtime/params_utils.h"
 #include "util/env_var.h"
@@ -64,6 +65,20 @@ StreamEventPtr record_current_stream_event(const Device& device) {
 }
 
 }  // namespace
+
+bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
+                                     const torch::Tensor& positions,
+                                     const torch::Tensor& slots,
+                                     const ModelInputParams& params) {
+  if (const auto written = model_executor_->write_context_kv(
+          target_hidden, positions, slots, kv_caches_, params);
+      written.has_value()) {
+    return *written;
+  }
+  return model_
+      ->write_context_kv(target_hidden, positions, slots, kv_caches_, params)
+      .hidden_states.defined();
+}
 
 LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
                              const torch::Device& device,
@@ -549,12 +564,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     }
 
     if (options_.enable_speculative_decode()) {
-      torch::Tensor embeddings;
-      if (model_output.aux_hidden_states.defined()) {
-        embeddings = model_output.aux_hidden_states;
-      } else {
-        embeddings = model_output.hidden_states;
-      }
+      const torch::Tensor& embeddings =
+          get_hidden_states_for_drafter(model_output);
       if (!input.input_params.meta.batch_forward_type.is_decode() &&
           !is_spec_draft_) {
         // Target prefill passes all context rows to the draft KV writer.

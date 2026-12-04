@@ -40,9 +40,8 @@ constexpr uint32_t kManagerTypeSlidingWindowBlockManager = 1;
 // KV completion bounds the block contents. The hasher's lookahead token needs
 // no completed KV.
 size_t publishable_tokens(const Sequence& seq, const BlockManager& leaf) {
-  const BlockHasherType type = leaf.options().hasher_type();
-  const size_t token_count = seq.hash_tokens(type).size();
-  const size_t lookahead = block_hash_lookahead(type);
+  const size_t token_count = seq.hash_tokens().size();
+  const size_t lookahead = leaf.options().num_lookahead_tokens();
   const size_t ready_tokens =
       token_count > lookahead ? token_count - lookahead : 0;
   return std::min(seq.kv_cache_tokens_num(), ready_tokens);
@@ -52,25 +51,25 @@ size_t publishable_tokens(const Sequence& seq, const BlockManager& leaf) {
 // select the range; the leaf's identity policy owns the extra hash tokens.
 void publish_blocks(Sequence* seq,
                     BlockManager& leaf,
-                    BlockType type,
                     size_t begin,
                     size_t end) {
   if (end <= begin) {
     return;
   }
-  const BlockHasherType hasher_type = leaf.options().hasher_type();
+  const BlockType type = leaf.block_type();
+  const size_t num_lookahead_tokens = leaf.options().num_lookahead_tokens();
   const size_t block_size = leaf.block_size();
-  const size_t token_end = end * block_size + block_hash_lookahead(hasher_type);
+  const size_t token_end = end * block_size + num_lookahead_tokens;
   KVCacheState& kv = seq->kv_state();
   std::vector<Block>* blocks = kv.mutable_blocks(type);
   CHECK(blocks != nullptr);
   CHECK_LE(end, blocks->size());
-  seq->update_block_hashes(static_cast<uint32_t>(block_size), hasher_type);
-  leaf.cache(seq->hash_tokens(hasher_type).slice(0, token_end),
+  leaf.cache(seq->hash_tokens().slice(/*start=*/0, token_end),
              *blocks,
              begin,
              seq->mm_data(),
-             seq->block_hashes(static_cast<uint32_t>(block_size)));
+             seq->block_hashes(static_cast<uint32_t>(block_size),
+                               num_lookahead_tokens));
   kv.set_num_cached_blocks(type, end);
 }
 
@@ -171,7 +170,6 @@ CompositeBlockManager::LeafMap build_composite_leaves(
         static_cast<uint32_t>(options.linear_state_num_slots()));
     linear_options.block_size(linear_block_size);
     linear_options.enable_prefix_cache(linear_prefix_cache);
-    linear_options.block_type(BlockType::LINEAR);
     leaves.emplace(
         BlockType::LINEAR,
         CompositeBlockManager::LeafEntry{
@@ -213,9 +211,7 @@ CompositeBlockManager::LeafMap build_composite_leaves(
       const bool kv_participates =
           leaf_participates_in_prefix_cache(key, is_decode);
       const bool kv_prefix_cache = prefix_cache_on && kv_participates;
-      opts.block_type(key)
-          .enable_prefix_cache(kv_prefix_cache)
-          .hasher_type(options.hasher_type());
+      opts.block_type(key).enable_prefix_cache(kv_prefix_cache);
       // KV uses full attention (no window), so hits must form a
       // solid left-to-right prefix. The default BlockManagerImpl probe is
       // exactly right. Cross-leaf min happens in the composite.
@@ -240,8 +236,7 @@ CompositeBlockManager::LeafMap build_composite_leaves(
           .swa_blocks_per_seq(swa_blocks_per_seq)
           .sliding_window_size(sliding_window_size)
           .block_type(BlockType::SWA)
-          .enable_prefix_cache(swa_prefix_cache)
-          .hasher_type(options.hasher_type());
+          .enable_prefix_cache(swa_prefix_cache);
       // SWA is not an admission leaf (pool sized by ring, not token budget)
       // but serves gap-tolerant prefix cache.
       leaves.emplace(
@@ -394,13 +389,13 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
         const size_t window_begin =
             unit_end > blocks_per_window ? unit_end - blocks_per_window : 0;
         const size_t publish_begin = std::max(cached, window_begin);
-        publish_blocks(seq, leaf, type, publish_begin, unit_end);
+        publish_blocks(seq, leaf, publish_begin, unit_end);
         cached = unit_end;
       }
       continue;
     }
 
-    publish_blocks(seq, leaf, type, cached, end);
+    publish_blocks(seq, leaf, cached, end);
   }
 }
 
@@ -508,24 +503,21 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
       continue;
     }
     BlockManager& leaf = *entry.leaf;
-    Slice<XXH3Key> hashes;
+    const Slice<XXH3Key> hashes =
+        seq->block_hashes(static_cast<uint32_t>(leaf.block_size()),
+                          leaf.options().num_lookahead_tokens());
     Slice<Block> existed;
-    seq->update_block_hashes(static_cast<uint32_t>(leaf.block_size()),
-                             leaf.options().hasher_type());
-    hashes = seq->block_hashes(static_cast<uint32_t>(leaf.block_size()));
     if (type != BlockType::LINEAR) {
       existed = existing_state.blocks(type).slice(
           0, existing_state.shared_blocks_num(type));
     }
-    probes.emplace_back(ProbeResult{
-        /*type=*/type,
-        /*leaf=*/&leaf,
-        /*blocks=*/
-        leaf.allocate_shared(seq->hash_tokens(leaf.options().hasher_type()),
-                             existed,
-                             seq->mm_data(),
-                             hashes),
-        /*block_size=*/leaf.block_size()});
+    probes.emplace_back(
+        ProbeResult{/*type=*/type,
+                    /*leaf=*/&leaf,
+                    /*blocks=*/
+                    leaf.allocate_shared(
+                        seq->hash_tokens(), existed, seq->mm_data(), hashes),
+                    /*block_size=*/leaf.block_size()});
   }
   return probes;
 }
@@ -737,20 +729,19 @@ size_t CompositeBlockManager::prefix_hit_tokens(
     if (block_size == 0) {
       return 0;
     }
-    const auto tokens = sequence.hash_tokens(leaf.options().hasher_type());
+    const auto tokens = sequence.hash_tokens();
     const size_t token_count = type == BlockType::LINEAR && !tokens.empty()
                                    ? tokens.size() - 1
                                    : tokens.size();
-    auto& hashes = hash_cache[{leaf.options().hasher_type(), block_size}];
-    extend_prefix_hashes(
-        leaf.options().hasher_type(),
-        sequence.mm_data(),
-        tokens.slice(0, token_count),
-        block_size,
-        num_hash_blocks(leaf.options().hasher_type(), token_count, block_size),
-        hashes);
+    const size_t num_lookahead_tokens = leaf.options().num_lookahead_tokens();
+    auto& hashes = hash_cache[{block_size, num_lookahead_tokens}];
+    extend_prefix_hashes(sequence.mm_data(),
+                         tokens.slice(/*start=*/0, token_count),
+                         block_size,
+                         hashes,
+                         num_lookahead_tokens);
     const size_t hash_count =
-        num_hash_blocks(leaf.options().hasher_type(), token_count, block_size);
+        num_hash_blocks(num_lookahead_tokens, token_count, block_size);
     const auto hits =
         leaf.probe_prefix_hits(Slice<XXH3Key>(hashes).slice(0, hash_count));
     ProbeResult probe{type, entry.leaf.get(), {}, block_size};
@@ -892,20 +883,21 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
       BlockManager& kv_leaf = *leaf_of(BlockType::KV);
       KVCacheState& kv_state = seq->kv_state();
       const size_t block_size = kv_leaf.block_size();
-      const BlockHasherType hasher_type = kv_leaf.options().hasher_type();
-      const Slice<int32_t> tokens = seq->hash_tokens(hasher_type);
-      const size_t completed_tokens = block_hash_lookahead(hasher_type) == 0
+      const size_t num_lookahead_tokens =
+          kv_leaf.options().num_lookahead_tokens();
+      const Slice<int32_t> tokens = seq->hash_tokens();
+      const size_t completed_tokens = num_lookahead_tokens == 0
                                           ? num_tokens
                                           : kv_state.kv_cache_tokens_num();
       const size_t available_tokens_num =
           std::min({num_tokens,
                     completed_tokens,
                     kv_state.num_blocks(BlockType::KV) * block_size});
-      const size_t publish_end =
-          std::min(available_tokens_num / block_size,
-                   num_hash_blocks(hasher_type, tokens.size(), block_size));
+      const size_t publish_end = std::min(
+          available_tokens_num / block_size,
+          num_hash_blocks(num_lookahead_tokens, tokens.size(), block_size));
       const size_t publish_begin = kv_state.num_cached_blocks(BlockType::KV);
-      publish_blocks(seq, kv_leaf, BlockType::KV, publish_begin, publish_end);
+      publish_blocks(seq, kv_leaf, publish_begin, publish_end);
       break;
     }
     case LeafCombination::SWA_KV:

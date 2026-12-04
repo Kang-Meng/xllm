@@ -336,30 +336,9 @@ class Sequence final {
 
   std::vector<Block> get_inflight_blocks() const;
 
-  // Precomputed chained block hashes used by the prefix cache. Covers all full
-  // blocks with available token dependencies; reused by match()/insert() so the
-  // hash is computed once per sequence instead of recomputed on every call.
-  // Returns the chain stored for `block_size`, including the LINEAR checkpoint
-  // chain when that leaf uses the same stride.
-  Slice<XXH3Key> block_hashes(uint32_t block_size) const;
-
-  // MTP identity must never include overlap placeholders or unverified tokens.
-  Slice<int32_t> hash_tokens(BlockHasherType hasher_type) const;
-
-  // Extend the per-stride chain for `block_size` to cover any newly completed
-  // full blocks. Cheap (no-op) when no new full block is available, so it is
-  // safe to call before every match()/cache(). KV and SWA may use different
-  // block sizes; each stride keeps its own chain so switching no longer
-  // discards and
-  // rebuilds the whole chain. LINEAR checkpoints use this same table.
-  void update_block_hashes(uint32_t block_size, BlockHasherType hasher_type);
-
-  // Extend the chain for `block_size`, then return the hash at `block_index`.
-  // Empty when that block is not complete yet. The reference stays valid until
-  // this stride is invalidated or the hasher type changes.
-  const std::optional<const XXH3Key*> block_hash_at(BlockHasherType hasher_type,
-                                                    size_t block_index,
-                                                    uint32_t block_size);
+  Slice<int32_t> hash_tokens() const;
+  Slice<XXH3Key> block_hashes(uint32_t block_size,
+                              size_t num_lookahead_tokens = 0);
 
   std::optional<size_t> linear_prefix_checkpoint_tokens() const {
     return linear_prefix_checkpoint_;
@@ -392,10 +371,7 @@ class Sequence final {
   void finish();
   void fail(Status status);
 
-  // get the output of the sequence until the specified number of tokens,
-  // returns nullopt if no delta text and not finished
   std::optional<SequenceOutput> generate_streaming_output(
-      size_t size,
       const Tokenizer& tokenizer);
   // get the full output of the sequence
   SequenceOutput generate_output(const Tokenizer& tokenizer);
@@ -703,16 +679,7 @@ class Sequence final {
   // the length of the prompt tokens
   size_t num_prompt_tokens_ = 0;
 
-  // Precomputed chained block hashes covering dependency-complete blocks,
-  // keyed by block-size stride. DSV4 admission probes multiple strides (base /
-  // 4*base / 128*base) per tick; each keeps its own chain so a stride switch
-  // extends incrementally instead of discarding and rebuilding. Extended
-  // incrementally; consumed by the prefix cache. std::map node storage is
-  // pointer-stable, so a Slice handed out by block_hashes() survives inserts of
-  // other strides.
-  std::map<uint32_t, std::vector<XXH3Key>> block_hashes_by_stride_;
-
-  BlockHasherType hash_type_ = BlockHasherType::TEXT;
+  std::map<std::pair<uint32_t, size_t>, std::vector<XXH3Key>> block_hashes_;
 
   std::optional<size_t> linear_prefix_checkpoint_;
 

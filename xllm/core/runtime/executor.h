@@ -17,6 +17,9 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <memory>
+#include <optional>
+
 #include "framework/batch/batch.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/causal_lm.h"
@@ -50,6 +53,12 @@ class Executor final {
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& params);
+
+  std::optional<bool> write_context_kv(const torch::Tensor& target_hidden,
+                                       const torch::Tensor& positions,
+                                       const torch::Tensor& slots,
+                                       std::vector<KVCache>& kv_caches,
+                                       const ModelInputParams& params);
 
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,

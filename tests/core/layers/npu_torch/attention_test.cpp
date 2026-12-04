@@ -29,7 +29,6 @@ TEST(AttentionTest, JevDummyPrefillSkipsValidationAndCacheAccess) {
                           /*head_size=*/8,
                           /*scale=*/1.F,
                           /*num_kv_heads=*/1,
-                          /*sliding_window=*/-1,
                           /*enable_fia_decode=*/false,
                           /*dcp_group=*/nullptr,
                           /*bidirectional_prompt=*/true);
@@ -55,7 +54,6 @@ TEST(AttentionTest, JevRealPrefillStillRejectsMissingLengths) {
                           /*head_size=*/8,
                           /*scale=*/1.F,
                           /*num_kv_heads=*/1,
-                          /*sliding_window=*/-1,
                           /*enable_fia_decode=*/false,
                           /*dcp_group=*/nullptr,
                           /*bidirectional_prompt=*/true);

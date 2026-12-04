@@ -13,8 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/runtime/draft_model_config.h"
-
 #include <gtest/gtest.h>
 
 #include <cstdlib>
@@ -26,6 +24,7 @@ limitations under the License.
 
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/runtime/options.h"
 #include "core/util/json_reader.h"
 
@@ -44,7 +43,8 @@ TEST(DraftModelConfigTest, ShortensDFlash2BlockBeforeModelConstruction) {
       .num_speculative_tokens(
           /*num_speculative_tokens=*/5);
 
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
 
   EXPECT_EQ(args.model_type(), "DFlash2DraftModel");
   EXPECT_EQ(args.num_speculative_tokens(), 5);
@@ -63,7 +63,9 @@ TEST(DraftModelConfigTest, AcceptsFullBlockAndConvolutionBoundary) {
     runtime::Options options;
     options.speculative_algorithm(/*value=*/"DFlash2")
         .num_speculative_tokens(width - 1);
-    configure_block_diffusion_draft(args, options);
+    configure_block_diffusion_draft(args,
+                                    options.speculative_algorithm(),
+                                    options.num_speculative_tokens());
     EXPECT_EQ(args.dummy_token_count(), width);
     EXPECT_EQ(args.num_speculative_tokens(), width == 8 ? 7 : 3);
   }
@@ -91,8 +93,11 @@ TEST(DraftModelConfigDeathTest, RejectsInvalidRuntimeGeometry) {
     runtime::Options options;
     options.speculative_algorithm(/*value=*/"DFlash2")
         .num_speculative_tokens(geometry.runtime - 1);
-    EXPECT_DEATH(configure_block_diffusion_draft(args, options),
-                 geometry.error);
+    EXPECT_DEATH(
+        configure_block_diffusion_draft(args,
+                                        options.speculative_algorithm(),
+                                        options.num_speculative_tokens()),
+        geometry.error);
   }
 }
 
@@ -111,7 +116,8 @@ TEST(DraftModelConfigTest, ConfiguresNativeV41DSparkGeometry) {
   runtime::Options options;
   options.speculative_algorithm(/*value=*/"DSpark")
       .num_speculative_tokens(/*num_speculative_tokens=*/5);
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
   EXPECT_EQ(args.model_type(), "deepseek_v41_dspark");
   EXPECT_EQ(args.n_layers(), 3);
   EXPECT_EQ(args.n_routed_experts(), 128);
@@ -134,8 +140,11 @@ TEST(DraftModelConfigDeathTest, RejectsUnsupportedDraftAlgorithmsOnMlu) {
     args.model_type("qwen3");
     runtime::Options options;
     options.speculative_algorithm(algorithm);
-    EXPECT_DEATH(configure_block_diffusion_draft(args, options),
-                 "not supported on mlu");
+    EXPECT_DEATH(
+        configure_block_diffusion_draft(args,
+                                        options.speculative_algorithm(),
+                                        options.num_speculative_tokens()),
+        "not supported on mlu");
   }
 }
 #endif
@@ -169,7 +178,7 @@ TEST_F(DraftCaptureConfigTest, ConfiguresTargetWithoutChangingModelGeometry) {
   runtime::Options options;
   options.speculative_algorithm(/*value=*/"DFlash2")
       .draft_model_path(model_path_);
-  configure_block_diffusion_target(args, options);
+  configure_block_diffusion_target(args, options.draft_model_path());
   EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 3}));
   EXPECT_EQ(args.model_type(), "glm_moe_dsa");
   EXPECT_EQ(args.num_speculative_tokens(), 5);
@@ -213,17 +222,19 @@ TEST_F(DraftCaptureConfigTest, RejectsInvalidTargetCaptureLayers) {
     args.n_layers(8);
     runtime::Options options;
     options.draft_model_path(model_path_);
-    EXPECT_DEATH(configure_block_diffusion_target(args, options),
-                 "Invalid target capture layer|out of range|Duplicate target "
-                 "capture layer");
+    EXPECT_DEATH(
+        configure_block_diffusion_target(args, options.draft_model_path()),
+        "Invalid target capture layer|out of range|Duplicate target "
+        "capture layer");
   }
 }
 
 TEST(DraftModelConfigDeathTest, RequiresDraftPathForTargetCapture) {
   ModelArgs args;
   runtime::Options options;
-  EXPECT_DEATH(configure_block_diffusion_target(args, options),
-               "requires --draft_model");
+  EXPECT_DEATH(
+      configure_block_diffusion_target(args, options.draft_model_path()),
+      "requires --draft_model");
 }
 
 TEST_F(DraftCaptureConfigTest, MaskRootAliasWinsOverTheTextConfigValue) {
@@ -279,7 +290,9 @@ TEST(DraftModelConfigTest,
       options.speculative_algorithm(algorithm).num_speculative_tokens(
           /*num_speculative_tokens=*/algorithm == "DFlash2" ? 7 : 6);
 
-      configure_block_diffusion_draft(args, options);
+      configure_block_diffusion_draft(args,
+                                      options.speculative_algorithm(),
+                                      options.num_speculative_tokens());
 
       EXPECT_EQ(args.requires_eager_execution(),
                 !ModelConfig::is_python_model_impl(model_impl));
@@ -308,7 +321,8 @@ TEST(DraftModelConfigTest, DFlashDummyGeometryUsesSpeculativeTokenCount) {
   options.speculative_algorithm(/*value=*/"DFlash")
       .num_speculative_tokens(
           /*num_speculative_tokens=*/7);
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
   EXPECT_EQ(args.dummy_token_count(), 8);
   EXPECT_FALSE(args.requires_eager_execution());
   model_config.model_impl(original_model_impl);
@@ -324,7 +338,8 @@ TEST(DraftModelConfigTest, PythonV41UsesBlockRowsAndCompleteDummyQueries) {
   options.speculative_algorithm(/*value=*/"DSpark")
       .num_speculative_tokens(
           /*num_speculative_tokens=*/3);
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
   EXPECT_EQ(args.model_type(), "deepseek_v41_dspark");
   EXPECT_EQ(args.dummy_token_count(), 3);
   EXPECT_EQ(args.n_layers(), 2);
@@ -352,7 +367,9 @@ TEST_P(DraftQueryInputConfigTest, PreservesInputContractAcrossGraphModes) {
         .num_speculative_tokens(3)
         .enable_graph(graph_mode);
 
-    configure_block_diffusion_draft(args, options);
+    configure_block_diffusion_draft(args,
+                                    options.speculative_algorithm(),
+                                    options.num_speculative_tokens());
 
     EXPECT_TRUE(args.draft_query_uses_decode());
   }
@@ -390,7 +407,8 @@ TEST(DraftModelConfigTest, PreservesNpuCheckpointBlockGeometry) {
   options.speculative_algorithm(/*value=*/"DFlash2")
       .num_speculative_tokens(
           /*num_speculative_tokens=*/7);
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
   EXPECT_EQ(args.num_speculative_tokens(), 7);
   EXPECT_EQ(args.dummy_token_count(), 8);
   EXPECT_EQ(args.model_type(), "DFlash2DraftModel");
@@ -430,7 +448,8 @@ TEST_F(DraftCaptureConfigTest, NormalizesV4DraftTailZeroCompressRatios) {
   options.speculative_algorithm(/*value=*/"DSpark")
       .num_speculative_tokens(/*num_speculative_tokens=*/5);
 
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
 
   EXPECT_EQ(args.compress_ratios(), (std::vector<int32_t>{1, 1, 1}))
       << "V4.1-style 0 draft tail must normalize to pure-SWA ratio 1 for the "
@@ -451,7 +470,8 @@ TEST_F(DraftCaptureConfigTest, PreservesV41DraftTailZeroCompressRatios) {
   options.speculative_algorithm(/*value=*/"DSpark")
       .num_speculative_tokens(/*num_speculative_tokens=*/5);
 
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
 
   EXPECT_EQ(args.compress_ratios(), (std::vector<int32_t>{0, 0, 0}))
       << "V4.1 draft keeps the checkpoint's 0 pure-SWA encoding verbatim";
@@ -471,7 +491,8 @@ TEST_F(DraftCaptureConfigTest, NormalizesV41DraftTailForNativeImpl) {
   options.speculative_algorithm(/*value=*/"DSpark")
       .num_speculative_tokens(/*num_speculative_tokens=*/5);
 
-  configure_block_diffusion_draft(args, options);
+  configure_block_diffusion_draft(
+      args, options.speculative_algorithm(), options.num_speculative_tokens());
 
   EXPECT_EQ(args.compress_ratios(), (std::vector<int32_t>{1, 1, 1}))
       << "A V4.1 checkpoint on the native impl takes the C++ V4 draft, whose "

@@ -102,12 +102,9 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
                                                inv_freq,
                                                /*interleaved=*/false,
                                                options));
-  attn_ = register_module("attn",
-                          layer::Attention(num_heads_,
-                                           head_dim_,
-                                           scaling_,
-                                           num_kv_heads_,
-                                           args.sliding_window()));
+  attn_ = register_module(
+      /*name=*/"attn",
+      layer::Attention(num_heads_, head_dim_, scaling_, num_kv_heads_));
 }
 
 torch::Tensor MiniMaxM2AttentionImpl::forward(

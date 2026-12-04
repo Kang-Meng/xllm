@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -27,6 +27,9 @@ from xllm.python_v2.model_executor.model_output import DraftProposal as V2DraftP
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
 from xllm.python_v2.model_executor.runtime_input import PlatformExecutor, RuntimeInput
 from xllm.python_v2.runtime import initialize_runtime
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 def _legacy_output(output: object) -> object:
@@ -94,6 +97,8 @@ class PythonV2Executor:
         if not callable(create_executor):
             raise RuntimeError(f"python_v2 platform runtime {platform!r} does not create executors")
         self.platform = platform
+        self.model = model
+        self._layer_caches: Sequence[object] | None = None
         self.executor: PlatformExecutor = create_executor(
             model,
             config,
@@ -104,6 +109,21 @@ class PythonV2Executor:
 
     def bind_kv_caches(self, kv_caches: Sequence[object]) -> None:
         self.executor.bind_kv_caches(kv_caches)
+        self._layer_caches = kv_caches
+
+    def write_context_kv(
+        self,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        layer_synchronizer: object | None,
+    ) -> bool:
+        """Use the C++ cache tuples expected by the draft model."""
+        if self._layer_caches is None:
+            message = "KV caches must be bound before writing draft context"
+            raise RuntimeError(message)
+        write_context = cast("Callable[..., torch.Tensor | None]", self.model.write_context_kv)
+        return write_context(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
 
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         return self.executor.supports_device_only_decode_inputs(kv_page_size)

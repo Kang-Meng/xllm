@@ -30,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_context.h"
 #include "core/framework/parallel_state/process_group.h"
-#include "core/runtime/draft_model_config.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/runtime/mlu_graph_executor_impl.h"
 #include "models/model_registry.h"
 #include "platform/device.h"
@@ -185,7 +185,9 @@ int32_t run_rank(int32_t rank, const std::array<int32_t, 15>& ports) {
       .dp_size(2)
       .world_size(kWorldSize);
   ModelConfig::get_instance().model_impl("native");
-  configure_block_diffusion_draft(args, runtime_options);
+  configure_block_diffusion_draft(args,
+                                  runtime_options.speculative_algorithm(),
+                                  runtime_options.num_speculative_tokens());
   CHECK_EQ(args.dummy_token_count(), 5);
   const ModelContext context(parallel, args, QuantArgs(), options);
   auto model = create_llm_model(context);

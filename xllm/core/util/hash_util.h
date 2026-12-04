@@ -81,7 +81,6 @@ struct FixedStringKeyEqual {
   }
 };
 
-XXH3Key hash_tensor(const torch::Tensor& tensor);
 XXH3Key hash_string(const std::string& str);
 
 using PrefixHash = std::array<uint8_t, XXH3_128BITS_HASH_VALUE_LEN>;

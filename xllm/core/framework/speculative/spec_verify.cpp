@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
-#include "core/runtime/forward_params.h"
 
 namespace xllm {
 

@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/request_state.h"
@@ -357,6 +356,7 @@ class HostRestoreSchedulerTest : public ::testing::Test {
         .enable_chunked_prefill(true)
         .dp_size(2)
         .num_speculative_tokens(speculative_tokens)
+        .speculative_algorithm(/*value=*/"MTP")
         .max_tokens_per_batch(std::max(block_size, speculative_tokens + 1))
         .max_tokens_per_chunk_for_prefill(block_size);
     scheduler_ =
@@ -440,9 +440,6 @@ class HostRestoreSchedulerTest : public ::testing::Test {
   }
 
   int32_t speculative_tokens_ = 0;
-  RestoreConfigGuard<std::string> algorithm_{
-      SpeculativeConfig::get_instance().speculative_algorithm(),
-      "MTP"};
   RestoreConfigGuard<bool> prefix_{
       KVCacheConfig::get_instance().enable_prefix_cache(),
       true};

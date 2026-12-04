@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,7 @@ from xllm.python import distributed
 from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
+    LayerCache,
     LayerCacheInput,
     normalize_layer_caches,
 )
@@ -51,7 +52,7 @@ from xllm.python.model_executor.input_batch import (
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.model_output import ModelOutput
 from xllm.python.model_executor.mtp_topk import MtpTopkReuse
-from xllm.python.model_executor.runner import RunnerConfig, draft_tokens_per_sequence
+from xllm.python.model_executor.runner import RunnerConfig, draft_query_width
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
 from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.model_executor.sampling_metadata import ModelSamplingInput
@@ -60,20 +61,12 @@ from xllm.python.platform import current_platform
 from xllm.python.registry import get_execution_metadata_builder_classes
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
 
-def _is_deepseek_v4_model_type(model_type: str) -> bool:
-    return model_type.startswith("deepseek_v4")
-
-
-def _is_qwen3_5_model_type(model_type: str) -> bool:
-    return model_type in {
-        "qwen3_5",
-        "qwen3_5_text",
-        "qwen3_5_moe",
-        "qwen3_5_moe_text",
-    }
+_QWEN3_5_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"})
 
 
 def _validate_qwen3_5_dcp_config(
@@ -127,7 +120,7 @@ def _create_attention_backend(
         raise NotImplementedError(
             f"DeepSeek-V4.1 runs on NPU only; no attention backend available for device type '{device.type}'"
         )
-    if _is_deepseek_v4_model_type(model_type) and current_platform.is_npu():
+    if model_type.startswith("deepseek_v4") and current_platform.is_npu():
         # The DSpark draft is a V4.1-family model (its classes live in
         # xllm/python/models/deepseek_v41_dspark.py and reuse the V4.1 decoder),
         # so it needs the same CSA2 backend as the deepseek_v41 target. The C++
@@ -168,7 +161,7 @@ def _create_attention_backend(
         if isinstance(first_attention.attention_window, int) and dcp_group is not None and dcp_group.size() > 1:
             raise NotImplementedError("anchor-window attention requires an unsharded KV pool")
         if int(config.get("cp_size", 1)) == 1 and dcp_group is not None and dcp_group.size() > 1:
-            if _is_qwen3_5_model_type(str(model_type)):
+            if str(model_type) in _QWEN3_5_MODEL_TYPES:
                 if current_platform.get_ascend_soc_generation() == "a5":
                     raise NotImplementedError(
                         "Qwen3.5 Python DCP is not supported on Ascend950 because "
@@ -221,7 +214,7 @@ def _create_attention_backend(
         from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 
         is_mla = bool(config.get("enable_mla", False))
-        tokens_per_sequence = draft_tokens_per_sequence(model_type, int(config.get("num_speculative_tokens", 0)))
+        tokens_per_sequence = draft_query_width(config)
         dflash_xfia_enabled = bool(config.get("dflash_xfia_enabled", False))
         use_xfia_decode = False
         if (
@@ -284,11 +277,11 @@ class ModelExecutor:
         # The model's Engram restore capability is fixed after construction;
         # cache it so non-V4.1 models avoid an exception-based probe per step.
         self._restore_engram_history = self._resolve_engram_restore(self.model)
-        self._kv_bound = False
+        self._layer_caches: list[LayerCache] | None = None
         is_spec_draft = bool(config.get("is_draft_engine", False))
         self._is_spec_draft = is_spec_draft
         model_type = str(config.get("model_type", ""))
-        self._draft_query_width = draft_tokens_per_sequence(model_type, int(config.get("num_speculative_tokens", 0)))
+        self._draft_query_width = draft_query_width(config)
         self._requires_framework_kpool_tail = bool(config.get("requires_framework_kpool_tail", False))
 
         attention_layers = [module for module in model.modules() if isinstance(module, Attention)]
@@ -407,8 +400,8 @@ class ModelExecutor:
     def decode_graph_runner(self, runner: BaseRunner | None) -> None:
         self.execution_pipeline.entry_runner.graph_runner = runner
 
-    def _configure_bidirectional_prompt_attention(self, config: dict, device: torch.device) -> None:
-        if not _is_qwen3_5_model_type(str(config.get("model_type", ""))):
+    def _configure_bidirectional_prompt_attention(self, config: dict[str, Any], device: torch.device) -> None:
+        if str(config.get("model_type", "")) not in _QWEN3_5_MODEL_TYPES:
             return
         if config.get("jev_prompt_attention") != "bidirectional":
             return
@@ -432,7 +425,7 @@ class ModelExecutor:
         return self.model.supports_device_only_decode_inputs(kv_page_size)
 
     def set_device_only_decode_inputs(self, enabled: bool) -> None:
-        if self._kv_bound:
+        if self._layer_caches is not None:
             raise RuntimeError("Decode input mode must be selected before KV binding and graph warmup")
         self.attention_backend.set_device_only_decode_inputs(enabled, self._draft_query_width)
 
@@ -456,7 +449,7 @@ class ModelExecutor:
         required_layers = max(layer.layer_id for layer in attention_layers) + 1
         if len(layer_caches) < required_layers:
             raise ValueError("cache layer count does not match the model layer layout")
-        if self._kv_bound:
+        if self._layer_caches is not None:
             return
         if dsa_offload_budget is not None:
             from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
@@ -479,7 +472,21 @@ class ModelExecutor:
         self.eager_runner.bind_layer_caches(layer_caches)
         if self.decode_graph_runner is not None:
             self.decode_graph_runner.bind_layer_caches(layer_caches)
-        self._kv_bound = True
+        self._layer_caches = layer_caches
+
+    def write_context_kv(
+        self,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        layer_synchronizer: LayerSynchronizer | None,
+    ) -> bool:
+        """Project target context into the draft's bound layer caches."""
+        if self._layer_caches is None:
+            message = "KV caches must be bound before writing draft context"
+            raise RuntimeError(message)
+        write_context = cast("Callable[..., torch.Tensor | None]", self.model.write_context_kv)
+        return write_context(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
 
     @staticmethod
     def _resolve_engram_restore(model: nn.Module) -> Any | None:
@@ -575,7 +582,7 @@ class ModelExecutor:
         # compute (and write KV) from base weights while decode applies the
         # delta. The graph runner still overrides this per variant.
         set_slot_active(has_adapter_routing())
-        if not self._kv_bound:
+        if self._layer_caches is None:
             raise RuntimeError("KV caches are not bound")
         if multimodal_inputs is not None and input_embedding is not None:
             raise ValueError("multimodal inputs and speculative hidden states cannot share a forward")

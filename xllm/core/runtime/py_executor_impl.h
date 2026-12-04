@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "common/macros.h"
 #include "core/runtime/py_multimodal_executor.h"
@@ -52,7 +53,15 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                   std::vector<KVCache>& kv_caches,
                   const ModelInputParams& params) override;
 
+  std::optional<bool> write_context_kv(const torch::Tensor& target_hidden,
+                                       const torch::Tensor& positions,
+                                       const torch::Tensor& slots,
+                                       std::vector<KVCache>& kv_caches,
+                                       const ModelInputParams& params) override;
+
  private:
+  void bind_kv_caches(const std::vector<KVCache>& kv_caches);
+
   PyCausalLM* py_causal_lm_;
   ModelArgs args_;
   torch::Device device_;

@@ -39,10 +39,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
 
  protected:
   void on_draft_model_loaded(const std::string& model_weights_path) override;
-  // N-wide query block: anchor (slot 0) carries the last real token and
-  // predicts the first draft token; every position is a prediction. DFlash's
-  // prepare_query_inputs reads this hook to pick the block layout.
-  bool sample_from_anchor() const override { return true; }
 
   // Build the DSpark query and produce the complete proposal block.
   ForwardOutput run_decode_draft(const ForwardInput& input,

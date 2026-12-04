@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/runtime/forward_params.h"
+#include "core/util/seq_lens.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
@@ -725,12 +726,7 @@ std::vector<int32_t> preserve_length_layout(const std::vector<int32_t>& lengths,
   if (!cumulative) {
     return lengths;
   }
-  std::vector<int32_t> cumulative_lengths = {0};
-  cumulative_lengths.reserve(lengths.size() + 1);
-  for (int32_t length : lengths) {
-    cumulative_lengths.push_back(cumulative_lengths.back() + length);
-  }
-  return cumulative_lengths;
+  return util::query_start_loc(lengths);
 }
 
 float get_cp_ep_buffer_factor(int64_t length, int32_t attention_cp_size) {

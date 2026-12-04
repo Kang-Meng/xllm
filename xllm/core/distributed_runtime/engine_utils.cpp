@@ -282,7 +282,6 @@ runtime::Options build_draft_engine_options(const runtime::Options& options,
                                             int64_t world_size) {
   runtime::Options draft_options = options;
   draft_options.model_path(options.draft_model_path().value_or(""))
-      .devices(options.draft_devices())
       .backend("llm")
       .enable_speculative_decode(/*enable_speculative_decode=*/false)
       .enable_graph(/*enable_graph=*/false)
@@ -332,7 +331,8 @@ runtime::DecodeGraphWarmupConfig build_decode_graph_warmup_config(
       warmup_config.graph_capture_sizes =
           runtime::get_decode_graph_capture_sizes(
               options,
-              static_cast<int64_t>(options.num_speculative_tokens()) + 1);
+              SpeculativeConfig::num_decode_tokens_per_req(
+                  options.num_speculative_tokens()));
       break;
     case GraphCaptureSizeUnit::UNSUPPORTED:
       break;

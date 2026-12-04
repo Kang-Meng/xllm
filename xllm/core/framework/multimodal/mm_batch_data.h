@@ -109,10 +109,4 @@ std::optional<MMData> proto_to_mmdata_entry(const proto::MMDataEntry& entry,
 bool media_metadata_to_proto(const MMDataItem& item,
                              proto::MMDataItem* metadata);
 
-bool mmdata_to_proto(const xllm::MMBatchData& cpp_mmdata,
-                     proto::MMData* pb_mmdata);
-
-bool proto_to_mmdata(const proto::MMData& pb_mmdata,
-                     xllm::MMBatchData* cpp_mmdata);
-
 }  // namespace xllm

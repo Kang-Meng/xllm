@@ -28,16 +28,6 @@ limitations under the License.
 
 namespace xllm {
 
-namespace {
-
-bool crosses_checkpoint(size_t begin, size_t end, size_t checkpoint_stride) {
-  CHECK_LE(begin, end);
-  CHECK_GT(checkpoint_stride, 0u);
-  return begin / checkpoint_stride != end / checkpoint_stride;
-}
-
-}  // namespace
-
 bool last_decode_step_crosses_checkpoint(const Sequence& sequence,
                                          size_t checkpoint_stride) {
   return last_decode_step_checkpoint_row(sequence, checkpoint_stride)
@@ -56,7 +46,7 @@ std::optional<size_t> last_decode_step_checkpoint_row(
     return std::nullopt;
   }
   const size_t begin = cached_tokens - accepted_length - 1;
-  if (!crosses_checkpoint(begin, cached_tokens, checkpoint_stride)) {
+  if (begin / checkpoint_stride == cached_tokens / checkpoint_stride) {
     return std::nullopt;
   }
   const size_t boundary = cached_tokens / checkpoint_stride * checkpoint_stride;
@@ -70,8 +60,6 @@ LinearStateBlockManager::LinearStateBlockManager(const Options& options)
       })(options)) {
   CHECK_GT(options_.num_blocks(), 1u)
       << "linear-state leaf needs at least one usable slot (plus padding)";
-  CHECK_GT(options_.block_size(), 0)
-      << "linear-state leaf needs a positive chunk stride";
 }
 
 std::optional<std::vector<Block>>
@@ -135,10 +123,8 @@ bool LinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
     pool.clear();
   }
 
-  seq->update_block_hashes(static_cast<uint32_t>(block_size()),
-                           options_.hasher_type());
-  const Slice<XXH3Key> hashes =
-      seq->block_hashes(static_cast<uint32_t>(block_size()));
+  const Slice<XXH3Key> hashes = seq->block_hashes(
+      static_cast<uint32_t>(block_size()), options_.num_lookahead_tokens());
   CHECK_GE(hashes.size(), target_blocks);
 
   size_t placed = 0;
@@ -226,15 +212,13 @@ void LinearStateBlockManager::trim_prefetch_blocks(Sequence* seq,
   // accepted range are released with the temporary vector below.
   // LinearStatePrefixCache needs the absolute checkpoint index to derive the
   // chained key, so the published vector stays sparse up to that index.
-  seq->update_block_hashes(static_cast<uint32_t>(block_size()),
-                           options_.hasher_type());
-  const Slice<XXH3Key> hashes =
-      seq->block_hashes(static_cast<uint32_t>(block_size()));
+  const Slice<XXH3Key> hashes = seq->block_hashes(
+      static_cast<uint32_t>(block_size()), options_.num_lookahead_tokens());
   CHECK_GT(hashes.size(), source_index);
   std::vector<Block> publish(source_index + 1);
   publish[source_index] = std::move(source);
   source = publish[source_index];
-  BlockManagerImpl::cache(seq->hash_tokens(options_.hasher_type()),
+  BlockManagerImpl::cache(seq->hash_tokens(),
                           publish,
                           /*existed_shared_blocks_num=*/0,
                           seq->mm_data(),
@@ -284,18 +268,17 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
   if (!seq->is_graph_warmup() && prefix_cache_ != nullptr && !blocks->empty()) {
     const size_t stride = block_size();
     const size_t cached_tokens = seq->kv_cache_tokens_num();
-    if (stride > 0 && cached_tokens % stride == 0) {
+    if (cached_tokens != 0 && cached_tokens % stride == 0) {
       const size_t checkpoint_index = cached_tokens / stride;
-      if (checkpoint_index > 0) {
-        seq->update_block_hashes(static_cast<uint32_t>(stride),
-                                 options_.hasher_type());
-        const Slice<XXH3Key> hashes =
-            seq->block_hashes(static_cast<uint32_t>(stride));
-        CHECK(blocks->front().is_valid());
-        blocks->front().set_hash_value(hashes[checkpoint_index - 1].data);
-        AUTO_PREFIX_CACHE_COUNTER(insert);
-        prefix_cache_->insert(Slice<Block>(*blocks).slice(0, 1));
+      const Slice<XXH3Key> hashes = seq->block_hashes(
+          static_cast<uint32_t>(stride), options_.num_lookahead_tokens());
+      if (checkpoint_index > hashes.size()) {
+        return allocated;
       }
+      CHECK(blocks->front().is_valid());
+      blocks->front().set_hash_value(hashes[checkpoint_index - 1].data);
+      AUTO_PREFIX_CACHE_COUNTER(insert);
+      prefix_cache_->insert({blocks->data(), /*size=*/1});
     }
   }
   return allocated;
@@ -332,11 +315,10 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
     }
   }
 
-  const size_t predicted_tokens =
-      cached_tokens + static_cast<size_t>(options_.num_speculative_tokens()) +
-      1;
+  const size_t decode_width =
+      static_cast<size_t>(options_.num_speculative_tokens()) + 1;
   if (can_write_in_place &&
-      !crosses_checkpoint(cached_tokens, predicted_tokens, checkpoint_stride)) {
+      decode_width < checkpoint_stride - cached_tokens % checkpoint_stride) {
     return std::vector<Block>{};
   }
   std::vector<Block> allocated = block_allocator()->allocate(1);

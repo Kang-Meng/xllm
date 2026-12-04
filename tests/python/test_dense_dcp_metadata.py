@@ -130,9 +130,7 @@ def test_acl_graph_runner_keeps_local_slots_only_in_execution_metadata() -> None
     )
     runner.bind_execution_metadata_builders((_builder(),))
     initial_batch = _batch(2)
-    entry = runner._allocate_entry(
-        4, initial_batch.input_ids, initial_batch.positions, _metadata([-1, 3]), initial_batch
-    )
+    entry = runner._allocate_entry(4, initial_batch.input_ids, _metadata([-1, 3]), initial_batch, expanded=None)
     persistent = entry.execution_contexts[DenseDcpMetadata]
     slots = persistent.local_slot_mapping
     address = slots.data_ptr()
@@ -149,9 +147,9 @@ def test_acl_graph_runner_keeps_local_slots_only_in_execution_metadata() -> None
                 batch.input_ids,
                 batch.positions,
                 metadata,
-                batch_size=batch.num_tokens,
                 input_embedding=None,
                 input_batch=batch,
+                expanded=None,
             )
             assert entry.execution_contexts[DenseDcpMetadata] is persistent
             assert slots.data_ptr() == address

@@ -218,8 +218,7 @@ inline bool is_deepseek_v4_model_type(std::string_view model_type) {
 }
 
 // Semantic contract for DeepSeek-V4 compress ratios shared by the target
-// loader chain (models/llm/deepseek_v4.h) and the DSpark draft config
-// (core/runtime/draft_model_config.cpp): pure SWA is encoded as ratio 0 in
+// loader and the DSpark draft config: pure SWA is encoded as ratio 0 in
 // V4.1 checkpoints and as ratio 1 in V4, while the C++ DSAttention
 // constructor only accepts {1, 4, 128}. Any consumer that feeds ratios into
 // the C++ V4 attention path must map <= 1 to 1 through this helper; only the

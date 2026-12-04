@@ -73,4 +73,10 @@ struct ModelOutput {
         residual(residual),
         aux_hidden_states(aux_hidden_states) {}
 };
+
+inline const torch::Tensor& get_hidden_states_for_drafter(
+    const ModelOutput& output) {
+  return output.aux_hidden_states.defined() ? output.aux_hidden_states
+                                            : output.hidden_states;
+}
 }  // namespace xllm

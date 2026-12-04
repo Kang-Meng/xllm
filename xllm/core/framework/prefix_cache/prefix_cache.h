@@ -42,9 +42,10 @@ namespace xllm {
 // gap-tolerant walk for SWA / LINEAR leaves.
 class PrefixCache {
  public:
-  struct Options {
+  class Options final {
+   public:
     PROPERTY(int32_t, block_size) = 128;
-    PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
+    PROPERTY(size_t, num_lookahead_tokens) = 0;
     // Picks the concrete cache in create_prefix_cache: LINEAR / SWA build
     // LinearStatePrefixCache (gap-tolerant), everything else this base class.
     // block_size is this cache's only stride: the step used to chain hashes.
@@ -89,8 +90,7 @@ class PrefixCache {
                         const Slice<XXH3Key>& block_hashes = {});
 
   // Insert already-hashed blocks (hash stamped by the caller).
-  virtual size_t insert(Slice<Block>& blocks);
-  virtual size_t insert(const std::vector<Block>& blocks);
+  size_t insert(Slice<Block> blocks);
 
   // Evict up to `n_blocks` LRU-oldest entries. Returns the number evicted.
   virtual size_t evict(size_t n_blocks);
@@ -117,11 +117,14 @@ class PrefixCache {
     }
   }
 
-  static uint32_t compute_hash_keys(const Slice<int32_t>& token_ids,
-                                    std::vector<Block>& blocks,
-                                    const size_t cached_blocks = 0);
-
  protected:
+  template <bool allow_sparse_hits>
+  std::vector<Block> match_prefix_blocks(
+      const Slice<int32_t>& token_ids,
+      const Slice<Block>& existed_shared_blocks,
+      const MMData& mm_data,
+      const Slice<XXH3Key>& block_hashes);
+
   struct Node {
     Block block;
     int64_t last_access_time = 0;
@@ -129,16 +132,9 @@ class PrefixCache {
     Node* next = nullptr;
   };
 
-  // A prefix hit is about to copy this node. A refcount of 1 means the cache
-  // was the only owner, so the hit takes it out of the evictable set.
-  void claim_matched_block(Node* node);
-
   // Undo one update_evictable() increment. A PrefixCache that is not the
   // owning manager's cache never receives that increment.
   void release_evictable_slot();
-
-  // blocks_by_id_ and cached_blocks_ describe the same residents.
-  void check_cached_block_count() const;
 
   struct DNodeList {
     DNodeList() {
@@ -202,8 +198,6 @@ class PrefixCache {
   };
 
   DNodeList lru_lst_;
-  // Construction input. block_size is the hash stride, hasher_type selects
-  // the chain, and block_type is what the journal filters.
   Options options_;
   size_t num_blocks_ = 0;
   size_t num_evictable_ = 0;

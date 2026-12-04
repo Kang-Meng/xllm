@@ -79,7 +79,7 @@ class CompositeBlockManager : public BlockManager {
   bool allocate_sequence(Sequence* seq, size_t num_tokens);
   void deallocate_for_sequence(Sequence* seq);
   using PrefixHashCache =
-      std::map<std::pair<BlockHasherType, size_t>, std::vector<XXH3Key>>;
+      std::map<std::pair<size_t, size_t>, std::vector<XXH3Key>>;
   size_t prefix_hit_tokens(const Sequence& sequence) const;
   size_t prefix_hit_tokens(const Sequence& sequence,
                            PrefixHashCache& hashes) const;

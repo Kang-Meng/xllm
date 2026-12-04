@@ -24,7 +24,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/multimodal/mm_batch_data.h"
-#include "core/framework/request/dit_source_decoder.h"
+#include "core/util/tensor_helper.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
@@ -279,9 +279,7 @@ void forward_output_to_proto(
         const auto token_embeddings =
             curr_embeddings.defined() ? curr_embeddings[i] : curr_embeddings;
         if (token_embeddings.defined()) {
-          Slice<float> embedding_slice = {
-              token_embeddings.data_ptr<float>(),
-              static_cast<size_t>(token_embeddings.size(0))};
+          Slice<float> embedding_slice = tensor_slice<float>(token_embeddings);
           ADD_VECTOR_TO_PROTO(pb_token.mutable_embeddings()->mutable_vals(),
                               embedding_slice);
         }
@@ -323,9 +321,7 @@ void forward_output_to_proto(
       const auto token_embeddings =
           embeddings.defined() ? embeddings[output_idx] : embeddings;
       if (token_embeddings.defined()) {
-        Slice<float> embedding_slice = {
-            token_embeddings.data_ptr<float>(),
-            static_cast<size_t>(token_embeddings.size(0))};
+        Slice<float> embedding_slice = tensor_slice<float>(token_embeddings);
         ADD_VECTOR_TO_PROTO(pb_token.mutable_embeddings()->mutable_vals(),
                             embedding_slice);
       }
@@ -371,33 +367,27 @@ void forward_output_to_proto(
     pb_forward_output->set_prepared_token(prepared_token);
 
     if (expert_load_data.defined()) {
-      torch::Tensor expert_load_data_flattened =
+      const torch::Tensor expert_load_data_flattened =
           expert_load_data.view({-1}).contiguous();
-      Slice<int64_t> expert_load_data_flattened_slice = {
-          expert_load_data_flattened.data_ptr<int64_t>(),
-          static_cast<size_t>(expert_load_data_flattened.size(0))};
+      const Slice<int64_t> expert_load_data_flattened_slice =
+          tensor_slice<int64_t>(expert_load_data_flattened);
       ADD_VECTOR_TO_PROTO(pb_forward_output->mutable_expert_load_data(),
                           expert_load_data_flattened_slice);
     }
   }
 
   if (src_seq_idxes.defined() && src_seq_idxes.numel() > 0) {
-    Slice<int32_t> src_seq_idxes_slice = {
-        src_seq_idxes.data_ptr<int32_t>(),
-        static_cast<size_t>(src_seq_idxes.numel())};
+    Slice<int32_t> src_seq_idxes_slice = tensor_slice(src_seq_idxes);
     ADD_VECTOR_TO_PROTO(pb_forward_output->mutable_src_seq_idxes(),
                         src_seq_idxes_slice);
   }
   if (out_tokens.defined() && out_tokens.numel() > 0) {
-    Slice<int32_t> out_tokens_slice = {out_tokens.data_ptr<int32_t>(),
-                                       static_cast<size_t>(out_tokens.numel())};
+    Slice<int32_t> out_tokens_slice = tensor_slice(out_tokens);
     ADD_VECTOR_TO_PROTO(pb_forward_output->mutable_out_tokens(),
                         out_tokens_slice);
   }
   if (out_logprobs.defined() && out_logprobs.numel() > 0) {
-    Slice<float> out_logprobs_slice = {
-        out_logprobs.data_ptr<float>(),
-        static_cast<size_t>(out_logprobs.numel())};
+    Slice<float> out_logprobs_slice = tensor_slice<float>(out_logprobs);
     ADD_VECTOR_TO_PROTO(pb_forward_output->mutable_out_logprobs(),
                         out_logprobs_slice);
   }
@@ -446,9 +436,8 @@ Token build_token(int64_t index,
     if (top_tokens.defined() && top_logprobs.defined()) {
       auto topk_tokens = top_tokens[index];
       auto topk_logprobs = top_logprobs[index];
-      const size_t size = topk_tokens.numel();
-      token.top_tokens = {topk_tokens.const_data_ptr<int64_t>(), size};
-      token.top_logprobs = {topk_logprobs.const_data_ptr<float>(), size};
+      token.top_tokens = tensor_slice<int64_t>(topk_tokens);
+      token.top_logprobs = tensor_slice<float>(topk_logprobs);
     }
   }
   return token;
@@ -600,333 +589,6 @@ bool proto_to_storage_prefetch_request(
     request->units.emplace_back(std::move(unit));
   }
   return request->valid();
-}
-
-namespace {
-
-bool tensor_parameters_to_proto(const TensorParameters& parameters,
-                                proto::Tensor* proto_tensor) {
-  auto* proto_parameters = proto_tensor->mutable_parameters();
-  for (const auto& [name, value] : parameters) {
-    proto::Parameter& proto_parameter = (*proto_parameters)[name];
-    if (const bool* typed_value = std::get_if<bool>(&value)) {
-      proto_parameter.set_bool_param(*typed_value);
-    } else if (const int64_t* typed_value = std::get_if<int64_t>(&value)) {
-      proto_parameter.set_int64_param(*typed_value);
-    } else if (const std::string* typed_value =
-                   std::get_if<std::string>(&value)) {
-      proto_parameter.set_string_param(*typed_value);
-    } else if (const double* typed_value = std::get_if<double>(&value)) {
-      proto_parameter.set_double_param(*typed_value);
-    } else if (const uint64_t* typed_value = std::get_if<uint64_t>(&value)) {
-      proto_parameter.set_uint64_param(*typed_value);
-    } else if (const std::vector<int64_t>* typed_value =
-                   std::get_if<std::vector<int64_t>>(&value)) {
-      proto_parameter.mutable_int64_tensor_param()->Reserve(
-          static_cast<int32_t>(typed_value->size()));
-      for (const int64_t item : *typed_value) {
-        proto_parameter.add_int64_tensor_param(item);
-      }
-    } else {
-      LOG(ERROR) << "Unsupported tensor parameter: " << name;
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
-bool dit_forward_input_to_proto(const DiTForwardInput& dit_inputs,
-                                proto::DiTForwardInput* pb_dit_inputs) {
-  pb_dit_inputs->set_batch_size(dit_inputs.batch_size);
-
-  ADD_VECTOR_TO_PROTO(pb_dit_inputs->mutable_prompts(), dit_inputs.prompts);
-
-  ADD_VECTOR_TO_PROTO(pb_dit_inputs->mutable_prompts_2(), dit_inputs.prompts_2);
-
-  ADD_VECTOR_TO_PROTO(pb_dit_inputs->mutable_negative_prompts(),
-                      dit_inputs.negative_prompts);
-
-  ADD_VECTOR_TO_PROTO(pb_dit_inputs->mutable_negative_prompts_2(),
-                      dit_inputs.negative_prompts_2);
-
-  const auto serialize_named_tensors =
-      [](const std::vector<NamedTensor>& sources, auto* pb_sources) {
-        pb_sources->Reserve(static_cast<int32_t>(sources.size()));
-        for (const NamedTensor& source : sources) {
-          proto::NamedTensor* pb_source = pb_sources->Add();
-          pb_source->set_name(source.name);
-          if (!torch_tensor_to_proto_tensor(source.tensor,
-                                            pb_source->mutable_tensor())) {
-            LOG(ERROR) << "Failed to serialize named tensor: " << source.name;
-            return false;
-          }
-          if (!tensor_parameters_to_proto(source.parameters,
-                                          pb_source->mutable_tensor())) {
-            return false;
-          }
-        }
-        return true;
-      };
-
-  pb_dit_inputs->mutable_media_sources()->Reserve(
-      static_cast<int32_t>(dit_inputs.media_sources.size()));
-  for (const MediaNamedTensor& source : dit_inputs.media_sources.entries()) {
-    proto::MediaNamedTensor* pb_source =
-        pb_dit_inputs->mutable_media_sources()->Add();
-    pb_source->set_name(source.name);
-    pb_source->set_modality(source.modality);
-    if (!torch_tensor_to_proto_tensor(source.tensor,
-                                      pb_source->mutable_tensor())) {
-      LOG(ERROR) << "Failed to serialize media tensor: " << source.name;
-      return false;
-    }
-    if (!tensor_parameters_to_proto(source.parameters,
-                                    pb_source->mutable_tensor())) {
-      return false;
-    }
-  }
-
-  if (!serialize_named_tensors(dit_inputs.tensor_sources.entries(),
-                               pb_dit_inputs->mutable_tensor_sources())) {
-    return false;
-  }
-
-  if (!dit_inputs.audio_prompt_text.empty()) {
-    pb_dit_inputs->set_audio_prompt_text(dit_inputs.audio_prompt_text);
-  }
-
-  if (!generation_params_to_proto(dit_inputs.generation_params,
-                                  pb_dit_inputs->mutable_generation_params())) {
-    LOG(ERROR) << "Failed to convert generation_params";
-    return false;
-  }
-
-  const std::vector<uint64_t>& adapter_ids =
-      dit_inputs.generation_params.lora_adapter_ids;
-  pb_dit_inputs->mutable_lora_adapter_ids()->Assign(adapter_ids.begin(),
-                                                    adapter_ids.end());
-
-  return true;
-}
-
-bool generation_params_to_proto(
-    const DiTGenerationParams& dit_generation_params,
-    proto::DiTGenerationParams* pb_dit_generation_params) {
-  pb_dit_generation_params->set_width(dit_generation_params.width);
-  pb_dit_generation_params->set_height(dit_generation_params.height);
-  pb_dit_generation_params->set_num_inference_steps(
-      dit_generation_params.num_inference_steps);
-  pb_dit_generation_params->set_true_cfg_scale(
-      dit_generation_params.true_cfg_scale);
-  pb_dit_generation_params->set_guidance_scale(
-      dit_generation_params.guidance_scale);
-  pb_dit_generation_params->set_num_images_per_prompt(
-      dit_generation_params.num_images_per_prompt);
-  pb_dit_generation_params->set_seed_is_set(dit_generation_params.seed_is_set);
-  if (dit_generation_params.seed_is_set) {
-    pb_dit_generation_params->set_seed(dit_generation_params.seed);
-  }
-  pb_dit_generation_params->set_max_sequence_length(
-      dit_generation_params.max_sequence_length);
-  pb_dit_generation_params->set_strength(dit_generation_params.strength);
-  pb_dit_generation_params->set_enable_cfg_renorm(
-      dit_generation_params.enable_cfg_renorm);
-  pb_dit_generation_params->set_cfg_renorm_min(
-      dit_generation_params.cfg_renorm_min);
-  pb_dit_generation_params->set_num_frames(dit_generation_params.num_frames);
-  pb_dit_generation_params->set_video_fps(dit_generation_params.video_fps);
-  pb_dit_generation_params->set_guidance_scale_2(
-      dit_generation_params.guidance_scale_2);
-  pb_dit_generation_params->set_seconds(dit_generation_params.seconds);
-  pb_dit_generation_params->set_boundary_ratio(
-      dit_generation_params.boundary_ratio);
-  pb_dit_generation_params->set_flow_shift(dit_generation_params.flow_shift);
-  pb_dit_generation_params->set_num_videos_per_prompt(
-      dit_generation_params.num_videos_per_prompt);
-  // Text diffusion params
-  if (dit_generation_params.max_new_tokens > 0) {
-    pb_dit_generation_params->set_max_new_tokens(
-        dit_generation_params.max_new_tokens);
-  }
-  if (dit_generation_params.diffusion_steps > 0) {
-    pb_dit_generation_params->set_diffusion_steps(
-        dit_generation_params.diffusion_steps);
-  }
-  pb_dit_generation_params->set_temperature(dit_generation_params.temperature);
-  pb_dit_generation_params->set_top_k(dit_generation_params.top_k);
-  pb_dit_generation_params->set_top_p(dit_generation_params.top_p);
-  pb_dit_generation_params->set_repetition_penalty(
-      dit_generation_params.repetition_penalty);
-  pb_dit_generation_params->set_audio_duration_frames(
-      dit_generation_params.audio_duration_frames);
-  pb_dit_generation_params->set_audio_steps(dit_generation_params.audio_steps);
-  pb_dit_generation_params->set_audio_guidance_method(
-      dit_generation_params.audio_guidance_method);
-  pb_dit_generation_params->set_audio_sampling_rate(
-      dit_generation_params.audio_sampling_rate);
-  return true;
-}
-
-bool proto_to_dit_forward_input(const proto::DiTForwardInput& pb_dit_inputs,
-                                DiTForwardInput& dit_inputs) {
-  dit_inputs.batch_size = pb_dit_inputs.batch_size();
-
-  std::vector<std::string> prompts = std::vector<std::string>(
-      pb_dit_inputs.prompts().begin(), pb_dit_inputs.prompts().end());
-  std::vector<std::string> prompts_2 = std::vector<std::string>(
-      pb_dit_inputs.prompts_2().begin(), pb_dit_inputs.prompts_2().end());
-  std::vector<std::string> negative_prompts =
-      std::vector<std::string>(pb_dit_inputs.negative_prompts().begin(),
-                               pb_dit_inputs.negative_prompts().end());
-  std::vector<std::string> negative_prompts_2 =
-      std::vector<std::string>(pb_dit_inputs.negative_prompts_2().begin(),
-                               pb_dit_inputs.negative_prompts_2().end());
-  dit_inputs.prompts = std::move(prompts);
-
-  dit_inputs.prompts_2 = std::move(prompts_2);
-
-  dit_inputs.negative_prompts = std::move(negative_prompts);
-
-  dit_inputs.negative_prompts_2 = std::move(negative_prompts_2);
-
-  for (const proto::MediaNamedTensor& pb_source :
-       pb_dit_inputs.media_sources()) {
-    torch::Tensor tensor = util::proto_to_torch(pb_source.tensor());
-    if (!tensor.defined()) {
-      LOG(ERROR) << "Failed to convert media tensor";
-      return false;
-    }
-    std::optional<TensorParameters> parameters =
-        proto_to_tensor_parameters(pb_source.tensor());
-    if (!parameters.has_value()) {
-      return false;
-    }
-    dit_inputs.media_sources.add(pb_source.name(),
-                                 pb_source.modality(),
-                                 std::move(tensor),
-                                 std::move(*parameters));
-  }
-
-  for (const proto::NamedTensor& pb_source : pb_dit_inputs.tensor_sources()) {
-    torch::Tensor tensor = util::proto_to_torch(pb_source.tensor());
-    if (!tensor.defined()) {
-      LOG(ERROR) << "Failed to convert named Tensor: " << pb_source.name();
-      return false;
-    }
-    std::optional<TensorParameters> parameters =
-        proto_to_tensor_parameters(pb_source.tensor());
-    if (!parameters.has_value()) {
-      return false;
-    }
-    dit_inputs.tensor_sources.add(
-        pb_source.name(), std::move(tensor), std::move(*parameters));
-  }
-
-  if (!proto_to_generation_params(pb_dit_inputs.generation_params(),
-                                  dit_inputs.generation_params)) {
-    LOG(ERROR) << "Failed to convert generation_params";
-    return false;
-  }
-
-  if (pb_dit_inputs.has_audio_prompt_text()) {
-    dit_inputs.audio_prompt_text = pb_dit_inputs.audio_prompt_text();
-  }
-
-  std::vector<uint64_t>& adapter_ids =
-      dit_inputs.generation_params.lora_adapter_ids;
-  if (pb_dit_inputs.lora_adapter_ids().empty()) {
-    adapter_ids = {0};
-  } else {
-    adapter_ids.assign(pb_dit_inputs.lora_adapter_ids().begin(),
-                       pb_dit_inputs.lora_adapter_ids().end());
-  }
-
-  return true;
-}
-
-bool proto_to_generation_params(
-    const proto::DiTGenerationParams& pb_dit_generation_params,
-    DiTGenerationParams& dit_generation_params) {
-  LOG(INFO) << "start brpc transfer";
-  dit_generation_params.width = pb_dit_generation_params.width();
-  dit_generation_params.height = pb_dit_generation_params.height();
-  dit_generation_params.num_inference_steps =
-      pb_dit_generation_params.num_inference_steps();
-  dit_generation_params.true_cfg_scale =
-      pb_dit_generation_params.true_cfg_scale();
-  dit_generation_params.guidance_scale =
-      pb_dit_generation_params.guidance_scale();
-  dit_generation_params.num_images_per_prompt =
-      pb_dit_generation_params.num_images_per_prompt();
-  if (pb_dit_generation_params.seed_is_set()) {
-    dit_generation_params.seed_is_set = true;
-    if (pb_dit_generation_params.has_seed()) {
-      dit_generation_params.seed = pb_dit_generation_params.seed();
-    }
-  } else if (pb_dit_generation_params.has_seed()) {
-    // Backward compat: messages sent before seed_is_set existed.
-    dit_generation_params.seed = pb_dit_generation_params.seed();
-    dit_generation_params.seed_is_set = true;
-  } else {
-    dit_generation_params.seed_is_set = false;
-  }
-  dit_generation_params.max_sequence_length =
-      pb_dit_generation_params.max_sequence_length();
-  dit_generation_params.strength = pb_dit_generation_params.strength();
-  dit_generation_params.enable_cfg_renorm =
-      pb_dit_generation_params.enable_cfg_renorm();
-  dit_generation_params.cfg_renorm_min =
-      pb_dit_generation_params.cfg_renorm_min();
-  dit_generation_params.num_frames = pb_dit_generation_params.num_frames();
-  dit_generation_params.video_fps = pb_dit_generation_params.video_fps();
-  dit_generation_params.guidance_scale_2 =
-      pb_dit_generation_params.guidance_scale_2();
-  dit_generation_params.seconds = pb_dit_generation_params.seconds();
-  dit_generation_params.boundary_ratio =
-      pb_dit_generation_params.boundary_ratio();
-  dit_generation_params.flow_shift = pb_dit_generation_params.flow_shift();
-  dit_generation_params.num_videos_per_prompt =
-      pb_dit_generation_params.num_videos_per_prompt();
-  // Text diffusion params
-  if (pb_dit_generation_params.has_max_new_tokens()) {
-    dit_generation_params.max_new_tokens =
-        pb_dit_generation_params.max_new_tokens();
-  }
-  if (pb_dit_generation_params.has_diffusion_steps()) {
-    dit_generation_params.diffusion_steps =
-        pb_dit_generation_params.diffusion_steps();
-  }
-  if (pb_dit_generation_params.has_temperature()) {
-    dit_generation_params.temperature = pb_dit_generation_params.temperature();
-  }
-  if (pb_dit_generation_params.has_top_k()) {
-    dit_generation_params.top_k = pb_dit_generation_params.top_k();
-  }
-  if (pb_dit_generation_params.has_top_p()) {
-    dit_generation_params.top_p = pb_dit_generation_params.top_p();
-  }
-  if (pb_dit_generation_params.has_repetition_penalty()) {
-    dit_generation_params.repetition_penalty =
-        pb_dit_generation_params.repetition_penalty();
-  }
-  if (pb_dit_generation_params.has_audio_duration_frames()) {
-    dit_generation_params.audio_duration_frames =
-        pb_dit_generation_params.audio_duration_frames();
-  }
-  if (pb_dit_generation_params.has_audio_steps()) {
-    dit_generation_params.audio_steps = pb_dit_generation_params.audio_steps();
-  }
-  if (pb_dit_generation_params.has_audio_guidance_method()) {
-    dit_generation_params.audio_guidance_method =
-        pb_dit_generation_params.audio_guidance_method();
-  }
-  if (pb_dit_generation_params.has_audio_sampling_rate()) {
-    dit_generation_params.audio_sampling_rate =
-        pb_dit_generation_params.audio_sampling_rate();
-  }
-  return true;
 }
 
 bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,

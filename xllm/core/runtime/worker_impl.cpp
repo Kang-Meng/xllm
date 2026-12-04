@@ -442,7 +442,9 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
     // Get effective shapes once, not on every decode step; match the target
     // executor's query width and capacities.
     target_graph_capture_sizes_ = runtime::get_decode_graph_capture_sizes(
-        options_, static_cast<int64_t>(options_.num_speculative_tokens()) + 1);
+        options_,
+        SpeculativeConfig::num_decode_tokens_per_req(
+            options_.num_speculative_tokens()));
   }
   if (::xllm::LoadConfig::get_instance().enable_rolling_load()) {
     load_stream_ = device_.get_stream_from_pool();
@@ -998,11 +1000,13 @@ ForwardInput WorkerImpl::prepare_inputs(Batch& batch) {
   const uint32_t query_width =
       options_.is_draft_engine()
           ? 1
-          : static_cast<uint32_t>(options_.num_speculative_tokens()) + 1;
+          : static_cast<uint32_t>(SpeculativeConfig::num_decode_tokens_per_req(
+                options_.num_speculative_tokens()));
   return batch.prepare_forward_input(query_width,
-                                     /*min_decoding_bach_size=*/0,
+                                     /*min_decoding_batch_size=*/0,
                                      context_.get_model_args(),
-                                     options_.cp_size());
+                                     options_.cp_size(),
+                                     options_.speculative_algorithm());
 }
 
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
@@ -1529,7 +1533,8 @@ void WorkerImpl::prepare_dp_ep_padding(ModelInputParams& input_params) {
     const bool no_padding =
         execution_config.enable_graph_mode_decode_no_padding();
     const uint32_t query_width =
-        static_cast<uint32_t>(options_.num_speculative_tokens()) + 1;
+        static_cast<uint32_t>(SpeculativeConfig::num_decode_tokens_per_req(
+            options_.num_speculative_tokens()));
     const uint32_t max_local_batch_size =
         static_cast<uint32_t>(max_token_size) / query_width;
     const uint32_t batch_limit = static_cast<uint32_t>(std::max<int32_t>(
@@ -2131,10 +2136,8 @@ void WorkerImpl::apply_kv_block_swaps(const ModelInputParams& input_params) {
     dst_indices.push_back(block.dst_block_id);
   }
 
-  auto src_tensor =
-      torch::tensor(src_indices, torch::dtype(torch::kLong).device(device_));
-  auto dst_tensor =
-      torch::tensor(dst_indices, torch::dtype(torch::kLong).device(device_));
+  auto src_tensor = async_h2d_tensor(src_indices, device_);
+  auto dst_tensor = async_h2d_tensor(dst_indices, device_);
   for (size_t layer_id = 0; layer_id < kv_caches_.size(); ++layer_id) {
     kv_caches_[layer_id].swap_blocks(src_tensor, dst_tensor);
   }
@@ -2191,7 +2194,7 @@ void WorkerImpl::refresh_cuda_block_copy_runtime_state() {
         reinterpret_cast<int64_t>(layer_v_cache.data_ptr()));
   }
 
-  auto ptr_options =
+  const auto ptr_options =
       torch::TensorOptions().device(device_).dtype(torch::kInt64);
   cuda_block_copy_runtime_state_.k_cache_ptrs_device =
       torch::tensor(key_cache_ptrs, ptr_options);
@@ -3292,16 +3295,10 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(
            input_params.attention.device.kv_cache_tokens_nums.to(device_)})
           .to(device_);
 
-  torch::Tensor ring_cur_seqlen_host =
-      input_params.attention.device.ring_cur_seqlen.cpu().contiguous();
-  torch::Tensor ring_cache_seqlen_host =
-      input_params.attention.device.ring_cache_seqlen.cpu().contiguous();
-  input_params.attention.host.ring_cur_seqlen = std::vector<int>(
-      ring_cur_seqlen_host.data_ptr<int>(),
-      ring_cur_seqlen_host.data_ptr<int>() + ring_cur_seqlen_host.numel());
-  input_params.attention.host.ring_cache_seqlen = std::vector<int>(
-      ring_cache_seqlen_host.data_ptr<int>(),
-      ring_cache_seqlen_host.data_ptr<int>() + ring_cache_seqlen_host.numel());
+  input_params.attention.host.ring_cur_seqlen =
+      tensor_to_vector<int32_t>(input_params.attention.device.ring_cur_seqlen);
+  input_params.attention.host.ring_cache_seqlen = tensor_to_vector<int32_t>(
+      input_params.attention.device.ring_cache_seqlen);
 }
 
 int64_t WorkerImpl::get_num_layers() const {

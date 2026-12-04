@@ -143,9 +143,6 @@ class AclGraph {
     return persistent_param_.hidden_states(actual_num_tokens);
   }
 
-  c10_npu::MempoolId_t memory_pool() { return graph_.pool(); }
-  int64_t capture_stream_id() const { return capture_stream_->id(); }
-
  private:
   // Print graph held tensors for debugging
   void print_graph_tensors() const;
@@ -237,10 +234,6 @@ class AclGraphExecutorImpl : public ExecutorImpl {
 
   bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
                                       const Stream& signal_stream) override;
-
-  size_t get_graph_count() const;
-  size_t get_graph_memory_pool_count();
-  size_t get_graph_capture_stream_count() const;
 
  private:
   // not own

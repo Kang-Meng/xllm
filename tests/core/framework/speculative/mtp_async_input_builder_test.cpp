@@ -571,7 +571,11 @@ TEST(MtpAsyncInputBuilderTest, PybindViewSelectsExpandedGraphMetadata) {
   EXPECT_TRUE(torch::equal(
       py_metadata.attr("num_accepted_tokens").cast<torch::Tensor>(),
       params.num_accepted_tokens));
-  py::tuple selected = runner.attr("_decode_metadata")(py_metadata);
+  py::object expanded =
+      runner_module.attr(/*key=*/"resolve_expanded_decode_metadata")(
+          py_metadata, py::arg(/*name=*/"block_size") = kBlockSize);
+  py::tuple selected =
+      runner.attr(/*key=*/"_decode_metadata")(py_metadata, expanded);
 
   EXPECT_TRUE(torch::equal(selected[0].cast<torch::Tensor>(),
                            metadata->expanded_decode.block_table));

@@ -50,15 +50,16 @@ limitations under the License.
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
 #endif
 #include "core/framework/batch/decode_input_builder.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/framework/speculative/spec_verify.h"
 #include "core/platform/platform.h"
 #include "core/runtime/dflash/dflash_context_positions.h"
-#include "core/runtime/draft_model_config.h"
 #include "core/runtime/json_object_decode_adapter.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/speculative_worker_utils.h"
 #include "core/util/json_reader.h"
 #include "core/util/model_config_utils.h"
+#include "core/util/tensor_helper.h"
 #include "core/util/timer.h"
 #include "core/util/utils.h"
 
@@ -142,7 +143,7 @@ void expand_block_parallel_sequence_rows(ModelInputParams& input_params,
 torch::Tensor cpu_int_vec_to_device(const std::vector<int32_t>& values,
                                     const Device& device) {
   return safe_to(
-      make_cpu_int_tensor(values),
+      make_pinned_cpu_tensor(values),
       torch::TensorOptions().dtype(torch::kInt).device(device.unwrap()),
       /*non_blocking=*/true);
 }
@@ -249,7 +250,7 @@ void normalize_draft_decode_positions(ForwardInput& input) {
   // Only this draft-local copy is rewritten. The shared target input retains
   // its original MRoPE coordinates for verification.
   input.positions_host =
-      make_cpu_int_tensor(rebuild_decode_base_positions(input.input_params));
+      make_pinned_cpu_tensor(rebuild_decode_base_positions(input.input_params));
 }
 
 std::vector<int64_t> build_accepted_context_rows(
@@ -301,10 +302,7 @@ std::vector<int64_t> build_accepted_context_rows(
 
 bool enable_dflash_proposal_xfia(const torch::Device& device,
                                  const runtime::Options& options) {
-  if (!SpeculativeConfig::is_dflash_algorithm(
-          options.speculative_algorithm()) &&
-      !SpeculativeConfig::is_dflash2_algorithm(
-          options.speculative_algorithm())) {
+  if (!SpeculativeConfig::is_dflash_family(options.speculative_algorithm())) {
     return false;
   }
 #if defined(USE_NPU)
@@ -419,82 +417,31 @@ void DFlashWorkerImpl::apply_target_model_overrides(ModelArgs& args) const {
   // Python MoE capacity is sized from ModelArgs and must accommodate the
   // complete verification width even for block-diffusion drafts.
   args.num_speculative_tokens(options_.num_speculative_tokens());
-  configure_block_diffusion_target(args, options_);
+  configure_block_diffusion_target(args, options_.draft_model_path());
 }
 
 void DFlashWorkerImpl::apply_draft_model_overrides(ModelArgs& args) const {
-  configure_block_diffusion_draft(args, draft_impl_->get_options());
+  const auto& draft_options = draft_impl_->get_options();
+  configure_block_diffusion_draft(args,
+                                  draft_options.speculative_algorithm(),
+                                  draft_options.num_speculative_tokens());
 }
 
 void DFlashWorkerImpl::on_target_model_loaded() {
   target_is_hybrid_recurrent_ =
       has_linear_attention_layers(context_.get_model_args());
-}
-
-void DFlashWorkerImpl::on_draft_model_loaded(
-    const std::string& model_weights_path) {
-  if (proposal_attention_enabled_ && (SpeculativeConfig::is_dflash_algorithm(
-                                          options_.speculative_algorithm()) ||
-                                      SpeculativeConfig::is_dflash2_algorithm(
-                                          options_.speculative_algorithm()))) {
-    draft_prelaunch_enabled_for_init_ =
-        draft_prelaunch_enabled_for_init_ &&
-        draft_impl_->supports_device_only_decode_inputs();
-    proposal_xfia_enabled_ = draft_prelaunch_enabled_for_init_;
-    draft_impl_->set_device_only_decode_inputs(proposal_xfia_enabled_);
-    LOG(INFO) << "DFlash device-only/prelaunch enabled="
-              << draft_prelaunch_enabled_for_init_;
-  }
-
-  JsonReader reader;
-  const std::string config_path = model_weights_path + "/config.json";
-  CHECK(reader.parse(config_path))
-      << "Failed to parse block-diffusion draft config: " << config_path;
-  // The root-level aliases win over the ``text_config`` fallback and any
-  // drift surfaces as a WARNING (see read_mask_token_id).
-  mask_token_id_ = read_mask_token_id(reader);
-  CHECK_GE(mask_token_id_, 0)
-      << "Block-diffusion draft config requires mask_token_id, "
-         "dflash_config.mask_token_id, dspark_noise_token_id, "
-         "text_config.dspark_noise_token_id, or text_config.mask_token_id.";
-
-  const int64_t draft_vocab_size =
-      draft_impl_->context_.get_model_args().vocab_size();
-  CHECK_GT(draft_vocab_size, 0)
-      << "Block-diffusion draft vocab_size must be set.";
-  CHECK_LT(mask_token_id_, draft_vocab_size)
-      << "Block-diffusion mask_token_id (" << mask_token_id_
-      << ") must be < draft vocab_size (" << draft_vocab_size << ").";
-  if (SpeculativeConfig::is_dflash2_algorithm(
-          options_.speculative_algorithm())) {
 #if defined(USE_NPU)
-    // The graph requirement guards the decode-side spec-verify replay, so it
-    // is exempt only for an instance that never receives a decode batch:
-    // is_pd_prefill_role() rather than a bare role comparison. The role flag
-    // alone is not enough -- without enable_disagg_pd the continuous
-    // scheduler still schedules decode on an instance whose role says
-    // PREFILL, which would silently run the eager validation this CHECK
-    // rejects instead of aborting at startup. Note the exemption cannot lean
-    // on graph warmup: no warmup runs at all when enable_graph=false, which
-    // is the only configuration this CHECK fails.
-    CHECK(!target_is_hybrid_recurrent_ || is_pd_prefill_role(options_) ||
+  if (target_is_hybrid_recurrent_ &&
+      SpeculativeConfig::is_dflash2_algorithm(
+          draft_impl_->get_options().speculative_algorithm())) {
+    CHECK(is_pd_prefill_role(options_) ||
           ::xllm::ExecutionConfig::get_instance().enable_graph())
         << "DFlash2 with a hybrid recurrent target requires ACL Graph: the "
            "expanded spec-verify replay path preserves the accepted GDN "
            "checkpoint, while eager validation is not lossless.";
+  }
 #endif
-  }
-  // Context hidden comes from the target.
-  const ModelArgs& target_args = impl_->context_.get_model_args();
-
-  // Probabilistic rejection requires aligned vocabularies.
-  if (options_.enable_probabilistic_draft()) {
-    const int64_t target_vocab_size = target_args.vocab_size();
-    CHECK_EQ(draft_vocab_size, target_vocab_size)
-        << "enable_probabilistic_draft requires the draft vocab ("
-        << draft_vocab_size << ") to equal the target vocab ("
-        << target_vocab_size << ").";
-  }
+  const auto& target_args = context_.get_model_args();
   const int64_t num_target_layers =
       static_cast<int64_t>(target_args.layers_to_capture().size());
   CHECK_GT(num_target_layers, 0)
@@ -503,6 +450,63 @@ void DFlashWorkerImpl::on_draft_model_loaded(
          "aux_hidden_state_layer_ids.";
   expected_context_hidden_size_ =
       static_cast<int64_t>(target_args.hidden_size()) * num_target_layers;
+}
+
+void DFlashWorkerImpl::on_draft_model_loaded(
+    const std::string& model_weights_path) {
+  const auto& draft_options = draft_impl_->get_options();
+  const auto& algorithm = draft_options.speculative_algorithm();
+  JsonReader reader;
+  const std::string config_path = model_weights_path + "/config.json";
+  CHECK(reader.parse(config_path))
+      << "Failed to parse block-diffusion draft config: " << config_path;
+  const int32_t mask_token_id = read_mask_token_id(reader);
+  CHECK_GE(mask_token_id, 0)
+      << "Block-diffusion draft config requires mask_token_id, "
+         "dflash_config.mask_token_id, dspark_noise_token_id, "
+         "text_config.dspark_noise_token_id, or text_config.mask_token_id.";
+
+  const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
+  const int64_t draft_vocab_size = draft_args.vocab_size();
+  CHECK_LT(mask_token_id, draft_vocab_size)
+      << "Block-diffusion mask_token_id (" << mask_token_id
+      << ") must be < draft vocab_size (" << draft_vocab_size << ").";
+  if (options_.enable_probabilistic_draft()) {
+    const int64_t target_vocab_size = context_.get_model_args().vocab_size();
+    CHECK_EQ(draft_vocab_size, target_vocab_size)
+        << "enable_probabilistic_draft requires the draft vocab ("
+        << draft_vocab_size << ") to equal the target vocab ("
+        << target_vocab_size << ").";
+  }
+
+  const int64_t query_width = SpeculativeConfig::num_decode_tokens_per_req(
+      draft_options.num_speculative_tokens(),
+      algorithm,
+      draft_options.is_draft_engine());
+  CHECK_GT(query_width, 0);
+  CHECK_LE(query_width, std::numeric_limits<int32_t>::max());
+  const bool expand_metadata_per_token =
+      SpeculativeConfig::is_dspark_algorithm(algorithm) &&
+      !Platform::is_mlu() &&
+      util::is_deepseek_v4_dspark_model_type(draft_args.model_type());
+  draft_decode_options_ = {
+      {.query_width_ = static_cast<int32_t>(query_width),
+       .per_request = !expand_metadata_per_token,
+       .causal = false},
+      options_.block_size(),
+      mask_token_id,
+  };
+
+  if (proposal_attention_enabled_ &&
+      SpeculativeConfig::is_dflash_family(algorithm)) {
+    draft_prelaunch_enabled_for_init_ =
+        draft_prelaunch_enabled_for_init_ &&
+        draft_impl_->supports_device_only_decode_inputs();
+    proposal_xfia_enabled_ = draft_prelaunch_enabled_for_init_;
+    draft_impl_->set_device_only_decode_inputs(proposal_xfia_enabled_);
+    LOG(INFO) << "DFlash device-only/prelaunch enabled="
+              << draft_prelaunch_enabled_for_init_;
+  }
 }
 
 std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
@@ -525,8 +529,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
 
   // Idle ranks still use the active ranks' draft width for DP token counts.
   // Their local query geometry follows the draft's dummy input contract.
-  const int32_t draft_width = dflash_detail::decode_draft_width(
-      options_.num_speculative_tokens(), sample_from_anchor());
+  const int32_t draft_width = draft_decode_options_.query_width_;
   const bool use_block_parallel_rows = uses_block_parallel_draft_decode();
   ForwardInput query_input = input;
   dflash_detail::reset_draft_model_metadata(query_input.input_params);
@@ -624,7 +627,7 @@ void DFlashWorkerImpl::finish_empty_decode(
 std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     const ForwardInput& input) {
   commit_pending_context();
-  Timer timer;
+  Timer target_timer;
   ForwardInput processed_target_input;
   ForwardOutput output =
       speculative_worker::run_worker_no_sync(
@@ -645,7 +648,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
           })
           .value();
   COUNTER_ADD(speculative_execution_latency_seconds_target,
-              timer.elapsed_seconds());
+              target_timer.elapsed_seconds());
 
   const torch::Tensor& embeddings = output.sample_output.embeddings;
   torch::Tensor restore_index = std::move(output.aux_hidden_restore_index);
@@ -671,7 +674,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
           dflash_detail::build_token_aligned_context_positions(
               kv_seq_lens, q_seq_lens, num_context_tokens);
       torch::Tensor normalized_positions_host =
-          make_cpu_int_tensor(token_aligned_positions);
+          make_pinned_cpu_tensor(token_aligned_positions);
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
       torch::Tensor normalized_positions_device =
           safe_to(normalized_positions_host,
@@ -712,7 +715,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
                                                      restore_index,
                                                      embeddings.size(0));
     }
-    timer.reset();
+    Timer draft_timer;
     KvPushFailureIds failures = write_context_kv(processed_target_input,
                                                  embeddings,
                                                  context_positions,
@@ -726,7 +729,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         std::make_move_iterator(failures.unsafe_request_ids.begin()),
         std::make_move_iterator(failures.unsafe_request_ids.end()));
     COUNTER_ADD(speculative_execution_latency_seconds_draft,
-                timer.elapsed_seconds());
+                draft_timer.elapsed_seconds());
   }
 
   const bool target_prefill_failed =
@@ -925,12 +928,12 @@ void DFlashWorkerImpl::finalize_validate_output_async(
 #else
   const ModelInputParams& context_input_params = input.input_params;
 #endif
-  ModelOutput written = draft_impl_->write_context_kv(
+  const bool written = draft_impl_->write_context_kv(
       output.embeddings.reshape({output.next_tokens.numel(), -1}),
       context.positions,
       context.slots,
       context_input_params);
-  CHECK(written.hidden_states.defined());
+  CHECK(written);
   pending.context_ready = compute_stream_->record_event();
   CHECK(pending.context_ready != nullptr);
 
@@ -1106,7 +1109,7 @@ DFlashWorkerImpl::prepare_pending_draft_query(
       accepted,
       base_positions,
       prepared.input_params.attention.device.block_tables,
-      mask_token_id_,
+      draft_mask_token_id(),
       options_.block_size());
   prepared.token_ids.copy_(next.query_tokens);
   prepared.positions.copy_(next.query_positions);
@@ -1146,7 +1149,7 @@ void DFlashWorkerImpl::prepare_decode_input(ForwardInput& input) {
 
 ForwardOutput DFlashWorkerImpl::run_decode_draft(const ForwardInput& input,
                                                  ForwardInput& validate_input) {
-  Timer timer;
+  Timer draft_timer;
   ForwardInput query_input;
   prepare_query_inputs(input, query_input);
   query_input.input_params.use_dflash_proposal_attention =
@@ -1155,19 +1158,19 @@ ForwardOutput DFlashWorkerImpl::run_decode_draft(const ForwardInput& input,
       execute_greedy_draft_query(std::move(query_input), /*prepared=*/false);
   prepare_validate_inputs(input, validate_input);
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              timer.elapsed_seconds());
+              draft_timer.elapsed_seconds());
   return draft;
 }
 
 ForwardOutput DFlashWorkerImpl::run_decode_draft_from_pending(
     const ForwardInput& input,
     const std::vector<int64_t>& rows) {
-  Timer timer;
+  Timer draft_timer;
   auto prepared = prepare_pending_draft_query(input, rows).first;
   auto draft =
       execute_greedy_draft_query(std::move(prepared), /*prepared=*/true);
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
-              timer.elapsed_seconds());
+              draft_timer.elapsed_seconds());
   return draft;
 }
 
@@ -1218,7 +1221,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
     ForwardOutput& draft_output,
     bool async_output) {
   c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
-  Timer timer;
+  Timer target_timer;
   const auto& draft_token_ids = draft_output.draft_token_ids;
   const bool has_json_states = !input.json_object_states.empty();
   torch::Tensor json_draft_tokens_host;
@@ -1265,8 +1268,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
       std::make_move_iterator(draft_output.unsafe_request_ids.begin()),
       std::make_move_iterator(draft_output.unsafe_request_ids.end()));
   COUNTER_ADD(speculative_execution_latency_seconds_target,
-              timer.elapsed_seconds());
-  timer.reset();
+              target_timer.elapsed_seconds());
+  Timer validation_timer;
   const auto verify_draft_token_ids =
       JsonObjectDecodeAdapter::mask_invalid_draft_tokens(
           draft_token_ids, validate_input.json_object_invalid_draft);
@@ -1278,7 +1281,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
                              target_output.sample_output.embeddings,
                              options_.synthetic_acceptance_rates());
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
-              timer.elapsed_seconds());
+              validation_timer.elapsed_seconds());
 
   // target forward and validate()'s reads share compute_stream_, so they
   // serialize without a cross-stream wait; the sync below only makes the
@@ -1430,11 +1433,11 @@ void DFlashWorkerImpl::update_decode_step_input(
     append_seq_len_by_layout(kv_seq_lens_vec, current_kv_len);
   }
 
-  input.token_ids_host = make_cpu_int_tensor(token_ids_vec);
+  input.token_ids_host = make_pinned_cpu_tensor(token_ids_vec);
   if (is_mrope_positions) {
     input.positions_host = std::move(corrected_mrope_positions);
   } else {
-    input.positions_host = make_cpu_int_tensor(positions_vec);
+    input.positions_host = make_pinned_cpu_tensor(positions_vec);
   }
   input.input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens_vec);
   // The host fields above supersede the serialized scheduler snapshot.
@@ -1514,10 +1517,12 @@ void DFlashWorkerImpl::expand_draft_block_tables(
           input_params.attention.device.block_tables, replicated_block_pages);
 }
 
+int32_t DFlashWorkerImpl::draft_mask_token_id() const {
+  return draft_decode_options_.mask_token_id.value();
+}
+
 bool DFlashWorkerImpl::uses_block_parallel_draft_decode() const {
-  return sample_from_anchor() && !Platform::is_mlu() &&
-         util::is_deepseek_v4_dspark_model_type(
-             draft_impl_->context_.get_model_args().model_type());
+  return !draft_decode_options_.per_request;
 }
 
 void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
@@ -1547,26 +1552,17 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
   // building the rows: calc_slot_id indexes it with the physical dim.
   expand_draft_block_tables(input_params);
 
-  const bool sample_anchor = sample_from_anchor();
-  const int32_t query_width = dflash_detail::decode_draft_width(
-      options_.num_speculative_tokens(), sample_anchor);
+  const int32_t query_width = draft_decode_options_.query_width_;
   const bool use_block_parallel_rows = uses_block_parallel_draft_decode();
   const auto decode_context = make_decode_batch_context(query_input);
   if (use_block_parallel_rows) {
-    CHECK(sample_anchor);
     CHECK(decode_context.model_managed_multiblock);
   }
-  DecodeExpansionOptions decode_options;
-  decode_options.num_speculative_tokens = query_width - 1;
-  decode_options.block_size = options_.block_size();
-  decode_options.per_request = !use_block_parallel_rows;
-  decode_options.causal = false;
-  decode_options.mask_token_id = mask_token_id_;
-  auto buf = expand_decode_inputs(decode_context, decode_options);
+  auto buf = expand_decode_inputs(decode_context, draft_decode_options_);
 
   std::vector<int32_t> selected_idxes;
   selected_idxes.reserve(buf.out_token_ids.size());
-  const int32_t first_sample = sample_anchor ? 0 : 1;
+  const int32_t first_sample = query_width - options_.num_speculative_tokens();
   for (int32_t begin = 0;
        begin < static_cast<int32_t>(buf.out_token_ids.size());
        begin += query_width) {
@@ -1583,11 +1579,7 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
       << "DFlash per-seq row count must be uniform (query_width=" << query_width
       << ", num_sequences=" << num_sequences_query << ")";
 
-  set_token_position_tensors(query_input,
-                             buf.out_token_ids,
-                             buf.out_positions,
-                             input.token_ids.options(),
-                             input.positions.options());
+  set_token_position_tensors(query_input, buf.out_token_ids, buf.out_positions);
   input_params.meta.batch_forward_type = draft_batch_forward_type();
   if (use_block_parallel_rows) {
     expand_block_parallel_sequence_rows(input_params, query_width);
@@ -1595,29 +1587,18 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
   update_decode_attention_metadata(input_params,
                                    buf,
                                    use_block_parallel_rows ? 1 : query_width,
-                                   std::move(buf.out_q_seq_lens),
-                                   std::move(buf.out_q_cu_seq_lens),
-                                   buf.meta.kv_max_seq_len,
-                                   std::move(buf.out_kv_seq_lens),
                                    /*update_block_tables=*/
                                    use_block_parallel_rows);
-  update_execution_batch_metadata(
-      input_params,
-      std::vector<int32_t>(static_cast<size_t>(num_sequences_query),
-                           query_width));
+  input_params.execution_batch.set_scheduled_tokens(std::vector<int32_t>(
+      static_cast<size_t>(num_sequences_query), query_width));
   scale_speculative_parallel_token_counts(input_params, query_width);
   input_params.attention.rebuild_device_buffer(device_);
 
-  torch::TensorOptions idx_options =
-      torch::TensorOptions().dtype(torch::kInt).device(device_);
-  // Pinned-host + async H2D on prepare_stream_ (the file's idiom), so the copy
-  // overlaps instead of a blocking non-pinned transfer every decode step.
-  query_input.sampling_params.selected_token_idxes =
-      safe_to(make_cpu_int_tensor(selected_idxes),
-              idx_options,
-              /*non_blocking=*/true);
-  query_input.sampling_params.sample_idxes =
-      torch::arange(static_cast<int64_t>(selected_idxes.size()), idx_options);
+  auto& sampling = query_input.sampling_params;
+  sampling.selected_token_idxes = async_h2d_tensor(selected_idxes, device_);
+  sampling.sample_idxes =
+      torch::arange(static_cast<int64_t>(selected_idxes.size()),
+                    sampling.selected_token_idxes.options());
   force_greedy_draft_sampling(query_input.sampling_params);
   repeat_sampling_params(query_input.sampling_params,
                          options_.num_speculative_tokens());
@@ -1691,17 +1672,12 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   }
 #endif
 
-  ModelOutput scatter_output =
-      draft_impl_->write_context_kv(context_hidden,
-                                    positions_device,
-                                    new_cache_slots_device,
-                                    context_input_params);
-  // Model returns an empty ModelOutput (hidden_states undefined) when the
-  // per-layer completion event fails to record mid-scatter under
-  // PD-PUSH transfer. Fail fast instead of silently continuing: subsequent
-  // layers won't have been scattered and the PD transfer side would block
-  // forever waiting on the missing per-layer event.
-  CHECK(scatter_output.hidden_states.defined())
+  const bool written = draft_impl_->write_context_kv(context_hidden,
+                                                     positions_device,
+                                                     new_cache_slots_device,
+                                                     context_input_params);
+  // A failed scatter leaves PD-PUSH waiting on a missing layer event.
+  CHECK(written)
       << "DFlash context-KV scatter failed (layer_synchronizer record_event "
          "returned false); PD-PUSH transfer would deadlock.";
 

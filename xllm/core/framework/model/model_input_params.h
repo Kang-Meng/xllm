@@ -16,12 +16,15 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <variant>
@@ -521,7 +524,41 @@ struct BatchInputMeta {
 // Stable, model-execution view of the logical batch. Unlike
 // BatchInputMeta::num_sequences, these fields are never repurposed to describe
 // expanded attention rows or graph buckets.
-struct ExecutionBatchMetadata {
+class ExecutionBatchMetadata final {
+ public:
+  void set_scheduled_tokens(std::vector<int32_t> scheduled_tokens) {
+    CHECK_EQ(scheduled_tokens.size(), static_cast<size_t>(num_reqs));
+    query_start_loc.clear();
+    query_start_loc.reserve(scheduled_tokens.size() + 1);
+    query_start_loc.emplace_back(/*value=*/0);
+    for (int32_t scheduled_token_count : scheduled_tokens) {
+      CHECK_GT(scheduled_token_count, 0)
+          << "each scheduled request must execute tokens";
+      CHECK_LE(scheduled_token_count,
+               std::numeric_limits<int32_t>::max() - query_start_loc.back())
+          << "execution token count exceeds int32 range";
+      query_start_loc.emplace_back(query_start_loc.back() +
+                                   scheduled_token_count);
+    }
+    num_tokens = query_start_loc.back();
+    num_scheduled_tokens = std::move(scheduled_tokens);
+  }
+
+  void reset_for_draft_decode(int64_t num_decode_requests) {
+    CHECK_GT(num_decode_requests, 0)
+        << "a draft step must execute at least one row";
+    CHECK_LE(num_decode_requests, std::numeric_limits<int32_t>::max())
+        << "draft execution row count exceeds int32 range";
+    num_reqs = static_cast<int32_t>(num_decode_requests);
+    num_tokens = num_decode_requests;
+    num_scheduled_tokens.assign(num_reqs, /*value=*/1);
+    num_computed_tokens.assign(num_reqs, /*value=*/0);
+    is_prefilling.assign(num_reqs, /*value=*/0);
+    sequence_instance_ids.clear();
+    query_start_loc.resize(static_cast<size_t>(num_reqs) + 1);
+    std::iota(query_start_loc.begin(), query_start_loc.end(), int64_t{0});
+  }
+
   int32_t num_reqs = 0;
   int64_t num_tokens = 0;
   std::vector<int32_t> num_scheduled_tokens;
@@ -702,6 +739,16 @@ struct ParallelInput {
     return out;
   }
 };
+
+inline void scale_parallel_token_counts(ParallelInput& parallel,
+                                        int32_t multiplier) {
+  for (int32_t& token_num : parallel.dp_global_token_nums) {
+    token_num *= multiplier;
+  }
+  for (int32_t& token_num : parallel.raw_dp_global_token_nums) {
+    token_num *= multiplier;
+  }
+}
 
 using LinearStatePrefixHash = PrefixHash;
 using LinearStateValidityMask = std::vector<int64_t>;

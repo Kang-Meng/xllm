@@ -23,6 +23,7 @@ import torch.nn as nn
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.dsa_metadata import build_cache_specs
+from xllm.python.attention.expanded_decode_metadata import resolve_expanded_decode_metadata
 from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphRunner,
@@ -72,7 +73,7 @@ def test_accepted_buffer_survives_empty_and_busy_dp_transitions(starts_empty: bo
     input_ids = torch.ones(1, dtype=torch.int32)
     positions = torch.zeros_like(input_ids)
     initial = _decode_metadata(starts_empty, None if starts_empty else 4)
-    entry = runner._allocate_entry(4, input_ids, positions, initial)
+    entry = runner._allocate_entry(4, input_ids, initial, expanded=None)
     counts = entry.static_metadata.num_accepted_tokens
     assert counts is not None
     address = counts.data_ptr()
@@ -84,7 +85,14 @@ def test_accepted_buffer_survives_empty_and_busy_dp_transitions(starts_empty: bo
             _decode_metadata(True, 4),
             _decode_metadata(False, 2),
         ):
-            runner._fill_entry(entry, input_ids, positions, metadata, batch_size=1, input_embedding=None)
+            runner._fill_entry(
+                entry,
+                input_ids,
+                positions,
+                metadata,
+                input_embedding=None,
+                expanded=None,
+            )
             expected = 1 if metadata.is_dummy else int(metadata.num_accepted_tokens[0])
             assert counts.tolist() == [expected, 1, 1, 1]
             assert counts.data_ptr() == address
@@ -95,12 +103,19 @@ def test_speculative_linear_graph_rejects_missing_acceptance_on_first_real_batch
     runner = _linear_runner()
     input_ids = torch.ones(1, dtype=torch.int32)
     metadata = _decode_metadata(False)
-    entry = runner._allocate_entry(4, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(4, input_ids, metadata, expanded=None)
     with (
         patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True),
         pytest.raises(RuntimeError, match="accepted-token metadata is missing"),
     ):
-        runner._fill_entry(entry, input_ids, input_ids, metadata, batch_size=1, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            input_ids,
+            metadata,
+            input_embedding=None,
+            expanded=None,
+        )
 
 
 @pytest.mark.parametrize("num_speculative_tokens,linear", [(0, True), (3, False), (7, False)])
@@ -111,11 +126,18 @@ def test_non_recurrent_or_non_speculative_graph_does_not_require_acceptance_acro
     runner = _linear_runner(num_speculative_tokens, linear)
     input_ids = torch.ones(1, dtype=torch.int32)
     metadata = _decode_metadata(starts_empty)
-    entry = runner._allocate_entry(4, input_ids, input_ids, metadata)
+    entry = runner._allocate_entry(4, input_ids, metadata, expanded=None)
     assert entry.static_metadata.num_accepted_tokens is None
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         for current_metadata in (metadata, _decode_metadata(False), _decode_metadata(True), _decode_metadata(False)):
-            runner._fill_entry(entry, input_ids, input_ids, current_metadata, batch_size=1, input_embedding=None)
+            runner._fill_entry(
+                entry,
+                input_ids,
+                input_ids,
+                current_metadata,
+                input_embedding=None,
+                expanded=None,
+            )
             assert entry.static_metadata.num_accepted_tokens is None
 
 
@@ -228,9 +250,16 @@ def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
     positions = torch.zeros_like(input_ids)
     metadata = runner._normalize_dsa_metadata(_dsa_metadata())
 
-    entry = runner._allocate_entry(4, input_ids, positions, metadata)
+    entry = runner._allocate_entry(4, input_ids, metadata, expanded=None)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, positions, metadata, batch_size=1, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            positions,
+            metadata,
+            input_embedding=None,
+            expanded=None,
+        )
 
     for table in entry.static_metadata.multi_block_tables:
         assert torch.all(table == 0)
@@ -287,9 +316,16 @@ def test_busy_dsa_rank_admits_without_flat_scheduler_slots() -> None:
     assert runner.can_execute(ModelInput(input_ids, torch.zeros_like(input_ids), metadata))
 
     positions = torch.zeros_like(input_ids)
-    entry = runner._allocate_entry(4, input_ids, positions, metadata)
+    entry = runner._allocate_entry(4, input_ids, metadata, expanded=None)
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(entry, input_ids, positions, metadata, batch_size=1, input_embedding=None)
+        runner._fill_entry(
+            entry,
+            input_ids,
+            positions,
+            metadata,
+            input_embedding=None,
+            expanded=None,
+        )
     # Empty host slots let the DSA builder recompute the slot from the table.
     assert entry.static_metadata.new_cache_slots_host_values == []
     # The live row keeps block 3; its SWA ring block repeats to the capacity
@@ -426,10 +462,14 @@ def test_dspark_empty_dp_keeps_native_proposal_rows_and_graph_plan() -> None:
     assert empty_view.block_table.shape == (3, 1)
     assert active_view.dp_global_kv_max_seq_lens == empty_view.dp_global_kv_max_seq_lens == [132, 0]
     assert active_view.dp_is_decode is active.dp_is_decode
-    assert runner._shared_graph_plan(active_view, 3) == runner._shared_graph_plan(empty_view, 3)
+    assert runner._shared_graph_plan(
+        active_view, 3, resolve_expanded_decode_metadata(active_view) is not None
+    ) == runner._shared_graph_plan(empty_view, 3, resolve_expanded_decode_metadata(empty_view) is not None)
     for metadata in (active_view, empty_view):
         assert runner.can_execute(ModelInput(torch.ones(3, dtype=torch.int32), torch.zeros(3), metadata))
-        table, lengths, host, indptr, pages, last = runner._decode_metadata(metadata)
+        table, lengths, host, indptr, pages, last = runner._decode_metadata(
+            metadata, resolve_expanded_decode_metadata(metadata, block_size=runner.attention_backend.page_size)
+        )
         assert table.shape[0] == lengths.numel() == len(host) == last.numel() == 3
         assert indptr.numel() == 4
         assert pages.numel() > 0

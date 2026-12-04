@@ -80,19 +80,14 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config[/*key=*/"is_draft_engine"] = options_.is_draft_engine();
   executor_config[/*key=*/"num_speculative_tokens"] =
       options_.num_speculative_tokens();
-  const auto& raw_sizes = ExecutionConfig::get_instance().graph_capture_sizes();
-  if (!raw_sizes.empty()) {
-    const int64_t num_speculative_tokens = options_.num_speculative_tokens();
-    int64_t tokens_per_sequence = num_speculative_tokens + 1;
-    if (options_.is_draft_engine()) {
-      tokens_per_sequence = 1;
-      const auto& algorithm = options_.speculative_algorithm();
-      if (SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
-        tokens_per_sequence =
-            num_speculative_tokens +
-            !SpeculativeConfig::is_dspark_algorithm(algorithm);
-      }
-    }
+  const int64_t tokens_per_sequence =
+      SpeculativeConfig::num_decode_tokens_per_req(
+          options_.num_speculative_tokens(),
+          options_.speculative_algorithm(),
+          options_.is_draft_engine());
+  executor_config["decode_tokens_per_req"] = tokens_per_sequence;
+  const auto& execution_config = ExecutionConfig::get_instance();
+  if (!execution_config.graph_capture_sizes().empty()) {
     std::vector<int32_t> capture_sizes =
         runtime::get_decode_graph_capture_sizes(options_, tokens_per_sequence);
     // Pass effective shapes through the existing model config, not a second
@@ -104,7 +99,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py_causal_lm_->python_model(),
       executor_config,
       options_.max_seqs_per_batch(),
-      ExecutionConfig::get_instance().acl_graph_decode_batch_size_limit());
+      execution_config.acl_graph_decode_batch_size_limit());
 }
 
 PyExecutorImpl::~PyExecutorImpl() {
@@ -127,55 +122,13 @@ void PyExecutorImpl::set_device_only_decode_inputs(bool enabled) {
   py_executor_.attr("set_device_only_decode_inputs")(enabled);
 }
 
-ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
-                                const torch::Tensor& positions,
-                                std::vector<KVCache>& kv_caches,
-                                const ModelInputParams& params) {
-  torch::NoGradGuard no_grad;
-  COUNTER_INC(num_model_execution_total_eager);
-  PyCausalLM::set_active_instance(py_causal_lm_);
-
-  // Build or reuse attention metadata.
-  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      params.attn_metadata;
-  if (!attn_metadata) {
-    attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(
-            params, enable_mla_, std::nullopt, device_));
-  }
-  // The dense-DCP case is a model with no MLA latent cache (Qwen3.5), which
-  // needs KV-shard metadata on every step. Replicated drafts keep a complete
-  // local KV history despite the target's DCP group, so omit shard metadata.
-  // An MLA model with cp_size == 1 has no CP group to shard DSA prefill.
-  // Attaching shard metadata there trips the sharded-MLA-prefill guard in
-  // npu_paged_attention.py, so MLA requires an active CP group below.
-  const bool is_decode_context_parallel =
-      !enable_mla_ && py_causal_lm_->cp_size() == 1 &&
-      py_causal_lm_->kv_split_size() > 1 &&
-      !(options_.is_draft_engine() &&
-        SpeculativeConfig::owns_replicated_kv_cache(
-            options_.speculative_algorithm()));
-  const bool is_mla_prefill_kv_shard =
-      enable_mla_ && py_causal_lm_->cp_size() > 1 &&
-      py_causal_lm_->kv_split_size() > 1 &&
-      (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill);
-  if (is_decode_context_parallel || is_mla_prefill_kv_shard) {
-    const KVShardLayout layout(options_.block_size(),
-                               py_causal_lm_->kv_split_size(),
-                               py_causal_lm_->kv_split_rank());
-    attn_metadata->kv_shard_batch_metadata =
-        layer::build_kv_shard_batch_metadata(*attn_metadata, layout);
-  }
-
-  py::gil_scoped_acquire gil;
-
-  // Lazy bind KV caches on first call.
+void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
   int64_t num_layers = static_cast<int64_t>(kv_caches.size());
   if (!kv_bound_) {
     py::list kv_caches_py;
     const bool supports_decode_host_kv =
         device_.is_privateuseone() && args_.model_type() == "glm_moe_dsa";
-    for (auto& kv : kv_caches) {
+    for (const auto& kv : kv_caches) {
       const auto key = kv.get_k_cache();
       if (supports_decode_host_kv && key.defined() && key.device().is_cpu()) {
         decode_host_kv_blocks_ = key.size(0);
@@ -214,6 +167,72 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     CHECK_EQ(num_layers, kv_layer_count_)
         << "KV cache layer count changed after initial bind";
   }
+}
+
+std::optional<bool> PyExecutorImpl::write_context_kv(
+    const torch::Tensor& target_hidden,
+    const torch::Tensor& positions,
+    const torch::Tensor& slots,
+    std::vector<KVCache>& kv_caches,
+    const ModelInputParams& params) {
+  torch::NoGradGuard no_grad;
+  PyCausalLM::set_active_instance(py_causal_lm_);
+  py::gil_scoped_acquire gil;
+  bind_kv_caches(kv_caches);
+  py::object layer_synchronizer = py::none();
+#if defined(USE_NPU)
+  if (params.parallel.layer_synchronizer != nullptr) {
+    layer_synchronizer = py::cast(params.parallel.layer_synchronizer);
+  }
+#endif
+  return py_executor_
+      .attr(/*key=*/"write_context_kv")(
+          target_hidden, positions, slots, layer_synchronizer)
+      .cast<bool>();
+}
+
+ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
+                                const torch::Tensor& positions,
+                                std::vector<KVCache>& kv_caches,
+                                const ModelInputParams& params) {
+  torch::NoGradGuard no_grad;
+  COUNTER_INC(num_model_execution_total_eager);
+  PyCausalLM::set_active_instance(py_causal_lm_);
+
+  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
+      params.attn_metadata;
+  if (!attn_metadata) {
+    attn_metadata = std::make_shared<layer::AttentionMetadata>(
+        layer::AttentionMetadataBuilder::build(
+            params, enable_mla_, std::nullopt, device_));
+  }
+  // The dense-DCP case is a model with no MLA latent cache (Qwen3.5), which
+  // needs KV-shard metadata on every step. Replicated drafts keep a complete
+  // local KV history despite the target's DCP group, so omit shard metadata.
+  // An MLA model with cp_size == 1 has no CP group to shard DSA prefill.
+  // Attaching shard metadata there trips the sharded-MLA-prefill guard in
+  // npu_paged_attention.py, so MLA requires an active CP group below.
+  const bool is_decode_context_parallel =
+      !enable_mla_ && py_causal_lm_->cp_size() == 1 &&
+      py_causal_lm_->kv_split_size() > 1 &&
+      !(options_.is_draft_engine() &&
+        SpeculativeConfig::owns_replicated_kv_cache(
+            options_.speculative_algorithm()));
+  const bool is_mla_prefill_kv_shard =
+      enable_mla_ && py_causal_lm_->cp_size() > 1 &&
+      py_causal_lm_->kv_split_size() > 1 &&
+      (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill);
+  if (is_decode_context_parallel || is_mla_prefill_kv_shard) {
+    const KVShardLayout layout(options_.block_size(),
+                               py_causal_lm_->kv_split_size(),
+                               py_causal_lm_->kv_split_rank());
+    attn_metadata->kv_shard_batch_metadata =
+        layer::build_kv_shard_batch_metadata(*attn_metadata, layout);
+  }
+
+  py::gil_scoped_acquire gil;
+
+  bind_kv_caches(kv_caches);
 
   if (decode_host_kv_blocks_ > 0 && !params.meta.is_graph_warmup &&
       !attn_metadata->is_dummy) {

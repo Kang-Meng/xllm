@@ -16,6 +16,7 @@ cc_library(
     time_predictor.cpp
   DEPS
     :batch
+    :config
     :distributed_runtime
     :request
     :runtime

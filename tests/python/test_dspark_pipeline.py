@@ -726,7 +726,7 @@ def test_executor_uses_original_execute_interface(
     executor._mtp_topk_reuse = None
     executor._static_kernel = None
     executor._restore_engram_history = ModelExecutor._resolve_engram_restore(model)
-    executor._kv_bound = True
+    executor._layer_caches = []  # noqa: SLF001
     executor._is_spec_draft = True
     executor._execution_metadata_builders = (builder,)
     executor.layerwise_split_size = 1

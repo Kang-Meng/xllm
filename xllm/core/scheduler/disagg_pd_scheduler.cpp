@@ -1111,8 +1111,8 @@ void DisaggPDScheduler::prefill_send_first_generation() {
         gen->set_dp_rank(sequence->dp_rank());
       }
       if (options_.num_speculative_tokens() > 0 &&
-          SpeculativeConfig::requires_bootstrap_hidden(
-              SpeculativeConfig::get_instance().speculative_algorithm())) {
+          SpeculativeConfig::is_eagle_family(
+              options_.speculative_algorithm())) {
         torch::Tensor embedding =
             request->sequences()[0]->get_mtp_bootstrap_embedding();
         if (!embedding.defined()) {
@@ -1533,47 +1533,66 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     std::optional<int32_t> mrope_position_delta,
     std::optional<uint64_t> confirmed_upstream_output_tokens) {
   Timer receive_timer;
-  // push to request_queue_, and will be executed by engine.
-  std::shared_ptr<Request> request = nullptr;
+  std::shared_ptr<Request> request;
   {
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
-    auto it = received_request_map_.find(req_id);
-    if (it == received_request_map_.end()) {
-      LOG(ERROR) << "Failed to find request, request id: " << req_id;
-      return false;
-    }
     request = take_waiting_request(req_id);
+  }
+  if (!request) {
+    LOG(ERROR) << "Failed to find request, request id: " << req_id;
+    return false;
   }
 
   auto& sequences = request->sequences();
-  if (confirmed_upstream_output_tokens.has_value()) {
-    request->confirm_upstream_output(*confirmed_upstream_output_tokens);
-  }
-  request->state().timing->restore_pd(request_timing_from_proto(phase_timing));
   kv_preparing_requests_.fetch_add(1, std::memory_order_relaxed);
   ScopeGuard prepare_guard([this] {
     kv_preparing_requests_.fetch_sub(1, std::memory_order_relaxed);
   });
+  bool kv_restored = false;
+  ScopeGuard release_unqueued_blocks([&] {
+    if (kv_restored) {
+      for (const auto& sequence : sequences) {
+        if (sequence) {
+          kv_cache_manager_->deallocate(sequence.get());
+        }
+      }
+    } else {
+      request->reset();
+    }
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    decode_cancellation_entries_.erase(req_id);
+  });
   if (sequences.empty() || sequences[0] == nullptr) {
     LOG(ERROR) << "Request has no valid sequences, request_id: " << req_id;
-    for (auto& sequence : sequences) {
-      if (sequence != nullptr) {
-        kv_cache_manager_->deallocate(sequence.get());
-      }
-    }
     return false;
   }
-  Sequence* sequence = request->sequences()[0].get();
+  Sequence* sequence = sequences.front().get();
   if (request->state().multimodal_metadata_only &&
       !mrope_position_delta.has_value()) {
-    // The waiting reservation is already consumed. P owns the failure response;
-    // release D's blocks/slots without emitting a second terminal callback.
-    kv_cache_manager_->deallocate(request.get());
+    LOG(ERROR) << "Missing mRoPE position delta, request_id: " << req_id;
     return false;
   }
-  if (mrope_position_delta.has_value()) {
-    sequence->set_mrope_position_delta(*mrope_position_delta);
+  const bool speculative = options_.num_speculative_tokens() > 0;
+  if (speculative) {
+    if (sequence->get_embedding_block_id() < 0) {
+      LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
+      return false;
+    }
+    if (token_id < 0 ||
+        token_id > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      LOG(ERROR) << "Invalid MTP bootstrap token, request_id: " << req_id
+                 << ", token_id: " << token_id;
+      return false;
+    }
   }
+  const bool needs_bootstrap_hidden =
+      speculative &&
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+  if (needs_bootstrap_hidden && !mtp_bootstrap_embedding.defined()) {
+    LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
+    return false;
+  }
+
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -1582,89 +1601,18 @@ bool DisaggPDScheduler::decode_recv_first_generation(
                  << ". Falling back to 0.";
     num_cached_tokens = 0;
   }
-  // PD admission is driven by this already-validated first sequence. Capture
-  // its local match before bootstrap/transfer; incoming KV is not a D hit.
-  request->record_pd_prefix_cache_tokens(num_cached_tokens,
-                                         sequence->num_prefix_cache_tokens());
-  if (options_.num_speculative_tokens() > 0) {
-    const int32_t slot_id = sequence->get_embedding_block_id();
-    if (slot_id < 0) {
-      LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
-      kv_cache_manager_->deallocate(request.get());
-      return false;
-    }
-    if (token_id < 0 ||
-        token_id > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-      LOG(ERROR) << "Invalid MTP bootstrap token, request_id: " << req_id
-                 << ", token_id: " << token_id;
-      kv_cache_manager_->deallocate(request.get());
-      return false;
-    }
-  }
-  if (options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::requires_bootstrap_hidden(
-          SpeculativeConfig::get_instance().speculative_algorithm())) {
-    if (!mtp_bootstrap_embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
-      kv_cache_manager_->deallocate(request.get());
-      return false;
-    }
-    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
-  }
+  const size_t decode_cached_tokens = sequence->num_prefix_cache_tokens();
 
-  Token first_token(token_id);
-  if (has_logprob) {
-    first_token.logprob = logprob;
-    if (!top_tokens.empty() && !top_logprobs.empty()) {
-      // NOTE: slice vector here, to avoid copy
-      // so we need keep the vector `top_tokens` and `top_logprobs` lifetime
-      first_token.top_tokens = top_tokens;
-      first_token.top_logprobs = top_logprobs;
-    }
-  }
-  // Enable checking whether to skip the prefill token
-  if (request->state().stream) {
-    sequence->enable_checking_prefill_token(prefill_text_withheld);
-  }
-
-  // update latency metrics
-  restore_disaggregated_latency(request.get(),
-                                time_to_first_token_latency_seconds,
-                                upstream_elapsed_seconds);
-  // Rebase the ITL clock to the moment Decode receives the first token. The
-  // cumulative handoff latency is tracked by Request, while ITL only measures
-  // the local interval after the first token is received.
-  sequence->tbt(absl::Now());
-
-  // TODO: we only support one sequence for currently.
-  // Heterogeneous TP now restores the Prefill KV/linear state before Decode,
-  // so its first token follows the same overlap protocol as every other PD
-  // transfer path.  Appending the real token here bypasses last_step_token and
-  // makes the first Decode step consume misaligned sequence state.
-  if (enable_schedule_overlap()) {
-    Token fake_token(-1);
-    sequence->append_token(fake_token);
-    sequence->update_last_step_token(first_token);
-  } else {
-    sequence->append_token(first_token);
-  }
-  // Keep the received-token baseline and its local receipt clock together.
-  // Complete-request Decode stays partial; only role-local PD metrics use it.
-  request->state().timing->record_pd_decode_start(
-      sequence->num_committed_generated_tokens());
-  const double prepare_seconds = receive_timer.elapsed_seconds();
-
-  // Pull KV cache only in native PULL mode. Heterogeneous PUSH writes directly
-  // into the final destination tensors before FirstGeneration is sent.
+  const auto receive_token_time = RequestTiming::Clock::now();
+  const auto receive_sequence_time = absl::Now();
+  double pull_seconds = 0;
   if (kv_cache_transfer_mode == "PULL") {
-    Timer pull_timer;
     for (KVTransferMapping& mapping : source_mappings) {
       const std::optional<BlockType> block_type =
           block_type_from_cache_group_id(mapping.group_id);
       if (!block_type.has_value()) {
         LOG(ERROR) << "Unknown source KV transfer group, request_id=" << req_id
                    << ", group_id=" << mapping.group_id;
-        kv_cache_manager_->deallocate(request.get());
         return false;
       }
 
@@ -1697,11 +1645,11 @@ bool DisaggPDScheduler::decode_recv_first_generation(
                    << ", group_id=" << mapping.group_id
                    << ", local=" << mapping.local_ids.size()
                    << ", remote=" << mapping.remote_ids.size();
-        kv_cache_manager_->deallocate(request.get());
         return false;
       }
     }
 
+    Timer pull_timer;
     const int32_t dst_dp_rank = sequence->dp_rank();
     const bool pulled = engine_->pull_kv_blocks(src_dp_size,
                                                 src_dp_rank,
@@ -1711,31 +1659,69 @@ bool DisaggPDScheduler::decode_recv_first_generation(
                                                 source_mappings);
     if (!pulled) {
       LOG(ERROR) << "Failed to pull KV blocks, request_id: " << req_id;
-      kv_cache_manager_->deallocate(request.get());
       return false;
     }
+    pull_seconds = pull_timer.elapsed_seconds();
     VLOG(1) << "Decode KV restore request_id=" << req_id
-            << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
+            << ", pull_ms=" << pull_seconds * 1000.0;
   }
 
+  if (confirmed_upstream_output_tokens.has_value()) {
+    request->confirm_upstream_output(*confirmed_upstream_output_tokens);
+  }
+  request->state().timing->restore_pd(request_timing_from_proto(phase_timing));
+  if (mrope_position_delta.has_value()) {
+    sequence->set_mrope_position_delta(*mrope_position_delta);
+  }
+  request->record_pd_prefix_cache_tokens(num_cached_tokens,
+                                         decode_cached_tokens);
+  if (needs_bootstrap_hidden) {
+    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
+  }
+  Token first_token(token_id);
+  if (has_logprob) {
+    first_token.logprob = logprob;
+    if (!top_tokens.empty() && !top_logprobs.empty()) {
+      first_token.top_tokens = top_tokens;
+      first_token.top_logprobs = top_logprobs;
+    }
+  }
+  if (request->state().stream) {
+    sequence->enable_checking_prefill_token(prefill_text_withheld);
+  }
+
+  restore_disaggregated_latency(request.get(),
+                                time_to_first_token_latency_seconds,
+                                upstream_elapsed_seconds);
+  sequence->tbt(receive_sequence_time);
+
+  if (enable_schedule_overlap()) {
+    Token fake_token(-1);
+    sequence->append_token(fake_token);
+    sequence->update_last_step_token(first_token);
+  } else {
+    sequence->append_token(first_token);
+  }
+  request->state().timing->record_pd_decode_start(
+      sequence->num_committed_generated_tokens(), receive_token_time);
+  const double prepare_seconds = receive_timer.elapsed_seconds() - pull_seconds;
+
+  kv_restored = true;
   Timer enqueue_timer;
   // Until ready is published, concurrent cancellation returns NOT_READY.
   request->state().timing->record_queued();
-  const bool enqueued = request_queue_.write(request);
+  if (!request_queue_.write(request)) {
+    LOG(ERROR) << "Failed to enqueue decode request, request_id: " << req_id;
+    return false;
+  }
   {
-    std::unique_lock<std::mutex> lock(received_request_map_mutex_);
-    if (!enqueued) {
-      decode_cancellation_entries_.erase(req_id);
-      lock.unlock();
-      LOG(ERROR) << "Failed to enqueue decode request, request_id: " << req_id;
-      kv_cache_manager_->deallocate(request.get());
-      return false;
-    }
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     auto cancellation_it = decode_cancellation_entries_.find(req_id);
     if (cancellation_it != decode_cancellation_entries_.end()) {
       cancellation_it->second.ready = true;
     }
   }
+  release_unqueued_blocks.dismiss();
   VLOG(1) << "Decode first-generation request_id=" << req_id
           << ", prepare_ms=" << prepare_seconds * 1000.0
           << ", enqueue_ms=" << enqueue_timer.elapsed_seconds() * 1000.0

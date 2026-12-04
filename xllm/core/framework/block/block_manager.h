@@ -42,7 +42,8 @@ namespace xllm {
 
 class BlockManager {
  public:
-  struct Options {
+  class Options final {
+   public:
     PROPERTY(uint32_t, num_blocks) = 0;
     // Tokens per block. For the composite and the SWA leaf this is the KV block
     // size.
@@ -63,7 +64,7 @@ class BlockManager {
     PROPERTY(std::vector<uint32_t>, manager_types) = {};
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
-    PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
+    PROPERTY(size_t, num_lookahead_tokens) = 0;
     // The block category used as the composite's map key for this leaf. The
     // leaf itself is type-free (no block_type() accessor); the spec builder
     // carries this value to decide the map key. Flat KV uses KV.

@@ -39,12 +39,13 @@ LinearPrefixAdmissionPolicy::LinearPrefixAdmissionPolicy(size_t block_size,
 Slice<XXH3Key> LinearPrefixAdmissionPolicy::prompt_block_hashes(
     Sequence& sequence) const {
   const uint32_t block_size = static_cast<uint32_t>(block_size_);
-  sequence.update_block_hashes(block_size, options_.hasher_type);
-  const Slice<XXH3Key> hashes = sequence.block_hashes(block_size);
-  const size_t prompt_blocks = std::min(
-      hashes.size(),
-      num_hash_blocks(
-          options_.hasher_type, sequence.num_prompt_tokens(), block_size));
+  const Slice<XXH3Key> hashes =
+      sequence.block_hashes(block_size, options_.num_lookahead_tokens_);
+  const size_t prompt_blocks =
+      std::min(hashes.size(),
+               num_hash_blocks(options_.num_lookahead_tokens_,
+                               sequence.num_prompt_tokens(),
+                               block_size));
   return hashes.slice(0, prompt_blocks);
 }
 

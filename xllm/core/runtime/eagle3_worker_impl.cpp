@@ -17,52 +17,33 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "core/runtime/draft_model_config.h"
-#include "framework/model/aux_hidden_capture.h"
+#include "core/framework/model/aux_hidden_capture.h"
+#include "core/framework/speculative/draft_config.h"
 #include "runtime/llm_worker_impl.h"
 
 namespace xllm {
-
-namespace {
-
-runtime::Options eagle3_main_options(const runtime::Options& options) {
-  auto opts = options;
-  opts.enable_schedule_overlap(false)
-      .is_draft_engine(false)
-      .enable_graph_aux_hidden_states(true);
-  return opts;
-}
-
-runtime::Options eagle3_draft_options(const runtime::Options& options) {
-  auto opts = options;
-  opts.enable_schedule_overlap(false)
-      .is_draft_engine(true)
-      .num_speculative_tokens(0)
-      .enable_graph(false)
-      .enable_graph_mode_decode_no_padding(false)
-      .enable_prefill_piecewise_graph(false)
-      .enable_graph_aux_hidden_states(true)
-      .backend("llm");
-  return opts;
-}
-
-}  // namespace
 
 Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
                                    const runtime::Options& options,
                                    WorkerType worker_type)
-    : MTPWorkerImpl(parallel_args,
-                    device,
-                    options,
-                    eagle3_main_options(options),
-                    eagle3_draft_options(options),
-                    worker_type) {
-  // Context parallelism does not expose the auxiliary hidden states.
-  CHECK_LE(parallel_args.cp_size(), 1)
-      << "EAGLE-3 speculative decoding does not support context parallelism "
-         "(cp_size > 1).";
-}
+    : MTPWorkerImpl(
+          parallel_args,
+          device,
+          options,
+          [&] {
+            CHECK_LE(parallel_args.cp_size(), 1)
+                << "Eagle3 requires a target that exposes auxiliary hidden "
+                   "states.";
+            auto draft = draft_options(options);
+            draft.enable_graph(/*enable_graph=*/false)
+                .enable_graph_mode_decode_no_padding(
+                    /*enable_graph_mode_decode_no_padding=*/false)
+                .enable_prefill_piecewise_graph(
+                    /*enable_prefill_piecewise_graph=*/false);
+            return draft;
+          }(),
+          worker_type) {}
 
 void Eagle3WorkerImpl::apply_target_model_overrides(ModelArgs& args) const {
   MTPWorkerImpl::apply_target_model_overrides(args);

@@ -70,19 +70,13 @@ LinearStatePrefixHash compute_linear_state_prefix_hash_for_test(
   if (block_size <= 0 || boundary_tokens == 0) {
     return hash;
   }
-  const size_t stride = static_cast<size_t>(block_size);
-  if (boundary_tokens % stride != 0 || boundary_tokens > token_ids.size()) {
-    return hash;
-  }
-
-  const size_t boundary_blocks = boundary_tokens / stride;
-  const uint8_t* previous_hash = nullptr;
-  for (size_t block_idx = 0; block_idx < boundary_blocks; ++block_idx) {
-    xxh3_128bits_hash(
-        previous_hash,
-        token_ids.slice(block_idx * stride, (block_idx + 1) * stride),
-        hash.data());
-    previous_hash = hash.data();
+  std::vector<XXH3Key> hashes;
+  extend_prefix_hashes(MMData(),
+                       token_ids.slice(/*start=*/0, boundary_tokens),
+                       static_cast<size_t>(block_size),
+                       hashes);
+  if (!hashes.empty()) {
+    std::memcpy(hash.data(), hashes.back().data, hash.size());
   }
   return hash;
 }
@@ -1432,7 +1426,6 @@ TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR)[0].id(), source_id);
   EXPECT_TRUE(block_test::contains(leaf, XXH3Key(pinned_hash.data())));
   EXPECT_FALSE(block_test::contains(leaf, XXH3Key(evictable_hash.data())));
-  sequence.update_block_hashes(4, BlockHasherType::TEXT);
   EXPECT_TRUE(block_test::contains(leaf, sequence.block_hashes(4)[0]));
   sequence.reset();
 }
@@ -1447,7 +1440,6 @@ TEST_F(BlockManagerPoolTest, PrefixMountSurvivesAllocationFailureAndRetry) {
   ASSERT_TRUE(allocate_kv_prefix_for_test(pool, cached));
   cached.kv_state().set_kv_cache_tokens_num(8);
   pool.cache(&cached);
-  cached.update_block_hashes(4, BlockHasherType::TEXT);
   const int32_t source_id =
       insert_linear_state_checkpoint(leaf, cached.block_hashes(4)[1]);
   ASSERT_GE(source_id, 1);
@@ -1685,98 +1677,6 @@ TEST_F(BlockManagerPoolTest, SharedTailForkCopiesOnlyTheInCapacityTail) {
   EXPECT_EQ(extended[0].id(), kept_tail_id);
   EXPECT_NE(extended[1].id(), kept_tail_id);
   ASSERT_EQ((*swaps)[0].size(), 1u);
-}
-
-namespace {
-
-// Independently compute the chained block hashes for `tokens`, mirroring
-// xxh3_128bits_hash() so we can check Sequence::update_block_hashes().
-std::vector<XXH3Key> ExpectedChain(const std::vector<int32_t>& tokens,
-                                   uint32_t block_size) {
-  const size_t n_blocks = tokens.size() / block_size;
-  std::vector<XXH3Key> hashes;
-  hashes.reserve(n_blocks);
-  const Slice<int32_t> slice(tokens);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    XXH3Key key;
-    const uint8_t* pre = (b == 0) ? nullptr : hashes.back().data;
-    xxh3_128bits_hash(
-        pre, slice.slice(b * block_size, (b + 1) * block_size), key.data);
-    hashes.emplace_back(key);
-  }
-  return hashes;
-}
-
-}  // namespace
-
-// Validates the production hash builder Sequence::update_block_hashes():
-// correct chain, idempotency, and invalidation after a token rewrite.
-TEST_F(BlockManagerPoolTest, SequenceUpdateBlockHashes) {
-  const uint32_t block_size = 4;
-  const uint32_t n_blocks = 5;
-  std::vector<int32_t> prompt;
-  prompt.reserve(n_blocks * block_size);
-  for (uint32_t i = 0; i < n_blocks * block_size; ++i) {
-    prompt.push_back(static_cast<int32_t>(i * 7 + 1));
-  }
-
-  // Build the Sequence in-test so the sampling/stopping params outlive it.
-  RequestSamplingParam sampling_param;
-  sampling_param.beam_width = 0;
-  sampling_param.is_embeddings = false;
-  StoppingChecker stopping_checker;
-  SequenceParams params;
-  params.seq_capacity = prompt.size() + 8;
-  params.bos_token_id = 0;
-  params.request_id = "seq_block_hash_test";
-  params.sampling_param = &sampling_param;
-  params.stopping_checker = &stopping_checker;
-  IncrementalDecoder decoder(/*prompt=*/"prompt",
-                             /*num_prompt_tokens=*/prompt.size(),
-                             /*echo=*/false,
-                             /*skip_special_tokens=*/true);
-  Sequence seq(/*index=*/0,
-               prompt,
-               /*input_embedding=*/torch::Tensor(),
-               /*mm_data=*/MMData(),
-               decoder,
-               params);
-
-  const std::vector<XXH3Key> expected = ExpectedChain(prompt, block_size);
-
-  seq.update_block_hashes(block_size, BlockHasherType::TEXT);
-  ASSERT_EQ(seq.block_hashes(block_size).size(), n_blocks);
-  for (uint32_t i = 0; i < n_blocks; ++i) {
-    EXPECT_EQ(std::memcmp(seq.block_hashes(block_size)[i].data,
-                          expected[i].data,
-                          XXH3_128BITS_HASH_VALUE_LEN),
-              0);
-  }
-
-  // Idempotent: no new full block -> nothing recomputed/appended.
-  seq.update_block_hashes(block_size, BlockHasherType::TEXT);
-  EXPECT_EQ(seq.block_hashes(block_size).size(), n_blocks);
-
-  // Rewriting a token in block index 2 invalidates block 2 and everything
-  // after it; blocks 0 and 1 survive.
-  seq.update_token(2 * block_size + 1, Token(/*id=*/999999));
-  EXPECT_EQ(seq.block_hashes(block_size).size(), 2u);
-
-  // Recompute: blocks 0/1 unchanged, block 2 differs from the old chain.
-  seq.update_block_hashes(block_size, BlockHasherType::TEXT);
-  ASSERT_EQ(seq.block_hashes(block_size).size(), n_blocks);
-  EXPECT_EQ(std::memcmp(seq.block_hashes(block_size)[0].data,
-                        expected[0].data,
-                        XXH3_128BITS_HASH_VALUE_LEN),
-            0);
-  EXPECT_EQ(std::memcmp(seq.block_hashes(block_size)[1].data,
-                        expected[1].data,
-                        XXH3_128BITS_HASH_VALUE_LEN),
-            0);
-  EXPECT_NE(std::memcmp(seq.block_hashes(block_size)[2].data,
-                        expected[2].data,
-                        XXH3_128BITS_HASH_VALUE_LEN),
-            0);
 }
 
 // In-batch prefix cache publishes only the full blocks covered by the given

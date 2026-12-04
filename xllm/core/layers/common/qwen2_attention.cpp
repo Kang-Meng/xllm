@@ -124,12 +124,18 @@ Qwen2AttentionImpl::Qwen2AttentionImpl(const ModelContext& context) {
                                        options));
 
   // 5. Attention
+#if defined(USE_NPU)
+  attn_ = register_module(
+      /*name=*/"attn",
+      Attention(num_heads_, head_dim_, scaling_, num_kv_heads_));
+#else
   attn_ = register_module("attn",
                           Attention(num_heads_,
                                     head_dim_,
                                     scaling_,
                                     num_kv_heads_,
                                     args.sliding_window()));
+#endif
 }
 
 torch::Tensor Qwen2AttentionImpl::forward(
