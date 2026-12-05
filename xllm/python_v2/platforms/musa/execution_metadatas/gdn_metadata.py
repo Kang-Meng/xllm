@@ -42,6 +42,12 @@ class GdnMetadata:
     is_prefill: bool
 
 
+@dataclass(frozen=True, slots=True)
+class GdnSpecVerifyMetadata(GdnMetadata):
+    num_accepted_tokens: torch.Tensor
+    query_width: int
+
+
 class GdnMetadataBuilder:
     metadata_type = GdnMetadata
 
@@ -54,9 +60,13 @@ class GdnMetadataBuilder:
         value_dim: int,
         *,
         conv_kernel_size: int = 4,
+        query_width: int = 1,
     ) -> None:
         if conv_kernel_size not in (2, 3, 4):
             raise NotImplementedError("MUSA GDN supports convolution kernel sizes 2, 3 and 4")
+        if query_width <= 0:
+            raise ValueError("GDN query width must be positive")
+        self._query_width = query_width
         self._layer_ids = tuple(layer_ids)
         self._conv_dim = conv_dim
         self._conv_kernel_size = conv_kernel_size
@@ -85,6 +95,7 @@ class GdnMetadataBuilder:
             key_dim,
             value_dim,
             conv_kernel_size=int(config.get("linear_conv_kernel_dim", 4)),
+            query_width=int(config.get("query_width", int(config.get("num_speculative_tokens", 0) or 0) + 1)),
         )
 
     def bind_kv_caches(self, caches: Sequence[object]) -> None:
@@ -118,9 +129,11 @@ class GdnMetadataBuilder:
             raise RuntimeError("GDN state caches must be bound before execution")
         if any(cache.conv_state.device != input_batch.input_ids.device for cache in self._caches.values()):
             raise ValueError("GDN state cache device disagrees with the input")
-        if metadata.is_spec_verify:
-            raise NotImplementedError("MUSA python_v2 GDN speculative verification is not supported")
-        prefill = metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)
+        if metadata.is_spec_verify and not input_batch.is_dummy:
+            return self._build_spec_verify(input_batch, metadata)
+        prefill = (
+            input_batch.is_dummy or metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)
+        )
         dummy_query = input_batch.is_dummy and input_batch.num_reqs == 0
         rows = (1 if dummy_query else input_batch.num_reqs) if prefill else input_batch.num_tokens
         common = metadata.linear_state_indices
@@ -155,11 +168,62 @@ class GdnMetadataBuilder:
             self._caches, read, write, initial.to(device=device, dtype=torch.bool), cu.contiguous(), prefill
         )
 
+    def _build_spec_verify(self, batch: InputBatch, metadata: AttentionMetadataView) -> GdnSpecVerifyMetadata:
+        width = self._query_width
+        if width < 2 or any(cache.checkpoint_stride != width for cache in self._caches.values()):
+            raise ValueError("GDN verify query width must match the bound checkpoint stride")
+        dummy = batch.is_dummy and batch.num_reqs == 0
+        rows = 1 if dummy else batch.num_reqs
+        if rows <= 0 or (not dummy and batch.num_scheduled_tokens != (width,) * rows):
+            raise ValueError("GDN verify requires one equal-width token block per request")
+        device = batch.input_ids.device
+        common = metadata.linear_state_indices
+        read = metadata.linear_state_read_indices if metadata.linear_state_read_indices is not None else common
+        write = metadata.linear_state_write_indices if metadata.linear_state_write_indices is not None else common
+        accepted = metadata.num_accepted_tokens
+        if dummy:
+            read = write = torch.zeros(1, dtype=torch.int32, device=device)
+            accepted = torch.ones(1, dtype=torch.int32, device=device)
+        if read is None or write is None or accepted is None:
+            raise ValueError("GDN verify requires state indices and accepted-token counts")
+        if read.shape != (rows,) or write.shape != (rows,) or accepted.shape != (rows,):
+            raise ValueError("GDN verify state indices and acceptance must be request-scoped")
+        read, write, accepted = (
+            value.to(device=device, dtype=torch.int32).contiguous() for value in (read, write, accepted)
+        )
+        return GdnSpecVerifyMetadata(
+            self._caches,
+            read,
+            write,
+            read > 0,
+            torch.arange(rows + 1, device=device, dtype=torch.int32) * width,
+            False,
+            accepted,
+            width,
+        )
+
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
         current = self.build(input_batch, metadata)
-        if current.is_prefill:
+        if current.is_prefill and not input_batch.is_dummy:
             raise NotImplementedError("MUSA graph GDN supports decode only")
         rows, device = input_batch.num_tokens_after_padding, input_batch.input_ids.device
+        if metadata.is_spec_verify:
+            if not isinstance(current, GdnSpecVerifyMetadata):
+                current = self._build_spec_verify(input_batch, metadata)
+            if rows % current.query_width:
+                raise ValueError("GDN verify graph capacities must contain complete queries")
+            requests = rows // current.query_width
+            indices = torch.zeros(requests, dtype=torch.int32, device=device)
+            return GdnSpecVerifyMetadata(
+                self._caches,
+                indices,
+                indices.clone(),
+                indices.bool(),
+                torch.arange(requests + 1, dtype=torch.int32, device=device) * current.query_width,
+                False,
+                torch.ones_like(indices),
+                current.query_width,
+            )
         return GdnMetadata(
             self._caches,
             torch.zeros(rows, dtype=torch.int32, device=device),
@@ -172,11 +236,18 @@ class GdnMetadataBuilder:
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
         if not isinstance(persistent_metadata, GdnMetadata):
             raise TypeError("GDN received invalid persistent metadata")
-        current = self.build(input_batch, metadata)
-        if current.is_prefill:
+        current = (
+            self._build_spec_verify(input_batch, metadata)
+            if isinstance(persistent_metadata, GdnSpecVerifyMetadata) and getattr(metadata, "is_spec_verify", False)
+            else self.build(input_batch, metadata)
+        )
+        if current.is_prefill and not input_batch.is_dummy:
             raise ValueError("Prefill cannot update decode graph metadata")
         capacity = persistent_metadata.read_state_indices.numel()
-        if input_batch.num_tokens_after_padding != capacity:
+        width = persistent_metadata.query_width if isinstance(persistent_metadata, GdnSpecVerifyMetadata) else 1
+        if isinstance(current, GdnSpecVerifyMetadata) != isinstance(persistent_metadata, GdnSpecVerifyMetadata):
+            raise ValueError("GDN graph phase changed")
+        if input_batch.num_tokens_after_padding != capacity * width:
             raise ValueError("GDN graph capacity changed")
         for destination, source in (
             (persistent_metadata.read_state_indices, current.read_state_indices),
@@ -184,4 +255,9 @@ class GdnMetadataBuilder:
             (persistent_metadata.has_initial_state, current.has_initial_state),
         ):
             destination.zero_()
-            destination[: input_batch.num_tokens].copy_(source)
+            destination[: source.numel()].copy_(source)
+        if isinstance(persistent_metadata, GdnSpecVerifyMetadata):
+            persistent_metadata.num_accepted_tokens.fill_(1)
+            persistent_metadata.num_accepted_tokens[: current.num_accepted_tokens.numel()].copy_(
+                current.num_accepted_tokens
+            )

@@ -156,11 +156,20 @@ class MusaExecutor:
         config = dict(config)
         config.setdefault("device", "musa")
         config.setdefault("max_seqs_per_batch", int(max_seqs_per_batch))
-        if bool(config.get("is_draft_engine", False)) or int(config.get("num_speculative_tokens", 0) or 0):
-            raise NotImplementedError("python_v2 MUSA speculative execution has not been migrated")
+        speculative_tokens = int(config.get("num_speculative_tokens", 0) or 0)
+        if speculative_tokens < 0:
+            raise ValueError("num_speculative_tokens must be non-negative")
+        is_draft = bool(config.get("is_draft_engine", False))
+        if is_draft and str(config.get("model_type")) not in ("qwen3_5_mtp", "Qwen3_5MtpForCausalLM"):
+            raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP drafts only")
         if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
             raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
-        config.setdefault("query_width", 1)
+        query_width = int(
+            config.get("decode_tokens_per_req", config.get("query_width", 1 if is_draft else speculative_tokens + 1))
+        )
+        if query_width <= 0 or (is_draft and query_width != 1):
+            raise ValueError("MTP drafts require single-token decode; target query width must be positive")
+        config["query_width"] = query_width
         device_type = str(config["device"]).split(":", 1)[0]
         if device_type not in ("cpu", "musa"):
             raise ValueError("MUSA executor requires a CPU validation device or a MUSA device")
@@ -177,6 +186,9 @@ class MusaExecutor:
             if group.size() != tp_size or group.rank() != int(config.get("tp_rank", 0)):
                 raise ValueError("MUSA TP process group does not match the model configuration")
         self.model = model
+        self._is_draft = is_draft
+        if is_draft:
+            config.update(n_layers=model.cfg.n_layers, layer_types=model.cfg.layer_types)
         self._graph_enabled = bool(config.get("enable_graph", False))
         self._graph_warmup_pending = False
         self._cache_binding: tuple[object, ...] | None = None
@@ -222,8 +234,10 @@ class MusaExecutor:
             input_embedding = request.multimodal_inputs.inputs_embeds
         if request.expert_load_data is not None or request.eplb_decode_token_mask is not None:
             raise NotImplementedError("python_v2 MUSA EPLB execution has not been migrated")
-        if request.mtp_draft_step or request.draft_load_event_index is not None:
-            raise NotImplementedError("python_v2 MUSA speculative execution has not been migrated")
+        if request.mtp_draft_step < 0 or (request.mtp_draft_step and not self._is_draft):
+            raise ValueError("mtp_draft_step requires an MTP draft executor")
+        if request.draft_load_event_index is not None:
+            raise NotImplementedError("python_v2 MUSA draft layer offload has not been migrated")
         if request.adapter_ids is None:
             if request.q_seq_lens is not None:
                 raise ValueError("q_seq_lens requires adapter_ids")

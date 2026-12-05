@@ -105,23 +105,33 @@ class MusaGraphRunner:
 
     def _bucket(self, rows: int) -> int | None:
         sizes = self.config.graph_capture_sizes
+        width = self.config.query_width
+        capacity = self.config.max_seqs_per_batch * width
         if sizes:
-            return next((size for size in sizes if rows <= size <= self.config.max_seqs_per_batch), None)
-        if rows <= 0 or rows > self.config.max_seqs_per_batch:
+            return next((size for size in sizes if rows <= size <= capacity and size % width == 0), None)
+        if rows <= 0 or rows > capacity:
             return None
-        return min(1 << (rows - 1).bit_length(), self.config.max_seqs_per_batch)
+        requests = (rows + width - 1) // width
+        return min(1 << (requests - 1).bit_length(), self.config.max_seqs_per_batch) * width
 
     def _eligible(self, inputs: ModelInput) -> bool:
         batch = inputs.input_batch
+        width = self.config.query_width
+        verify = bool(getattr(inputs.metadata, "is_spec_verify", False))
         eligible = (
-            self.config.query_width == 1
+            verify == (width > 1)
             and inputs.positions.shape[-1] == batch.num_tokens
             and batch.num_tokens > 0
-            and (batch.is_dummy or batch.num_tokens == batch.num_reqs)
-            and batch.num_scheduled_tokens == (1,) * batch.num_reqs
-            and not any(batch.is_prefilling)
-            and not getattr(inputs.metadata, "is_prefill", False)
-            and not getattr(inputs.metadata, "is_chunked_prefill", False)
+            and (batch.is_dummy or batch.num_tokens == batch.num_reqs * width)
+            and batch.num_scheduled_tokens == (width,) * batch.num_reqs
+            and (
+                verify
+                or (
+                    not any(batch.is_prefilling)
+                    and not getattr(inputs.metadata, "is_prefill", False)
+                    and not getattr(inputs.metadata, "is_chunked_prefill", False)
+                )
+            )
             and inputs.layer_load_context is None
             and inputs.layer_synchronizer is None
             and can_execute_graph(self.model, inputs)
@@ -215,7 +225,10 @@ class MusaGraphRunner:
         if isinstance(metadata, GdnMetadata):
             rows = metadata.write_state_indices.to(torch.long).clamp_min(0).unique()
             for cache in metadata.state_caches.values():
-                for tensor, indices in ((cache.conv_state, rows), (cache.ssm_state, rows * cache.checkpoint_stride)):
+                checkpoints = (
+                    rows[:, None] * cache.checkpoint_stride + torch.arange(cache.checkpoint_stride, device=rows.device)
+                ).reshape(-1)
+                for tensor, indices in ((cache.conv_state, rows), (cache.ssm_state, checkpoints)):
                     snapshots.append((tensor, indices, tensor.index_select(0, indices)))
         return snapshots
 

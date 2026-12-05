@@ -20,8 +20,16 @@ import torch
 import torch.nn as nn
 
 from xllm.python_v2.model_executor.forward_context import get_execution_context
-from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
-from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import causal_conv1d_decode, causal_conv1d_prefill
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+    GdnMetadata,
+    GdnSpecVerifyMetadata,
+    GdnStateCache,
+)
+from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import (
+    causal_conv1d_decode,
+    causal_conv1d_prefill,
+    causal_conv1d_spec_verify,
+)
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
     MusaMixedGDNProjection,
     reserve_fp8_weight_storage,
@@ -94,45 +102,84 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             mixed_qkv, z, b, a = projected.split(self._projection_sizes, dim=-1)
         z = z.view(-1, self.num_v_heads, self.value_head_dim)
-        read, write = metadata.read_state_indices, metadata.write_state_indices
-        valid = metadata.has_initial_state & (read > 0)
-        copy_gdn_state_rows(cache.conv_state, read, write, valid)
-        conv = cache.conv_state[:, : self.conv_kernel_size - 1, :]
-        slots = torch.where(write > 0, write, -1)
-        ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
-        if metadata.is_prefill:
-            initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
-            mixed_qkv = causal_conv1d_prefill(mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens)
-            normalized = self.key_head_dim == self.value_head_dim == 128 and mixed_qkv.shape[0] > 1
-            q, k, v, g, beta = fused_gdn_prefill_post_conv(
-                mixed_qkv,
-                a,
-                b,
-                self.A_log,
-                self.dt_bias,
-                self.num_k_heads,
-                self.key_head_dim,
-                self.value_head_dim,
-                normalize_qk=normalized,
-            )
-            output, final = chunk_gated_delta_rule(
-                q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
-            )
-            output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
+        if isinstance(metadata, GdnSpecVerifyMetadata):
+            output = self._spec_verify(mixed_qkv, a, b, metadata, cache)
         else:
-            copy_gdn_state_rows(cache.ssm_state, ssm_read, ssm_write, valid)
-            mixed_qkv = causal_conv1d_decode(mixed_qkv, self.conv1d_weight, conv, slots, metadata.cu_seqlens)
-            output = fused_recurrent_gated_delta_rule_packed_decode(
-                mixed_qkv.contiguous(),
-                a.contiguous(),
-                b.contiguous(),
-                self.A_log,
-                self.dt_bias,
-                cache.ssm_state,
-                torch.where(write > 0, ssm_write, -1).contiguous(),
-                self.key_head_dim**-0.5,
-            )
+            read, write = metadata.read_state_indices, metadata.write_state_indices
+            valid = metadata.has_initial_state & (read > 0)
+            copy_gdn_state_rows(cache.conv_state, read, write, valid)
+            conv = cache.conv_state[:, : self.conv_kernel_size - 1, :]
+            slots = torch.where(write > 0, write, -1)
+            ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
+            if metadata.is_prefill:
+                initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
+                mixed_qkv = causal_conv1d_prefill(
+                    mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens
+                )
+                normalized = self.key_head_dim == self.value_head_dim == 128 and mixed_qkv.shape[0] > 1
+                q, k, v, g, beta = fused_gdn_prefill_post_conv(
+                    mixed_qkv,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    self.num_k_heads,
+                    self.key_head_dim,
+                    self.value_head_dim,
+                    normalize_qk=normalized,
+                )
+                output, final = chunk_gated_delta_rule(
+                    q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
+                )
+                output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
+            else:
+                copy_gdn_state_rows(cache.ssm_state, ssm_read, ssm_write, valid)
+                mixed_qkv = causal_conv1d_decode(mixed_qkv, self.conv1d_weight, conv, slots, metadata.cu_seqlens)
+                output = fused_recurrent_gated_delta_rule_packed_decode(
+                    mixed_qkv.contiguous(),
+                    a.contiguous(),
+                    b.contiguous(),
+                    self.A_log,
+                    self.dt_bias,
+                    cache.ssm_state,
+                    torch.where(write > 0, ssm_write, -1).contiguous(),
+                    self.key_head_dim**-0.5,
+                )
         output = rms_norm_gated(
             output.view(-1, self.num_v_heads, self.value_head_dim), z, self.norm_weight, self.cfg.rms_norm_eps
         )
         return self.out_proj(output.reshape(-1, self.value_dim))
+
+    def _spec_verify(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        metadata: GdnSpecVerifyMetadata,
+        cache: GdnStateCache,
+    ) -> torch.Tensor:
+        from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import gated_delta_rule_spec_verify
+        from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import copy_gdn_state_rows
+
+        requests, width = metadata.read_state_indices.numel(), metadata.query_width
+        read, write = metadata.read_state_indices, metadata.write_state_indices
+        copy_gdn_state_rows(cache.conv_state, read, write, read > 0)
+        mixed_qkv = causal_conv1d_spec_verify(
+            mixed_qkv.reshape(requests, width, self.conv_dim),
+            self.conv1d_weight,
+            cache.conv_state,
+            torch.where(write > 0, write, -1),
+            metadata.num_accepted_tokens,
+        )
+        return gated_delta_rule_spec_verify(
+            mixed_qkv,
+            a.reshape(requests, width, self.num_v_heads),
+            b.reshape(requests, width, self.num_v_heads),
+            self.A_log,
+            self.dt_bias,
+            cache.ssm_state,
+            read,
+            write,
+            metadata.num_accepted_tokens,
+            self.key_head_dim**-0.5,
+        )

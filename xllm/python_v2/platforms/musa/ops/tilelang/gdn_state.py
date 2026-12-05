@@ -141,3 +141,36 @@ def finalize_gdn_prefill_state(
         output.view(output.shape[0], output_width),
     )
     return output
+
+
+@tilelang.jit(pass_configs=_PASS_CONFIG)
+def _publish_verify_checkpoints_kernel(state_size: int, width: int) -> object:
+    requests, slots = T.dynamic("requests"), T.dynamic("slots")
+
+    @T.prim_func
+    def _kernel(
+        intermediate: T.Tensor((requests, width, state_size), "float32"),
+        state: T.Tensor((slots, width, state_size), "float32"),
+        write_indices: T.Tensor((requests,), "int32"),
+    ) -> None:
+        with T.Kernel(T.ceildiv(state_size, 512), width, requests, threads=256) as (block, step, request):
+            if write_indices[request] > 0:
+                for offset in T.Parallel(512):
+                    column = block * 512 + offset
+                    if column < state_size:
+                        state[write_indices[request], step, column] = intermediate[request, step, column]
+
+    return _kernel
+
+
+def publish_gdn_verify_checkpoints(
+    intermediate: torch.Tensor, state: torch.Tensor, write_indices: torch.Tensor
+) -> None:
+    """Publish after all accepted-state reads, including when slots exchange owners."""
+    requests, width = intermediate.shape[:2]
+    state_size = state[0].numel()
+    _publish_verify_checkpoints_kernel(state_size, width)(
+        intermediate.view(requests, width, state_size),
+        state.view(state.shape[0] // width, width, state_size),
+        write_indices,
+    )

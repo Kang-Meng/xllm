@@ -17,6 +17,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMe
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
 from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
 from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
+from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
 from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
 from xllm.python_v2.registry import ModelResource, PipelineRegistration
 
@@ -46,6 +47,21 @@ QWEN3_5_VL_REGISTRATION = PipelineRegistration(
     backend_factory=MusaRunnerBackendFactory,
     pipeline_factory=create_single_model_pipeline,
 )
-MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (QWEN3_5_REGISTRATION, QWEN3_5_VL_REGISTRATION)
+QWEN3_5_MTP_REGISTRATION = PipelineRegistration(
+    model_types=("qwen3_5_mtp", "Qwen3_5MtpForCausalLM"),
+    models=(
+        ModelResource(
+            name="draft", model_class=Qwen3_5MtpForCausalLM, metadata_builder_classes=(PagedAttentionMetadataBuilder,)
+        ),
+    ),
+    metadata_builder_classes=(),
+    backend_factory=MusaRunnerBackendFactory,
+    pipeline_factory=create_single_model_pipeline,
+)
+MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
+    QWEN3_5_REGISTRATION,
+    QWEN3_5_VL_REGISTRATION,
+    QWEN3_5_MTP_REGISTRATION,
+)
 
 __all__ = ["MUSA_REGISTRATIONS"]

@@ -662,6 +662,8 @@ class Qwen3_5Model(nn.Module):
 
 
 class Qwen3_5ForCausalLM(PyModelBase):
+    model_class: type[Qwen3_5Model] = Qwen3_5Model
+
     def __init__(
         self,
         config: Mapping[str, object],
@@ -678,7 +680,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         if self.dtype != torch.bfloat16:
             raise NotImplementedError("MUSA Qwen3.5 requires BF16 model activations")
         self.cfg = Qwen3_5Config.from_dict(config)
-        self.model = Qwen3_5Model(self.cfg, self.dtype, self.device)
+        self.model = self.model_class(self.cfg, self.dtype, self.device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
@@ -698,11 +700,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         """Model operator constraints; MusaGraphRunner owns batch and capture policy."""
         metadata = inputs.metadata
-        return (
-            (inputs.positions.ndim == 1 or bool(self.cfg.rope_scaling_mrope_section))
-            and metadata is not None
-            and not getattr(metadata, "is_spec_verify", False)
-        )
+        return (inputs.positions.ndim == 1 or bool(self.cfg.rope_scaling_mrope_section)) and metadata is not None
 
     @torch.no_grad()
     def load_weights(

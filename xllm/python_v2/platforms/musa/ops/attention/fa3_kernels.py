@@ -134,7 +134,7 @@ def paged_prefill_attention(
     max_query_len: int,
     scale: float,
     causal: bool,
-    scheduler_metadata: torch.Tensor,
+    scheduler_metadata: torch.Tensor | None,
     window_size: tuple[int, int] = (-1, -1),
     *,
     num_splits: int = 0,

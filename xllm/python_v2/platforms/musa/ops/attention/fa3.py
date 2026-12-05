@@ -68,7 +68,7 @@ class PagedFA3Kernel:
         else:
             if metadata.block_table is None:
                 raise ValueError("Cached-prefix attention requires a block table")
-            if geometry not in metadata.schedulers:
+            if not metadata.is_graph and geometry not in metadata.schedulers:
                 metadata.schedulers[geometry] = kernels.prepare_paged_prefill_scheduler(
                     q,
                     metadata.kv_seq_lens,
@@ -90,6 +90,7 @@ class PagedFA3Kernel:
                 metadata.max_query_len,
                 layer.scale,
                 layer.causal,
-                metadata.schedulers[geometry],
+                None if metadata.is_graph else metadata.schedulers[geometry],
+                num_splits=1 if metadata.is_graph else 0,
             )
         return output.reshape(-1, layer.num_heads * layer.head_dim)

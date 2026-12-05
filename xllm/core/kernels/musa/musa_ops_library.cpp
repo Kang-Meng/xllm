@@ -27,6 +27,7 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
+#include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/param.h"
 
@@ -190,6 +191,9 @@ void ensure_xllm_ops_registered() {}
 
 TORCH_LIBRARY(xllm_ops, m) {
   m.def(
+      "causal_conv1d_spec_verify(Tensor input, Tensor weight, Tensor(a!) "
+      "state, Tensor state_indices, Tensor num_accepted_tokens) -> Tensor");
+  m.def(
       "causal_conv1d_decode(Tensor x, Tensor(a!) conv_state, Tensor weight, "
       "Tensor state_indices, Tensor query_start_loc) -> "
       "Tensor");
@@ -224,6 +228,8 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("causal_conv1d_spec_verify",
+         TORCH_FN(xllm::kernel::musa::causal_conv1d_spec_verify));
   m.impl("causal_conv1d_decode", TORCH_FN(xllm::causal_conv1d_decode_op));
   m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_op));
   m.impl("gated_layer_norm", TORCH_FN(xllm::gated_layer_norm_op));

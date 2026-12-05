@@ -47,7 +47,10 @@ class PagedAttentionMetadata:
 class PagedAttentionMetadataBuilder:
     metadata_type = PagedAttentionMetadata
 
-    def __init__(self, layer_ids: Sequence[int], kv_heads: int, head_dim: int, max_model_len: int) -> None:
+    def __init__(
+        self, layer_ids: Sequence[int], kv_heads: int, head_dim: int, max_model_len: int, *, query_width: int = 1
+    ) -> None:
+        self._query_width = query_width
         self._layer_ids = tuple(layer_ids)
         self._geometry = (kv_heads, head_dim)
         self._max_model_len = max_model_len
@@ -70,7 +73,7 @@ class PagedAttentionMetadataBuilder:
         maximum = int(config.get("max_model_len", config.get("max_position_embeddings", 262144)))
         if maximum <= 0:
             raise ValueError("max_model_len must be positive")
-        return cls(ids, max(1, heads // tp), dim, maximum)
+        return cls(ids, max(1, heads // tp), dim, maximum, query_width=int(config.get("query_width", 1)))
 
     def bind_kv_caches(self, caches: Sequence[object]) -> None:
         normalized = normalize_layer_caches(caches)
@@ -102,8 +105,6 @@ class PagedAttentionMetadataBuilder:
             raise TypeError("Paged attention requires MUSA attention metadata")
         if not self._caches:
             raise RuntimeError("Paged attention caches must be bound before execution")
-        if metadata.is_spec_verify:
-            raise NotImplementedError("MUSA python_v2 speculative attention is not supported")
         device = input_batch.input_ids.device
         if any(key.device != device for key, _ in self._caches.values()):
             raise ValueError("Paged attention cache device disagrees with the input")
@@ -162,25 +163,31 @@ class PagedAttentionMetadataBuilder:
             tuple(lengths),
             max(widths),
             max(lengths),
-            metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling),
+            not metadata.is_spec_verify
+            and (metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)),
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
         current = self.build(input_batch, metadata)
-        if current.is_prefill or any(width != 1 for width in current.query_lengths):
-            raise NotImplementedError("MUSA graph paged attention supports one-token decode")
+        dummy = input_batch.is_dummy and input_batch.num_reqs == 0
+        width = self._query_width
+        if current.is_prefill or (not dummy and any(query != width for query in current.query_lengths)):
+            raise NotImplementedError("MUSA decode graphs require fixed-width queries")
         if current.block_table is None:
             raise ValueError("Paged decode graph requires a block table")
         rows, device = input_batch.num_tokens_after_padding, input_batch.input_ids.device
+        if rows % width:
+            raise ValueError("Paged attention graph capacities must contain complete queries")
+        requests = rows // width
         return PagedAttentionMetadata(
             self._caches,
             torch.full((rows,), -1, dtype=torch.int32, device=device),
-            torch.zeros(rows, self._max_blocks, dtype=torch.int32, device=device),
-            torch.ones(rows, dtype=torch.int32, device=device),
-            torch.arange(rows + 1, dtype=torch.int32, device=device),
-            (1,) * rows,
-            (1,) * rows,
-            1,
+            torch.zeros(requests, self._max_blocks, dtype=torch.int32, device=device),
+            torch.full((requests,), width, dtype=torch.int32, device=device),
+            torch.arange(requests + 1, dtype=torch.int32, device=device) * width,
+            (width,) * requests,
+            (width,) * requests,
+            width,
             self._max_model_len,
             False,
             True,
@@ -191,17 +198,21 @@ class PagedAttentionMetadataBuilder:
             raise TypeError("Paged attention received invalid graph metadata")
         current = self.build(input_batch, metadata)
         rows = persistent_metadata.slot_mapping.numel()
-        if current.is_prefill or current.query_lengths != (1,) * len(current.query_lengths):
+        dummy = input_batch.is_dummy and input_batch.num_reqs == 0
+        if current.is_prefill or (
+            not dummy and current.query_lengths != (self._query_width,) * len(current.query_lengths)
+        ):
             raise ValueError("Prefill cannot update a decode graph")
         if input_batch.num_tokens_after_padding != rows or current.block_table is None:
             raise ValueError("Paged attention graph capacity or block-table availability changed")
         if current.block_table.shape[1] > self._max_blocks:
             raise ValueError("Paged attention block table exceeds graph capacity")
-        persistent_metadata.block_table[input_batch.num_tokens :].zero_()
-        persistent_metadata.block_table[: input_batch.num_tokens, : current.block_table.shape[1]].copy_(
-            current.block_table
-        )
+        requests = current.block_table.shape[0]
+        persistent_metadata.block_table[requests:].zero_()
+        persistent_metadata.block_table[:requests, : current.block_table.shape[1]].copy_(current.block_table)
         persistent_metadata.slot_mapping.fill_(-1)
         persistent_metadata.slot_mapping[: input_batch.num_tokens].copy_(current.slot_mapping)
-        persistent_metadata.kv_seq_lens.fill_(1)
-        persistent_metadata.kv_seq_lens[: input_batch.num_tokens].copy_(current.kv_seq_lens)
+        persistent_metadata.kv_seq_lens.fill_(self._query_width)
+        persistent_metadata.kv_seq_lens[:requests].copy_(
+            torch.full_like(current.kv_seq_lens, self._query_width) if dummy else current.kv_seq_lens
+        )
