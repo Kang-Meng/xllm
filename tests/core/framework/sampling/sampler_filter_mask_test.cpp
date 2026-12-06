@@ -43,7 +43,8 @@ SamplingParameters make_greedy_params(int64_t batch_size) {
 }
 
 bool uses_device_random_sample() {
-  return Platform::is_mlu() || Platform::is_cuda() || Platform::is_dcu();
+  return Platform::is_mlu() || Platform::is_cuda() || Platform::is_dcu() ||
+         Platform::is_musa();
 }
 
 torch::Device get_random_sample_device() {
@@ -320,10 +321,10 @@ TEST(SamplerFilterMaskTest, RandomSamplingCannotSelectDisallowedToken) {
   EXPECT_EQ(output.next_tokens.index({0}).item<int64_t>(), 1);
 }
 
-#ifdef USE_MLU
+#if defined(USE_MLU) || defined(USE_MUSA)
 TEST(SamplerFilterMaskTest, RandomSamplingAcceptsBFloat16Logits) {
   if (Platform::device_count() == 0) {
-    GTEST_SKIP() << "MLU sampling requires an available device";
+    GTEST_SKIP() << "Sampling backend device is unavailable";
   }
   const torch::Device device = get_random_sample_device();
   SamplingParameters params = make_greedy_params(/*batch_size=*/1);
@@ -340,7 +341,7 @@ TEST(SamplerFilterMaskTest, RandomSamplingAcceptsBFloat16Logits) {
 
 TEST(SamplerFilterMaskTest, RandomSamplingAcceptsFloat16LogitsWithFloat32Mask) {
   if (Platform::device_count() == 0) {
-    GTEST_SKIP() << "MLU sampling requires an available device";
+    GTEST_SKIP() << "Sampling backend device is unavailable";
   }
   const torch::Device device = get_random_sample_device();
   SamplingParameters params = make_greedy_params(/*batch_size=*/1);

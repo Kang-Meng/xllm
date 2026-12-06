@@ -100,6 +100,8 @@ set(_TORCH_MUSA_KERNEL_HDRS
   gdn_ops.h
   mrope.h
   llm_decode_metadata_update.h
+  sampling.h
+  sampling.cuh
   ${CMAKE_CURRENT_LIST_DIR}/../cuda/moe/moe_topk.cuh
   ${CMAKE_CURRENT_LIST_DIR}/../cuda/moe/moe_topk_sigmoid_kernels.cuh
   ${CMAKE_CURRENT_LIST_DIR}/../cuda/moe/moe_topk_softmax_kernels.cuh
@@ -135,6 +137,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   # Mate FFI helpers
   musa_tvmffi_stream.cpp
   llm_decode_metadata_update.cu
+  random_sample.cu
+  rejection_sample.cu
 )
 
 # Enable fast-math for fp8_act_quant.cu only, without changing

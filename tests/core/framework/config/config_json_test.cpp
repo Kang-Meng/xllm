@@ -517,6 +517,11 @@ TEST(ModelConfigValidationTest, Qwen35PythonDFlashFollowsBackendSupport) {
                 /*num_speculative_tokens=*/7);
 #if defined(USE_NPU)
         EXPECT_FALSE(error.has_value());
+#elif defined(USE_MUSA)
+        const bool supported = model_impl == "python_v2" &&
+                               model_type == "qwen3_5_text" &&
+                               SpeculativeConfig::is_mtp_algorithm(algorithm);
+        EXPECT_EQ(error.has_value(), !supported);
 #else
         EXPECT_TRUE(error.has_value());
 #endif

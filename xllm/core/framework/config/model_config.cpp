@@ -186,6 +186,13 @@ std::optional<std::string> ModelConfig::validate_python_speculative_decode(
          "num_speculative_tokens=0, or "
          "use the native model executor";
 #else
+#if defined(USE_MUSA)
+  if (is_python_v2_model_impl(model_impl) &&
+      (model_type == "qwen3_5" || model_type == "qwen3_5_text") &&
+      SpeculativeConfig::is_mtp_algorithm(speculative_algorithm)) {
+    return std::nullopt;
+  }
+#endif
   (void)speculative_algorithm;
   return "Qwen3.5 Python model executor does not support speculative decoding; "
          "set num_speculative_tokens=0 or use the native model executor";

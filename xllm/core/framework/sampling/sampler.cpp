@@ -28,6 +28,8 @@ limitations under the License.
 #include "sampling_params.h"
 #ifdef USE_MLU
 #include "kernels/mlu/bangc/include/random_sample.h"
+#elif defined(USE_MUSA)
+#include "core/kernels/musa/sampling.h"
 #endif
 
 namespace xllm {
@@ -147,6 +149,16 @@ SampleOutput sample(torch::Tensor& logits,
         sample_logits.scalar_type() == torch::kBFloat16
             ? sample_logits.to(/*dtype=*/torch::kFloat32)
             : sample_logits,
+        params.sampling_mode == SamplingMode::MIXED ? params.do_sample
+                                                    : torch::Tensor());
+#elif defined(USE_MUSA)
+  } else if (sample_logits.device().is_privateuseone()) {
+    CHECK(params.sampling_mode == SamplingMode::RANDOM ||
+          (params.sampling_mode == SamplingMode::MIXED &&
+           params.do_sample.defined()))
+        << "MUSA mixed sampling requires a per-row do_sample mask";
+    sample_indices = kernel::musa::random_sample(
+        sample_logits,
         params.sampling_mode == SamplingMode::MIXED ? params.do_sample
                                                     : torch::Tensor());
 #endif

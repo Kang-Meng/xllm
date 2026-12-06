@@ -26,6 +26,8 @@ limitations under the License.
 
 #ifdef USE_MLU
 #include "kernels/mlu/bangc/include/rejection_sample.h"
+#elif defined(USE_MUSA)
+#include "core/kernels/musa/sampling.h"
 #endif
 
 namespace xllm {
@@ -263,6 +265,17 @@ SampleOutput rejection_sample(
   if (synthetic_acceptance_rates.empty() &&
       flat_logits.device().is_privateuseone()) {
     output.next_tokens = kernel::mlu::bangc::rejection_sample(
+        flat_logits,
+        draft_token_ids,
+        draft_logits,
+        params.sampling_mode,
+        params.sampling_mode == SamplingMode::MIXED ? params.do_sample
+                                                    : torch::Tensor());
+  } else
+#elif defined(USE_MUSA)
+  if (synthetic_acceptance_rates.empty() &&
+      flat_logits.device().is_privateuseone()) {
+    output.next_tokens = kernel::musa::rejection_sample(
         flat_logits,
         draft_token_ids,
         draft_logits,

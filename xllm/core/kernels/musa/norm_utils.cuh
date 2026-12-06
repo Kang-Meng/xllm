@@ -19,6 +19,14 @@ limitations under the License.
 
 namespace xllm::kernel::musa {
 
+__device__ __forceinline__ void block_sync() {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+  __syncthreads_lm();
+#else
+  __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ float fast_rsqrt(float value) {
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
   const float half_value = 0.5f * value;

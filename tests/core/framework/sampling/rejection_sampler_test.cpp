@@ -21,8 +21,11 @@ limitations under the License.
 
 #include <cmath>
 #include <limits>
+#include <utility>
 
+#include "core/framework/sampling/sampler.h"
 #include "core/framework/speculative/spec_verify.h"
+#include "core/platform/platform.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {
@@ -182,8 +185,108 @@ TEST(RejectionSamplerTest, GrammarInvalidDraftUsesFullTargetDistribution) {
       output.next_tokens, torch::tensor({{1, -1}}, /*options=*/torch::kInt64)));
 }
 
-#ifdef USE_MLU
-TEST(RejectionSamplerTest, MluMixedVerifyReturnsTokensAndLogprobs) {
+#if defined(USE_MUSA)
+TEST(RejectionSamplerTest, NaNTilesKeepValidVocabularyTokens) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Sampling backend device is unavailable";
+  }
+  const torch::Device device(torch::kPrivateUse1, 0);
+  for (const auto& [dtype, mode] :
+       {std::pair{torch::kFloat32, SamplingMode::GREEDY},
+        std::pair{torch::kFloat32, SamplingMode::RANDOM},
+        std::pair{torch::kBFloat16, SamplingMode::MIXED}}) {
+    const auto options = torch::TensorOptions().dtype(dtype).device(device);
+    const auto target = torch::full(
+        /*size=*/{4, 4097}, std::numeric_limits<float>::quiet_NaN(), options);
+    target.select(/*dim=*/1, /*index=*/4096).fill_(/*value=*/0);
+    const auto ids = torch::full(
+        /*size=*/{2, 1}, /*fill_value=*/4096, options.dtype(torch::kInt64));
+    const auto draft = target.narrow(/*dim=*/0, /*start=*/0, /*length=*/2)
+                           .unsqueeze(/*dim=*/1);
+    SamplingParameters params;
+    params.do_sample = torch::tensor({true, false}).to(device);
+    spec_verify::expand_verify_sampling_params(params, 2, 4, device);
+    params.sampling_mode = mode;
+    const auto output = rejection_sample(params, ids, draft, target);
+    EXPECT_TRUE(torch::equal(output.next_tokens.cpu(),
+                             torch::tensor({{4096, 4096}, {4096, 4096}},
+                                           /*options=*/torch::kInt64)));
+    params.sampling_mode =
+        mode == SamplingMode::MIXED ? mode : SamplingMode::RANDOM;
+    params.do_sample =
+        params.do_sample.repeat_interleave(/*repeats=*/2, /*dim=*/0);
+    auto logits = target;
+    const auto sampled = sample(logits, params);
+    EXPECT_TRUE(sampled.next_tokens.eq(/*other=*/4096).all().item<bool>());
+  }
+}
+
+TEST(RejectionSamplerTest, OutOfRangeDraftUsesFullTargetDistribution) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Sampling backend device is unavailable";
+  }
+  const torch::Device device(torch::kPrivateUse1, 0);
+  const auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  const float blocked = -std::numeric_limits<float>::infinity();
+  const auto target = torch::full(/*size=*/{6, 2}, blocked, options);
+  target.select(/*dim=*/1, /*index=*/1).fill_(/*value=*/0);
+  const auto draft = torch::full(/*size=*/{3, 1, 2}, blocked, options);
+  draft.select(/*dim=*/2, /*index=*/0).fill_(/*value=*/0);
+  const auto ids =
+      torch::tensor({{2}, {7}, {-1}}, /*options=*/torch::kInt64).to(device);
+  SamplingParameters params;
+  params.sampling_mode = SamplingMode::MIXED;
+  params.do_sample = torch::tensor({true, true, false}).to(device);
+  spec_verify::expand_verify_sampling_params(params, 2, 6, device);
+  const auto output = rejection_sample(params, ids, draft, target);
+  EXPECT_TRUE(torch::equal(
+      output.next_tokens.cpu(),
+      torch::tensor({{1, -1}, {1, -1}, {1, -1}}, /*options=*/torch::kInt64)));
+}
+
+TEST(RejectionSamplerTest, EmptyDistributionsKeepDefinedRecovery) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Sampling backend device is unavailable";
+  }
+  const torch::Device device(torch::kPrivateUse1, 0);
+  const auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  for (const float blocked : {std::numeric_limits<float>::quiet_NaN(),
+                              -std::numeric_limits<float>::infinity()}) {
+    const auto target = torch::full(/*size=*/{4, 4097}, blocked, options);
+    target.narrow(/*dim=*/0, /*start=*/0, /*length=*/2)
+        .select(/*dim=*/1, /*index=*/4096)
+        .fill_(/*value=*/0);
+    const auto draft = torch::full(/*size=*/{2, 1, 4097}, blocked, options);
+    const auto ids =
+        torch::zeros(/*size=*/{2, 1}, options.dtype(torch::kInt64));
+    SamplingParameters params;
+    params.sampling_mode = SamplingMode::RANDOM;
+    spec_verify::expand_verify_sampling_params(params, 2, 4, device);
+    const auto output = rejection_sample(params, ids, draft, target);
+    EXPECT_TRUE(torch::equal(output.next_tokens.cpu(),
+                             torch::tensor({{4096, -1}, {0, -1}},
+                                           /*options=*/torch::kInt64)));
+    SamplingParameters cpu_params;
+    cpu_params.sampling_mode = SamplingMode::RANDOM;
+    spec_verify::expand_verify_sampling_params(
+        cpu_params, 2, 2, torch::Device(torch::kCPU));
+    const auto reference = rejection_sample(cpu_params,
+                                            ids.narrow(0, 1, 1).cpu(),
+                                            draft.narrow(0, 1, 1).cpu(),
+                                            target.narrow(0, 2, 2).cpu());
+    EXPECT_TRUE(torch::equal(output.next_tokens.select(0, 1).cpu(),
+                             reference.next_tokens.select(0, 0)));
+  }
+}
+#endif
+
+#if defined(USE_MLU) || defined(USE_MUSA)
+TEST(RejectionSamplerTest, MixedVerifyReturnsTokensAndLogprobs) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Sampling backend device is unavailable";
+  }
   const torch::Device device(torch::kPrivateUse1, 0);
   SamplingParameters params;
   params.sampling_mode = SamplingMode::MIXED;

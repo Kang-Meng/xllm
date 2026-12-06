@@ -71,12 +71,18 @@ class PyModelBase(nn.Module):
     def get_token_embedding(self) -> nn.Module | None:
         return self.model.embed_tokens
 
-    def share_weights_from(self, source: PyModelBase) -> None:
-        """Borrow only missing vocabulary modules, preserving draft-owned weights."""
+    def share_lm_head(self, source: PyModelBase) -> None:
         if self.lm_head is None:
             self.lm_head = source.get_lm_head()
+
+    def share_embed_tokens(self, source: PyModelBase) -> None:
         if self.model.embed_tokens is None:
             self.model.embed_tokens = source.get_token_embedding()
+
+    def share_weights_from(self, source: PyModelBase) -> None:
+        """Borrow only missing vocabulary modules, preserving draft-owned weights."""
+        self.share_lm_head(source)
+        self.share_embed_tokens(source)
 
     def load_weights(
         self,

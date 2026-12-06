@@ -109,14 +109,6 @@ __device__ __forceinline__ T gemma_from_float(float value) {
   }
 }
 
-__device__ __forceinline__ void block_sync() {
-#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
-  __syncthreads_lm();
-#else
-  __syncthreads();
-#endif
-}
-
 __device__ __forceinline__ float block_sum(float value, float* warp_sums) {
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
