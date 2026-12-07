@@ -33,7 +33,7 @@ if "torch_npu" not in sys.modules and find_spec("torch_npu") is None:
         del sys.modules["torch_npu"]
 else:
     from xllm.python.attention import npu_paged_attention as npu_paged_attention_module
-from xllm.python.attention.backend import resolve_linear_state_io_indices  # noqa: E402
+from xllm.python.attention.backend import LayerCache, resolve_linear_state_io_indices  # noqa: E402
 from xllm.python.attention.kv_shard_layout import (  # noqa: E402
     KVShardLayout,
     localize_pool_write_block_table,
@@ -366,6 +366,7 @@ def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
 def test_kv1_materialization_keeps_persistent_cache_view() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
     backend._is_mla = True
+    backend._uses_sparse_mla_with_rope = False
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[3, 1, -1]], dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -410,6 +411,8 @@ def test_stable_sfa_layout_handles_multiple_sequences_and_invalid_tail() -> None
         [7, 6, 8],
     ]
     assert layout.page_count == 9
+    # Even an already ordered table needs materialization to zero its padding.
+    assert not _build_stable_sfa_page_layout(layout.block_table, allow_cache_view=True).use_cache_view
 
 
 @pytest.mark.parametrize("device_type", ["cpu", "npu"])
@@ -707,36 +710,56 @@ def test_mla_nope_cp_partition_helper_returns_global_zeros_for_empty_rank(local_
     assert torch.equal(output, torch.zeros_like(output))
 
 
-@pytest.mark.parametrize("has_kv_shard", [False, True])
+@pytest.mark.parametrize(
+    ("next_pages", "expect_cache_view"),
+    [
+        ([[4, 2], [5, 1]], False),
+        ([[1, 0], [3, 2]], True),
+        ([[0, -1], [3, 2]], False),
+    ],
+    ids=["remap-new-pages", "reuse-canonical-pages", "materialize-padded-pages"],
+)
 def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
-    has_kv_shard: bool,
+    next_pages: list[list[int]], expect_cache_view: bool
 ) -> None:
-    backend = object.__new__(NpuPagedAttentionBackend)
-    backend._cp_sfa_block_table = None
-    backend._metadata = SimpleNamespace(
-        has_kv_shard=has_kv_shard,
-        kv_split_size=1,
-        local_slot_mapping=torch.arange(6, dtype=torch.int64),
-        slot_mapping=torch.arange(6, dtype=torch.int64),
+    backend = NpuPagedAttentionBackend(
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=2,
+        scale=1.0,
+        sliding_window=0,
+        is_mla=True,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
     )
-    backend._block_table_i32 = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
-    nope_cache = torch.zeros(4, 8, 2)
-    rope_cache = torch.zeros(4, 8, 1)
-    backend._kv_caches = [
-        SimpleNamespace(key=nope_cache, value=rope_cache),
-        SimpleNamespace(key=nope_cache, value=rope_cache),
-    ]
-    backend._mla_actual_seq_q = torch.tensor([3, 6], dtype=torch.int32)
-    backend._mla_actual_seq_kv = torch.tensor([12, 7], dtype=torch.int32)
+    has_padding = -1 in next_pages[0]
+    initial_table = torch.tensor([[3, -1 if has_padding else 2], [0, 1]], dtype=torch.int32)
+    first_kv_len = 8 if has_padding else 12
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        has_kv_shard=False,
+        kv_split_size=1,
+        local_slot_mapping=None,
+        slot_mapping=torch.arange(6, dtype=torch.int64),
+        block_table=initial_table,
+        q_cu_seq_lens=torch.tensor([0, 3, 6], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([first_kv_len, 15], dtype=torch.int32),
+    )
+    nope_cache = torch.empty(6, 8, 2)
+    rope_cache = torch.empty(6, 8, 1)
+    layer_cache = LayerCache(nope_cache, rope_cache, index=torch.empty_like(rope_cache))
+    backend.bind_kv_caches([layer_cache, layer_cache])
 
     q_cu_seqlens_tensor = torch.tensor([2, 3, 5], dtype=torch.int32)
-    segment_kv_seq_lens_tensor = torch.tensor([10, 12, 7], dtype=torch.int32)
+    segment_kv_seq_lens = [first_kv_len - 2, first_kv_len, 15]
+    segment_kv_seq_lens_tensor = torch.tensor(segment_kv_seq_lens, dtype=torch.int32)
     cp_context = SimpleNamespace(
         query_index=torch.tensor([0, 1, 3, 4, 5], dtype=torch.int64),
         segment_seq_indices=torch.tensor([0, 0, 1], dtype=torch.int64),
         q_cu_seqlens=[2, 3, 5],
         q_cu_seqlens_tensor=q_cu_seqlens_tensor,
-        segment_kv_seq_lens=[10, 12, 7],
+        segment_kv_seq_lens=segment_kv_seq_lens,
         segment_kv_seq_lens_tensor=segment_kv_seq_lens_tensor,
     )
     q_latent = torch.zeros(6, 1, 2)
@@ -744,8 +767,16 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     k_latent = torch.zeros(6, 1, 2)
     k_pe = torch.zeros(6, 1, 1)
     topk = torch.arange(6, dtype=torch.int32).view(6, 1)
+    # A canonical table with padding still requires the unused page to be zeroed.
+    expected_first_row = [0, -1] if has_padding else [1, 0]
+    expected_table = torch.tensor([expected_first_row, expected_first_row, [3, 2]], dtype=torch.int32)
+    expected_values = torch.tensor([1.0, 0.0, 4.0, 3.0] if has_padding else [2.0, 1.0, 4.0, 3.0])
+    expected_nope = expected_values.view(4, 1, 1).expand(4, 8, 2)
+    expected_rope = (expected_values * 10).view(4, 1, 1).expand(4, 8, 1)
+    logical_values = torch.arange(1.0, 5.0)
 
     with (
+        patch.object(npu_paged_attention_module.distributed, "cp_world_size", return_value=2, create=True),
         patch(
             "xllm.python.attention.npu_paged_attention.get_forward_context",
             return_value=SimpleNamespace(cp_context=cp_context),
@@ -754,39 +785,60 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
             "xllm.python.attention.npu_paged_attention.cp_gather_kv",
             side_effect=lambda tensor, _context: tensor,
         ),
-        patch.object(torch.ops.xllm_ops, "reshape_paged_cache", create=True),
+        patch.object(torch.ops.xllm_ops, "reshape_paged_cache", create=True) as reshape,
         patch.object(
             backend,
             "_mla_sparse",
             side_effect=lambda query, *_args: torch.ones_like(query),
         ) as sparse,
     ):
-        outputs = [
-            backend.execute_mla(
-                q_latent,
-                q_pe,
-                k_latent,
-                k_pe,
-                SimpleNamespace(layer_id=layer_id),
-                topk,
-            )
-            for layer_id in range(2)
-        ]
+        for block_table, use_cache_view in (
+            (initial_table, False),
+            (torch.tensor(next_pages, dtype=torch.int32), expect_cache_view),
+        ):
+            # Simulate the same logical KV being placed on different physical pages.
+            physical_values = torch.full((6,), -1.0)
+            page_ids = block_table.flatten().long()
+            valid_pages = page_ids >= 0
+            physical_values[page_ids[valid_pages]] = logical_values[valid_pages]
+            physical_nope = physical_values.view(6, 1, 1).expand_as(nope_cache)
+            physical_rope = (physical_values * 10).view(6, 1, 1).expand_as(rope_cache)
+            nope_cache.copy_(physical_nope)
+            rope_cache.copy_(physical_rope)
+            metadata.block_table = block_table
+            backend.prepare(metadata)
 
-    assert sparse.call_count == 2
-    sparse_args = sparse.call_args_list[0].args
-    torch.testing.assert_close(
-        sparse_args[5],
-        torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32),
-    )
-    for call in sparse.call_args_list:
-        assert call.args[6] is q_cu_seqlens_tensor
-        assert call.args[7] is segment_kv_seq_lens_tensor
-        assert call.args[6].data_ptr() == q_cu_seqlens_tensor.data_ptr()
-        assert call.args[7].data_ptr() == segment_kv_seq_lens_tensor.data_ptr()
-    for output in outputs:
-        torch.testing.assert_close(output[cp_context.query_index], torch.ones(5, 1, 2))
-        torch.testing.assert_close(output[2], torch.zeros(1, 2))
+            for layer_id in range(2):
+                output = backend.execute_mla(
+                    q_latent,
+                    q_pe,
+                    k_latent,
+                    k_pe,
+                    SimpleNamespace(layer_id=layer_id, qk_rope_head_dim=1),
+                    topk,
+                )
+                args = sparse.call_args.args
+                torch.testing.assert_close(args[5], expected_table)
+                torch.testing.assert_close(args[2], expected_nope)
+                torch.testing.assert_close(args[3], expected_rope)
+                assert (args[2].data_ptr() == nope_cache.data_ptr()) == use_cache_view
+                assert (args[3].data_ptr() == rope_cache.data_ptr()) == use_cache_view
+                assert args[6] is q_cu_seqlens_tensor
+                assert args[7] is segment_kv_seq_lens_tensor
+                assert reshape.call_args.args[0] is metadata.slot_mapping
+                torch.testing.assert_close(output[cp_context.query_index], torch.ones(5, 1, 2))
+                torch.testing.assert_close(output[2], torch.zeros(1, 2))
+
+            assert backend.indexer_block_table() is block_table
+            torch.testing.assert_close(nope_cache, physical_nope)
+            torch.testing.assert_close(rope_cache, physical_rope)
+
+        # A dummy step has no CP context even with the same CP group.
+        metadata.is_dummy = True
+        backend.prepare(metadata)
+        assert backend._sfa_page_layout is None
+
+    assert sparse.call_count == 4
 
 
 # ---------------------------------------------------------------------------
@@ -965,6 +1017,7 @@ def _shard_prepared_backend(
     backend.device = torch.device("cpu")
     backend._is_mla = True
     backend._uses_sparse_mla = True
+    backend._uses_sparse_mla_with_rope = False
     backend._kv_caches = [SimpleNamespace(key=nope_cache, value=None)]
     # prepare() reads these unconditionally (XFIA decode stays off, no KDA
     # speculative checkpointing, and the logical-block fallback needs a page

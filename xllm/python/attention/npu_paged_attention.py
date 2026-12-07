@@ -152,6 +152,7 @@ class _SfaPageLayout:
     target_page_ids: torch.Tensor
     block_table: torch.Tensor
     page_count: int
+    use_cache_view: bool = False
 
 
 def _mla_graph_max_seqlen_k(
@@ -191,6 +192,8 @@ def _is_compact_kpool_cache_compatible(cache: LayerCache) -> bool:
 
 def _build_stable_sfa_page_layout(
     materialized_block_table: torch.Tensor,
+    *,
+    allow_cache_view: bool = False,
 ) -> _SfaPageLayout:
     """Build a deterministic, legacy-compatible SFA-only page layout."""
     if materialized_block_table.ndim != 2:
@@ -227,11 +230,19 @@ def _build_stable_sfa_page_layout(
     ).contiguous()
     source_page_ids = materialized_block_table.masked_select(valid_pages).to(torch.int64)
     target_page_ids = stable_block_table.masked_select(valid_pages).to(torch.int64)
+    page_count = materialized_block_table.numel()
     return _SfaPageLayout(
         source_page_ids=source_page_ids,
         target_page_ids=target_page_ids,
         block_table=stable_block_table,
-        page_count=materialized_block_table.numel(),
+        page_count=page_count,
+        # A dense match can reuse the cache prefix with the same shape and
+        # contents as the materialized view, including the kernel's page count.
+        use_cache_view=(
+            allow_cache_view
+            and source_page_ids.numel() == page_count
+            and torch.equal(materialized_block_table, stable_block_table)
+        ),
     )
 
 
@@ -269,6 +280,8 @@ def write_mla_paged_cache(
 
 class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, AttentionBackend):
     """NPU attention backend dispatching to npu_fused_infer_attention_score."""
+
+    _uses_sparse_mla_with_rope: bool = False
 
     def __init__(
         self,
@@ -514,6 +527,9 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         if has_sparse_index or has_latent_only_cache:
             self._is_mla = True
         self._uses_sparse_mla = self._is_mla and has_sparse_index
+        self._uses_sparse_mla_with_rope = self._uses_sparse_mla and any(
+            has_rope_dim(cache.value) for cache in kv_caches
+        )
 
     @staticmethod
     def _query_sequence_ends(
@@ -824,9 +840,18 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         self._cp_sfa_block_table = None
         if not self._is_mla or not (metadata.is_prefill or metadata.is_chunked_prefill):
             return
+        block_table = self._block_table_i32
         if not metadata.has_kv_shard or metadata.kv_split_size <= 1:
+            if block_table is None or not self._uses_sparse_mla_with_rope:
+                return
+            if self._prepared_in_graph_mode or getattr(metadata, "is_dummy", False) or self.uses_host_main_kv:
+                return
+            if distributed.cp_world_size(self.device) > 1:
+                # Physical page reuse can change the RoPE PCP sparse attention
+                # result. Prepare its stable read layout once per forward.
+                self._sfa_page_layout = _build_stable_sfa_page_layout(block_table, allow_cache_view=True)
             return
-        if self._block_table_i32 is None:
+        if block_table is None:
             raise RuntimeError("sharded MLA prefill requires a block table")
         cp_size = distributed.cp_world_size(self.device)
         if cp_size <= 1 or cp_size % metadata.kv_split_size:
@@ -891,7 +916,6 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
                         group.size() if group is not None else None,
                     )
 
-        block_table = self._block_table_i32
         entry_ids = torch.arange(
             block_table.numel(),
             dtype=block_table.dtype,
@@ -1276,7 +1300,7 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
             attention_rope, _ = self._materialize_cp_cache(rope_cache, metadata, cp_context)
             if not has_queries:
                 return q_latent.new_zeros(q_latent.shape)
-            if metadata.has_kv_shard and metadata.kv_split_size > 1:
+            if self._sfa_page_layout is not None or (metadata.has_kv_shard and metadata.kv_split_size > 1):
                 attention_nope, attention_rope, block_table = self._materialize_sfa_layout(
                     attention_nope,
                     attention_rope,
@@ -1906,6 +1930,12 @@ class NpuPagedAttentionBackend(DsaKvOffloadMixin, KdaLinearAttentionMixin, Atten
         layout = self._sfa_page_layout
         if layout is None:
             raise RuntimeError("SFA cache layout was not prepared")
+        if layout.use_cache_view and nope_cache.is_contiguous() and rope_cache.is_contiguous():
+            return (
+                nope_cache.narrow(0, 0, layout.page_count),
+                rope_cache.narrow(0, 0, layout.page_count),
+                layout.block_table,
+            )
         target_nope = nope_cache.new_zeros((layout.page_count, *nope_cache.shape[1:]))
         target_rope = rope_cache.new_zeros((layout.page_count, *rope_cache.shape[1:]))
         target_nope.index_copy_(
