@@ -27,6 +27,8 @@ limitations under the License.
 
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/sampling/sampler.h"
+#include "core/framework/weight_streaming/weight_stream_runtime.h"
+#include "core/framework/weight_streaming/weight_stream_synchronizer.h"
 #include "core/platform/platform.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
@@ -90,6 +92,19 @@ bool is_unconstrained_greedy(const ModelSamplingInput& input) {
 
 void register_xllm_runtime_module(py::module_& m) {
   m.attr("platform") = Platform::type_str();
+  py::class_<WeightStreamRuntime, std::shared_ptr<WeightStreamRuntime>>(
+      m, "WeightStreamRuntime")
+      .def("append_layer", &WeightStreamRuntime::append_layer)
+      .def("layer_weights", &WeightStreamRuntime::layer_weights);
+  py::class_<WeightStreamSynchronizer,
+             std::shared_ptr<WeightStreamSynchronizer>>(
+      m, "WeightStreamSynchronizer")
+      .def("wait_layer",
+           &WeightStreamSynchronizer::wait_layer,
+           py::call_guard<py::gil_scoped_release>())
+      .def("record_layer",
+           &WeightStreamSynchronizer::record_layer,
+           py::call_guard<py::gil_scoped_release>());
   py::class_<SamplingParameters>(m, "SamplingParameters")
       .def_property_readonly(/*name=*/"sampling_mode",
                              [](const SamplingParameters& params) {

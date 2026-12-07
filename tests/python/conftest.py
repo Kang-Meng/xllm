@@ -24,6 +24,16 @@ from pathlib import Path
 import pytest
 import torch
 
+# Some NPU-owned modules import torch_npu to define wrappers, even though these
+# CPU suites replace their kernels below. Do not invent CPU implementations of
+# NPU operators: an unmocked operator access must still fail.
+if "torch_npu" not in sys.modules and importlib.util.find_spec("torch_npu") is None:
+    sys.modules["torch_npu"] = types.ModuleType("torch_npu")
+    # Match the backend name registration normally performed by torch_npu.
+    # This enables metadata-only device parsing, not NPU tensor allocation.
+    if torch._C._get_privateuse1_backend_name() == "privateuseone":
+        torch.utils.rename_privateuse1_backend("npu")
+
 _PYTHON_ROOT = Path(__file__).parents[2] / "xllm" / "python"
 _SHARED_SOURCE_MODULES: dict[Path, types.ModuleType] = {}
 

@@ -68,6 +68,33 @@ def _config(**overrides) -> dict:
     return values
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"dtype": "float32"}, True),
+        ({"weight_quant_method": "w8a8_static"}, True),
+        ({"quantize_type": "float"}, True),
+        ({"sequence_parallel_enabled": True}, True),
+    ],
+)
+def test_glm_rolling_weight_capability(overrides: dict, expected: bool) -> None:
+    config = _config(**overrides)
+    assert Glm52ForCausalLM.supports_rolling_weight(config) is expected
+
+
+def test_glm_inactive_rolling_ignores_storage() -> None:
+    storage = SimpleNamespace()
+    model = Glm52ForCausalLM(
+        _config(
+            weight_streaming_active=False,
+            weight_streaming_storage=storage,
+            weight_streaming_resident_prefix_layers=0,
+        )
+    )
+    assert model.model._weight_storage is None
+
+
 def test_full_world_ep_partitions_glm_experts() -> None:
     model = Glm52ForCausalLM(_config(ep_rank=3))
     moe = model.model.layers[0].mlp
@@ -570,3 +597,163 @@ def test_all_decode_dp_uses_mega_moe_without_ep_reduce(monkeypatch) -> None:
     grouped.assert_not_called()
     mega.assert_called_once()
     assert all(len(call.args) < 2 or call.args[1] != "moe_ep" for call in ep_reduce.call_args_list)
+
+
+def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise real loaders, TP/EP slicing, packing and release references."""
+    import weakref
+
+    from xllm.python.layers.qlinear import QLinear
+
+    monkeypatch.setattr(glm5_2, "_MLA_PROLOG", False)
+    format_calls: list[tuple[int, ...]] = []
+
+    def prepare_quant(weight: torch.Tensor) -> torch.Tensor:
+        format_calls.append(tuple(weight.shape))
+        return weight.t().contiguous()
+
+    monkeypatch.setattr(glm5_2.kernels, "prepare_quant_weight", prepare_quant, raising=False)
+    monkeypatch.setattr(glm5_2.kernels, "format_cast_nz", lambda weight: weight, raising=False)
+    layout = {"num_hidden_layers": 3, "first_k_dense_replace": 1, "indexer_types": ["full", "shared", "full"]}
+    full = Glm52ForCausalLM(_config(**layout, tp_size=1, dp_size=1, world_size=1, ep_size=1))
+    for module in full.modules():
+        if isinstance(module, QLinear):
+            module.resolve_quant(True, quant_format="dynamic")
+    checkpoint: dict[str, torch.Tensor] = {}
+    for name, tensor in list(full.named_parameters()) + list(full.named_buffers()):
+        if tensor.numel() == 0:
+            continue
+        key = name.replace("._w8a8.", ".")
+        value = torch.ones_like(tensor) if not key.endswith(("weight_offset", ".bias")) else torch.zeros_like(tensor)
+        if ".gate_up_proj." in key:
+            gate, up = value.chunk(2, dim=0)
+            checkpoint[key.replace("gate_up_proj", "gate_proj")] = gate
+            checkpoint[key.replace("gate_up_proj", "up_proj")] = up
+        elif key.endswith("mlp.e_score_correction_bias"):
+            checkpoint[key.replace("mlp.e_score", "mlp.gate.e_score")] = value
+        else:
+            checkpoint[key] = value
+    for layer_id in (1, 2):
+        for expert_id in range(8):
+            prefix = f"model.layers.{layer_id}.mlp.experts.{expert_id}."
+            for proj, shape in (("gate_proj", (8, 16)), ("up_proj", (8, 16)), ("down_proj", (16, 8))):
+                checkpoint[prefix + proj + ".weight"] = torch.full(shape, expert_id + 1, dtype=torch.int8)
+                checkpoint[prefix + proj + ".weight_scale"] = torch.ones(shape[0], 1)
+                checkpoint[prefix + proj + ".weight_offset"] = torch.zeros(shape[0], 1)
+
+    class StateDict:
+        def __init__(self) -> None:
+            self.loaded: list[str] = []
+
+        def has(self, name: str) -> bool:
+            return name in checkpoint
+
+        def get_tensor(self, name: str) -> torch.Tensor:
+            self.loaded.append(name)
+            return checkpoint[name]
+
+    class Storage:
+        def __init__(self) -> None:
+            self.layers: dict[int, list[torch.Tensor]] = {}
+            self.old_references: list[weakref.ReferenceType] = []
+
+        def append_layer(self, layer_id: int, weights: list[torch.Tensor]) -> None:
+            assert all(tensor.numel() > 0 for tensor in weights)
+            assert all(reference() is None for reference in self.old_references)
+            self.layers[layer_id] = [tensor.clone() for tensor in weights]
+            if layer_id > 0:
+                layer = streamed.model.layers[layer_id]
+                self.old_references = [
+                    weakref.ref(layer.input_layernorm.weight),
+                    weakref.ref(layer.self_attn.q_a_proj._w8a8.weight),
+                    weakref.ref(layer.self_attn.q_a_proj._w8a8.weight_scale),
+                ]
+
+        def layer_weights(self, layer_id: int) -> list[torch.Tensor]:
+            return self.layers[layer_id]
+
+    state = StateDict()
+    resident = Glm52ForCausalLM(_config(**layout, ep_rank=2))
+    resident.load_weights([state], tp_rank=0, tp_size=2)
+    format_count = len(format_calls)
+    storage = Storage()
+    streamed = Glm52ForCausalLM(
+        _config(
+            **layout,
+            ep_rank=2,
+            weight_streaming_active=True,
+            weight_streaming_storage=storage,
+            weight_streaming_resident_prefix_layers=1,
+        )
+    )
+    state.loaded.clear()
+    streamed.load_weights([state], tp_rank=0, tp_size=2)
+    assert all(reference() is None for reference in storage.old_references)
+    assert len(format_calls) == 2 * format_count
+    expert_keys = [name for name in state.loaded if ".mlp.experts." in name]
+    assert expert_keys and all(".experts.4." in name or ".experts.5." in name for name in expert_keys)
+    assert not streamed.model.layers[0].input_layernorm.weight.is_meta
+    for layer in streamed.model.layers[1:]:
+        assert all(tensor.is_meta for tensor in layer.weight_binding().tensors())
+        assert layer.self_attn._prolog_weight_dq.is_meta
+        assert not layer.mlp.mega_moe_context.is_meta
+    streamed.bind_streamed_weights()
+    assert len(format_calls) == 2 * format_count  # Binding must never repack.
+    assert streamed.model._weight_storage is None
+    for layer_id, (actual, expected) in enumerate(zip(streamed.model.layers, resident.model.layers)):
+        for tensor, reference in zip(
+            actual.weight_binding().tensors(), expected.weight_binding().tensors(), strict=True
+        ):
+            torch.testing.assert_close(tensor, reference)
+        assert actual.self_attn._prolog_weight_dq is actual.self_attn.q_a_proj._w8a8.weight
+        assert actual.self_attn._prolog_scale_dq.data_ptr() == actual.self_attn.q_a_proj._w8a8.weight_scale.data_ptr()
+        if layer_id > 0:
+            assert actual.weight_binding().tensors()[0].data_ptr() == storage.layers[layer_id][0].data_ptr()
+
+
+def test_glm_weights_are_ready_before_norm_and_cache_waits_stay_in_attention() -> None:
+    from xllm.python.model_executor.forward_context import wait_for_layer_cache
+
+    model = Glm52ForCausalLM(_config()).model
+    layer = model.layers[0]
+    layer.weight_streaming_active = True
+    calls: list[str] = []
+
+    def norm(hidden: torch.Tensor, residual: torch.Tensor | None = None) -> object:
+        calls.append("norm")
+        return hidden if residual is None else (hidden, residual)
+
+    def attention(hidden: torch.Tensor, *args: object) -> tuple[torch.Tensor, torch.Tensor]:
+        wait_for_layer_cache(0)
+        calls.append("attention")
+        return hidden, torch.zeros(1, dtype=torch.int32)
+
+    layer.input_layernorm.forward = norm
+    layer.self_attn.forward = attention
+    layer.post_attention_layernorm.forward = lambda hidden, residual: (hidden, residual)
+    layer.mlp.forward = lambda hidden: hidden
+    model.norm.forward = lambda hidden, residual: (hidden, residual)
+    context = ForwardContext(
+        attention_backend=None,
+        device=torch.device("cpu"),
+        metadata=SimpleNamespace(),
+        layer_caches=[],
+        weight_stream_synchronizer=SimpleNamespace(
+            wait_layer=lambda layer_id: calls.append("weights"),
+            record_layer=lambda layer_id: calls.append("consumed"),
+        ),
+        layer_load_context=SimpleNamespace(synchronize_layer=lambda layer_id: calls.append("cache")),
+        layer_synchronizer=SimpleNamespace(record_event=MagicMock(return_value=True)),
+    )
+    with forward_context(context):
+        model(torch.tensor([1]), torch.tensor([0]))
+    assert calls == ["weights", "norm", "cache", "attention", "consumed"]
+    context.layer_synchronizer.record_event.assert_called_once_with(0)
+
+
+def test_glm_streaming_rejects_static_checkpoint_before_loading() -> None:
+    storage = SimpleNamespace(append_layer=MagicMock())
+    model = Glm52ForCausalLM(_config(weight_streaming_active=True, weight_streaming_storage=storage))
+    with pytest.raises(ValueError, match="standard GLM5.3 dynamic W8A8"):
+        model.load_weights([], tp_rank=0, tp_size=2)
+    storage.append_layer.assert_not_called()

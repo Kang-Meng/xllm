@@ -32,6 +32,8 @@ limitations under the License.
 #include "core/framework/model_context.h"
 
 namespace xllm {
+class WeightStreamRuntime;
+class WeightForwardContext;
 
 class ProcessGroup;
 #if defined(USE_NPU)
@@ -137,6 +139,12 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   static PyCausalLM* active_instance();
   static void set_active_instance(PyCausalLM* py_causal_lm);
 
+  bool has_weight_streaming() const {
+    return weight_stream_runtime_ != nullptr;
+  }
+  std::shared_ptr<WeightForwardContext> prepare_weight_forward(
+      ModelInputParams& params);
+
   pybind11::object& python_model() { return py_model_; }
   const pybind11::object& config_dict() const { return config_dict_; }
   int64_t cp_size() const { return cp_size_; }
@@ -147,6 +155,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   pybind11::dict build_config_dict(
       const ParallelArgs& parallel_args,
       const SpeculativeRuntimeConfig& speculative_runtime_config) const;
+  std::shared_ptr<WeightStreamRuntime> weight_stream_runtime_;
   ModelArgs model_args_;
   torch::TensorOptions options_;
   torch::Device device_;

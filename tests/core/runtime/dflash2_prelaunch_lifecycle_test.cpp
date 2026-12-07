@@ -24,6 +24,7 @@ limitations under the License.
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -565,8 +566,9 @@ class OverlapResultWorker final : public WorkerImpl {
  public:
   OverlapResultWorker(const ParallelArgs& parallel_args,
                       const torch::Device& device,
-                      const runtime::Options& options)
-      : WorkerImpl(parallel_args, device, options) {}
+                      const runtime::Options& options,
+                      bool fail_step = false)
+      : WorkerImpl(parallel_args, device, options), fail_step_(fail_step) {}
 
   bool init_model(ModelContext& context) override { return false; }
 
@@ -606,6 +608,9 @@ class OverlapResultWorker final : public WorkerImpl {
  protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(
       ForwardInput& input) override {
+    if (fail_step_) {
+      throw std::runtime_error("injected overlap execution error");
+    }
     if (input.input_params.meta.batch_forward_type.is_empty()) {
       submitted_step_.store(-1, std::memory_order_release);
       return std::nullopt;
@@ -643,6 +648,7 @@ class OverlapResultWorker final : public WorkerImpl {
   }
 
  private:
+  const bool fail_step_;
   std::mutex gate_mutex_;
   std::shared_ptr<DeviceTailGate> next_gate_;
   std::atomic<int64_t> submitted_step_{-1};
@@ -671,6 +677,26 @@ ForwardInput make_overlap_empty_input() {
 }
 
 class WorkerOverlapResultSlotTest : public ::testing::TestWithParam<int32_t> {};
+
+TEST_P(WorkerOverlapResultSlotTest, ExecutionErrorExitsWithOriginalCause) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(
+      {
+        Device device(GetParam());
+        const ParallelArgs parallel_args(/*rank=*/0,
+                                         /*world_size=*/2,
+                                         /*process_group=*/nullptr);
+        runtime::Options options;
+        options.enable_schedule_overlap(true);
+        OverlapResultWorker worker(
+            parallel_args, device.unwrap(), options, /*fail_step=*/true);
+        ForwardInput input = make_overlap_producer_input(/*step_id=*/0);
+        input.input_params.meta.batch_id = 42;
+        std::move(worker.step_async(input)).get();
+      },
+      "Schedule-overlap worker step failed, batch_id=42, rank=0: .*"
+      "injected overlap execution error");
+}
 
 TEST_P(WorkerOverlapResultSlotTest,
        FullSlotKeepsCurrentStepUntilConsumerDequeues) {

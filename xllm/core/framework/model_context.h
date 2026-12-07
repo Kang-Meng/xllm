@@ -21,7 +21,9 @@ limitations under the License.
 #include "layers/npu/buffer/atb_workspace.h"
 #endif
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/common/flash_comm1_context.h"
@@ -57,6 +59,12 @@ struct SpeculativeRuntimeConfig {
   bool is_draft_engine = false;
   // Draft engine may use XFIA for DFlash2 proposal blocks.
   bool dflash_xfia_enabled = false;
+};
+
+// Present only for a model instance configured to stream its own weights.
+struct WeightStreamingConfig final {
+  int32_t resident_prefix_layers;
+  int32_t buffer_layers;
 };
 
 class ModelContext {
@@ -133,6 +141,13 @@ class ModelContext {
     model_impl_ = model_impl;
   }
 
+  const std::optional<WeightStreamingConfig>& weight_streaming_config() const {
+    return weight_streaming_config_;
+  }
+  void set_weight_streaming_config(WeightStreamingConfig config) {
+    weight_streaming_config_ = config;
+  }
+
  private:
   // derive optimization config based on model args, quant args and other
   // factors
@@ -140,6 +155,7 @@ class ModelContext {
 
   std::string model_id_;
   std::string model_impl_;
+  std::optional<WeightStreamingConfig> weight_streaming_config_;
   ModelArgs model_args_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;

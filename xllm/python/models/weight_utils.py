@@ -142,6 +142,12 @@ class WeightLoader:
         piece = t.narrow(dim, rank * chunk_size, chunk_size)
         return piece.contiguous() if contiguous else piece
 
+    def release_layer_tensors(self, layer_prefix: str) -> None:
+        """Drop loading references after the adapter offloads a finalized layer."""
+        self._tensors_by_name = {
+            name: tensor for name, tensor in self._tensors_by_name.items() if not name.startswith(layer_prefix)
+        }
+
     def copy_in(self, param_name: str, tensor: torch.Tensor) -> None:
         param = self._tensors_by_name.get(param_name)
         if param is None:

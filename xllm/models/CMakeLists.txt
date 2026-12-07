@@ -38,6 +38,7 @@ cc_library(
     :layers
     util
     $<$<BOOL:${USE_NPU}>:npu_layers>
+    :weight_stream_runtime
     $<$<BOOL:${USE_CUDA}>:cuda_kernels>
     nlohmann_json::nlohmann_json
     torch_python

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import torch
@@ -595,3 +595,142 @@ def test_qwen_decoder_waits_for_layer_load_before_compute(
     synchronize.assert_called_once_with(3)
     torch.testing.assert_close(output, hidden)
     torch.testing.assert_close(residual, hidden)
+
+
+def test_streaming_parameter_bindings_preserve_shape_and_storage_aliases() -> None:
+    from xllm.python.model_loader.weight_streaming import LayerWeightBinding
+
+    layer = nn.Module()
+    layer.first = nn.Linear(4, 4, bias=False)
+    layer.second = nn.Linear(4, 4, bias=False)
+    layer.second.weight = layer.first.weight
+    layer.register_parameter("unused_weight", nn.Parameter(torch.empty(0), requires_grad=False))
+    layer.register_buffer("weight_scale", torch.ones(4))
+    layer.register_buffer("unused_scale", torch.empty(0))
+    layer.register_buffer("scratch", torch.zeros(4))
+    binding = LayerWeightBinding(layer, ("weight_scale", "unused_scale"))
+    scale = layer.weight_scale
+    binding.move_for_loading(torch.device("cpu"))
+    assert layer.weight_scale is scale  # Checkpoint-loader references stay valid.
+    original = binding.tensors()
+    assert len(original) == 3
+    assert original[0].data_ptr() == original[1].data_ptr()
+    binding.release_to_placeholders()
+    assert layer.first.weight.is_meta
+    assert layer.first.weight.shape == (4, 4)
+    assert layer.weight_scale.is_meta
+    assert not layer.scratch.is_meta
+    binding.bind(original)
+    assert layer.first.weight.data_ptr() == layer.second.weight.data_ptr()
+    torch.testing.assert_close(layer.first.weight, original[0])
+    assert layer.weight_scale is original[2]
+
+
+def test_model_uses_generic_layer_progress_without_rolling_control(monkeypatch) -> None:
+    from xllm.python.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+        record_layer_event,
+        wait_for_layer_load,
+    )
+    from xllm.python.models import qwen3_5
+
+    class Layer(nn.Module):
+        def __init__(self, layer_id: int) -> None:
+            super().__init__()
+            self.layer_id = layer_id
+            self.weight = nn.Parameter(torch.ones(4))
+            self.fail = False
+
+        def forward(
+            self, hidden: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            wait_for_layer_load(self.layer_id)
+            if self.fail:
+                raise RuntimeError("layer failed")
+            return hidden + self.weight, residual
+
+    class Progress:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+
+        def wait_layer(self, layer_id: int) -> None:
+            self.calls.append(("wait", layer_id))
+
+        def record_layer(self, layer_id: int) -> None:
+            self.calls.append(("record", layer_id))
+
+    model = qwen3_5.Qwen3_5Model.__new__(qwen3_5.Qwen3_5Model)
+    nn.Module.__init__(model)
+    model.cfg = SimpleNamespace(sequence_parallel_enabled=False)
+    model._comm_policy = None
+    model.embed_tokens = nn.Embedding(8, 4)
+    model.layers = nn.ModuleList([Layer(i) for i in range(4)])
+    model.norm = lambda hidden, residual: (hidden, residual)
+    model.aux_hidden_capture = SimpleNamespace(
+        create_buffer=lambda hidden: None,
+        capture_layer=lambda *args: None,
+        finalize=lambda hidden, buffer: hidden,
+    )
+    monkeypatch.setattr(qwen3_5, "record_layer_event", record_layer_event)
+    progress = Progress()
+    pd = SimpleNamespace(record_event=MagicMock(return_value=True))
+    context = ForwardContext(
+        attention_backend=None,
+        device=torch.device("cpu"),
+        metadata=SimpleNamespace(),
+        layer_caches=[],
+        layer_synchronizer=pd,
+        weight_stream_synchronizer=progress,
+    )
+    hidden = torch.zeros(2, 4)
+    with forward_context(context):
+        output = model(None, torch.arange(2), inputs_embeds=hidden)
+    torch.testing.assert_close(output, torch.full((2, 4), 4.0))
+    assert progress.calls == [item for i in range(4) for item in (("wait", i), ("record", i))]
+    assert pd.record_event.call_args_list == [call(i) for i in range(4)]
+    progress.calls.clear()
+    model.layers[2].fail = True
+    with forward_context(context), pytest.raises(RuntimeError, match="layer failed"):
+        model(None, torch.arange(2), inputs_embeds=hidden)
+    assert progress.calls == [("wait", 0), ("record", 0), ("wait", 1), ("record", 1), ("wait", 2)]
+
+
+def test_streaming_load_binds_fixed_views_once() -> None:
+    from xllm.python.model_loader.weight_streaming import LayerWeightBinding
+    from xllm.python.models import qwen3_5
+
+    layer = nn.Linear(4, 4, bias=False)
+    binding = LayerWeightBinding(layer)
+    weights = binding.tensors()
+    binding.release_to_placeholders()
+    storage = SimpleNamespace(layer_weights=MagicMock(return_value=weights))
+    model = qwen3_5.Qwen3_5ForCausalLM.__new__(qwen3_5.Qwen3_5ForCausalLM)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model._weight_storage = storage
+    model.model._weight_bindings = {2: binding}
+    model.bind_streamed_weights()
+    storage.layer_weights.assert_called_once_with(2)
+    assert not layer.weight.is_meta
+    assert layer.weight.data_ptr() == weights[0].data_ptr()
+    torch.testing.assert_close(layer(torch.ones(1, 4)), torch.nn.functional.linear(torch.ones(1, 4), weights[0]))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"dtype": "float32"}, True),
+        ({"weight_quant_method": "w8a8_dynamic"}, True),
+        ({"quantize_type": "w8a8_dynamic"}, True),
+        ({"num_experts": 8}, True),
+        ({"ep_size": 2}, True),
+        ({"sequence_parallel_enabled": True}, True),
+    ],
+)
+def test_qwen_rolling_weight_capability(overrides: dict, expected: bool) -> None:
+    import xllm.python.models.qwen3_5 as qwen3_5
+
+    config = {"sequence_parallel_enabled": False, **overrides}
+    assert qwen3_5.Qwen3_5ForCausalLM.supports_rolling_weight(config) is expected

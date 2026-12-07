@@ -84,6 +84,15 @@ class W8A8WeightLoader:
         cs = t.size(dim) // world
         return t.narrow(dim, rank * cs, cs).contiguous()
 
+    def release_layer_tensors(self, layer_prefix: str) -> None:
+        """Drop loading references after the adapter offloads a finalized layer."""
+        self._params_by_name = {
+            name: tensor for name, tensor in self._params_by_name.items() if not name.startswith(layer_prefix)
+        }
+        self._buffers_by_name = {
+            name: tensor for name, tensor in self._buffers_by_name.items() if not name.startswith(layer_prefix)
+        }
+
     def copy_in(self, param_name: str, tensor: torch.Tensor) -> None:
         p = self._params_by_name.get(param_name)
         if p is None:

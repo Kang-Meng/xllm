@@ -173,6 +173,9 @@ class QLinearWeightLoader:
     def copy_in(self, name, tensor):
         self._w8.copy_in(name, tensor)
 
+    def release_layer_tensors(self, layer_prefix: str) -> None:
+        self._w8.release_layer_tensors(layer_prefix)
+
     def probe_quant(self, prefix: str, proj: str) -> bool:
         """True iff the checkpoint carries w8a8 tensors for ``prefix+proj``."""
         return (

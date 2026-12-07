@@ -48,6 +48,13 @@ cc_test(
   SRCS prefill_layerwise_eligibility_test.cpp
   DEPS :runtime GTest::gtest_main
 )
+
+cc_test(
+  NAME weight_streaming_eligibility_test
+  CPU_ONLY
+  SRCS weight_streaming_eligibility_test.cpp
+  DEPS GTest::gtest_main
+)
 target_link_libraries(prefill_layerwise_eligibility_test PRIVATE
   Python::Python
   $<$<BOOL:${USE_NPU}>:torch_npu>

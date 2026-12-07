@@ -15,11 +15,13 @@ limitations under the License.
 
 #include "core/runtime/py_executor_impl.h"
 
+#include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,6 +37,7 @@ limitations under the License.
 #include "core/framework/kv_cache/kv_shard_layout.h"
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/speculative/mtp_async_state.h"
+#include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
@@ -194,7 +197,30 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
 ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
-                                const ModelInputParams& params) {
+                                const ModelInputParams& input_params) {
+  // Speculative target execution, profiling and warmup can bypass step_async.
+  // Keep the weight context local to the actual forward, not its caller's
+  // input.
+  std::optional<ModelInputParams> prepared_params;
+  std::shared_ptr<WeightForwardContext> local_weight_forward;
+  auto retire_weight_forward = folly::makeGuard([&] {
+    if (local_weight_forward) {
+      try {
+        local_weight_forward->finish(false);
+      } catch (const std::exception& error) {
+        LOG(FATAL) << "Cannot safely retire weight-buffer accesses: "
+                   << error.what();
+      }
+    }
+  });
+  if (py_causal_lm_->has_weight_streaming() &&
+      !input_params.weight_forward_context) {
+    prepared_params.emplace(input_params);
+    local_weight_forward =
+        py_causal_lm_->prepare_weight_forward(*prepared_params);
+  }
+  const ModelInputParams& params =
+      prepared_params ? *prepared_params : input_params;
   torch::NoGradGuard no_grad;
   COUNTER_INC(num_model_execution_total_eager);
   PyCausalLM::set_active_instance(py_causal_lm_);
@@ -303,33 +329,39 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     py_adapter_ids = adapter_ids;
     py_q_seq_lens = q_seq_lens;
   }
-
+  py::dict execution_kwargs;
+  if (params.weight_forward_context) {
+    execution_kwargs["weight_stream_synchronizer"] =
+        py::cast(std::static_pointer_cast<WeightStreamSynchronizer>(
+            params.weight_forward_context));
+  }
   const auto& sequence_ids = params.execution_batch.sequence_instance_ids;
-  const auto execute = [&](auto&&... extra_args) {
-    return py_executor_.attr("execute")(
-        execution_tokens,
-        positions_arg,
-        py_metadata,
-        input_embedding,
-        py_sync,
-        expert_load_data,
-        eplb_decode_token_mask,
-        params.meta.is_graph_warmup,
-        py_input_batch_metadata,
-        py_load_sync,
-        params.parallel.layers_per_event,
-        params.parallel.draft_load_event_index,
-        multimodal_inputs,
-        py::arg("sampling_input") = sampling_input,
-        py::arg("mtp_draft_step") = params.meta.mtp_draft_step,
-        py::arg("adapter_ids") = py_adapter_ids,
-        py::arg("q_seq_lens") = py_q_seq_lens,
-        std::forward<decltype(extra_args)>(extra_args)...);
-  };
-  py::object py_output =
-      decode_host_kv_blocks_ == 0 || sequence_ids.empty()
-          ? execute()
-          : execute(py::arg("dsa_offload_sequence_ids") = sequence_ids);
+  if (decode_host_kv_blocks_ > 0 && !sequence_ids.empty()) {
+    execution_kwargs["dsa_offload_sequence_ids"] = py::cast(sequence_ids);
+  }
+  py::object py_output = py_executor_.attr("execute")(
+      execution_tokens,
+      positions_arg,
+      py_metadata,
+      input_embedding,
+      py_sync,
+      expert_load_data,
+      eplb_decode_token_mask,
+      params.meta.is_graph_warmup,
+      py_input_batch_metadata,
+      py_load_sync,
+      params.parallel.layers_per_event,
+      params.parallel.draft_load_event_index,
+      multimodal_inputs,
+      py::arg("sampling_input") = sampling_input,
+      py::arg("mtp_draft_step") = params.meta.mtp_draft_step,
+      py::arg("adapter_ids") = py_adapter_ids,
+      py::arg("q_seq_lens") = py_q_seq_lens,
+      **execution_kwargs);
+  if (local_weight_forward) {
+    local_weight_forward->finish(true);
+  }
+  retire_weight_forward.dismiss();
   if (py::isinstance(py_output, py_model_output_type_)) {
     ModelOutput output;
     auto tensor = [&](const char* name) {

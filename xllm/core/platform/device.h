@@ -48,8 +48,8 @@ class Device {
   int synchronize_default_stream();
   std::unique_ptr<Stream> get_stream_from_pool(const int32_t timeout = -1);
 
-  // get the current stream
-  std::unique_ptr<Stream> current_stream() const;
+  // The timeout (in milliseconds) is used by NPU Stream::synchronize().
+  std::unique_ptr<Stream> current_stream(int32_t timeout = -1) const;
 
  private:
   struct DeviceMem {

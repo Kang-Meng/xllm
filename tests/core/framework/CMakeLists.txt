@@ -18,6 +18,7 @@ add_subdirectory(sampling)
 add_subdirectory(speculative)
 add_subdirectory(state_dict)
 add_subdirectory(tokenizer)
+add_subdirectory(weight_streaming)
 
 cc_test(
   NAME

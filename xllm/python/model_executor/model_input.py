@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from xllm.python.model_executor.forward_context import WeightStreamSynchronizer
+
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata
     from xllm.python.model_executor.forward_context import EplbRuntimeState, LayerLoadContext, LayerSynchronizer
@@ -44,3 +46,4 @@ class ModelInput:
     # batches and for engines without LoRA.
     adapter_ids: list[int] | None = None
     q_seq_lens: list[int] | None = None
+    weight_stream_synchronizer: WeightStreamSynchronizer | None = None

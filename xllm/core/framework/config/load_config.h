@@ -44,7 +44,10 @@ class LoadConfig final {
          "enable_rolling_load",
          "rolling_load_num_cached_layers",
          "rolling_load_num_rolling_slots",
-         "enable_prefetch_weight"}};
+         "enable_prefetch_weight",
+         "enable_weight_streaming",
+         "weight_streaming_resident_prefix_layers",
+         "weight_streaming_buffer_layers"}};
     return kOptionCategory;
   }
 
@@ -57,6 +60,10 @@ class LoadConfig final {
   PROPERTY(int32_t, rolling_load_num_rolling_slots) = -1;
 
   PROPERTY(bool, enable_prefetch_weight) = false;
+
+  PROPERTY(bool, enable_weight_streaming) = false;
+  PROPERTY(int32_t, weight_streaming_resident_prefix_layers) = 2;
+  PROPERTY(int32_t, weight_streaming_buffer_layers) = 8;
 };
 
 }  // namespace xllm

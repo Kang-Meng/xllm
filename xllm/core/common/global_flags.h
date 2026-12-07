@@ -309,6 +309,9 @@ DECLARE_int32(rolling_load_num_cached_layers);
 DECLARE_int32(rolling_load_num_rolling_slots);
 
 DECLARE_bool(enable_prefetch_weight);
+DECLARE_bool(enable_weight_streaming);
+DECLARE_int32(weight_streaming_resident_prefix_layers);
+DECLARE_int32(weight_streaming_buffer_layers);
 
 // --- beam search config ---
 DECLARE_bool(enable_beam_search_kernel);

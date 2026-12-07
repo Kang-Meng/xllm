@@ -31,7 +31,9 @@ limitations under the License.
 #include "core/framework/constraint/deny_machine.h"
 #include "core/framework/constraint/output_rows.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
+#include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "core/runtime/forward_shared_memory_manager.h"
+#include "models/llm/py_causal_lm.h"
 #if defined(USE_NPU)
 #include "acl/acl.h"
 #include "kernels/npu/xllm_ops/xllm_ops_api.h"
@@ -99,6 +101,7 @@ limitations under the License.
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/prefill_layerwise_eligibility.h"
 #include "core/runtime/py_runtime_module.h"
+#include "core/runtime/weight_streaming_eligibility.h"
 #include "core/runtime/worker_rendezvous.h"
 #include "framework/constraint/xgrammar_support.h"
 #include "framework/eplb/eplb_utils.h"
@@ -2347,6 +2350,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   threadpool_.schedule([this,
                         input = std::move(input_on_device),
                         promise = std::move(promise)]() mutable {
+    std::shared_ptr<WeightForwardContext> weight_forward;
     try {
       // The only set_hierarchy_layer_synchronizer site that can observe the
       // missing-handle throw from HierarchyKVCacheTransfer. Later
@@ -2363,28 +2367,60 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       return;
     }
 
-    // run the model on the given input in working thread
-    if (!enable_schedule_overlap()) {
-      promise.setTry(folly::makeTryWith([&] {
-        auto output = this->step(input);
-        if (output.has_value()) {
-          output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+    // Keep buffer retirement mandatory on both success and failure while
+    // preserving the step future's normal exception propagation.
+    auto retire_weight_forward = folly::makeGuard([&]() {
+      if (weight_forward) {
+        try {
+          weight_forward->finish(false);
+        } catch (const std::exception& error) {
+          LOG(FATAL) << "Cannot safely retire weight-buffer accesses: "
+                     << error.what();
         }
-        return output;
-      }));
-    } else {
-      if (input.token_ids.numel() > 0 &&
+      }
+    });
+    const bool schedule_overlap = enable_schedule_overlap();
+    auto result = folly::makeTryWith([&] {
+      if (context_.weight_streaming_config()) {
+        if (auto* python = dynamic_cast<PyCausalLM*>(model_.get())) {
+          weight_forward = python->prepare_weight_forward(input.input_params);
+        }
+      }
+      if (schedule_overlap && input.token_ids.numel() > 0 &&
           input.input_params.meta.batch_forward_type.has_decode()) {
         if (can_use_last_step_output_for_schedule_overlap(input)) {
-          // replace step i model input with true output of step i-1
+          // Replace step i model input with the true output of step i-1.
           input = update_input_by_last_step_output_for_schedule_overlap(input);
         } else {
           advance_json_object_states(input);
           sanitize_json_object_error_inputs(input);
         }
       }
-
-      auto output = this->step_for_schedule_overlap(input);
+      auto output = schedule_overlap ? this->step_for_schedule_overlap(input)
+                                     : this->step(input);
+      if (weight_forward) {
+        weight_forward->finish(true);
+      }
+      if (output.has_value()) {
+        output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+      }
+      return output;
+    });
+    if (!schedule_overlap) {
+      promise.setTry(std::move(result));
+    } else {
+      if (result.hasException()) {
+        if (weight_forward) {
+          weight_forward->cancel_pending_copies();
+        }
+        // Overlap delivers the real output through a separate result slot.
+        // A failed step future alone would leave its consumer waiting.
+        LOG(FATAL) << "Schedule-overlap worker step failed, batch_id="
+                   << input.input_params.meta.batch_id
+                   << ", rank=" << parallel_args_.rank() << ": "
+                   << result.exception().what();
+      }
+      auto output = std::move(result).value();
 #if defined(USE_NPU)
       if (output.has_value() && !output->sample_output.next_tokens.defined() &&
           output->ready_event != nullptr && !output->retained_inputs.empty()) {
@@ -2393,7 +2429,6 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       }
 #endif
       if (output.has_value()) {
-        output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
         output->json_object_errors.insert(output->json_object_errors.end(),
                                           input.json_object_errors.begin(),
                                           input.json_object_errors.end());
@@ -2836,6 +2871,20 @@ bool WorkerImpl::init_model_from_path(
   }
 #endif
 
+  const WeightStreamingRuntimeEligibility weight_streaming_eligibility =
+      build_weight_streaming_runtime_eligibility(
+          options_,
+          LoadConfig::get_instance(),
+          device_.unwrap().type(),
+          ModelConfig::get_instance().model_impl(),
+          args.n_layers(),
+          parallel_args_.cp_size(),
+          parallel_args_.kv_split_size_effective());
+  if (!weight_streaming_eligibility.supported()) {
+    LOG(ERROR) << weight_streaming_eligibility.error().value();
+    return false;
+  }
+
   options_.block_table_token_span(static_cast<int64_t>(options_.block_size()) *
                                   parallel_args_.kv_split_size_effective());
 
@@ -2843,6 +2892,11 @@ bool WorkerImpl::init_model_from_path(
   dtype_ = dtype;
   auto tensor_options = torch::dtype(dtype_).device(device_);
   context_ = ModelContext(parallel_args_, args, quant_args, tensor_options);
+  if (weight_streaming_eligibility.requested()) {
+    context_.set_weight_streaming_config(
+        {weight_streaming_eligibility.resident_layers,
+         weight_streaming_eligibility.buffer_layers});
+  }
   context_.set_model_id(options_.model_id());
   SpeculativeRuntimeConfig speculative_runtime_config;
   speculative_runtime_config.is_draft_engine = options_.is_draft_engine();

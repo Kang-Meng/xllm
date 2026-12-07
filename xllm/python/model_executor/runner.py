@@ -208,6 +208,11 @@ class Runner:
             eplb=inputs.eplb,
             input_batch=inputs.input_batch,
             layer_load_context=inputs.layer_load_context,
+            **(
+                {"weight_stream_synchronizer": inputs.weight_stream_synchronizer}
+                if inputs.weight_stream_synchronizer is not None
+                else {}
+            ),
             multimodal_inputs=inputs.multimodal_inputs,
             **mtp_options,
         )

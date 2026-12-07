@@ -20,6 +20,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -30,10 +31,12 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/config/beam_search_config.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
+#include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "framework/model/model_args.h"
@@ -57,6 +60,27 @@ namespace {
 void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.metadata_ready_event))
       << "failed to wait ForwardInput metadata ready event";
+}
+
+void synchronize_eager_step(Device& device, const ModelInputParams& params) {
+  if (!params.weight_forward_context) {
+    CHECK_EQ(device.synchronize_default_stream(), 0)
+        << "synchronize_default_stream failed";
+    return;
+  }
+
+  const int32_t timeout_ms =
+      ExecutionConfig::get_instance().forward_execution_timeout_ms();
+  const int32_t ret = device.current_stream(timeout_ms)->synchronize();
+  if (ret != 0) {
+    params.weight_forward_context->cancel_pending_copies();
+    // A failed wait does not prove DMA or compute has stopped. Do not try
+    // to drain the same stream here or reuse its weight buffers.
+    LOG(FATAL) << "Rolling weight eager step stream synchronization failed"
+               << ", batch_id=" << params.meta.batch_id
+               << ", device=" << device.index() << ", timeout_ms=" << timeout_ms
+               << ", status=" << ret << "; device work may still be in flight";
+  }
 }
 
 StreamEventPtr record_current_stream_event(const Device& device) {
@@ -524,8 +548,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
                                               std::move(unsafe_request_ids),
                                               /*eplb_enabled=*/false);
       }
-      int ret = device_.synchronize_default_stream();
-      CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+      synchronize_eager_step(device_, *forward_params);
       wait_kv_push();
       return make_non_driver_forward_output(std::move(output),
                                             std::move(failed_request_ids),
@@ -617,8 +640,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     return output;
   }
   if (should_sync_default_stream) {
-    int ret = device_.synchronize_default_stream();
-    CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+    synchronize_eager_step(device_, *forward_params);
   }
 
   wait_kv_push();

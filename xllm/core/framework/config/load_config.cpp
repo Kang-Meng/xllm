@@ -49,6 +49,19 @@ DEFINE_bool(
     "The default prefetching ratio for gateup weight is 40%."
     "If adjustments are needed, e.g. export PREFETCH_COEFFOCIENT=0.5");
 
+DEFINE_bool(
+    enable_weight_streaming,
+    false,
+    "Stream target Python decoder weights from pinned Host through two NPU "
+    "buffers. Draft models keep their weights resident.");
+DEFINE_int32(
+    weight_streaming_resident_prefix_layers,
+    2,
+    "Number of leading decoder layers kept resident with weight streaming.");
+DEFINE_int32(weight_streaming_buffer_layers,
+             8,
+             "Fixed decoder layers per weight streaming group and buffer.");
+
 namespace xllm {
 
 void LoadConfig::from_flags() {
@@ -57,6 +70,9 @@ void LoadConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(rolling_load_num_cached_layers);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(rolling_load_num_rolling_slots);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_prefetch_weight);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_weight_streaming);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(weight_streaming_resident_prefix_layers);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(weight_streaming_buffer_layers);
 }
 
 void LoadConfig::from_json(const JsonReader& json) {
@@ -65,6 +81,9 @@ void LoadConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(rolling_load_num_cached_layers);
   XLLM_CONFIG_ASSIGN_FROM_JSON(rolling_load_num_rolling_slots);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_prefetch_weight);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_weight_streaming);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(weight_streaming_resident_prefix_layers);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(weight_streaming_buffer_layers);
 }
 
 void LoadConfig::append_config_json(nlohmann::ordered_json& config_json) const {
@@ -79,6 +98,12 @@ void LoadConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, rolling_load_num_rolling_slots);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_prefetch_weight);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_weight_streaming);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, weight_streaming_resident_prefix_layers);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, weight_streaming_buffer_layers);
 }
 
 LoadConfig& LoadConfig::get_instance() {

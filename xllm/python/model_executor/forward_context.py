@@ -45,6 +45,13 @@ class LayerSynchronizer(Protocol):
         ...
 
 
+class WeightStreamSynchronizer(Protocol):
+    """Waits for streamed weights and publishes progress to the H2D loader."""
+
+    def wait_layer(self, layer_id: int) -> None: ...
+    def record_layer(self, layer_id: int) -> None: ...
+
+
 class LayerLoadSynchronizer(Protocol):
     """Waits for grouped Host-to-device KV-cache copy events from C++."""
 
@@ -133,6 +140,7 @@ class ForwardContext:
     layer_shared_cache: dict[object, object] = field(default_factory=dict)
     layer_load_context: LayerLoadContext | None = None
     mtp_topk_indices: torch.Tensor | None = None
+    weight_stream_synchronizer: WeightStreamSynchronizer | None = None
 
 
 _current_context: ContextVar[ForwardContext | None] = ContextVar("_current_context", default=None)
@@ -196,13 +204,28 @@ def record_layer_event(layer_id: int) -> None:
     if ctx is not None and ctx.layer_synchronizer is not None:
         if not ctx.layer_synchronizer.record_event(layer_id):
             raise RuntimeError(f"failed to record layer completion event for layer {layer_id}")
+    if ctx is not None and ctx.weight_stream_synchronizer is not None:
+        ctx.weight_stream_synchronizer.record_layer(layer_id)
 
 
-def wait_for_layer_load(layer_id: int) -> None:
-    """Wait before the layer first reads or writes restored cache/state."""
+def wait_for_layer_weights(layer_id: int) -> None:
+    """Wait before the first operation that reads this layer's weights."""
+    ctx = _current_context.get()
+    if ctx is not None and ctx.weight_stream_synchronizer is not None:
+        ctx.weight_stream_synchronizer.wait_layer(layer_id)
+
+
+def wait_for_layer_cache(layer_id: int) -> None:
+    """Wait before attention accesses the upstream-prepared KV cache."""
     ctx = _current_context.get()
     if ctx is not None and ctx.layer_load_context is not None:
         ctx.layer_load_context.synchronize_layer(layer_id)
+
+
+def wait_for_layer_load(layer_id: int) -> None:
+    """Wait before accessing upstream-prepared layer resources."""
+    wait_for_layer_weights(layer_id)
+    wait_for_layer_cache(layer_id)
 
 
 def get_execution_buffer(key: tuple[object, ...], factory: Callable[[], torch.Tensor]) -> torch.Tensor:

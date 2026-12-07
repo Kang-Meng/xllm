@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/model/model_output.h"
@@ -35,6 +36,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
+#include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "core/platform/platform.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/utils.h"
@@ -490,6 +492,26 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   config_dict_["quant_group_size"] = quant_args.group_size();
   config_dict_["quant_version"] = quant_args.quant_version();
   config_dict_["is_multimodal"] = is_vlm;
+  config_dict_["weight_streaming_active"] = false;
+  if (const auto& streaming = context.weight_streaming_config()) {
+    const bool model_supports_rolling =
+        py::hasattr(model_cls, "supports_rolling_weight") &&
+        model_cls.attr("supports_rolling_weight")(config_dict_).cast<bool>();
+    if (!model_supports_rolling) {
+      throw std::invalid_argument(
+          "model adapter does not support weight streaming for this "
+          "configuration");
+    }
+    weight_stream_runtime_ = std::make_shared<WeightStreamRuntime>(
+        device_,
+        static_cast<int32_t>(model_args_.n_layers()),
+        streaming->resident_prefix_layers,
+        streaming->buffer_layers);
+    config_dict_["weight_streaming_active"] = true;
+    config_dict_["weight_streaming_resident_prefix_layers"] =
+        streaming->resident_prefix_layers;
+    config_dict_["weight_streaming_storage"] = py::cast(weight_stream_runtime_);
+  }
   py_model_ = model_cls(config_dict_);
   py_model_.attr("eval")();
 #if defined(USE_NPU)
@@ -513,7 +535,24 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   bootstrap_lora_runtime(context);
 }
 
+std::shared_ptr<WeightForwardContext> PyCausalLM::prepare_weight_forward(
+    ModelInputParams& params) {
+  if (!weight_stream_runtime_) {
+    return nullptr;
+  }
+  auto context = weight_stream_runtime_->begin();
+  params.weight_forward_context = context;
+  return context;
+}
+
 PyCausalLM::~PyCausalLM() {
+  if (weight_stream_runtime_) {
+    try {
+      weight_stream_runtime_->close();
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "Weight streaming teardown failed: " << error.what();
+    }
+  }
   // Deterministic release of a DP-shared Engram host table before the Python
   // model is dropped. The Python side owns the shared segments and exposes
   // ``close_host_offload``; it runs no collective, so it is safe here.
@@ -703,6 +742,10 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
   py_model_.attr("load_weights")(py_state_dicts,
                                  static_cast<int32_t>(tp_rank_),
                                  static_cast<int32_t>(tp_size_));
+  if (weight_stream_runtime_) {
+    weight_stream_runtime_->seal_and_allocate_buffers();
+    py_model_.attr("bind_streamed_weights")();
+  }
   const std::string& reference_model_path =
       loader->reference_model_weights_path();
   if (!reference_model_path.empty()) {

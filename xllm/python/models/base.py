@@ -45,6 +45,12 @@ class PyModelBase(nn.Module):
     model: nn.Module
     lm_head: nn.Module | None
 
+    @classmethod
+    def supports_rolling_weight(cls, config: dict) -> bool:
+        """Whether this adapter implements the rolling-weight model contract."""
+        del config
+        return False
+
     @staticmethod
     def resolve_dtype(dtype: object) -> torch.dtype:
         """Resolve a torch dtype from a ``torch.dtype`` or its string name."""

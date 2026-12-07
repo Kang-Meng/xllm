@@ -26,6 +26,7 @@ cc_library(
     dit_forward_params.h
     params_utils.h
     prefill_layerwise_eligibility.h
+    weight_streaming_eligibility.h
     executor.h
     encoder_executor.h
     executor_impl.h
@@ -105,6 +106,7 @@ cc_library(
     xservice_client.cpp
     params_utils.cpp
     prefill_layerwise_eligibility.cpp
+    weight_streaming_eligibility.cpp
     draft_model_spec_worker_impl.cpp
     json_object_decode_adapter.cpp
     speculative_worker_impl.cpp
@@ -158,6 +160,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:platform_npu>
     :eplb
     :provider_contract
+    :weight_stream_runtime
     glog::glog
     Folly::folly
     absl::strings

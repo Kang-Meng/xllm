@@ -195,7 +195,7 @@ std::unique_ptr<Stream> Device::get_stream_from_pool(const int32_t timeout) {
   return std::make_unique<Stream>(device_, timeout);
 }
 
-std::unique_ptr<Stream> Device::current_stream() const {
+std::unique_ptr<Stream> Device::current_stream(int32_t timeout) const {
 #if defined(USE_NPU)
   auto current_s = c10_npu::getCurrentNPUStream(index());
 #elif defined(USE_MLU)
@@ -207,7 +207,7 @@ std::unique_ptr<Stream> Device::current_stream() const {
 #elif defined(USE_DCU)
   auto current_s = c10::hip::getCurrentHIPStream(index());
 #endif
-  return std::make_unique<Stream>(current_s);
+  return std::make_unique<Stream>(current_s, timeout);
 }
 
 }  // namespace xllm

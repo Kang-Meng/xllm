@@ -34,13 +34,17 @@ from xllm.python.layers.sequence_parallel import (
     sp_shard,
 )
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
-from xllm.python.model_executor.forward_context import get_execution_context, record_layer_event
+from xllm.python.model_executor.forward_context import (
+    get_execution_context,
+    record_layer_event,
+)
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
     gqa_head_split,
     load_causal_lm_weights,
 )
+from xllm.python.model_loader.weight_streaming import LayerWeightBinding, LayerWeightStorage
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase
 
@@ -347,7 +351,14 @@ class Qwen3_5Config:
 
 
 class Qwen3_5Model(nn.Module):
-    def __init__(self, cfg: Qwen3_5Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        cfg: Qwen3_5Config,
+        dtype: torch.dtype,
+        device: torch.device,
+        weight_storage: LayerWeightStorage | None = None,
+        resident_layers: int = 0,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self._comm_policy = None
@@ -384,12 +395,21 @@ class Qwen3_5Model(nn.Module):
             device,
         )
         decoder_layer_cls = get_qwen3_5_decoder_layer_class(device)
-        self.layers = nn.ModuleList(
-            decoder_layer_cls(cfg, i, dtype, device, self.rotary, comm_policy=self._comm_policy)
-            if self._comm_policy is not None
-            else decoder_layer_cls(cfg, i, dtype, device, self.rotary)
-            for i in range(cfg.n_layers)
-        )
+        self._weight_storage = weight_storage
+        self._weight_bindings: dict[int, LayerWeightBinding] = {}
+        self.layers = nn.ModuleList()
+        for i in range(cfg.n_layers):
+            layer = (
+                decoder_layer_cls(cfg, i, dtype, device, self.rotary, comm_policy=self._comm_policy)
+                if self._comm_policy is not None
+                else decoder_layer_cls(cfg, i, dtype, device, self.rotary)
+            )
+            layer.weight_streaming_active = weight_storage is not None and i >= resident_layers
+            if weight_storage is not None and i >= resident_layers:
+                binding = LayerWeightBinding(layer)
+                binding.move_for_loading(torch.device("cpu"))
+                self._weight_bindings[i] = binding
+            self.layers.append(layer)
         self.norm = decoder_layer_cls.normalization_cls(
             cfg.hidden_size,
             cfg.rms_norm_eps,
@@ -457,6 +477,11 @@ class Qwen3_5ForCausalLM(PyModelBase):
     model: Qwen3_5Model
     lm_head: ColumnParallelLinear
 
+    @classmethod
+    def supports_rolling_weight(cls, config: dict) -> bool:
+        del config
+        return True
+
     def __init__(self, config: dict) -> None:
         super().__init__()
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
@@ -464,7 +489,16 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self.cfg = Qwen3_5Config.prepare_execution_config(config, device, allow_speculative_decoding=True)
         self.dtype = dtype
         self.device = device
-        self.model = Qwen3_5Model(self.cfg, dtype, device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        active = bool(config.get("weight_streaming_active", False))
+        weight_storage = config.get("weight_streaming_storage") if active else None
+        resident_layers = int(config.get("weight_streaming_resident_prefix_layers", 2))
+        if active and weight_storage is None:
+            raise ValueError("weight streaming requires the Native storage bridge")
+        self.model = (
+            Qwen3_5Model(self.cfg, dtype, device)
+            if weight_storage is None
+            else Qwen3_5Model(self.cfg, dtype, device, weight_storage, resident_layers)
+        )  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
@@ -492,5 +526,24 @@ class Qwen3_5ForCausalLM(PyModelBase):
             return
         # Only the target model requests NZ; MTP keeps its existing load path.
         self.lm_head.weight.data = kernels.prepare_weights_nz(self.lm_head.weight.data)
-        for layer in self.model.layers:
-            layer.prepare_weights_nz()
+        for layer_id, layer in enumerate(self.model.layers):
+            binding = self.model._weight_bindings.get(layer_id)
+            if binding is None:
+                layer.prepare_weights_nz()
+                if self.model._weight_storage is not None:
+                    self.model._weight_storage.append_layer(layer_id, LayerWeightBinding(layer).tensors())
+            else:
+                binding.move_for_loading(self.device)
+                layer.prepare_device_weights()
+                self.model._weight_storage.append_layer(layer_id, binding.tensors())
+                binding.release_to_placeholders()
+
+    def bind_streamed_weights(self) -> None:
+        """Bind fixed Native views once after storage initialization."""
+        storage = self.model._weight_storage
+        if storage is None:
+            raise RuntimeError("streamed weights require initialized Native storage")
+        for layer_id, binding in self.model._weight_bindings.items():
+            binding.bind(storage.layer_weights(layer_id))
+        self.model._weight_bindings.clear()
+        self.model._weight_storage = None

@@ -848,7 +848,10 @@ struct GraphInput {
   }
 };
 
+class WeightForwardContext;
+
 struct ModelInputParams {
+  std::shared_ptr<WeightForwardContext> weight_forward_context;
   // Drops every recurrent (linear attention) state field. Pure full-attention
   // drafts in the DFlash family and MTP reuse a hybrid target's ForwardInput
   // and must call this so target-only slot ids do not classify their rows as
@@ -864,6 +867,7 @@ struct ModelInputParams {
 
   ModelInputParams to(const torch::Device& device) const {
     ModelInputParams params;
+    params.weight_forward_context = weight_forward_context;
     params.meta = meta;
     params.execution_batch = execution_batch;
     params.sampling = sampling;

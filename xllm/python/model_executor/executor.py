@@ -44,6 +44,7 @@ from xllm.python.model_executor.forward_context import (
     LayerLoadContext,
     LayerLoadSynchronizer,
     LayerSynchronizer,
+    WeightStreamSynchronizer,
 )
 from xllm.python.model_executor.input_batch import (
     InputBatch,
@@ -575,6 +576,7 @@ class ModelExecutor:
         adapter_ids: list[int] | None = None,
         q_seq_lens: list[int] | None = None,
         dsa_offload_sequence_ids: list[int] | None = None,
+        weight_stream_synchronizer: WeightStreamSynchronizer | None = None,
     ) -> ModelExecutionOutput:
         set_lora_routing(adapter_ids, q_seq_lens)
         # Eager/prefill never replay a captured graph, so the per-variant flag
@@ -658,6 +660,7 @@ class ModelExecutor:
             eplb=eplb,
             input_batch=input_batch,
             layer_load_context=layer_load_context,
+            weight_stream_synchronizer=weight_stream_synchronizer,
             multimodal_inputs=multimodal_inputs,
             adapter_ids=adapter_ids,
             q_seq_lens=q_seq_lens,

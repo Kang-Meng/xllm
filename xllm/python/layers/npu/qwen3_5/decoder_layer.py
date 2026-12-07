@@ -32,7 +32,11 @@ from xllm.python.layers.qwen3_5.common import (
 )
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
-from xllm.python.model_executor.forward_context import get_execution_context, wait_for_layer_load
+from xllm.python.model_executor.forward_context import (
+    get_execution_context,
+    wait_for_layer_cache,
+    wait_for_layer_weights,
+)
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -155,6 +159,15 @@ class NpuQwen3_5DecoderLayer(nn.Module):
         self.mlp.load_weights(weights.with_prefix("mlp."), context)
         self.mlp.process_weights_after_loading()
 
+    def prepare_device_weights(self) -> None:
+        """Finish device layouts skipped during Host loading, without reloading."""
+        if self.layer_type == "full_attention":
+            self.self_attn.o_proj.process_weights_after_loading()
+        else:
+            self.linear_attn.out_proj.process_weights_after_loading()
+        self.mlp.process_weights_after_loading()
+        self.prepare_weights_nz()
+
     def prepare_weights_nz(self) -> None:
         """Request NZ packing for the target model's NPU weights.
 
@@ -171,7 +184,9 @@ class NpuQwen3_5DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        wait_for_layer_load(self.layer_id)
+        if getattr(self, "weight_streaming_active", False):
+            wait_for_layer_weights(self.layer_id)
+        wait_for_layer_cache(self.layer_id)
         if self.cfg.sequence_parallel_enabled:
             return self._forward_sequence_parallel(hidden, residual, positions)
         if residual is None:

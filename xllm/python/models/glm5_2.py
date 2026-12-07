@@ -70,15 +70,18 @@ from xllm.python.model_executor.forward_context import (
     get_forward_context_or_none,
     in_acl_graph,
     record_layer_event,
-    wait_for_layer_load,
+    wait_for_layer_cache,
+    wait_for_layer_weights,
 )
 from xllm.python.model_executor.model_output import ModelOutput
+from xllm.python.model_loader.weight_streaming import LayerWeightBinding, LayerWeightStorage
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v32 import (
     DeepseekYarnRotaryEmbedding as Glm52YarnRotaryEmbedding,
 )
 from xllm.python.models.deepseek_v32 import (
+    W8A8DynamicLinear,
     _apply_half_rope_with_angles,
     _create_hadamard_matrix,
     _gather_half_rope_cos_sin,
@@ -589,7 +592,16 @@ class Glm52MLAAttention(Attention):
                     "torch.ops.cann_ops_transformer.mla_prolog; install the "
                     "ops-transformer torch extension for this vendor build"
                 )
-        query, kv, query_b = modules[:3]
+        self._prolog_ready = True
+        self.refresh_weight_aliases()
+
+    def refresh_weight_aliases(self) -> None:
+        """Repoint prolog aliases after storage changes, without repacking."""
+        if not self._prolog_ready:
+            return
+        query = cast(W8A8DynamicLinear, self.q_a_proj._w8a8)
+        kv = cast(W8A8DynamicLinear, self.kv_a_proj_with_mqa._w8a8)
+        query_b = cast(W8A8DynamicLinear, self.q_b_proj._w8a8)
         # Plain attributes, not registered parameters or buffers: these alias
         # the packed W8A8 tensors, and assigning them normally would duplicate
         # the parameters in ``state_dict`` and shadow the canonical names of
@@ -604,7 +616,6 @@ class Glm52MLAAttention(Attention):
         }
         for name, value in references.items():
             object.__setattr__(self, name, value)
-        self._prolog_ready = True
 
     def _prolog_context(self, backend: AttentionBackend) -> MlaPreprocessContext | None:
         """Return the preprocess context when the fused path may run, else None.
@@ -730,7 +741,7 @@ class Glm52MLAAttention(Attention):
         cos_sin_cache: torch.Tensor,
         prev_topk_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        wait_for_layer_load(self.layer_id)
+        wait_for_layer_cache(self.layer_id)
         num_tokens = hidden.shape[0]
         forward_ctx = get_forward_context()
         backend = forward_ctx.attention_backend
@@ -1260,9 +1271,11 @@ class Glm52DecoderLayer(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
         comm_policy: Eplv2CommPolicy | None = None,
+        weight_streaming_active: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
+        self.weight_streaming_active = weight_streaming_active
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.self_attn = Glm52MLAAttention(cfg, layer_id, dtype, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
@@ -1276,6 +1289,27 @@ class Glm52DecoderLayer(nn.Module):
         else:
             self.mlp = Glm52MoE(cfg, layer_id, dtype, device, comm_policy=comm_policy)
 
+    def weight_binding(self) -> LayerWeightBinding:
+        """Declare immutable layer state; communication/scratch stay resident."""
+        buffers = ["self_attn.W_UK", "self_attn.W_UV"]
+        if self.self_attn.indexer is not None:
+            buffers.append("self_attn.indexer.hadamard")
+        if isinstance(self.mlp, Glm52MoE):
+            buffers.extend(
+                f"mlp.{name}"
+                for name in (
+                    "e_score_correction_bias",
+                    "experts_w13_scale",
+                    "experts_w2_scale_compute",
+                    "mega_moe_w13_scale",
+                    "mega_moe_w2_scale",
+                )
+            )
+        for name, module in self.named_modules():
+            if isinstance(module, W8A8DynamicLinear):
+                buffers.extend((f"{name}.weight_scale", f"{name}.weight_offset"))
+        return LayerWeightBinding(self, tuple(buffers))
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -1284,6 +1318,8 @@ class Glm52DecoderLayer(nn.Module):
         cos_sin_cache: torch.Tensor,
         prev_topk_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.weight_streaming_active:
+            wait_for_layer_weights(self.layer_id)
         if residual is None:
             residual = hidden
             hidden = self.input_layernorm(hidden)
@@ -1299,7 +1335,14 @@ class Glm52Model(nn.Module):
     # Speculative verification consumes captures in the original packed order.
     restores_aux_hidden_under_cp = True
 
-    def __init__(self, cfg: Glm52Config, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        cfg: Glm52Config,
+        dtype: torch.dtype,
+        device: torch.device,
+        weight_storage: LayerWeightStorage | None = None,
+        resident_layers: int = 2,
+    ) -> None:
         super().__init__()
         tp = cfg.tp_size
         assert cfg.hidden_size % tp == 0
@@ -1315,9 +1358,24 @@ class Glm52Model(nn.Module):
         # gating (executor reads _comm_policy from the execution model); every
         # MoE layer shares the same frozen policy object.
         self._comm_policy = glm52_eplv2_comm_policy(cfg)
-        self.layers = nn.ModuleList(
-            [Glm52DecoderLayer(cfg, i, dtype, device, comm_policy=self._comm_policy) for i in range(cfg.n_layers)]
-        )
+        self._weight_storage = weight_storage
+        self._resident_layers = resident_layers
+        self._weight_bindings: dict[int, LayerWeightBinding] = {}
+        self.layers = nn.ModuleList()
+        for i in range(cfg.n_layers):
+            # Construct on the compute device: MoE chooses NPU/EP execution
+            # there. Stage one layer at a time instead of retaining all HBM.
+            layer = Glm52DecoderLayer(
+                cfg,
+                i,
+                dtype,
+                device,
+                comm_policy=self._comm_policy,
+                weight_streaming_active=weight_storage is not None and i >= resident_layers,
+            )
+            if weight_storage is not None and i >= resident_layers:
+                layer.weight_binding().move_for_loading(torch.device("cpu"))
+            self.layers.append(layer)
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary = Glm52YarnRotaryEmbedding(
             cfg.qk_rope_head_dim,
@@ -1380,6 +1438,11 @@ def _resolve_qlinear(model: nn.Module, dotted: str) -> QLinear:
 class Glm52ForCausalLM(PyModelBase):
     """GLM-5.2 causal LM. Registered under ``model_type='glm_moe_dsa'``."""
 
+    @classmethod
+    def supports_rolling_weight(cls, config: dict) -> bool:
+        del config
+        return True
+
     def __init__(self, config: dict, build_model: bool = True) -> None:
         super().__init__()
         self.cfg = Glm52Config.from_dict(config)
@@ -1404,13 +1467,22 @@ class Glm52ForCausalLM(PyModelBase):
         self.device = device
         self.model: Glm52Model | None = None
         self.lm_head: ColumnParallelLinear | None = None
+        active = bool(config.get("weight_streaming_active", False))
+        weight_storage = config.get("weight_streaming_storage") if active else None
+        resident_layers = int(config.get("weight_streaming_resident_prefix_layers", 2))
+        if active and weight_storage is None:
+            raise ValueError("weight streaming requires the Native storage bridge")
         if build_model:
-            self._build_model()
+            self._build_model(weight_storage, resident_layers)
 
-    def _build_model(self) -> None:
+    def _build_model(
+        self,
+        weight_storage: LayerWeightStorage | None = None,
+        resident_layers: int = 2,
+    ) -> None:
         tp = self.cfg.tp_size
         assert self.cfg.vocab_size % tp == 0
-        self.model = Glm52Model(self.cfg, self.dtype, self.device)
+        self.model = Glm52Model(self.cfg, self.dtype, self.device, weight_storage, resident_layers)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // tp,
@@ -1460,6 +1532,8 @@ class Glm52ForCausalLM(PyModelBase):
         # Empty state dicts (structure-only loads in unit tests) keep the
         # construction-time static default.
         quant_format = "dynamic" if has_weight_scale else "static"
+        if self.model._weight_storage is not None and quant_format != "dynamic":
+            raise ValueError("GLM weight streaming requires standard GLM5.3 dynamic W8A8 projections")
         q_loader = QLinearWeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
 
         def load_qlinear(prefix: str, proj: str, shard_dims: dict[str, int] | None) -> None:
@@ -1471,6 +1545,9 @@ class Glm52ForCausalLM(PyModelBase):
             loader.copy_shard("model.embed_tokens.weight", dim=1)
 
         for i in range(cfg.n_layers):
+            layer = self.model.layers[i]
+            if self.model._weight_storage is not None and i >= self.model._resident_layers:
+                layer.weight_binding().move_for_loading(self.device)
             p = f"model.layers.{i}."
             loader.copy_replicated(p + "input_layernorm.weight")
             loader.copy_replicated(p + "post_attention_layernorm.weight")
@@ -1493,10 +1570,32 @@ class Glm52ForCausalLM(PyModelBase):
                 loader.copy_replicated(idx + "k_norm.weight")
                 loader.copy_replicated(idx + "k_norm.bias")
                 loader.copy_replicated(idx + "weights_proj.weight")
-            self.model.layers[i].self_attn.process_weights_after_loading()
+            layer.self_attn.process_weights_after_loading()
 
-            self.model.layers[i].mlp.load_from_checkpoint(loader, p + "mlp.")
+            layer.mlp.load_from_checkpoint(loader, p + "mlp.")
+            if self.model._weight_storage is not None:
+                # QLinear resolves its modules and expert tensors during load.
+                # Bind only the final, formatted tree, including quant scales.
+                binding = layer.weight_binding()
+                self.model._weight_storage.append_layer(i, binding.tensors())
+                if i >= self.model._resident_layers:
+                    binding.release_to_placeholders()
+                    layer.self_attn.refresh_weight_aliases()
+                    loader.release_layer_tensors(p)
+                    q_loader.release_layer_tensors(p)
+                    self.model._weight_bindings[i] = binding
 
         loader.copy_replicated("model.norm.weight")
         if load_lm_head:
             loader.copy_shard("lm_head.weight", dim=0)
+
+    def bind_streamed_weights(self) -> None:
+        """Bind stable Native views once, then refresh derived aliases."""
+        if self.model is None or self.model._weight_storage is None:
+            raise RuntimeError("streamed weights require initialized Native storage")
+        storage = self.model._weight_storage
+        for layer_id, binding in self.model._weight_bindings.items():
+            binding.bind(storage.layer_weights(layer_id))
+            self.model.layers[layer_id].self_attn.refresh_weight_aliases()
+        self.model._weight_bindings.clear()
+        self.model._weight_storage = None

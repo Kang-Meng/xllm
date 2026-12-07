@@ -23,6 +23,7 @@ from xllm.python.model_executor.forward_context import (
     ForwardContext,
     LayerLoadContext,
     LayerSynchronizer,
+    WeightStreamSynchronizer,
     forward_context,
 )
 from xllm.python.model_executor.input_batch import InputBatch
@@ -106,6 +107,7 @@ class EagerRunner(BaseRunner):
         layer_load_context: LayerLoadContext | None = None,
         multimodal_inputs: MultimodalInputs | None = None,
         mtp_topk_indices: torch.Tensor | None = None,
+        weight_stream_synchronizer: WeightStreamSynchronizer | None = None,
     ) -> ModelExecutionOutput:
         cp_context = None
         is_mla = self.attention_backend is not None and self.attention_backend.is_mla
@@ -184,6 +186,7 @@ class EagerRunner(BaseRunner):
                 self.layer_caches,
                 layer_synchronizer=layer_synchronizer,
                 layer_load_context=layer_load_context,
+                weight_stream_synchronizer=weight_stream_synchronizer,
                 cp_context=cp_context,
                 eplb=eplb,
                 execution_contexts=execution_contexts,
