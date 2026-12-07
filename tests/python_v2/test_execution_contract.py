@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -37,6 +38,136 @@ from xllm.python_v2.model_executor.runner import Runner, RunnerConfig
 from xllm.python_v2.platforms.npu.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.npu.runners.acl_graph import AclGraphRunner
 from xllm.python_v2.platforms.npu.runners.factory import NpuRunnerBackendFactory
+
+
+def test_tp_communicator_initialization_releases_partial_resources(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.ops.distributed import all_reduce_norm
+
+    failure = RuntimeError("peer IPC open failed")
+    ipc = Mock()
+    ipc.allocate.side_effect = (101, 102)
+    ipc.handle.side_effect = (b"signals", b"staging")
+    ipc.open.side_effect = (201, failure)
+    group = Mock()
+    group.rank.return_value = 0
+    group.size.return_value = 2
+    host_group = Mock()
+    destroy_group = Mock()
+    barrier = Mock()
+
+    def exchange(values: list[object], value: str | bytes, *, group: object) -> None:
+        del group
+        values[:] = [value, value if isinstance(value, str) else b"peer-" + value]
+
+    monkeypatch.setattr(all_reduce_norm, "_communicators", {})
+    monkeypatch.setattr(all_reduce_norm, "_MusaIpc", lambda: ipc)
+    monkeypatch.setattr(all_reduce_norm, "tp_group", lambda device: group)
+    monkeypatch.setattr(torch, "musa", SimpleNamespace(device=lambda device: nullcontext()), raising=False)
+    monkeypatch.setattr(torch.ops.xllm_ops, "tp_norm_signal_size", lambda: 64, raising=False)
+    monkeypatch.setattr(all_reduce_norm.dist, "new_group", lambda **kwargs: host_group)
+    monkeypatch.setattr(all_reduce_norm.dist, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr(all_reduce_norm.dist, "all_gather_object", exchange)
+    monkeypatch.setattr(all_reduce_norm.dist, "destroy_process_group", destroy_group)
+    monkeypatch.setattr(all_reduce_norm.dist, "barrier", barrier)
+
+    with pytest.raises(RuntimeError, match="peer IPC open failed") as caught:
+        all_reduce_norm.get_tp_all_reduce_norm(SimpleNamespace(type="musa", index=0), 128, 2, 1)
+
+    assert caught.value is failure
+    ipc.close.assert_called_once_with(201)
+    assert [call.args[0] for call in ipc.free.call_args_list] == [101, 102]
+    destroy_group.assert_called_once_with(host_group)
+    barrier.assert_not_called()
+    assert not all_reduce_norm._communicators
+
+
+def test_tp_projection_output_reuses_storage_outside_graph_capture() -> None:
+    from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import (
+        MusaAllReduceNorm,
+        prepare_tp_norm_inputs,
+    )
+    from xllm.python_v2.platforms.musa.ops.linear import RowParallelLinear
+
+    communicator = MusaAllReduceNorm.__new__(MusaAllReduceNorm)
+    communicator.max_rows = 4
+    communicator._input_buffer = torch.empty(4, 8, dtype=torch.bfloat16)
+    projection = RowParallelLinear(8, 8, 1, dtype=torch.bfloat16, device="cpu", reduce_results=False)
+    x = torch.arange(16, dtype=torch.bfloat16).reshape(2, 8) / 16
+    with torch.no_grad():
+        projection.weight.copy_(torch.arange(64, dtype=torch.bfloat16).reshape(8, 8) / 64)
+        expected = projection(x)
+        output = communicator.projection_output(2)
+        actual = projection(x, output=output)
+        assert actual.data_ptr() == communicator._input_buffer.data_ptr()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert communicator.projection_output(4).data_ptr() == actual.data_ptr()
+        assert communicator.projection_output(5) is None
+        with prepare_tp_norm_inputs() as registration:
+            assert communicator.projection_output(2).data_ptr() == actual.data_ptr()
+        with registration.capture():
+            assert communicator.projection_output(2) is None
+            captured = projection(x, output=communicator.projection_output(2))
+            assert captured.data_ptr() != actual.data_ptr()
+            torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+        assert communicator.projection_output(2).data_ptr() == actual.data_ptr()
+
+
+def test_tp_norm_cache_incompatible_capacity_keeps_unfused_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.ops.distributed import all_reduce_norm
+
+    device = SimpleNamespace(type="musa", index=0)
+    group = Mock()
+    group.size.return_value = 2
+    cached = SimpleNamespace(hidden=128, max_rows=4)
+    monkeypatch.setattr(all_reduce_norm, "_communicators", {(str(device), group): cached})
+    monkeypatch.setattr(all_reduce_norm, "tp_group", lambda device: group)
+
+    assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 4) is cached
+    assert all_reduce_norm.get_tp_all_reduce_norm(device, 256, 2, 4) is None
+    assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 5) is None
+    assert list(all_reduce_norm._communicators.values()) == [cached]
+
+
+def test_tp_norm_runner_initializes_model_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.models import qwen3_5
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    class _TpNormModel(nn.Module):
+        initialize_tp_norm = qwen3_5.Qwen3_5ForCausalLM.initialize_tp_norm
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.device = torch.device("cpu")
+            self.cfg = SimpleNamespace(attention_bias=False, hidden_size=128, tp_size=2)
+            self.model = SimpleNamespace(
+                layers=[
+                    SimpleNamespace(layer_type="full_attention", self_attn=SimpleNamespace(o_proj=Mock())),
+                    SimpleNamespace(layer_type="linear_attention", linear_attn=SimpleNamespace(out_proj=Mock())),
+                ]
+            )
+
+    communicator = object()
+    initialize = Mock(return_value=communicator)
+    monkeypatch.setattr(qwen3_5, "get_tp_all_reduce_norm", initialize)
+    factory = MusaRunnerBackendFactory()
+    for prefill, requests, expected_rows in ((64, 2, 64), (16, 16, 64), (16, 2, 32)):
+        model = _TpNormModel()
+        config = RunnerConfig(
+            torch.device("cpu"),
+            model_config={"max_tokens_per_batch": prefill},
+            max_seqs_per_batch=requests,
+            query_width=4,
+            graph_capture_sizes=(4, 8, 32),
+        )
+        eager, graph = factory.create(model, (), config)
+        initialize.assert_called_with(model.device, 128, 2, expected_rows)
+        assert eager.model is model and graph is None
+        assert all(layer._tp_norm is communicator for layer in model.model.layers)
+        assert model.model.layers[0].self_attn.o_proj.reduce_results is False
+        assert model.model.layers[1].linear_attn.out_proj.reduce_results is False
+    initialize.reset_mock()
+    factory.create(nn.Identity(), (), RunnerConfig(torch.device("cpu")))
+    initialize.assert_not_called()
 
 
 @dataclass

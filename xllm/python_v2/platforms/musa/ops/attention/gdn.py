@@ -82,7 +82,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.conv1d_weight = nn.Parameter(torch.empty(self.conv_dim, self.conv_kernel_size, dtype=dtype, device=device))
 
     def forward(
-        self, hidden: torch.Tensor, *, quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None
+        self,
+        hidden: torch.Tensor,
+        *,
+        quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        projection_output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
             chunk_gated_delta_rule,
@@ -172,9 +176,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         output = output.view(-1, self.num_v_heads, self.value_head_dim)
         if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
             quantized, scales = rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
-            return self.out_proj.forward_quantized(quantized, scales)
+            return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
         output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
-        return self.out_proj(output.reshape(-1, self.value_dim))
+        return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)
 
     def _spec_verify(
         self,

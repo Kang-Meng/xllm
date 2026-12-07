@@ -94,18 +94,26 @@ def quantize_swiglu_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def fp8_linear_quantized(
-    quantized: torch.Tensor, scales: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor
+    quantized: torch.Tensor,
+    scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    *,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume already quantized row groups using the existing MATE GEMM."""
     from mate.deep_gemm import fp8_gemm_nt
 
-    output = torch.empty((quantized.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=quantized.device)
+    if output is None:
+        output = torch.empty((quantized.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=quantized.device)
     fp8_gemm_nt((quantized, scales), (weight, weight_scales), output, backend="mudnn")
     return output
 
 
-def fp8_linear(x: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor) -> torch.Tensor:
+def fp8_linear(
+    x: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor, *, output: torch.Tensor | None = None
+) -> torch.Tensor:
     """Execute FP8 x FP8 GEMM, without materializing a BF16 weight matrix."""
     quantized, scales = quantize_fp8(x.reshape(-1, x.shape[-1]))
-    output = fp8_linear_quantized(quantized, scales, weight, weight_scales)
+    output = fp8_linear_quantized(quantized, scales, weight, weight_scales, output=output)
     return output.view(*x.shape[:-1], weight.shape[0])

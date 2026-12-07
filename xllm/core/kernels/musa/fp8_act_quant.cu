@@ -23,6 +23,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
 
@@ -43,7 +44,6 @@ constexpr int32_t kMaxMoeExperts = 256;
 constexpr int32_t kMaxMoeTopk = 16;
 constexpr int32_t kRaggedAlignment = 128;
 constexpr int32_t kRaggedCombineThreads = 256;
-constexpr float kFp8E4M3Max = 448.0f;
 constexpr float kEps = 1e-10f;
 
 template <int32_t ThreadsPerGroup>

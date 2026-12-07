@@ -27,6 +27,7 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
+#include "core/kernels/musa/all_reduce_norm.h"
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/param.h"
@@ -149,10 +150,10 @@ torch::Tensor causal_conv1d_prefill_op(const torch::Tensor& x,
                                              /*silu_activation=*/true);
 }
 
-torch::Tensor gated_layer_norm_op(torch::Tensor x,
-                                  torch::Tensor weight,
-                                  torch::Tensor z,
-                                  double eps) {
+torch::Tensor rms_norm_gated_op(torch::Tensor x,
+                                torch::Tensor weight,
+                                torch::Tensor z,
+                                double eps) {
   xllm::kernel::GatedLayerNormParams params;
   params.x = std::move(x);
   params.weight = std::move(weight);
@@ -190,6 +191,15 @@ void ensure_xllm_ops_registered() {}
 }  // namespace xllm
 
 TORCH_LIBRARY(xllm_ops, m) {
+  m.def("tp_norm_signal_size() -> int");
+  m.def(
+      "tp_norm_staging_view(Tensor rank_data, int rank, int rows, "
+      "int hidden, Device device) -> Tensor");
+  m.def(
+      "tp_all_reduce_gemma_rms_norm(Tensor rank_data, Tensor partial_pointers, "
+      "Tensor signal_pointers, Tensor input, Tensor residual, Tensor weight, "
+      "int staging_pointer, int rank, int world_size, float eps, "
+      "bool quantized=False) -> (Tensor, Tensor, Tensor?)");
   m.def(
       "causal_conv1d_spec_verify(Tensor input, Tensor weight, Tensor(a!) "
       "state, Tensor state_indices, Tensor num_accepted_tokens) -> Tensor");
@@ -207,11 +217,11 @@ TORCH_LIBRARY(xllm_ops, m) {
       "cu_seqlens, "
       "int key_heads) -> (Tensor, Tensor, Tensor)");
   m.def(
-      "gated_layer_norm(Tensor x, Tensor weight, Tensor z, float eps) -> "
+      "rms_norm_gated(Tensor x, Tensor weight, Tensor z, float eps) -> "
       "Tensor");
   m.def("gemma_rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
   m.def(
-      "gemma_norm_fp8(Tensor input, Tensor weight, float eps, "
+      "gemma_rms_norm_fp8(Tensor input, Tensor weight, float eps, "
       "Tensor(a!)? residual=None, bool keep_hidden=False) -> "
       "(Tensor, Tensor, Tensor?)");
   m.def(
@@ -237,15 +247,18 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("tp_all_reduce_gemma_rms_norm",
+         TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm));
   m.impl("causal_conv1d_spec_verify",
          TORCH_FN(xllm::kernel::musa::causal_conv1d_spec_verify));
   m.impl("causal_conv1d_decode", TORCH_FN(xllm::causal_conv1d_decode_op));
   m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_op));
   m.impl("gdn_prefill_conv_norm",
          TORCH_FN(xllm::kernel::musa::gdn_prefill_conv_norm));
-  m.impl("gated_layer_norm", TORCH_FN(xllm::gated_layer_norm_op));
+  m.impl("rms_norm_gated", TORCH_FN(xllm::rms_norm_gated_op));
   m.impl("gemma_rms_norm", TORCH_FN(xllm::gemma_rms_norm_op));
-  m.impl("gemma_norm_fp8", TORCH_FN(xllm::kernel::musa::gemma_norm_fp8));
+  m.impl("gemma_rms_norm_fp8",
+         TORCH_FN(xllm::kernel::musa::gemma_rms_norm_fp8));
   m.impl("fused_add_gemma_rms_norm",
          TORCH_FN(xllm::fused_add_gemma_rms_norm_op));
 
@@ -255,4 +268,11 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("moe_fused_topk", TORCH_FN(xllm::moe_fused_topk));
   m.impl("fused_qk_norm_rope", TORCH_FN(xllm::fused_qk_norm_rope));
   m.impl("reshape_paged_cache", TORCH_FN(xllm::reshape_paged_cache_op));
+}
+
+TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
+  m.impl("tp_norm_staging_view",
+         TORCH_FN(xllm::kernel::musa::tp_norm_staging_view));
+  m.impl("tp_norm_signal_size",
+         TORCH_FN(xllm::kernel::musa::tp_norm_signal_size));
 }

@@ -96,7 +96,7 @@ def quantize_gemma_rms_norm(
         or not residual.is_contiguous()
     ):
         raise ValueError("MUSA fused Gemma FP8 norm requires a matching contiguous residual")
-    return torch.ops.xllm_ops.gemma_norm_fp8(x.contiguous(), weight.contiguous(), eps, residual, keep_hidden)
+    return torch.ops.xllm_ops.gemma_rms_norm_fp8(x.contiguous(), weight.contiguous(), eps, residual, keep_hidden)
 
 
 def fused_add_gemma_rms_norm(
@@ -120,7 +120,7 @@ def rms_norm_gated(value: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor
             output = torch.empty(value.shape, dtype=value.dtype, device=value.device)
             fused_gated_norm_kernel(value.shape[1])(value, gate, weight, output, eps)
             return output
-        return torch.ops.xllm_ops.gated_layer_norm(value, weight, gate, eps)
+        return torch.ops.xllm_ops.rms_norm_gated(value, weight, gate, eps)
     fp32 = value.float()
     normalized = fp32 * torch.rsqrt(fp32.square().mean(-1, keepdim=True) + eps)
     return (normalized * weight.float() * torch.nn.functional.silu(gate.float())).to(value.dtype)

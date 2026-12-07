@@ -17,7 +17,22 @@ limitations under the License.
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace xllm::kernel::musa {
+
+constexpr float kFp8E4M3Max = 448.0f;
+
+__device__ __forceinline__ float fp8_group_amax(float maximum) {
+  // Each 128-element group has 16 active lanes, including a half-full warp.
+  const uint32_t group_mask = 0xffffu
+                              << (static_cast<uint32_t>(threadIdx.x) & 16u);
+#pragma unroll
+  for (int32_t offset = 8; offset > 0; offset >>= 1) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(group_mask, maximum, offset, 16));
+  }
+  return maximum;
+}
 
 __device__ __forceinline__ void block_sync() {
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
@@ -25,6 +40,33 @@ __device__ __forceinline__ void block_sync() {
 #else
   __syncthreads();
 #endif
+}
+
+__device__ __forceinline__ float block_sum(float value, float* warp_sums) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+  const int32_t num_warps = (static_cast<int32_t>(blockDim.x) + 31) >> 5;
+#pragma unroll
+  for (int32_t offset = 16; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffff, value, offset, 32);
+  }
+  if (lane == 0) {
+    warp_sums[warp] = value;
+  }
+  block_sync();
+  value = tid < num_warps ? warp_sums[lane] : 0.0f;
+  if (warp == 0) {
+#pragma unroll
+    for (int32_t offset = 16; offset > 0; offset >>= 1) {
+      value += __shfl_down_sync(0xffffffff, value, offset, 32);
+    }
+    if (lane == 0) {
+      warp_sums[0] = value;
+    }
+  }
+  block_sync();
+  return warp_sums[0];
 }
 
 __device__ __forceinline__ float fast_rsqrt(float value) {

@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/config/scheduler_config.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
@@ -44,7 +45,6 @@ limitations under the License.
 #include "models/py_model_helper.h"
 
 #if defined(USE_NPU)
-#include "core/framework/config/scheduler_config.h"
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/parallel_state/mega_moe_comm_resource.h"
 #include "core/kernels/npu/npu_ops_api.h"
@@ -595,6 +595,8 @@ py::dict PyCausalLM::build_config_dict(
   d["device"] = c10::str(device_);
 #if defined(USE_MUSA)
   d["platform"] = Platform::type_str();
+  d["max_tokens_per_batch"] =
+      SchedulerConfig::get_instance().max_tokens_per_batch();
 #endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   if (is_qwen3_5_target_model_type(model_args_.model_type())) {

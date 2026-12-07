@@ -27,6 +27,8 @@ from xllm.python_v2.platforms.musa.models.base import PyModelBase, lookup_state_
 from xllm.python_v2.platforms.musa.ops.activation import silu_and_mul
 from xllm.python_v2.platforms.musa.ops.attention.fa3 import PagedFA3Kernel
 from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
+from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import MusaAllReduceNorm, get_tp_all_reduce_norm
 from xllm.python_v2.platforms.musa.ops.embedding import HiddenParallelEmbedding
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
     MusaFP8ColumnParallelLinear,
@@ -45,6 +47,8 @@ from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
+
+    from xllm.python_v2.model_executor.runner import RunnerConfig
 
 
 def _resolve_language_model_root(state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict]) -> str | None:
@@ -268,6 +272,13 @@ class Qwen3_5MLP(nn.Module):
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up_proj(hidden)
+        return self._forward_down(gate_up)
+
+    def forward_quantized(self, quantized: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gate_up_proj.forward_quantized(quantized, scales)
+        return self._forward_down(gate_up)
+
+    def _forward_down(self, gate_up: torch.Tensor) -> torch.Tensor:
         if isinstance(self.down_proj, MusaFP8RowParallelLinear):
             from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import quantize_swiglu_fp8
 
@@ -316,6 +327,7 @@ class Qwen3_5Attention(nn.Module):
         hidden: torch.Tensor,
         *,
         quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cfg = self.cfg
         if quantized_input is None:
@@ -355,10 +367,10 @@ class Qwen3_5Attention(nn.Module):
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         if not fused:
             q, k = self.rotary(positions, self.q_norm(q)), self.rotary(positions, self.k_norm(k))
-        output = self.attn.execute(q, k, v, self)
+        attn_output = self.attn.execute(q, k, v, self)
         if gate is not None:
-            output = (output.view_as(gate) * torch.sigmoid(gate)).reshape(-1, self.q_size)
-        return self.o_proj(output)
+            attn_output = (attn_output.view_as(gate) * torch.sigmoid(gate)).reshape(-1, self.q_size)
+        return self.o_proj(attn_output, output=output)
 
 
 class Qwen3_5DecoderLayer(nn.Module):
@@ -379,6 +391,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         else:
             self.linear_attn = Qwen3_5GatedDeltaNet(cfg, layer_id, dtype, device)
         self.mlp = Qwen3_5MLP(cfg, dtype, device)
+        self._tp_norm: MusaAllReduceNorm | None = None
 
     def forward(
         self, hidden: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor
@@ -405,11 +418,25 @@ class Qwen3_5DecoderLayer(nn.Module):
             residual, hidden = hidden, self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
+        output = None if self._tp_norm is None else self._tp_norm.projection_output(hidden.shape[0])
         hidden = (
-            self.self_attn(positions, hidden, quantized_input=quantized_input)
+            self.self_attn(positions, hidden, quantized_input=quantized_input, output=output)
             if self.layer_type == "full_attention"
-            else self.linear_attn(hidden, quantized_input=quantized_input)
+            else self.linear_attn(hidden, quantized_input=quantized_input, projection_output=output)
         )
+        if self._tp_norm is not None:
+            norm = self.post_attention_layernorm
+            if (
+                self._tp_norm.can_fuse(hidden)
+                and hidden.shape[-1] % 128 == 0
+                and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
+            ):
+                quantized, scales, residual = self._tp_norm.forward_quantized(hidden, residual, norm.weight, norm.eps)
+                return self.mlp.forward_quantized(quantized, scales), residual
+            if self._tp_norm.can_fuse(hidden):
+                hidden, residual = self._tp_norm.forward(hidden, residual, norm.weight, norm.eps)
+                return self.mlp(hidden), residual
+            distributed.tp_all_reduce(hidden)
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         return self.mlp(hidden), residual
 
@@ -728,6 +755,24 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, input_embedding)
+
+    def initialize_tp_norm(self, config: RunnerConfig) -> None:
+        if self.cfg.attention_bias:
+            return
+        max_rows = max(
+            (
+                int(config.model_config.get("max_tokens_per_batch", 2048)),
+                config.max_seqs_per_batch * config.query_width,
+                *config.graph_capture_sizes,
+            )
+        )
+        communicator = get_tp_all_reduce_norm(self.device, self.cfg.hidden_size, self.cfg.tp_size, max_rows)
+        if communicator is None:
+            return
+        for layer in self.model.layers:
+            layer._tp_norm = communicator
+            projection = layer.self_attn.o_proj if layer.layer_type == "full_attention" else layer.linear_attn.out_proj
+            projection.reduce_results = False
 
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         """Model operator constraints; MusaGraphRunner owns batch and capture policy."""

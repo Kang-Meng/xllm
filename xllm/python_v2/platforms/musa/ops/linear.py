@@ -122,8 +122,10 @@ class RowParallelLinear(nn.Module):
         self.weight.data = prepared
         self._weight_is_transposed = is_transposed
 
-    def forward_local(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_local(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
         """Compute the local projection before TP reduction and bias."""
+        if output is not None:
+            return torch.mm(x, self.weight if self._weight_is_transposed else self.weight.t(), out=output)
         if self._weight_is_transposed:
             return torch.matmul(x, self.weight)
         return torch.nn.functional.linear(x, self.weight)
@@ -136,8 +138,8 @@ class RowParallelLinear(nn.Module):
             out = out + self.bias
         return out
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward_reduce(self.forward_local(x))
+    def forward(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+        return self.forward_reduce(self.forward_local(x, output))
 
 
 def prepare_row_parallel_weight(weight: torch.Tensor) -> tuple[torch.Tensor, bool]:

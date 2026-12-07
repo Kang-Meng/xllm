@@ -26,24 +26,22 @@ limitations under the License.
 #include <cstdint>
 
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
 namespace {
 
 constexpr int32_t kPack = 8;
 
-class alignas(16) Bf16Packet final {
- public:
+struct alignas(16) Bf16Packet final {
   __mt_bfloat16 values[kPack];
 };
 
-class alignas(32) FloatPacket final {
- public:
+struct alignas(32) FloatPacket final {
   float values[kPack];
 };
 
-class alignas(8) Fp8Packet final {
- public:
+struct alignas(8) Fp8Packet final {
   __mt_fp8_e4m3 values[kPack];
 };
 
@@ -65,33 +63,6 @@ load_residual_input(const __mt_bfloat16* input, int32_t index) {
 #endif
 }
 
-__device__ __forceinline__ float block_sum(float value, float* warp_sums) {
-  const int32_t tid = threadIdx.x;
-  const int32_t lane = tid & 31;
-  const int32_t warp = tid >> 5;
-  const int32_t warps = blockDim.x / 32;
-#pragma unroll
-  for (int32_t offset = 16; offset > 0; offset >>= 1) {
-    value += __shfl_down_sync(0xffffffff, value, offset, 32);
-  }
-  if (lane == 0) {
-    warp_sums[warp] = value;
-  }
-  __syncthreads_lm();
-  value = tid < warps ? warp_sums[lane] : 0.0f;
-  if (warp == 0) {
-#pragma unroll
-    for (int32_t offset = 16; offset > 0; offset >>= 1) {
-      value += __shfl_down_sync(0xffffffff, value, offset, 32);
-    }
-    if (lane == 0) {
-      warp_sums[0] = value;
-    }
-  }
-  __syncthreads_lm();
-  return warp_sums[0];
-}
-
 __device__ __forceinline__ float norm_rsqrt(float value) {
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
   const float half_value = 0.5f * value;
@@ -105,14 +76,14 @@ __device__ __forceinline__ float norm_rsqrt(float value) {
 
 template <bool AddResidual, int32_t PacketsPerThread>
 __global__ void __launch_bounds__(1024, 1)
-    gemma_norm_fp8_kernel(const __mt_bfloat16* input,
-                          __mt_bfloat16* residual,
-                          const __mt_bfloat16* weight,
-                          __mt_fp8_e4m3* output,
-                          float* scales,
-                          __mt_bfloat16* hidden_output,
-                          int32_t hidden,
-                          float eps) {
+    gemma_rms_norm_fp8_kernel(const __mt_bfloat16* input,
+                              __mt_bfloat16* residual,
+                              const __mt_bfloat16* weight,
+                              __mt_fp8_e4m3* output,
+                              float* scales,
+                              __mt_bfloat16* hidden_output,
+                              int32_t hidden,
+                              float eps) {
   extern __shared__ __align__(16) float smem[];
   float* warp_sums = smem + (AddResidual ? hidden : 0);
   const int32_t row = blockIdx.x;
@@ -186,12 +157,8 @@ __global__ void __launch_bounds__(1024, 1)
     if (hidden_output != nullptr) {
       reinterpret_cast<Bf16Packet*>(hidden_output)[index] = rounded;
     }
-#pragma unroll
-    for (int32_t offset = 8; offset > 0; offset >>= 1) {
-      maximum =
-          fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset, 32));
-    }
-    const float scale = maximum / 448.0f;
+    maximum = fp8_group_amax(maximum);
+    const float scale = maximum / kFp8E4M3Max;
     if ((packet & 15) == 0) {
       scales[row * (hidden / 128) + packet / 16] = scale;
     }
@@ -201,8 +168,8 @@ __global__ void __launch_bounds__(1024, 1)
     for (int32_t element = 0; element < kPack; ++element) {
       const float value =
           __bfloat162float(rounded.values[element]) * inverse_scale;
-      quantized.values[element] =
-          static_cast<__mt_fp8_e4m3>(fminf(448.0f, fmaxf(-448.0f, value)));
+      quantized.values[element] = static_cast<__mt_fp8_e4m3>(
+          fminf(kFp8E4M3Max, fmaxf(-kFp8E4M3Max, value)));
     }
     reinterpret_cast<Fp8Packet*>(output)[index] = quantized;
   }
@@ -224,32 +191,32 @@ int32_t norm_threads(int32_t rows, int32_t hidden, bool add_residual) {
 }
 
 template <bool AddResidual>
-void launch_gemma_norm_fp8(const __mt_bfloat16* input,
-                           __mt_bfloat16* residual,
-                           const __mt_bfloat16* weight,
-                           __mt_fp8_e4m3* output,
-                           float* scales,
-                           __mt_bfloat16* hidden_output,
-                           int32_t rows,
-                           int32_t hidden,
-                           float eps,
-                           musaStream_t stream) {
+void launch_gemma_rms_norm_fp8(const __mt_bfloat16* input,
+                               __mt_bfloat16* residual,
+                               const __mt_bfloat16* weight,
+                               __mt_fp8_e4m3* output,
+                               float* scales,
+                               __mt_bfloat16* hidden_output,
+                               int32_t rows,
+                               int32_t hidden,
+                               float eps,
+                               musaStream_t stream) {
   const int32_t threads = norm_threads(rows, hidden, AddResidual);
   const int32_t shared_bytes =
       ((AddResidual ? hidden : 0) + threads / 32) * sizeof(float);
   const int32_t steps = (hidden / kPack + threads - 1) / threads;
   if (steps == 1) {
-    gemma_norm_fp8_kernel<AddResidual,
-                          1><<<rows, threads, shared_bytes, stream>>>(
+    gemma_rms_norm_fp8_kernel<AddResidual,
+                              1><<<rows, threads, shared_bytes, stream>>>(
         input, residual, weight, output, scales, hidden_output, hidden, eps);
   } else if (steps == 2) {
-    gemma_norm_fp8_kernel<AddResidual,
-                          2><<<rows, threads, shared_bytes, stream>>>(
+    gemma_rms_norm_fp8_kernel<AddResidual,
+                              2><<<rows, threads, shared_bytes, stream>>>(
         input, residual, weight, output, scales, hidden_output, hidden, eps);
   } else {
     CHECK_LE(steps, 4);
-    gemma_norm_fp8_kernel<AddResidual,
-                          4><<<rows, threads, shared_bytes, stream>>>(
+    gemma_rms_norm_fp8_kernel<AddResidual,
+                              4><<<rows, threads, shared_bytes, stream>>>(
         input, residual, weight, output, scales, hidden_output, hidden, eps);
   }
 }
@@ -257,11 +224,11 @@ void launch_gemma_norm_fp8(const __mt_bfloat16* input,
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>>
-gemma_norm_fp8(const torch::Tensor& input,
-               const torch::Tensor& weight,
-               double eps,
-               const std::optional<torch::Tensor>& residual,
-               bool keep_hidden) {
+gemma_rms_norm_fp8(const torch::Tensor& input,
+                   const torch::Tensor& weight,
+                   double eps,
+                   const std::optional<torch::Tensor>& residual,
+                   bool keep_hidden) {
   CHECK(input.dim() == 2 && input.is_contiguous());
   CHECK(input.scalar_type() == torch::kBFloat16);
   CHECK(input.device().type() == torch::kPrivateUse1);
@@ -300,27 +267,27 @@ gemma_norm_fp8(const torch::Tensor& input,
   __mt_fp8_e4m3* quantized = static_cast<__mt_fp8_e4m3*>(output.data_ptr());
   float* scale = scales.data_ptr<float>();
   if (residual.has_value()) {
-    launch_gemma_norm_fp8<true>(x,
-                                skip,
-                                gamma,
-                                quantized,
-                                scale,
-                                bf16_output,
-                                rows,
-                                hidden,
-                                static_cast<float>(eps),
-                                stream);
+    launch_gemma_rms_norm_fp8<true>(x,
+                                    skip,
+                                    gamma,
+                                    quantized,
+                                    scale,
+                                    bf16_output,
+                                    rows,
+                                    hidden,
+                                    static_cast<float>(eps),
+                                    stream);
   } else {
-    launch_gemma_norm_fp8<false>(x,
-                                 skip,
-                                 gamma,
-                                 quantized,
-                                 scale,
-                                 bf16_output,
-                                 rows,
-                                 hidden,
-                                 static_cast<float>(eps),
-                                 stream);
+    launch_gemma_rms_norm_fp8<false>(x,
+                                     skip,
+                                     gamma,
+                                     quantized,
+                                     scale,
+                                     bf16_output,
+                                     rows,
+                                     hidden,
+                                     static_cast<float>(eps),
+                                     stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {output, scales, hidden_output};

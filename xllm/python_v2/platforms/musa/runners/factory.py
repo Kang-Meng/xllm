@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Protocol, runtime_checkable
 
 import torch.nn as nn
 
@@ -25,6 +26,11 @@ from .eager import EagerRunner
 from .musa_graph import Capture, MusaGraphRunner
 
 
+@runtime_checkable
+class _TpNormInitializable(Protocol):
+    def initialize_tp_norm(self, config: RunnerConfig) -> None: ...
+
+
 class MusaRunnerBackendFactory:
     def __init__(self, capture: Capture | None = None) -> None:
         self._capture = capture
@@ -32,6 +38,8 @@ class MusaRunnerBackendFactory:
     def create(
         self, model: nn.Module, builders: Sequence[ExecutionMetadataBuilder], config: RunnerConfig
     ) -> tuple[ExecutionBackend, ExecutionBackend | None]:
+        if isinstance(model, _TpNormInitializable):
+            model.initialize_tp_norm(config)
         eager = EagerRunner(model, builders)
         graph = (
             MusaGraphRunner(model, builders, config, self._capture)

@@ -98,6 +98,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_library.h
   musa_tvmffi_stream.h
   gdn_ops.h
+  all_reduce_norm.h
   mrope.h
   llm_decode_metadata_update.h
   sampling.h
@@ -114,7 +115,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   causal_conv1d.cu
   gdn_conv_prefill.cu
   gemma_norm.cu
-  gemma_norm_fp8.cu
+  gemma_rms_norm_fp8.cu
+  all_reduce_norm.cu
   activation.cu
   custom_all_reduce_ops.cu
   rope.cu

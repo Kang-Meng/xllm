@@ -119,11 +119,13 @@ class MusaFP8RowParallelLinear(RowParallelLinear):
     def process_weights_after_loading(self) -> None:
         """FP8 MATE weights retain contiguous checkpoint [N,K] layout."""
 
-    def forward_local(self, x: torch.Tensor) -> torch.Tensor:
-        return fp8_linear(x, self.weight, self.weight_scale_inv)
+    def forward_local(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+        return fp8_linear(x, self.weight, self.weight_scale_inv, output=output)
 
-    def forward_quantized(self, quantized: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-        output = fp8_linear_quantized(quantized, scales, self.weight, self.weight_scale_inv)
+    def forward_quantized(
+        self, quantized: torch.Tensor, scales: torch.Tensor, output: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        output = fp8_linear_quantized(quantized, scales, self.weight, self.weight_scale_inv, output=output)
         return self.forward_reduce(output)
 
 

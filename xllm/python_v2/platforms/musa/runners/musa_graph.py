@@ -34,6 +34,7 @@ from xllm.python_v2.model_executor.model_output import DraftCandidates, DraftDec
 from xllm.python_v2.model_executor.runner import RunnerConfig
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import prepare_tp_norm_inputs
 
 
 class CapturedGraph(Protocol):
@@ -342,13 +343,21 @@ class MusaGraphRunner:
             self._restore_states(self._capture_snapshots)
             forward()
         self._restore_states(self._capture_snapshots)
+        with prepare_tp_norm_inputs() as registration:
+            forward()
+        self._restore_states(self._capture_snapshots)
         self._stream.synchronize()
         graph = torch.musa.MUSAGraph()
         index = self.config.device.index
         if index is None:
             index = torch.musa.current_device()
-        with xllm_runtime.DeviceCaptureGuard(index), torch.musa.graph(graph, stream=self._stream, pool=self._pool):
+        with (
+            xllm_runtime.DeviceCaptureGuard(index),
+            registration.capture(),
+            torch.musa.graph(graph, stream=self._stream, pool=self._pool),
+        ):
             output = forward()
+        graph._tp_norm_resources = registration.bind()
         return graph, output
 
     def _trim(self, output: StageOutput, inputs: ModelInput) -> StageOutput:

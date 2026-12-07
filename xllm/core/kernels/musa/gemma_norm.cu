@@ -109,35 +109,6 @@ __device__ __forceinline__ T gemma_from_float(float value) {
   }
 }
 
-__device__ __forceinline__ float block_sum(float value, float* warp_sums) {
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
-  const int num_warps = (static_cast<int>(blockDim.x) + 31) >> 5;
-
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    value += __shfl_down_sync(0xffffffff, value, offset, 32);
-  }
-  if (lane == 0) {
-    warp_sums[warp] = value;
-  }
-  block_sync();
-
-  value = tid < num_warps ? warp_sums[lane] : 0.0f;
-  if (warp == 0) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      value += __shfl_down_sync(0xffffffff, value, offset, 32);
-    }
-    if (lane == 0) {
-      warp_sums[0] = value;
-    }
-  }
-  block_sync();
-  return warp_sums[0];
-}
-
 __device__ __forceinline__ float block_sum_8warps(float value,
                                                   float* warp_sums) {
   const int tid = static_cast<int>(threadIdx.x);

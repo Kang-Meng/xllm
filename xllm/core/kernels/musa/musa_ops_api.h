@@ -161,11 +161,11 @@ void gemma_rms_norm(torch::Tensor output,
                     double eps);
 
 std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>>
-gemma_norm_fp8(const torch::Tensor& input,
-               const torch::Tensor& weight,
-               double eps,
-               const std::optional<torch::Tensor>& residual,
-               bool keep_hidden);
+gemma_rms_norm_fp8(const torch::Tensor& input,
+                   const torch::Tensor& weight,
+                   double eps,
+                   const std::optional<torch::Tensor>& residual,
+                   bool keep_hidden);
 
 void fused_add_gemma_rms_norm(torch::Tensor& input,
                               torch::Tensor& residual,
