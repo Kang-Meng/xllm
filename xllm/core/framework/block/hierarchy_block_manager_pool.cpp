@@ -34,6 +34,7 @@ limitations under the License.
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/block/block_utils.h"
 #include "core/framework/block/offload_session.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/util/utils.h"
 #include "linear_state_block_manager.h"
@@ -1299,6 +1300,10 @@ void HierarchyBlockManagerPool::transfer_blocks(std::vector<Batch>& batches) {
 void HierarchyBlockManagerPool::transfer_blocks() { transfer_offload_blocks(); }
 
 void HierarchyBlockManagerPool::transfer_offload_blocks() {
+  const bool write_store =
+      options_.enable_kvcache_store() &&
+      !(options_.enable_disagg_pd() && options_.instance_is_decode() &&
+        KVCacheStoreConfig::get_instance().decode_store_memory_only());
   for (size_t dp_rank = 0; dp_rank < offload_block_pair_queues_.size();
        ++dp_rank) {
     auto& queue = offload_block_pair_queues_[dp_rank];
@@ -1313,10 +1318,7 @@ void HierarchyBlockManagerPool::transfer_offload_blocks() {
 
     auto completion = offload_transfers_.track();
     std::move(session)
-        .start(*engine_,
-               dp_rank,
-               *host_block_managers_[dp_rank],
-               options_.enable_kvcache_store())
+        .start(*engine_, dp_rank, *host_block_managers_[dp_rank], write_store)
         .ensure([completion = std::move(completion)]() mutable {
           completion.reset();
         });

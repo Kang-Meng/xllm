@@ -74,7 +74,7 @@ Token make_empty_logprob_placeholder(const Sequence& seq) {
 }
 
 void update_sequence_embedding(Sequence* seq, const torch::Tensor& embedding) {
-  if (seq->cancelled() || !embedding.defined()) {
+  if (seq->cancelled() || seq->pd_decode_preempted() || !embedding.defined()) {
     return;
   }
   torch::Tensor cur_seq_embed = safe_to(embedding, torch::kFloat32);
@@ -619,7 +619,8 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
   for (size_t pos = 0;
        pos < raw_output.mm_dict_vec.size() && pos < sequences.size();
        ++pos) {
-    if (!raw_output.mm_dict_vec[pos].empty()) {
+    if (!sequences[pos]->pd_decode_preempted() &&
+        !raw_output.mm_dict_vec[pos].empty()) {
       sequences[pos]->set_mm_dict(raw_output.mm_dict_vec[pos]);
     }
   }
@@ -760,7 +761,8 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
   for (size_t pos = 0;
        pos < sample_output.mm_dict_vec.size() && pos < sequences_.size();
        ++pos) {
-    if (!sample_output.mm_dict_vec[pos].empty()) {
+    if (!sequences_[pos]->pd_decode_preempted() &&
+        !sample_output.mm_dict_vec[pos].empty()) {
       sequences_[pos]->set_mm_dict(sample_output.mm_dict_vec[pos]);
     }
   }
@@ -911,7 +913,8 @@ void Batch::append_token_for_sequence(Sequence* seq,
 void Batch::process_beam_search() {
   for (auto* sequence_group : sequence_groups_) {
     const auto& sequences = sequence_group->sequences();
-    if (!sequences.empty() && sequences.front()->cancelled()) {
+    if (!sequences.empty() && (sequences.front()->cancelled() ||
+                               sequences.front()->pd_decode_preempted())) {
       continue;
     }
     sequence_group->process_beam_search();
@@ -928,7 +931,8 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
   for (size_t pos = 0;
        pos < raw_output.mm_dict_vec.size() && pos < sequences.size();
        ++pos) {
-    if (!raw_output.mm_dict_vec[pos].empty()) {
+    if (!sequences[pos]->pd_decode_preempted() &&
+        !raw_output.mm_dict_vec[pos].empty()) {
       sequences[pos]->set_mm_dict(raw_output.mm_dict_vec[pos]);
     }
   }
@@ -948,6 +952,7 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
         sequence_groups_[sequence_group_id]->sequences();
     CHECK(!group_sequences.empty());
     if (group_sequences[0]->cancelled() ||
+        group_sequences[0]->pd_decode_preempted() ||
         failed_request_ids.contains(group_sequences[0]->request_id())) {
       return;
     }

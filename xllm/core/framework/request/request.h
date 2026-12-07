@@ -101,6 +101,14 @@ class Request : public RequestBase {
 
   bool token_accounting_enabled() const { return request_tokens_.enabled(); }
 
+  bool mark_pd_decode_preempted() {
+    return !failure_state_->pd_decode_preempted.exchange(
+        true, std::memory_order_acq_rel);
+  }
+  bool pd_decode_preempted() const {
+    return failure_state_->pd_decode_preempted.load(std::memory_order_acquire);
+  }
+
   std::optional<Status> error_status() const;
 
   // Whether this request's PUSH transfer could not prove that the destination

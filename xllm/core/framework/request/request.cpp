@@ -299,7 +299,8 @@ bool Request::finished() const {
 }
 
 std::optional<Status> Request::error_status() const {
-  return failure_state_->status;
+  return pd_decode_preempted() ? pd_decode_preemption_error()
+                               : failure_state_->status;
 }
 
 bool Request::expand_sequences(bool share_prefix) {

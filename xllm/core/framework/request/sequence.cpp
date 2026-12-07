@@ -1078,8 +1078,19 @@ void Sequence::finish() {
   }
 }
 
+const std::optional<Status>& pd_decode_preemption_error() {
+  static const std::optional<Status> error{std::in_place,
+                                           StatusCode::RESOURCE_EXHAUSTED,
+                                           "Request preempted on PD Decode",
+                                           FailureReason::TEMPORARY_OVERLOAD};
+  return error;
+}
+
 void Sequence::fail(Status status) {
   CHECK(!status.ok());
+  if (pd_decode_preempted()) {
+    return;
+  }
   if (!sequence_params_.request_failure_state->status.has_value()) {
     sequence_params_.request_failure_state->status = std::move(status);
   }

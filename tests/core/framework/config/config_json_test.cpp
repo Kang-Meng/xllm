@@ -819,6 +819,21 @@ TEST(KVCacheStoreConfigTest, ReadsAndExportsRdmaDevices) {
             "mlx5_0,mlx5_1");
 }
 
+TEST(KVCacheStoreConfigTest, DecodeStoreMemoryOnlyIsOptIn) {
+  KVCacheStoreConfig config;
+  EXPECT_FALSE(config.decode_store_memory_only());
+  const JsonReader reader =
+      config::parse_json_string(R"json({"decode_store_memory_only":true})json");
+  config.from_json(reader);
+  EXPECT_TRUE(config.decode_store_memory_only());
+  nlohmann::ordered_json json = nlohmann::ordered_json::object();
+  config.append_config_json(json);
+  EXPECT_EQ(json.at("decode_store_memory_only"), true);
+  google::CommandLineFlagInfo info;
+  EXPECT_TRUE(
+      google::GetCommandLineFlagInfo("decode_store_memory_only", &info));
+}
+
 TEST(ConfigJsonTest, RegistersContextParallelCommandLineOptions) {
   google::CommandLineFlagInfo flag_info;
   EXPECT_TRUE(google::GetCommandLineFlagInfo("cp_size", &flag_info));

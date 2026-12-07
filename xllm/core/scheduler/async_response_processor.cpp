@@ -25,6 +25,7 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "common/metrics.h"
 #include "core/framework/config/service_config.h"
+#include "core/util/scope_guard.h"
 #include "framework/request/finish_reason.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
@@ -316,6 +317,9 @@ void AsyncResponseProcessor::process_stream_request(
                      request,
                      this,
                      indexes = std::move(indexes)]() {
+      if (request->pd_decode_preempted()) {
+        return;
+      }
       AUTO_COUNTER(responsing_latency_seconds_stream);
 
       RequestOutput req_output;
@@ -326,6 +330,9 @@ void AsyncResponseProcessor::process_stream_request(
         if (seq_output.has_value()) {
           req_output.outputs.push_back(std::move(seq_output.value()));
         }
+      }
+      if (request->pd_decode_preempted()) {
+        return;
       }
       const bool submitted = request->state().output_func(req_output);
       request->record_token_output(req_output, submitted);
@@ -371,6 +378,10 @@ void AsyncResponseProcessor::batch_process_stream_requests(
                      request,
                      indexes = std::move(indexes),
                      req_output = &request_outputs[i]]() mutable {
+      ScopeGuard generated([counter] { counter->decrement_count(); });
+      if (request->pd_decode_preempted()) {
+        return;
+      }
       AUTO_COUNTER(responsing_latency_seconds_stream);
       const absl::Time response_start_time = absl::Now();
 
@@ -398,7 +409,6 @@ void AsyncResponseProcessor::batch_process_stream_requests(
                 << absl::ToDoubleMilliseconds(absl::Now() -
                                               response_start_time);
       }
-      counter->decrement_count();
     };
     schedule_on_response_thread(*request, std::move(runnable));
   }
@@ -408,13 +418,29 @@ void AsyncResponseProcessor::batch_process_stream_requests(
                             requests = std::move(requests),
                             request_outputs =
                                 std::move(request_outputs)]() mutable {
-    auto& resp_callback = requests[0]->state().outputs_func;
     const absl::Time wait_start_time = absl::Now();
     counter->wait();
     const double wait_ms =
         absl::ToDoubleMilliseconds(absl::Now() - wait_start_time);
     const absl::Time rpc_start_time = absl::Now();
-    std::vector<bool> status_set = resp_callback(request_outputs);
+    size_t kept = 0;
+    for (size_t i = 0; i < requests.size(); ++i) {
+      if (requests[i]->pd_decode_preempted()) {
+        continue;
+      }
+      if (kept != i) {
+        requests[kept] = std::move(requests[i]);
+        request_outputs[kept] = std::move(request_outputs[i]);
+      }
+      ++kept;
+    }
+    if (kept == 0) {
+      return;
+    }
+    requests.resize(kept);
+    request_outputs.resize(kept);
+    std::vector<bool> status_set =
+        requests.front()->state().outputs_func(request_outputs);
     CHECK_EQ(status_set.size(), request_outputs.size());
     if (!request_outputs.empty() &&
         request_outputs[0].finished_on_prefill_instance) {

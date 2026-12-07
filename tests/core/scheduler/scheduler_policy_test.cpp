@@ -2742,6 +2742,24 @@ TEST(SchedulerPolicyTest,
   EXPECT_TRUE(finished.empty());
 }
 
+namespace {
+
+std::unique_ptr<AsyncResponseProcessor> make_decode_responses(
+    const std::vector<std::shared_ptr<Request>>& requests) {
+  for (const auto& request : requests) {
+    request->state().output_func = [](const RequestOutput&) { return true; };
+  }
+  FakeTokenizer tokenizer;
+  return std::make_unique<AsyncResponseProcessor>(
+      &tokenizer,
+      std::nullopt,
+      /*enable_service_routing=*/false,
+      /*disable_log_stats=*/true,
+      [](std::shared_ptr<Request>) {});
+}
+
+}  // namespace
+
 TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
@@ -2784,6 +2802,7 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  auto responses = make_decode_responses(requests);
   DecodeAdmission decode_admission(&block_manager_pool,
                                    DecodeAdmission::Options{});
   SchedulerState state{
@@ -2797,7 +2816,7 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
       .running_sequences_budgets = running_sequence_budgets,
       .kv_cache_manager = &block_manager_pool,
       .profile_manager = nullptr,
-      .response_processor = nullptr,
+      .response_processor = responses.get(),
       .model_args = model_args,
       .last_step_prefill = last_step_prefill,
       .options = options,
@@ -2816,12 +2835,9 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
 
   policy.schedule(state, budget, finished);
 
-  EXPECT_EQ(decode_restore_waiting.size(), 1u);
-  ASSERT_FALSE(decode_restore_waiting.empty());
-  EXPECT_EQ(decode_restore_waiting.front().request.get(), requests[2].get());
-  EXPECT_TRUE(requests[2]->preempted());
-  EXPECT_TRUE(requests[2]->sequences().front()->is_prefill_stage());
-  EXPECT_FALSE(requests[1]->preempted());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_TRUE(requests[2]->pd_decode_preempted());
+  EXPECT_FALSE(requests[1]->finished());
   EXPECT_EQ(decode_queue.size(), 2u);
   ASSERT_FALSE(decode_queue.empty());
   EXPECT_EQ(decode_queue.top().get(), requests[0].get());
@@ -2840,8 +2856,8 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   };
   policy.schedule(state, pending_budget, finished);
 
-  EXPECT_EQ(decode_restore_waiting.size(), 1u);
-  EXPECT_FALSE(requests[1]->preempted());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_FALSE(requests[1]->finished());
   EXPECT_EQ(decode_queue.size(), 2u);
   EXPECT_EQ(decode_queue.back().get(), requests[1].get());
   EXPECT_EQ(pending_budget.num_preempted_requests, 0u);
@@ -2856,13 +2872,15 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   };
   policy.schedule(state, released_budget, finished);
 
-  EXPECT_EQ(decode_restore_waiting.size(), 2u);
-  EXPECT_TRUE(requests[1]->preempted());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_TRUE(prefill_queue.empty());
+  EXPECT_TRUE(requests[2]->pd_decode_preempted());
+  EXPECT_TRUE(requests[1]->pd_decode_preempted());
   EXPECT_EQ(decode_queue.size(), 1u);
   EXPECT_EQ(released_budget.num_preempted_requests, 1u);
 }
 
-TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
+TEST(SchedulerPolicyTest, RetriesBlockedDecodeAfterVictimFails) {
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2907,6 +2925,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  auto responses = make_decode_responses(requests);
   DecodeAdmission decode_admission(&block_manager_pool,
                                    DecodeAdmission::Options{});
   SchedulerState state{
@@ -2920,7 +2939,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
       .running_sequences_budgets = running_sequence_budgets,
       .kv_cache_manager = &block_manager_pool,
       .profile_manager = nullptr,
-      .response_processor = nullptr,
+      .response_processor = responses.get(),
       .model_args = model_args,
       .last_step_prefill = last_step_prefill,
       .options = options,
@@ -2939,8 +2958,9 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
 
   policy.schedule(state, initial_budget, finished);
 
-  ASSERT_EQ(decode_restore_waiting.size(), 1u);
-  EXPECT_EQ(decode_restore_waiting.front().request.get(), requests[1].get());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_TRUE(prefill_queue.empty());
+  EXPECT_TRUE(requests[1]->pd_decode_preempted());
   EXPECT_EQ(decode_queue.size(), 1u);
   EXPECT_EQ(decode_queue.top().get(), requests[0].get());
   EXPECT_TRUE(running_sequences.empty());
@@ -2958,13 +2978,13 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
 
   ASSERT_EQ(running_sequences.size(), 1u);
   EXPECT_EQ(running_sequences.front(), blocked);
-  ASSERT_EQ(decode_restore_waiting.size(), 1u);
-  EXPECT_EQ(decode_restore_waiting.front().request.get(), requests[1].get());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_TRUE(prefill_queue.empty());
+  EXPECT_TRUE(requests[1]->pd_decode_preempted());
   EXPECT_TRUE(decode_queue.empty());
 }
 
-TEST(SchedulerPolicyTest,
-     DecodeFirstRetriesBlockedDecodeBeforeRestoringVictim) {
+TEST(SchedulerPolicyTest, DecodeFirstRetriesBlockedDecodeAfterVictimFails) {
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -3009,6 +3029,7 @@ TEST(SchedulerPolicyTest,
   std::vector<size_t> running_sequence_budgets;
   bool last_step_prefill = false;
   ModelArgs model_args;
+  auto responses = make_decode_responses(requests);
   DecodeAdmission decode_admission(&block_manager_pool,
                                    DecodeAdmission::Options{});
   SchedulerState state{
@@ -3022,7 +3043,7 @@ TEST(SchedulerPolicyTest,
       .running_sequences_budgets = running_sequence_budgets,
       .kv_cache_manager = &block_manager_pool,
       .profile_manager = nullptr,
-      .response_processor = nullptr,
+      .response_processor = responses.get(),
       .model_args = model_args,
       .last_step_prefill = last_step_prefill,
       .options = options,
@@ -3041,8 +3062,9 @@ TEST(SchedulerPolicyTest,
 
   policy.schedule(state, initial_budget, finished);
 
-  ASSERT_EQ(decode_restore_waiting.size(), 1u);
-  EXPECT_EQ(decode_restore_waiting.front().request.get(), requests[1].get());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_TRUE(prefill_queue.empty());
+  EXPECT_TRUE(requests[1]->pd_decode_preempted());
   EXPECT_EQ(decode_queue.size(), 1u);
   EXPECT_EQ(decode_queue.top().get(), requests[0].get());
   EXPECT_TRUE(running_sequences.empty());
@@ -3060,8 +3082,9 @@ TEST(SchedulerPolicyTest,
 
   ASSERT_EQ(running_sequences.size(), 1u);
   EXPECT_EQ(running_sequences.front(), blocked);
-  ASSERT_EQ(decode_restore_waiting.size(), 1u);
-  EXPECT_EQ(decode_restore_waiting.front().request.get(), requests[1].get());
+  EXPECT_TRUE(decode_restore_waiting.empty());
+  EXPECT_TRUE(prefill_queue.empty());
+  EXPECT_TRUE(requests[1]->pd_decode_preempted());
   EXPECT_TRUE(decode_queue.empty());
 }
 
@@ -4370,44 +4393,6 @@ TEST(DecodeRestoreTest, RestoreKeepsDecodeReserve) {
   }
 }
 
-TEST(DecodeRestoreTest, PreemptedInflightRestoreReturnsToQueueFront) {
-  HostRestoreConfig config;
-  HostRestoreBlockPool pool(/*num_blocks=*/8, /*dp_size=*/1);
-  ContinuousScheduler::Options options =
-      make_restore_options(/*token_budget=*/17, /*dp_size=*/1);
-  options.max_tokens_per_chunk_for_prefill() = 16;
-  DecodeFirstPolicy policy(decode_first_mode(), options);
-  RestoreHarness harness(&pool, options);
-  auto decode = make_running_decode(pool, 47, 64, /*dp_rank=*/0);
-  harness.decode_queue().push(decode);
-  auto inflight = make_restore_waiter(48, 8, /*dp_rank=*/0);
-  harness.add_waiter(inflight);
-
-  harness.schedule(policy, 17);
-  ASSERT_EQ(harness.running_sequences().size(), 2u);
-  ASSERT_EQ(harness.running_sequences()[1], inflight->sequences()[0].get());
-  harness.advance();
-  ASSERT_TRUE(inflight->sequences()[0]->is_chunked_prefill_stage());
-
-  // The decode crosses into a new block while every free block is held.
-  decode->sequences()[0]->append_token(Token(2));
-  const int32_t free_blocks = static_cast<int32_t>(pool.num_free_blocks()[0]);
-  ASSERT_GT(free_blocks, 0);
-  auto held = hold_blocks(pool, free_blocks, /*dp_rank=*/0);
-  auto later = make_restore_waiter(32, 8, /*dp_rank=*/0);
-  harness.add_waiter(later);
-  harness.schedule(policy, 17);
-
-  EXPECT_EQ(harness.running_sequences(),
-            (std::vector<Sequence*>{decode->sequences()[0].get()}));
-  ASSERT_EQ(harness.waiting().size(), 2u);
-  EXPECT_EQ(harness.waiting()[0].request, inflight);
-  EXPECT_EQ(harness.waiting()[1].request, later);
-  EXPECT_TRUE(inflight->preempted());
-  EXPECT_FALSE(inflight->sequences()[0]->kv_state().has_any_blocks());
-  EXPECT_TRUE(harness.chunk_queue().empty());
-}
-
 TEST(DecodeRestoreTest, PrefillFirstContinuesInflightRestoreFirst) {
   HostRestoreConfig config;
   HostRestoreBlockPool pool(/*num_blocks=*/32, /*dp_size=*/1);
@@ -4434,42 +4419,6 @@ TEST(DecodeRestoreTest, PrefillFirstContinuesInflightRestoreFirst) {
             (std::vector<Sequence*>{first->sequences()[0].get()}));
   ASSERT_EQ(harness.waiting().size(), 1u);
   EXPECT_EQ(harness.waiting().front().request, next);
-}
-
-TEST(DecodeRestoreTest, ServedBlockedDecodeNoLongerHoldsRestore) {
-  HostRestoreConfig config;
-  HostRestoreBlockPool pool(/*num_blocks=*/8, /*dp_size=*/1);
-  ContinuousScheduler::Options options =
-      make_restore_options(/*token_budget=*/256, /*dp_size=*/1);
-  BatchMode mode{.enable_mix_batch = false,
-                 .enable_chunked_prefill = true,
-                 .priority_strategy = "fcfs"};
-  PrefillFirstPolicy policy(mode, options);
-  RestoreHarness harness(&pool, options);
-  // `first` crosses into a third block; `victim` still fits in two.
-  auto first = make_running_decode(pool, 32, 64, /*dp_rank=*/0);
-  auto victim = make_running_decode(pool, 31, 64, /*dp_rank=*/0);
-  // push() inserts at the head: `first` is scheduled first, `victim` is the
-  // preemption candidate at the back.
-  harness.decode_queue().push(victim);
-  harness.decode_queue().push(first);
-  const int32_t free_blocks = static_cast<int32_t>(pool.num_free_blocks()[0]);
-  auto held = hold_blocks(pool, free_blocks, /*dp_rank=*/0);
-
-  harness.schedule(policy, 256);
-  ASSERT_EQ(harness.running_sequences(),
-            (std::vector<Sequence*>{first->sequences()[0].get()}));
-  ASSERT_EQ(harness.waiting().size(), 1u);
-  harness.advance();
-
-  // `first` got its block by preempting `victim`, so once room frees up the
-  // restore no longer waits behind it.
-  pool.deallocate(held.get());
-  harness.schedule(policy, 256);
-
-  EXPECT_EQ(harness.running_sequences(),
-            (std::vector<Sequence*>{victim->sequences()[0].get()}));
-  EXPECT_TRUE(harness.waiting().empty());
 }
 
 TEST(DecodeRestoreTest, ComputesDecodeRankLoad) {
@@ -4627,8 +4576,11 @@ void check_best_of_schedule(int32_t prompt_length,
     ProfileManager profile(&profile_engine, profile_options);
     harness.state().profile_manager = &profile;
     FakeTokenizer tokenizer;
-    AsyncResponseProcessor responses(
-        &tokenizer, std::nullopt, false, true, [](std::shared_ptr<Request>) {});
+    AsyncResponseProcessor responses(&tokenizer,
+                                     std::nullopt,
+                                     /*enable_service_routing=*/false,
+                                     /*disable_log_stats=*/true,
+                                     [](std::shared_ptr<Request>) {});
     harness.state().response_processor = &responses;
     auto request = make_metadata_best_of(
         prompt_length, media_end, metadata_only, finished_source);

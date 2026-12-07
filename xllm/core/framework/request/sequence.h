@@ -20,6 +20,7 @@ limitations under the License.
 #include <folly/futures/Future.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -78,7 +79,11 @@ enum class CacheAllocationMode : uint8_t {
   DECODE_RECEIVE,
 };
 
+// Shared by every sequence in a request, including overlap batches.
+const std::optional<Status>& pd_decode_preemption_error();
+
 struct RequestFailureState final {
+  std::atomic<bool> pd_decode_preempted{false};
   std::optional<Status> status;
   // The request's PUSH transfer ended without proof that the destination
   // buffers stopped being written. Releasing its Decode reservation must lease
@@ -371,8 +376,14 @@ class Sequence final {
   }
 
   FinishReason finish_reason() const { return finish_reason_; }
+  bool pd_decode_preempted() const {
+    return sequence_params_.request_failure_state->pd_decode_preempted.load(
+        std::memory_order_acquire);
+  }
   const std::optional<Status>& error_status() const {
-    return sequence_params_.request_failure_state->status;
+    return pd_decode_preempted()
+               ? pd_decode_preemption_error()
+               : sequence_params_.request_failure_state->status;
   }
   bool kv_push_unsafe() const {
     return sequence_params_.request_failure_state->kv_push_unsafe;

@@ -369,14 +369,16 @@ void UnifiedPolicy::schedule_from_unified_queue(
                 ->kv_state()
                 .kv_cache_tokens_num() != 0) {
           ++budget.num_preempted_requests;
-          clear_mtp_bootstrap(request_to_preempt.get(), state);
-          state.kv_cache_manager->deallocate(request_to_preempt.get());
           auto prev = preempt_iterator;
           preempt_iterator--;
           unified.erase(prev);
-          request_to_preempt->set_preempted();
-          mark_dp_waiting(request_to_preempt, state);
-          preempted_request_vec.push_back(request_to_preempt);
+          if (!fail_preempted_pd_decode(request_to_preempt, state)) {
+            clear_mtp_bootstrap(request_to_preempt.get(), state);
+            state.kv_cache_manager->deallocate(request_to_preempt.get());
+            request_to_preempt->set_preempted();
+            mark_dp_waiting(request_to_preempt, state);
+            preempted_request_vec.push_back(request_to_preempt);
+          }
           find_preempt = true;
           break;
         } else {

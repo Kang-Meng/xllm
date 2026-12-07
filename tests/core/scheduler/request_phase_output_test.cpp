@@ -246,6 +246,22 @@ TEST(RequestPhaseOutputTest, TerminalCompletionDoesNotOvertakeBatchedStream) {
   processor.process_stream_requests(requests);
   ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
+  // While the RPC worker is blocked by the first stream, queue another
+  // stream and evict it. Its pending output must never reach the callback.
+  auto evicted = make_request(/*max_tokens=*/2,
+                              /*stream=*/true,
+                              /*overlap=*/false,
+                              "evicted");
+  commit_token(*evicted, /*token=*/66, /*milliseconds=*/30);
+  evicted->state().outputs_func =
+      [](const std::vector<RequestOutput>& outputs) {
+        ADD_FAILURE() << "Preempted Decode output reached the RPC callback";
+        return std::vector<bool>(outputs.size(), true);
+      };
+  requests = {evicted};
+  processor.process_stream_requests(requests);
+  EXPECT_TRUE(evicted->mark_pd_decode_preempted());
+  EXPECT_TRUE(evicted->sequences().front()->error_status().has_value());
   processor.process_completed_request(request);
   EXPECT_EQ(terminal.wait_for(std::chrono::milliseconds(100)),
             std::future_status::timeout);

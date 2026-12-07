@@ -47,6 +47,7 @@ class KVCacheStoreConfig final {
          "layers_wise_copy_batchs",
          "max_host_memory_utilization",
          "store_memory_utilization",
+         "decode_store_memory_only",
          "store_protocol",
          "store_rdma_devices",
          "store_master_server_address",
@@ -72,6 +73,7 @@ class KVCacheStoreConfig final {
 
   PROPERTY(double, max_host_memory_utilization) = 0.0;
   PROPERTY(double, store_memory_utilization) = 0.0;
+  PROPERTY(bool, decode_store_memory_only) = false;
 
   PROPERTY(std::string, store_protocol) = "tcp";
 

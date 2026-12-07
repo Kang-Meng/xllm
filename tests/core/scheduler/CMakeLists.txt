@@ -45,10 +45,11 @@ cc_test(
     GTest::gtest_main
     $<$<BOOL:${USE_NPU}>:nnopbase>
 )
-# BatchFactory fixes DP size on first use; keep DP=2 restore scenarios isolated.
+# BatchFactory fixes DP size on first use; keep DP=2 Decode scenarios isolated.
 cc_test(
   NAME
     pd_decode_restore_test
+  CPU_ONLY
   SRCS
     pd_decode_restore_test.cpp
   DEPS

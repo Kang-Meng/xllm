@@ -1172,8 +1172,32 @@ void SchedulerPolicy::forget_inflight_restore(const Request* request) {
       inflight_restores_.end());
 }
 
+bool SchedulerPolicy::fail_preempted_pd_decode(
+    const std::shared_ptr<Request>& request,
+    SchedulerState& state) {
+  if (!state.options.enable_disagg_pd() ||
+      state.options.instance_role() != InstanceRole::DECODE) {
+    return false;
+  }
+  // Stop overlap output without writing Sequence fields a response thread
+  // may still be reading while detokenizing the previous step.
+  if (!request->mark_pd_decode_preempted()) {
+    return true;
+  }
+  forget_inflight_restore(request.get());
+  remove_dp_request(request, state);
+  clear_mtp_bootstrap(request.get(), state);
+  state.kv_cache_manager->deallocate(request.get());
+  state.response_processor->process_failed_request(
+      request, pd_decode_preemption_error().value());
+  return true;
+}
+
 void SchedulerPolicy::requeue_preempted(const std::shared_ptr<Request>& request,
                                         SchedulerState& state) {
+  if (fail_preempted_pd_decode(request, state)) {
+    return;
+  }
   const bool inflight = is_inflight_restore(request.get());
   forget_inflight_restore(request.get());
   enqueue_decode_restore(request, state, /*to_front=*/inflight);
@@ -1492,8 +1516,12 @@ void SchedulerPolicy::schedule_decode_from_queue(
           LOG(ERROR) << "Beam strict scheduling allocation failed. "
                      << "request_id=" << request->request_id()
                      << ", beam=" << request->check_beam_search();
-          state.kv_cache_manager->deallocate(request.get());
           queue->pop_top();
+          if (fail_preempted_pd_decode(request, state)) {
+            ++budget.num_preempted_requests;
+            continue;
+          }
+          state.kv_cache_manager->deallocate(request.get());
           request->set_preempted();
           mark_dp_waiting(request, state);
           state.prefill_queue.push(request);
@@ -1667,8 +1695,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
       std::shared_ptr<Request> request_to_preempt = queue->back();
       if (request_to_preempt.get() != request.get()) {
         ++budget.num_preempted_requests;
-        requeue_preempted(request_to_preempt, state);
         queue->pop_back();
+        requeue_preempted(request_to_preempt, state);
         if (state.kv_cache_manager->has_pending_async_block_release()) {
           return;
         }

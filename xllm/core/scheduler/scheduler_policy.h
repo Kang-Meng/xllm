@@ -184,6 +184,10 @@ class SchedulerPolicy {
 
  protected:
   // ===== Common phases (internal) =====
+  // A pure PD Decode instance cannot replay an evicted request locally.
+  bool fail_preempted_pd_decode(const std::shared_ptr<Request>& request,
+                                SchedulerState& state);
+
   // Skip connection polling only when this request was polled in the same
   // collection pass. Terminal state is still checked again before retirement.
   bool collect_terminal(std::shared_ptr<Request>& request,
