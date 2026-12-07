@@ -57,9 +57,14 @@ Worker::Worker(const ParallelArgs& parallel_args,
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
       impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-#if !defined(USE_NPU) && !defined(USE_MLU)
+#if defined(USE_MUSA)
+      CHECK(ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl()))
+          << "MUSA DFlash2 requires --model_impl=python_v2.";
+#elif !defined(USE_NPU) && !defined(USE_MLU)
       LOG(FATAL)
-          << "DFlash2 speculative decoding is only supported on NPU and MLU.";
+          << "DFlash2 speculative decoding is only supported on NPU, MLU and "
+             "MUSA.";
 #endif
       impl_ =
           new DFlash2WorkerImpl(parallel_args, device, options, worker_type);

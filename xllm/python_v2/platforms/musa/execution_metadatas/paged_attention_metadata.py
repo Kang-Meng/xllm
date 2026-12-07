@@ -153,7 +153,7 @@ class PagedAttentionMetadataBuilder:
             cu = torch.tensor(boundaries, dtype=torch.int32, device=device)
         if cu.shape != (len(widths) + 1,):
             raise ValueError("Paged attention cumulative query boundaries have invalid shape")
-        return PagedAttentionMetadata(
+        return self.metadata_type(
             self._caches,
             metadata.slot_mapping.to(torch.int32).contiguous(),
             None if block_table is None else block_table.to(torch.int32).contiguous(),
@@ -179,7 +179,7 @@ class PagedAttentionMetadataBuilder:
         if rows % width:
             raise ValueError("Paged attention graph capacities must contain complete queries")
         requests = rows // width
-        return PagedAttentionMetadata(
+        return self.metadata_type(
             self._caches,
             torch.full((rows,), -1, dtype=torch.int32, device=device),
             torch.zeros(requests, self._max_blocks, dtype=torch.int32, device=device),

@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -117,6 +117,12 @@ bool supports_block_diffusion_draft(std::string_view algorithm,
            (SpeculativeConfig::is_dspark_algorithm(algorithm) &&
             util::is_deepseek_v41_model_type(model_type));
   }
+  if (Platform::is_musa()) {
+    return SpeculativeConfig::is_dflash2_algorithm(algorithm) &&
+           model_type == "qwen3" &&
+           ModelConfig::is_python_v2_model_impl(
+               ModelConfig::get_instance().model_impl());
+  }
   return false;
 }
 
@@ -226,7 +232,8 @@ void configure_block_diffusion_draft(ModelArgs& args,
   const bool v41_draft =
       is_deepseek_v41_dspark && (python_model_impl || Platform::is_mlu());
   const bool is_python_qwen3_pipeline =
-      Platform::is_npu() && python_model_impl && args.model_type() == "qwen3";
+      (Platform::is_npu() || Platform::is_musa()) && python_model_impl &&
+      args.model_type() == "qwen3";
   std::string draft_model_type = std::string(kDFlashDraftModelType);
   if (is_dspark) {
     draft_model_type = std::string(kDSparkDraftModelType);

@@ -30,7 +30,7 @@ from xllm.python_v2.model_executor.execution_context import (
 )
 from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
 from xllm.python_v2.model_executor.model_input import ModelInput
-from xllm.python_v2.model_executor.model_output import StageOutput
+from xllm.python_v2.model_executor.model_output import DraftCandidates, DraftDecoderOutput, ModelOutput, StageOutput
 from xllm.python_v2.model_executor.runner import RunnerConfig
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
@@ -50,6 +50,59 @@ class _GraphEntry:
     contexts: dict[type[object], object]
     graph: CapturedGraph
     output: StageOutput
+
+
+def _trim_tensor(value: torch.Tensor | None, rows: int) -> torch.Tensor | None:
+    return None if value is None else value[:rows]
+
+
+def _trim_candidates(
+    candidates: DraftCandidates | None,
+    requests: int,
+) -> DraftCandidates | None:
+    if candidates is None:
+        return None
+    return DraftCandidates(
+        token_ids=candidates.token_ids[:requests],
+        edge_logits=candidates.edge_logits[:requests],
+    )
+
+
+def _trim_graph_output(
+    output: StageOutput,
+    inputs: ModelInput,
+    query_width: int,
+) -> StageOutput:
+    """Hide graph bucket rows before output leaves the MUSA backend."""
+    batch = inputs.input_batch
+    token_count = batch.num_tokens
+    request_count = 0 if batch.is_dummy else batch.num_reqs
+    proposal_rows = request_count * max(query_width - 1, 0)
+    if isinstance(output, DraftDecoderOutput):
+        return replace(
+            output,
+            hidden_states=output.hidden_states[:token_count],
+            candidates=_trim_candidates(output.candidates, request_count),
+            proposal_logits=_trim_tensor(output.proposal_logits, proposal_rows),
+            token_logits=_trim_tensor(output.token_logits, token_count),
+        )
+    if isinstance(output, ModelOutput):
+        proposal = output.draft_proposal
+        if proposal is not None:
+            proposal = replace(
+                proposal,
+                token_ids=proposal.token_ids[:request_count],
+                draft_probs=_trim_tensor(proposal.draft_probs, request_count),
+            )
+        return replace(
+            output,
+            draft_proposal=proposal,
+            draft_confidence_probs=_trim_tensor(output.draft_confidence_probs, request_count),
+            hidden_states=_trim_tensor(output.hidden_states, token_count),
+        )
+    if isinstance(output, tuple):
+        return tuple(value[:token_count] for value in output)
+    return output[:token_count]
 
 
 class MusaGraphRunner:
@@ -118,14 +171,16 @@ class MusaGraphRunner:
         batch = inputs.input_batch
         width = self.config.query_width
         verify = bool(getattr(inputs.metadata, "is_spec_verify", False))
+        proposal = bool(getattr(inputs.metadata, "use_dflash_proposal_attention", False))
         eligible = (
-            verify == (width > 1)
+            verify == (width > 1 and not bool(self.config.model_config.get("is_draft_engine", False)))
             and inputs.positions.shape[-1] == batch.num_tokens
             and batch.num_tokens > 0
             and (batch.is_dummy or batch.num_tokens == batch.num_reqs * width)
             and batch.num_scheduled_tokens == (width,) * batch.num_reqs
             and (
                 verify
+                or proposal
                 or (
                     not any(batch.is_prefilling)
                     and not getattr(inputs.metadata, "is_prefill", False)
@@ -296,12 +351,8 @@ class MusaGraphRunner:
             output = forward()
         return graph, output
 
-    @staticmethod
-    def _trim(output: StageOutput, inputs: ModelInput) -> StageOutput:
-        rows = inputs.input_batch.num_tokens
-        if isinstance(output, tuple):
-            return tuple(value[:rows] for value in output)
-        return output[:rows]
+    def _trim(self, output: StageOutput, inputs: ModelInput) -> StageOutput:
+        return _trim_graph_output(output, inputs, self.config.query_width)
 
     def warmup(self, inputs: ModelInput) -> StageOutput:
         key, rows = self._entry_spec(inputs)
@@ -309,6 +360,11 @@ class MusaGraphRunner:
             entry = self._entries.get(key)
             if entry is None:
                 entry = self._capture_entry(inputs, key, rows)
+            else:
+                self._update(entry, inputs)
+            snapshots = self._snapshot_states(entry.contexts)
+            entry.graph.replay()
+            self._restore_states(snapshots)
             self.last_graph_rows = rows
             return self._trim(entry.output, inputs)
 

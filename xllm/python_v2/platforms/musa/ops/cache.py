@@ -20,6 +20,24 @@ from dataclasses import dataclass
 import torch
 
 
+def reshape_paged_cache(
+    slot_mapping: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+) -> None:
+    if keys.device.type == "musa":
+        from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import reshape_paged_cache as store
+
+        store(slot_mapping, keys, values, key_cache, value_cache)
+        return
+    valid = slot_mapping >= 0
+    slots = slot_mapping[valid].to(torch.long)
+    key_cache.view(-1, *key_cache.shape[2:]).index_copy_(0, slots, keys[valid])
+    value_cache.view(-1, *value_cache.shape[2:]).index_copy_(0, slots, values[valid])
+
+
 @dataclass(frozen=True, slots=True)
 class LayerCache:
     """Named cache slots for one hybrid-attention decoder layer."""

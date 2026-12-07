@@ -29,6 +29,7 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.registrations import DFLASH2_REGISTRATION, QWEN3_5_MTP_REGISTRATION
 
 
 def _optional(value: object) -> torch.Tensor | None:
@@ -160,15 +161,21 @@ class MusaExecutor:
         if speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be non-negative")
         is_draft = bool(config.get("is_draft_engine", False))
-        if is_draft and str(config.get("model_type")) not in ("qwen3_5_mtp", "Qwen3_5MtpForCausalLM"):
-            raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP drafts only")
+        is_dflash2 = str(config.get("model_type")) in DFLASH2_REGISTRATION.model_types
+        if is_draft and not is_dflash2 and str(config.get("model_type")) not in QWEN3_5_MTP_REGISTRATION.model_types:
+            raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP and DFlash2 drafts only")
         if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
             raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
+        default_width = model.draft_query_width if is_dflash2 else (1 if is_draft else speculative_tokens + 1)
         query_width = int(
-            config.get("decode_tokens_per_req", config.get("query_width", 1 if is_draft else speculative_tokens + 1))
+            config.get(
+                "decode_tokens_per_req", config.get("query_width", config.get("draft_query_width", default_width))
+            )
         )
-        if query_width <= 0 or (is_draft and query_width != 1):
+        if query_width <= 0 or (is_draft and not is_dflash2 and query_width != 1):
             raise ValueError("MTP drafts require single-token decode; target query width must be positive")
+        if is_dflash2 and (not is_draft or query_width != model.draft_query_width):
+            raise ValueError("DFlash2 requires a draft engine with the model's complete query block")
         config["query_width"] = query_width
         device_type = str(config["device"]).split(":", 1)[0]
         if device_type not in ("cpu", "musa"):

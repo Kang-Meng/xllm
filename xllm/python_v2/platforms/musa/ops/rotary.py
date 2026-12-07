@@ -19,6 +19,56 @@ from collections.abc import Sequence
 import torch
 import torch.nn as nn
 
+from xllm.python_v2.platforms.musa.ops.normalization import rms_norm
+
+
+def fused_qk_norm_rope(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cache: torch.Tensor,
+    positions: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    *,
+    cos: torch.Tensor | None = None,
+    sin: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    sizes = (num_heads * head_dim, num_kv_heads * head_dim, num_kv_heads * head_dim)
+    if qkv.device.type == "musa":
+        if cos is not None or sin is not None:
+            raise ValueError("MUSA fused QK RoPE requires the rotary cache and position ids")
+        fused = torch.ops.xllm_ops.fused_qk_norm_rope(
+            qkv,
+            num_heads,
+            num_kv_heads,
+            num_kv_heads,
+            head_dim,
+            eps,
+            q_weight,
+            k_weight,
+            cache,
+            False,
+            positions,
+        )
+        q, k, v = fused.split(sizes, dim=-1)
+        return q.view(-1, num_heads, head_dim), k.view(-1, num_kv_heads, head_dim), v.view(-1, num_kv_heads, head_dim)
+    q, k, v = qkv.split(sizes, dim=-1)
+    q = rms_norm(q.reshape(-1, num_heads, head_dim), q_weight, eps)
+    k = rms_norm(k.reshape(-1, num_kv_heads, head_dim), k_weight, eps)
+    if cos is None or sin is None:
+        half_cos, half_sin = cache.index_select(0, positions.to(torch.long)).chunk(2, dim=-1)
+        cos = torch.cat((half_cos, half_cos), dim=-1).unsqueeze(1)
+        sin = torch.cat((half_sin, half_sin), dim=-1).unsqueeze(1)
+
+    def rotate(value: torch.Tensor) -> torch.Tensor:
+        first, second = value.chunk(2, dim=-1)
+        return value * cos + torch.cat((-second, first), dim=-1) * sin
+
+    return rotate(q), rotate(k), v.reshape(-1, num_kv_heads, head_dim)
+
 
 class PartialRotaryEmbedding(nn.Module):
     """Rotary table that applies RoPE to a leading slice of each head."""

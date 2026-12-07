@@ -16,10 +16,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.execution_pipeline import PipelineBuildContext
 from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
@@ -122,9 +125,16 @@ def _pipeline(
     capture: Callable[[Callable[[], StageOutput]], tuple[_CpuCapturedGraph, StageOutput]] | None = None,
     *,
     graph_capture_sizes: tuple[int, ...] = (),
+    platform: str = "npu",
 ) -> DFlash2ExecutionPipeline:
-    candidate_builder = DFlash2CandidateMetadataBuilder(4, 2)
-    return create_dflash2_pipeline(
+    candidate_module = import_module(
+        f"xllm.python_v2.platforms.{platform}.execution_metadatas.dflash2_candidate_metadata"
+    )
+    pipeline_module = import_module(f"xllm.python_v2.platforms.{platform}.pipelines.dflash2_pipeline")
+    factory_module = import_module(f"xllm.python_v2.platforms.{platform}.runners.factory")
+    factory = getattr(factory_module, "NpuRunnerBackendFactory" if platform == "npu" else "MusaRunnerBackendFactory")
+    candidate_builder = candidate_module.DFlash2CandidateMetadataBuilder(4, 2)
+    return pipeline_module.create_dflash2_pipeline(
         PipelineBuildContext(
             config={"draft_query_width": 4, "dflash2_selector_top_k": 2},
             models={"draft": model},
@@ -132,11 +142,12 @@ def _pipeline(
             pipeline_builders=(candidate_builder,),
             runner_config=RunnerConfig(
                 torch.device("cpu"),
+                model_config={"is_draft_engine": True},
                 enable_graph=capture is not None,
                 max_seqs_per_batch=4,
                 graph_capture_sizes=graph_capture_sizes,
             ),
-            backend_factory=NpuRunnerBackendFactory(capture),
+            backend_factory=factory(capture),
         )
     )
 
@@ -162,6 +173,31 @@ def test_dflash2_pipeline_selects_one_candidate_path_per_request() -> None:
     assert output.draft_proposal.token_ids.shape == (2, 3)
     assert output.draft_proposal.draft_probs is None
     assert model.calls == ["backbone", "logits", "selector"]
+
+
+def test_dflash2_warmup_materializes_proposal_before_target_verification() -> None:
+    def capture(forward: Callable[[], StageOutput]) -> tuple[_CpuCapturedGraph, StageOutput]:
+        output = forward()
+        assert isinstance(output, ModelOutput) and output.draft_proposal is not None
+        output.draft_proposal.token_ids.fill_(-1)
+
+        class DeferredGraph(_CpuCapturedGraph):
+            def replay(self) -> None:
+                value = forward()
+                assert isinstance(value, ModelOutput) and value.draft_proposal is not None
+                output.draft_proposal.token_ids.copy_(value.draft_proposal.token_ids)
+
+        return DeferredGraph(), output
+
+    pipeline = _pipeline(_DraftModel(), capture, graph_capture_sizes=(8,), platform="musa")
+    inputs = _inputs()
+    for offset in (0, 1):
+        tokens = inputs.input_ids + offset
+        current = replace(inputs, input_ids=tokens, input_batch=replace(inputs.input_batch, input_ids=tokens))
+        expected = _pipeline(_DraftModel(), platform="musa").execute(current)
+        actual = pipeline.warmup_one(current)
+        assert isinstance(actual, ModelOutput) and actual.draft_proposal is not None
+        torch.testing.assert_close(actual.draft_proposal.token_ids, expected.draft_proposal.token_ids)
 
 
 def test_dflash2_dflash2_candidate_metadata_keeps_addresses_and_resets_padding() -> None:
@@ -201,19 +237,46 @@ def test_dflash2_rejects_non_greedy_draft_sampling() -> None:
         _pipeline(_DraftModel()).execute(inputs)
 
 
-def test_dflash2_proposal_graph_executes_independently_of_eager_decoder() -> None:
+@pytest.mark.parametrize("platform", ("npu", "musa"))
+def test_dflash2_proposal_graph_executes_independently_of_eager_decoder(platform: str) -> None:
     model = _DraftModel()
 
     def capture(forward: Callable[[], StageOutput]) -> tuple[_CpuCapturedGraph, StageOutput]:
         return _CpuCapturedGraph(), forward()
 
-    pipeline = _pipeline(model, capture, graph_capture_sizes=(8,))
+    pipeline = _pipeline(model, capture, graph_capture_sizes=(16,), platform=platform)
     pipeline.warmup(_inputs())
     pipeline.validate_graph_capture()
     output = pipeline.execute(_inputs())
 
     assert isinstance(output, ModelOutput)
     assert pipeline.decoder_runner.execution_mode == "eager"
+    assert pipeline.proposal_runner.execution_mode == "graph"
+    assert output.draft_proposal.token_ids.shape == (2, 3)
+
+
+def test_dflash2_graph_trims_decoder_blocks_marked_as_chunked_prefill() -> None:
+    class GraphDraftModel(_DraftModel):
+        def can_execute_graph(self, inputs: ModelInput) -> bool:
+            return True
+
+    def capture(forward: Callable[[], StageOutput]) -> tuple[_CpuCapturedGraph, StageOutput]:
+        return _CpuCapturedGraph(), forward()
+
+    pipeline = _pipeline(GraphDraftModel(), capture, graph_capture_sizes=(16,), platform="musa")
+    inputs = _inputs()
+    inputs = replace(
+        inputs,
+        input_batch=replace(inputs.input_batch, is_prefilling=(True, True)),
+        metadata=SimpleNamespace(is_chunked_prefill=True, use_dflash_proposal_attention=True),
+    )
+    decoded = pipeline.decoder_runner.warmup(inputs)
+    assert decoded.hidden_states.shape == (8, 4)
+    assert decoded.candidates.token_ids.shape == (2, 3, 2)
+    pipeline.warmup(inputs)
+    output = pipeline.execute(inputs)
+    assert output.draft_proposal.token_ids.shape == (2, 3)
+    assert pipeline.decoder_runner.execution_mode == "graph"
     assert pipeline.proposal_runner.execution_mode == "graph"
 
 
@@ -265,15 +328,46 @@ def test_dflash2_config_derives_block_size_from_runtime_width() -> None:
     assert parsed.dflash2_block_size == 8
 
 
-def test_dflash2_registration_builds_nested_checkpoint_config() -> None:
-    initialize_runtime("npu")
-    registration = get_pipeline_registration("npu", "DFlash2DraftModel")
-    assert registration.pipeline_factory is create_dflash2_pipeline
-    assert PlannedPagedAttentionMetadataBuilder in registration.models[0].metadata_builder_classes
-    assert DFlash2CandidateMetadataBuilder in registration.metadata_builder_classes
+@pytest.mark.parametrize("top_k", (32, 64))
+def test_dflash2_config_warns_for_unfused_selector(top_k: int, caplog: pytest.LogCaptureFixture) -> None:
+    model_module = import_module("xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2")
+    config = _dflash2_config()
+    config["vocab_size"] = 64
+    config["dflash_config"]["selector_top_k"] = top_k
+    parsed = model_module.DFlash2Qwen3Config.from_dict(config)
+    logger.addHandler(caplog.handler)
+    try:
+        parsed.validate()
+    finally:
+        logger.removeHandler(caplog.handler)
 
-    executor = ModelExecutor.from_config({"model_type": "DFlash2DraftModel", **_dflash2_config()})
-    assert isinstance(executor.pipeline, DFlash2ExecutionPipeline)
+    if top_k > 32:
+        assert len(caplog.records) == 1
+        assert "selector_top_k=64" in caplog.text
+        assert "iterative PyTorch path" in caplog.text
+    else:
+        assert not caplog.records
+
+
+@pytest.mark.parametrize("platform", ("npu", "musa"))
+def test_dflash2_registration_builds_nested_checkpoint_config(platform: str) -> None:
+    initialize_runtime(platform)
+    registration = get_pipeline_registration(platform, "DFlash2DraftModel")
+    pipeline_module = import_module(f"xllm.python_v2.platforms.{platform}.pipelines.dflash2_pipeline")
+    planned_module = import_module(
+        f"xllm.python_v2.platforms.{platform}.execution_metadatas.planned_paged_attention_metadata"
+    )
+    candidate_module = import_module(
+        f"xllm.python_v2.platforms.{platform}.execution_metadatas.dflash2_candidate_metadata"
+    )
+    assert registration.pipeline_factory is pipeline_module.create_dflash2_pipeline
+    assert planned_module.PlannedPagedAttentionMetadataBuilder in registration.models[0].metadata_builder_classes
+    assert candidate_module.DFlash2CandidateMetadataBuilder in registration.metadata_builder_classes
+
+    executor = ModelExecutor.from_config(
+        {"model_type": "DFlash2DraftModel", "full_attention_interval": 0, **_dflash2_config()}, platform=platform
+    )
+    assert isinstance(executor.pipeline, pipeline_module.DFlash2ExecutionPipeline)
     model = executor.models["draft"]
     assert model.draft_query_width == 4
     assert model.model.layers[0].self_attn.attention_window == (7, 3)
@@ -334,10 +428,12 @@ def test_dflash2_planned_attention_accepts_empty_dp_dummy_slots() -> None:
     assert planned.plan.requests == ()
 
 
-def test_dflash2_loads_convolution_and_selector_weights() -> None:
+@pytest.mark.parametrize("platform", ["npu", "musa"])
+def test_dflash2_loads_convolution_and_selector_weights(platform: str) -> None:
     config = _dflash2_config()
     config["layer_types"] = ["sliding_attention"]
-    model = DFlash2Qwen3ForCausalLM(config)
+    model_module = import_module(f"xllm.python_v2.platforms.{platform}.models.speculative.qwen3_dflash2")
+    model = model_module.DFlash2Qwen3ForCausalLM(config)
     base_kernel = torch.zeros((2, 2, 4))
     base_kernel[0, 0].fill_(1)
     base_kernel[1, 0].fill_(1)

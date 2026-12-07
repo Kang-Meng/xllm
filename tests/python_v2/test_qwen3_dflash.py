@@ -86,6 +86,30 @@ def test_top_level_and_nested_rope_config_formats_are_supported() -> None:
     assert nested_rope.rope_theta == 1e7
 
 
+def test_dflash_backbone_entrypoints_unwrap_hidden_states() -> None:
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash import (
+        DFlashQwen3ForCausalLM as DraftModel,
+    )
+
+    hidden = torch.ones(2, 4)
+
+    class TupleBackbone(torch.nn.Module):
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            input_embedding: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return hidden, torch.zeros_like(hidden)
+
+    draft = DraftModel(_config_dict())
+    draft.model.backbone = TupleBackbone()
+    input_ids = torch.tensor([1, 2])
+    positions = torch.tensor([0, 1])
+    for run in (draft.run_backbone, draft.model.run_backbone, draft.model):
+        torch.testing.assert_close(run(input_ids, positions, None), hidden)
+
+
 def test_dflash_config_accepts_nested_text_config() -> None:
     config = DFlashQwen3Config.from_dict(
         {

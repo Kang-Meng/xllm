@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -30,6 +30,30 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+#if defined(USE_MUSA)
+TEST(DraftModelConfigTest, ConfiguresPythonV2DFlash2BlockForGraph) {
+  auto& model_config = ModelConfig::get_instance();
+  const std::string original_model_impl = model_config.model_impl();
+  model_config.model_impl("python_v2");
+  ModelArgs args;
+  args.model_type("qwen3")
+      .num_speculative_tokens(/*value=*/7)
+      .dflash2_conv_kernel_size(/*value=*/2)
+      .layers_to_capture({5, 19, 33, 47, 61});
+
+  configure_block_diffusion_draft(
+      args, /*algorithm=*/"DFlash2", /*num_speculative_tokens=*/7);
+
+  EXPECT_EQ(args.model_type(), "DFlash2DraftModel");
+  EXPECT_EQ(args.num_speculative_tokens(), 7);
+  EXPECT_EQ(args.dummy_token_count(), 8);
+  EXPECT_TRUE(args.layers_to_capture().empty());
+  EXPECT_FALSE(args.requires_eager_execution());
+  EXPECT_FALSE(args.draft_query_uses_decode());
+  model_config.model_impl(original_model_impl);
+}
+#endif
 
 #if defined(USE_MLU)
 TEST(DraftModelConfigTest, ShortensDFlash2BlockBeforeModelConstruction) {

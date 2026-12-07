@@ -28,10 +28,12 @@ DEFINE_string(draft_model, "", "draft hf model path to the model file.");
 
 DEFINE_int32(num_speculative_tokens, 0, "Number of speculative tokens.");
 
-DEFINE_string(speculative_algorithm,
-              "MTP",
-              "Speculative decoding algorithm. Supported options: MTP, Eagle3, "
-              "Suffix, DFlash, DFlash2 (NPU/MLU), DSpark. Default is MTP.");
+DEFINE_string(
+    speculative_algorithm,
+    "MTP",
+    "Speculative decoding algorithm. Supported options: MTP, Eagle3, "
+    "Suffix, DFlash, DFlash2 (NPU/MLU/MUSA python_v2), DSpark. Default "
+    "is MTP.");
 
 DEFINE_int32(speculative_suffix_cache_max_depth,
              64,
