@@ -64,6 +64,7 @@ struct ProviderDescriptorConfig {
   std::string kv_transfer_layout_contract;
   std::string kv_cache_dtype;
   uint32_t block_size = 0;
+  // 1 is the ordinary block window; 2 includes one chain lookahead token.
   uint32_t hash_version = 1;
   uint64_t hash_seed = 1024;
   std::string cache_isolation_domain = "single-tenant-default";

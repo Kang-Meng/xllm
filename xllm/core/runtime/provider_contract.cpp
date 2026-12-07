@@ -60,6 +60,11 @@ constexpr std::string_view kKVTransferDigestDomain =
 constexpr std::string_view kHeadShardDigestDomain = "xllm-native-head-shard-v1";
 constexpr std::string_view kSchedulerDigestDomain = "xllm-native-scheduler-v1";
 
+enum class NativeHashVersion : uint32_t {
+  STANDARD_BLOCK = 1,
+  ONE_TOKEN_LOOKAHEAD = 2,
+};
+
 void set_error(std::string message, std::string* error) {
   if (error != nullptr) {
     *error = std::move(message);
@@ -105,6 +110,23 @@ bool has_empty_required_string(const ProviderDescriptorConfig& config) {
          config.connector.empty() || config.connector_version.empty() ||
          config.scheduler_class.empty() ||
          config.scheduler_policy_contract.empty();
+}
+
+std::optional<NativeHashVersion> native_hash_version(
+    size_t num_lookahead_tokens,
+    std::string* error) {
+  switch (num_lookahead_tokens) {
+    case 0:
+      return NativeHashVersion::STANDARD_BLOCK;
+    case 1:
+      return NativeHashVersion::ONE_TOKEN_LOOKAHEAD;
+    default:
+      set_error("Native V2 block hash lookahead " +
+                    std::to_string(num_lookahead_tokens) +
+                    " has no published hash_version",
+                error);
+      return std::nullopt;
+  }
 }
 
 bool has_unique_nonempty_strings(const std::vector<std::string>& values) {
@@ -806,6 +828,11 @@ collect_native_provider_descriptor_config(
   const uint32_t tp = static_cast<uint32_t>(device_count / dp_cp_size);
   const uint32_t dp = static_cast<uint32_t>(parallel.dp_size());
   const uint32_t cp = static_cast<uint32_t>(parallel.cp_size());
+  const std::optional<NativeHashVersion> hash_version = native_hash_version(
+      block_manager_pool.options().num_lookahead_tokens(), error);
+  if (!hash_version.has_value()) {
+    return std::nullopt;
+  }
   const int32_t kv_split_size = parallel.kv_split_size_effective();
   if (tp == 0 ||
       (!kv_split_fits_cp_topology(parallel.cp_size(), tp, kv_split_size) &&
@@ -885,6 +912,7 @@ collect_native_provider_descriptor_config(
           kv_layout_contract(model_args, block_manager_pool.options()),
       .kv_cache_dtype = kv_cache.kv_cache_dtype(),
       .block_size = static_cast<uint32_t>(block_manager_pool.block_size()),
+      .hash_version = static_cast<uint32_t>(*hash_version),
       .hash_seed = kv_cache.xxh3_128bits_seed(),
       .cache_groups = cache_groups(block_manager_pool),
       .head_shard_mapping_contract = head_shard_mapping_contract(

@@ -23,7 +23,6 @@ limitations under the License.
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
-#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -49,26 +48,49 @@ class DescriptorEngine final : public Engine {
   }
 };
 
-TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
-  auto& model = ModelConfig::get_instance();
-  auto& parallel = ParallelConfig::get_instance();
-  auto& disagg = DisaggPDConfig::get_instance();
-  const ModelConfig saved_model = model;
-  const ParallelConfig saved_parallel = parallel;
-  const DisaggPDConfig saved_disagg = disagg;
-  const ScopeGuard restore_config([&] {
-    model = saved_model;
-    parallel = saved_parallel;
-    disagg = saved_disagg;
-  });
-  model.backend("llm").model_id("test-model");
-  parallel.tp_size(1).dp_size(1).cp_size(1).ep_size(1).kv_split_size(1);
-  disagg.enable_disagg_pd(true).kv_cache_transfer_mode("PUSH");
+class ScopedProviderContractConfig final {
+ public:
+  ScopedProviderContractConfig()
+      : saved_model_(ModelConfig::get_instance()),
+        saved_parallel_(ParallelConfig::get_instance()),
+        saved_disagg_(DisaggPDConfig::get_instance()) {
+    auto& model = ModelConfig::get_instance();
+    auto& parallel = ParallelConfig::get_instance();
+    DisaggPDConfig::get_instance().enable_disagg_pd(false);
+    model.backend("llm").model_id("test-model");
+    parallel.tp_size(1).dp_size(1).cp_size(1).ep_size(1).kv_split_size(1);
+  }
 
+  ScopedProviderContractConfig(const ScopedProviderContractConfig&) = delete;
+  ScopedProviderContractConfig& operator=(const ScopedProviderContractConfig&) =
+      delete;
+
+  ~ScopedProviderContractConfig() {
+    ModelConfig::get_instance() = saved_model_;
+    ParallelConfig::get_instance() = saved_parallel_;
+    DisaggPDConfig::get_instance() = saved_disagg_;
+  }
+
+ private:
+  ModelConfig saved_model_;
+  ParallelConfig saved_parallel_;
+  DisaggPDConfig saved_disagg_;
+};
+
+InstanceInfo make_default_instance(const std::string& type) {
   InstanceInfo instance;
   instance.name = "127.0.0.1:7442";
   instance.incarnation_id = "test-incarnation";
-  instance.type = "PREFILL";
+  instance.type = type;
+  return instance;
+}
+
+TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
+  const ScopedProviderContractConfig config;
+  auto& disagg = DisaggPDConfig::get_instance();
+  disagg.enable_disagg_pd(true).kv_cache_transfer_mode("PUSH");
+
+  InstanceInfo instance = make_default_instance("PREFILL");
   instance.cluster_ids = {1};
 
   const std::vector<std::string> model_types = {
@@ -125,6 +147,54 @@ TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
     EXPECT_TRUE(
         different_descriptor->kv().transfer_compatibility_digest().empty());
   }
+}
+
+TEST(ProviderContractTest, PublishesHashVersionFromActualBlockLookahead) {
+  const ScopedProviderContractConfig config;
+  InstanceInfo instance = make_default_instance("DEFAULT");
+  instance.dp_size = 1;
+
+  const DescriptorEngine engine(/*model_type=*/"");
+  for (const size_t num_lookahead_tokens : {size_t{0}, size_t{1}}) {
+    SCOPED_TRACE(num_lookahead_tokens);
+    BlockManagerPool::Options options;
+    options.num_blocks(4)
+        .block_size(128)
+        .max_seqs_per_batch(1)
+        .max_tokens_per_batch(128)
+        .num_lookahead_tokens(num_lookahead_tokens);
+    const BlockManagerPool pool(options);
+    std::string error;
+    const auto config = collect_native_provider_descriptor_config(
+        instance, engine, pool, &error);
+    ASSERT_TRUE(config.has_value()) << error;
+    EXPECT_EQ(config->hash_version, num_lookahead_tokens == 0 ? 1u : 2u);
+
+    const auto descriptor = build_native_provider_descriptor(*config, &error);
+    ASSERT_TRUE(descriptor.has_value()) << error;
+    EXPECT_EQ(descriptor->kv().hash_version(), config->hash_version);
+    EXPECT_EQ(descriptor->kv().hash_seed(), config->hash_seed);
+  }
+}
+
+TEST(ProviderContractTest, RejectsUnpublishedBlockHashLookahead) {
+  const ScopedProviderContractConfig config;
+  InstanceInfo instance = make_default_instance("DEFAULT");
+  instance.dp_size = 1;
+
+  BlockManagerPool::Options options;
+  options.num_blocks(4)
+      .block_size(128)
+      .max_seqs_per_batch(1)
+      .max_tokens_per_batch(128)
+      .num_lookahead_tokens(2);
+  const BlockManagerPool pool(options);
+  const DescriptorEngine engine(/*model_type=*/"");
+  std::string error;
+  EXPECT_FALSE(
+      collect_native_provider_descriptor_config(instance, engine, pool, &error)
+          .has_value());
+  EXPECT_NE(error.find("lookahead 2"), std::string::npos) << error;
 }
 
 TEST(ProviderContractTest, TaskOnlyDescriptorPublishesStaticNonKvState) {
