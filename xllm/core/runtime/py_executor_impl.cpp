@@ -183,7 +183,7 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
   py::gil_scoped_acquire gil;
   bind_kv_caches(kv_caches);
   py::object layer_synchronizer = py::none();
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
   if (params.parallel.layer_synchronizer != nullptr) {
     layer_synchronizer = py::cast(params.parallel.layer_synchronizer);
   }
@@ -304,7 +304,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   if (params.parallel.layer_wise_load_synchronizer) {
     py_load_sync = py::cast(params.parallel.layer_wise_load_synchronizer);
   }
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
   if (params.parallel.layer_synchronizer) {
     py_sync = py::cast(params.parallel.layer_synchronizer);
   }

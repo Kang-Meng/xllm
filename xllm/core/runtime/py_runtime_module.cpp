@@ -37,9 +37,12 @@ limitations under the License.
 #include "platform/layer_synchronizer.h"
 
 #if defined(USE_MUSA)
+#include <torch_musa/csrc/core/MUSAStream.h>
+
 #include <shared_mutex>
 
 #include "core/platform/cuda/device_capture_lock.h"
+#include "core/platform/musa/musa_layer_synchronizer.h"
 #endif
 
 #if defined(USE_NPU)
@@ -279,6 +282,14 @@ void register_xllm_runtime_module(py::module_& m) {
                  c10_npu::getCurrentNPUStream().device_index());
              return self.record_event(layer_id, device_id);
            });
+#elif defined(USE_MUSA)
+  py::class_<MUSALayerSynchronizer, std::shared_ptr<MUSALayerSynchronizer>>(
+      m, "LayerSynchronizer")
+      .def("record_event", [](MUSALayerSynchronizer& self, int64_t layer_id) {
+        const int32_t device_id = static_cast<int32_t>(
+            c10::musa::getCurrentMUSAStream().device_index());
+        return self.record_current(layer_id, device_id);
+      });
 #endif
 }
 

@@ -40,9 +40,12 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "core/framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
+#endif
+#if defined(USE_MUSA)
+#include "core/platform/musa/musa_layer_synchronizer.h"
 #endif
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
@@ -1610,12 +1613,6 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
     const torch::Tensor& new_cache_slots_device) {
-  if constexpr (Platform::requires_auxiliary_kv_push_rejection()) {
-    CHECK(options_.kv_cache_transfer_mode() != "PUSH" ||
-          input.transfer_kv_infos.empty())
-        << "DFlash draft KV PUSH is not implemented for "
-        << Platform::type_str();
-  }
   CHECK(context_hidden.defined()) << "DFlash context hidden is undefined.";
   CHECK_EQ(context_hidden.dim(), 2) << "DFlash context hidden must be 2D.";
   CHECK_EQ(context_hidden.size(1), expected_context_hidden_size_)
@@ -1632,7 +1629,7 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   CHECK(input.input_params.synchronize_draft_layer())
       << "Failed to wait for Draft Host KV load completion.";
 
-#if defined(USE_MLU)
+#if defined(USE_MLU) || defined(USE_MUSA)
   // The target's completed layer events must not be recorded by the draft.
   ModelInputParams draft_input_params = input.input_params;
   draft_input_params.parallel.layer_synchronizer.reset();
@@ -1641,7 +1638,7 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   const ModelInputParams& context_input_params = input.input_params;
 #endif
 
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
   // Draft context KV uses one completion event per draft layer, independently
   // of the target's KV push.
   KVTransferCompletion kv_transfers;
@@ -1656,6 +1653,11 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
 #elif defined(USE_MLU)
     std::shared_ptr<MLULayerSynchronizerImpl> layer_synchronizer =
         std::make_shared<MLULayerSynchronizerImpl>(
+            draft_impl_->context_.get_model_args().n_layers());
+    draft_input_params.parallel.layer_synchronizer = layer_synchronizer;
+#elif defined(USE_MUSA)
+    std::shared_ptr<MUSALayerSynchronizer> layer_synchronizer =
+        std::make_shared<MUSALayerSynchronizer>(
             draft_impl_->context_.get_model_args().n_layers());
     draft_input_params.parallel.layer_synchronizer = layer_synchronizer;
 #endif
@@ -1688,7 +1690,7 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   // written context-KV cache instead of a partially scattered one.
   compute_stream_->synchronize();
 
-#if defined(USE_NPU) || defined(USE_MLU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
   // Wait for the draft KV push (if any) so the source draft cache is not
   // overwritten by the next step while the transfer is still reading it
   // (mirrors step_internal's wait_kv_push()). No-op when no push was issued.

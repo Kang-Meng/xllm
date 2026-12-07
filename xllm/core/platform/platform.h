@@ -102,11 +102,6 @@ class Platform final {
     return is_npu() || is_mlu();
   }
 
-  // Keep existing backends' request validation unchanged.
-  static constexpr bool requires_auxiliary_kv_push_rejection() {
-    return is_musa();
-  }
-
   static constexpr bool supports_compact_host_kv_transfer() { return is_mlu(); }
 
   static constexpr GraphCaptureSizeUnit graph_capture_size_unit() {
