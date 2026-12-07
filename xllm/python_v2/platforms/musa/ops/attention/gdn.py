@@ -29,8 +29,10 @@ from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import (
     causal_conv1d_decode,
     causal_conv1d_prefill,
     causal_conv1d_spec_verify,
+    gdn_prefill_conv_norm,
 )
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
+    MusaFP8RowParallelLinear,
     MusaMixedGDNProjection,
     reserve_fp8_weight_storage,
 )
@@ -38,7 +40,7 @@ from xllm.python_v2.platforms.musa.ops.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
-from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated
+from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated, rms_norm_gated_fp8
 
 
 class GdnConfig(Protocol):
@@ -79,12 +81,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.norm_weight = nn.Parameter(torch.ones(self.value_head_dim, dtype=dtype, device=device))
         self.conv1d_weight = nn.Parameter(torch.empty(self.conv_dim, self.conv_kernel_size, dtype=dtype, device=device))
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden: torch.Tensor, *, quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
             chunk_gated_delta_rule,
             fused_gdn_prefill_post_conv,
             fused_recurrent_gated_delta_rule_packed_decode,
         )
+        from xllm.python_v2.platforms.musa.ops.tilelang.gdn_packing import prepare_gdn_prefill_gates
         from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import (
             copy_gdn_state_rows,
             finalize_gdn_prefill_state,
@@ -95,7 +100,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if metadata is None:
             raise RuntimeError("Qwen3.5 GDN metadata is unavailable")
         cache = metadata.state_caches[self.layer_id]
-        projected = self.in_proj(hidden)
+        if quantized_input is None:
+            projected = self.in_proj(hidden)
+        else:
+            if not isinstance(self.in_proj, MusaMixedGDNProjection):
+                raise ValueError("Quantized GDN input requires mixed FP8/BF16 projections")
+            projected = self.in_proj.forward_quantized(hidden, *quantized_input)
         if isinstance(self.in_proj, MusaMixedGDNProjection):
             mixed_qkv, z = projected[0].split((self.conv_dim, self.value_dim), dim=-1)
             b, a = projected[1].split(self.num_v_heads, dim=-1)
@@ -113,21 +123,35 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
             if metadata.is_prefill:
                 initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
-                mixed_qkv = causal_conv1d_prefill(
-                    mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens
-                )
                 normalized = self.key_head_dim == self.value_head_dim == 128 and mixed_qkv.shape[0] > 1
-                q, k, v, g, beta = fused_gdn_prefill_post_conv(
-                    mixed_qkv,
-                    a,
-                    b,
-                    self.A_log,
-                    self.dt_bias,
-                    self.num_k_heads,
-                    self.key_head_dim,
-                    self.value_head_dim,
-                    normalize_qk=normalized,
+                fused_conv = (
+                    normalized
+                    and self.conv_kernel_size == 4
+                    and self.conv1d_weight.is_contiguous()
+                    and mixed_qkv.stride(1) == 1
+                    and mixed_qkv.stride(0) % 4 == 0
+                    and mixed_qkv.storage_offset() % 4 == 0
                 )
+                if fused_conv:
+                    q, k, v = gdn_prefill_conv_norm(
+                        mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens, self.num_k_heads
+                    )
+                    g, beta = prepare_gdn_prefill_gates(a, b, self.dt_bias, self.A_log)
+                else:
+                    mixed_qkv = causal_conv1d_prefill(
+                        mixed_qkv, self.conv1d_weight, conv, slots, valid, metadata.cu_seqlens
+                    )
+                    q, k, v, g, beta = fused_gdn_prefill_post_conv(
+                        mixed_qkv,
+                        a,
+                        b,
+                        self.A_log,
+                        self.dt_bias,
+                        self.num_k_heads,
+                        self.key_head_dim,
+                        self.value_head_dim,
+                        normalize_qk=normalized,
+                    )
                 output, final = chunk_gated_delta_rule(
                     q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
                 )
@@ -145,9 +169,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     torch.where(write > 0, ssm_write, -1).contiguous(),
                     self.key_head_dim**-0.5,
                 )
-        output = rms_norm_gated(
-            output.view(-1, self.num_v_heads, self.value_head_dim), z, self.norm_weight, self.cfg.rms_norm_eps
-        )
+        output = output.view(-1, self.num_v_heads, self.value_head_dim)
+        if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
+            quantized, scales = rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
+            return self.out_proj.forward_quantized(quantized, scales)
+        output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
         return self.out_proj(output.reshape(-1, self.value_dim))
 
     def _spec_verify(

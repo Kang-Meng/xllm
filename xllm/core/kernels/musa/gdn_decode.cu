@@ -2744,6 +2744,9 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
                                                int64_t num_state_slots,
                                                int64_t dim,
                                                int64_t seq_len,
+                                               int64_t input_batch_stride,
+                                               int64_t input_channel_stride,
+                                               int64_t input_token_stride,
                                                int64_t state_slot_stride,
                                                int64_t state_channel_stride,
                                                int64_t state_history_stride,
@@ -2755,10 +2758,12 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
     return;
   }
   const int64_t slot = state_indices[row];
-  const int64_t input_offset = (row * dim + channel) * seq_len;
+  const int64_t input_offset =
+      row * input_batch_stride + channel * input_channel_stride;
+  const int64_t output_offset = row * dim * seq_len + channel;
   if (slot < 0) {
     for (int64_t token = 0; token < seq_len; ++token) {
-      output[input_offset + token] = static_cast<Scalar>(0);
+      output[output_offset + token * dim] = static_cast<Scalar>(0);
     }
     return;
   }
@@ -2777,12 +2782,13 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
   const float prefix0 = history[1];
   const float prefix1 = history[2];
   for (int64_t token = 0; token < seq_len; ++token) {
-    const float x = static_cast<float>(input[input_offset + token]);
+    const float x =
+        static_cast<float>(input[input_offset + token * input_token_stride]);
     float value = x * static_cast<float>(weight[channel * 4 + 3]);
     for (int32_t index = 0; index < 3; ++index) {
       value += history[index] * static_cast<float>(weight[channel * 4 + index]);
     }
-    output[input_offset + token] =
+    output[output_offset + token * dim] =
         static_cast<Scalar>(value / (1.0f + expf(-value)));
     history[0] = history[1];
     history[1] = history[2];
@@ -2792,7 +2798,7 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
   state[state_offset + state_history_stride] = static_cast<Scalar>(prefix1);
   for (int64_t token = 0; token < seq_len; ++token) {
     state[state_offset + (2 + token) * state_history_stride] =
-        input[input_offset + token];
+        input[input_offset + token * input_token_stride];
   }
 }
 
@@ -2827,14 +2833,16 @@ torch::Tensor causal_conv1d_spec_verify(
   }
   CHECK(state.is_non_overlapping_and_dense());
   const auto guard = at::cuda::OptionalCUDAGuard(input.device());
-  const torch::Tensor x = input.contiguous();
   const torch::Tensor w = weight.contiguous();
   const torch::Tensor indices = state_indices.to(torch::kLong).contiguous();
   const torch::Tensor accepted =
       num_accepted_tokens.to(torch::kLong).contiguous();
   CHECK_EQ(indices.numel(), input.size(0));
   CHECK_EQ(accepted.numel(), input.size(0));
-  torch::Tensor output = torch::empty_like(x);
+  torch::Tensor output =
+      torch::empty({input.size(0), input.size(2), input.size(1)},
+                   input.options())
+          .transpose(1, 2);
   if (input.size(0) == 0) {
     return output;
   }
@@ -2843,9 +2851,9 @@ torch::Tensor causal_conv1d_spec_verify(
       static_cast<uint32_t>((input.size(1) + kThreads - 1) / kThreads),
       static_cast<uint32_t>(input.size(0)));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  DISPATCH_HALF_TYPES(x.scalar_type(), "causal_conv1d_spec_verify", [&] {
+  DISPATCH_HALF_TYPES(input.scalar_type(), "causal_conv1d_spec_verify", [&] {
     causal_conv_spec_verify_kernel<scalar_t>
-        <<<grid, kThreads, 0, stream>>>(x.data_ptr<scalar_t>(),
+        <<<grid, kThreads, 0, stream>>>(input.data_ptr<scalar_t>(),
                                         w.data_ptr<scalar_t>(),
                                         state.data_ptr<scalar_t>(),
                                         indices.data_ptr<int64_t>(),
@@ -2853,6 +2861,9 @@ torch::Tensor causal_conv1d_spec_verify(
                                         state.size(0),
                                         input.size(1),
                                         input.size(2),
+                                        input.stride(0),
+                                        input.stride(1),
+                                        input.stride(2),
                                         state.stride(0),
                                         state.stride(1),
                                         state.stride(2),

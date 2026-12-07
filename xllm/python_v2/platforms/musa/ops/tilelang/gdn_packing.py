@@ -34,6 +34,48 @@ def _compute_prefill_gate(a: T.float32, bias: T.float32, a_log: T.float32) -> T.
     return -T.call_extern("float32", "__expf", a_log) * softplus
 
 
+@T.macro
+def _compute_prefill_beta(b: T.float32) -> T.float32:
+    sigmoid = 1.0 / (1.0 + T.call_extern("float32", "expf", -b))
+    # Preserve the BF16 sigmoid rounding before promotion for MATE.
+    return T.cast(T.cast(sigmoid, "bfloat16"), "float32")
+
+
+@tilelang.jit(pass_configs=_PASS_CONFIG)
+def _prefill_gate_kernel(heads: int) -> object:
+    tokens = T.dynamic("tokens")
+    a_stride = T.dynamic("a_stride")
+    b_stride = T.dynamic("b_stride")
+
+    @T.prim_func
+    def _kernel(
+        a: T.StridedTensor((tokens, heads), (a_stride, 1), "bfloat16"),
+        b: T.StridedTensor((tokens, heads), (b_stride, 1), "bfloat16"),
+        bias: T.Tensor((heads,), "float32"),
+        a_log: T.Tensor((heads,), "float32"),
+        g: T.Tensor((tokens, heads), "float32"),
+        beta: T.Tensor((tokens, heads), "float32"),
+    ) -> None:
+        with T.Kernel(T.ceildiv(tokens * heads, 256), threads=256) as (block,):
+            index = block * 256 + T.get_thread_binding()
+            row, head = index // heads, index % heads
+            if row < tokens:
+                g[row, head] = _compute_prefill_gate(T.cast(a[row, head], "float32"), bias[head], a_log[head])
+                beta[row, head] = _compute_prefill_beta(T.cast(b[row, head], "float32"))
+
+    return _kernel
+
+
+def prepare_gdn_prefill_gates(
+    a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor, a_log: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    g = torch.empty_like(a, dtype=torch.float32)
+    beta = torch.empty_like(b, dtype=torch.float32)
+    if a.numel() > 0:
+        _prefill_gate_kernel(a.shape[1])(a, b, dt_bias, a_log, g, beta)
+    return g, beta
+
+
 @tilelang.jit(pass_configs=_PASS_CONFIG)
 def _pack_prefill_kernel(key_width: int, value_width: int, value_heads: int) -> object:
     tokens = T.dynamic("tokens")
@@ -68,9 +110,7 @@ def _pack_prefill_kernel(key_width: int, value_width: int, value_heads: int) -> 
                         g[q_token, head] = _compute_prefill_gate(
                             T.cast(a[q_token, head], "float32"), bias[head], a_log[head]
                         )
-                        sigmoid = 1.0 / (1.0 + T.call_extern("float32", "expf", -T.cast(b[q_token, head], "float32")))
-                        # Preserve the BF16 sigmoid rounding before promotion for MATE.
-                        beta_fp32[q_token, head] = T.cast(T.cast(sigmoid, "bfloat16"), "float32")
+                        beta_fp32[q_token, head] = _compute_prefill_beta(T.cast(b[q_token, head], "float32"))
             elif block < tokens * key_blocks * 2:
                 k_block = block - tokens * key_blocks
                 k_token = k_block // key_blocks
@@ -140,14 +180,18 @@ def _pack_normalized_prefill_kernel(key_width: int, value_width: int, value_head
                     norm[0] += x[i] * x[i]
                 for offset in T.unroll(2):
                     norm[0] += T.shfl_xor(norm[0], 2 >> offset)
-                for i in T.vectorized(32):
-                    if head < key_heads:
+                # Keep each vectorized store inside its head guard; TileLang
+                # otherwise hoists Q copies and lets other heads overwrite them.
+                if head < key_heads:
+                    for i in T.vectorized(32):
                         q[token, head * 128 + lane * 32 + i] = T.cast(x[i] * T.rsqrt(norm[0] + 1e-6), "bfloat16")
-                    elif head < key_heads * 2:
+                elif head < key_heads * 2:
+                    for i in T.vectorized(32):
                         k[token, (head - key_heads) * 128 + lane * 32 + i] = T.cast(
                             x[i] * T.rsqrt(norm[0] + 1e-6), "bfloat16"
                         )
-                    else:
+                else:
+                    for i in T.vectorized(32):
                         v[token, (head - key_heads * 2) * 128 + lane * 32 + i] = T.cast(x[i], "bfloat16")
                 if head == 0:
                     for gate in T.serial(T.ceildiv(value_heads, 4)):
@@ -156,10 +200,7 @@ def _pack_normalized_prefill_kernel(key_width: int, value_width: int, value_head
                             g[token, gate_head] = _compute_prefill_gate(
                                 T.cast(a[token, gate_head], "float32"), bias[gate_head], a_log[gate_head]
                             )
-                            sigmoid = 1.0 / (
-                                1.0 + T.call_extern("float32", "expf", -T.cast(b[token, gate_head], "float32"))
-                            )
-                            beta_fp32[token, gate_head] = T.cast(T.cast(sigmoid, "bfloat16"), "float32")
+                            beta_fp32[token, gate_head] = _compute_prefill_beta(T.cast(b[token, gate_head], "float32"))
 
     return _kernel
 

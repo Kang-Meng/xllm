@@ -202,9 +202,18 @@ TORCH_LIBRARY(xllm_ops, m) {
       "Tensor state_indices, Tensor has_initial_state, Tensor cu_seqlens) -> "
       "Tensor");
   m.def(
+      "gdn_prefill_conv_norm(Tensor input, Tensor weight, Tensor(a!) "
+      "state, Tensor state_indices, Tensor has_initial_state, Tensor "
+      "cu_seqlens, "
+      "int key_heads) -> (Tensor, Tensor, Tensor)");
+  m.def(
       "gated_layer_norm(Tensor x, Tensor weight, Tensor z, float eps) -> "
       "Tensor");
   m.def("gemma_rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
+  m.def(
+      "gemma_norm_fp8(Tensor input, Tensor weight, float eps, "
+      "Tensor(a!)? residual=None, bool keep_hidden=False) -> "
+      "(Tensor, Tensor, Tensor?)");
   m.def(
       "fused_add_gemma_rms_norm(Tensor(a!) input, Tensor(b!) residual, Tensor "
       "weight, float eps) -> (Tensor, Tensor)");
@@ -232,8 +241,11 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
          TORCH_FN(xllm::kernel::musa::causal_conv1d_spec_verify));
   m.impl("causal_conv1d_decode", TORCH_FN(xllm::causal_conv1d_decode_op));
   m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_op));
+  m.impl("gdn_prefill_conv_norm",
+         TORCH_FN(xllm::kernel::musa::gdn_prefill_conv_norm));
   m.impl("gated_layer_norm", TORCH_FN(xllm::gated_layer_norm_op));
   m.impl("gemma_rms_norm", TORCH_FN(xllm::gemma_rms_norm_op));
+  m.impl("gemma_norm_fp8", TORCH_FN(xllm::kernel::musa::gemma_norm_fp8));
   m.impl("fused_add_gemma_rms_norm",
          TORCH_FN(xllm::fused_add_gemma_rms_norm_op));
 

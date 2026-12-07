@@ -310,9 +310,20 @@ class Qwen3_5Attention(nn.Module):
         )
         self.attn = PagedFA3Kernel()
 
-    def forward(self, positions: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden: torch.Tensor,
+        *,
+        quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         cfg = self.cfg
-        qkv = self.qkv_proj(hidden)
+        if quantized_input is None:
+            qkv = self.qkv_proj(hidden)
+        else:
+            if not isinstance(self.qkv_proj, MusaFP8ColumnParallelLinear):
+                raise ValueError("Quantized attention input requires an FP8 QKV projection")
+            qkv = self.qkv_proj.forward_quantized(*quantized_input)
         fused = (
             hidden.device.type == "musa"
             and self.head_dim == 256
@@ -344,9 +355,9 @@ class Qwen3_5Attention(nn.Module):
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         if not fused:
             q, k = self.rotary(positions, self.q_norm(q)), self.rotary(positions, self.k_norm(k))
-        output = self.attn.execute(q.reshape(-1, self.q_size), k.reshape(-1, self.kv_size), v, self)
+        output = self.attn.execute(q, k, v, self)
         if gate is not None:
-            output = output * torch.sigmoid(gate.reshape(-1, self.q_size))
+            output = (output.view_as(gate) * torch.sigmoid(gate)).reshape(-1, self.q_size)
         return self.o_proj(output)
 
 
@@ -373,11 +384,32 @@ class Qwen3_5DecoderLayer(nn.Module):
         self, hidden: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         wait_for_layer_load(self.layer_id)
-        if residual is None:
+        projection = self.self_attn.qkv_proj if self.layer_type == "full_attention" else self.linear_attn.in_proj
+        fused_input = (
+            isinstance(projection, (MusaFP8ColumnParallelLinear, MusaMixedGDNProjection))
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape[0] > 0
+            and 0 < hidden.shape[-1] <= 8192
+            and hidden.shape[-1] % 128 == 0
+        )
+        quantized_input = None
+        if fused_input:
+            quantized, scales, normalized_hidden, residual = self.input_layernorm.forward_quantized(
+                hidden, residual, keep_hidden=self.layer_type == "linear_attention"
+            )
+            if normalized_hidden is not None:
+                hidden = normalized_hidden
+            quantized_input = quantized, scales
+        elif residual is None:
             residual, hidden = hidden, self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
-        hidden = self.self_attn(positions, hidden) if self.layer_type == "full_attention" else self.linear_attn(hidden)
+        hidden = (
+            self.self_attn(positions, hidden, quantized_input=quantized_input)
+            if self.layer_type == "full_attention"
+            else self.linear_attn(hidden, quantized_input=quantized_input)
+        )
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         return self.mlp(hidden), residual
 

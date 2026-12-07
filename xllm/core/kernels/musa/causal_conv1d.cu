@@ -293,6 +293,9 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
   const int seqlen = kVarlen
                          ? query_start_loc[batch_id + 1] - sequence_start_index
                          : params.seqlen;
+  if (seqlen == 0) {
+    return;
+  }
 
   input_t* x = reinterpret_cast<input_t*>(params.x_ptr) +
                sequence_start_index * params.x_batch_stride +
@@ -318,6 +321,9 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(
   int cache_index =
       cache_indices == nullptr ? batch_id : cache_indices[batch_id];
   if (cache_index == params.pad_slot_id) {
+    for (int32_t token = tidx; token < seqlen; token += kNThreads) {
+      out[token * params.out_l_stride] = input_t(0.0f);
+    }
     return;
   }
   input_t* conv_states =
@@ -527,6 +533,12 @@ __global__ void causal_conv1d_fwd_token_major_kernel(ConvParamsBase params) {
       reinterpret_cast<const int32_t*>(params.cache_indices_ptr);
   const int cache_idx = cache_indices[seq_idx];
   if (cache_idx == params.pad_slot_id) {
+    input_t* out = reinterpret_cast<input_t*>(params.out_ptr);
+    const int32_t segment_len = min(kBlockTokens, seq_len - token_offset);
+    for (int32_t token = 0; token < segment_len; ++token) {
+      out[(seq_start + token_offset + token) * params.out_l_stride +
+          feature * params.out_c_stride] = input_t(0.0f);
+    }
     return;
   }
 

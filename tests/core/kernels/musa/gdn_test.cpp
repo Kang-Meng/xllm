@@ -342,8 +342,17 @@ TEST(MusaGdnTest, SpecVerifyMatchesCheckpointRecurrenceAndConvHistory) {
       ASSERT_FALSE(device_state.is_contiguous());
       ASSERT_EQ(device_state.data_ptr(), device_storage.data_ptr());
     }
+    torch::Tensor device_input = transfer(conv_input);
+    if (seq_len == 4) {
+      const torch::Tensor packed =
+          torch::zeros({kBatch, seq_len, 16}, device_input.options());
+      device_input = packed.narrow(2, 4, 8).transpose(1, 2);
+      device_input.copy_(transfer(conv_input));
+      ASSERT_FALSE(device_input.is_contiguous());
+      ASSERT_GT(device_input.storage_offset(), 0);
+    }
     const torch::Tensor conv_output =
-        causal_conv1d_spec_verify(transfer(conv_input),
+        causal_conv1d_spec_verify(device_input,
                                   transfer(weight),
                                   device_state,
                                   transfer(indices),

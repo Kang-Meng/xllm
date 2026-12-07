@@ -163,6 +163,191 @@ def _batch(
     )
 
 
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+def test_gdn_prefill_fused_convolution_preserves_precision_and_state() -> None:
+    from mate.gdn_kernels.tilelang.gdn_l2norm import gdn_l2norm_
+
+    from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import (
+        causal_conv1d_prefill,
+        gdn_prefill_conv_norm,
+    )
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_packing import (
+        prepare_gdn_prefill_gates,
+        prepare_gdn_prefill_inputs,
+    )
+
+    torch.manual_seed(123)
+    device = torch.device("musa")
+    heads, key_heads = 2, 2
+    lengths = (0, 1, 2, 8, 9, 129)
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    tokens, channels = bounds[-1], (key_heads * 2 + heads) * 128
+    projection = torch.randn(tokens, channels + heads * 2, dtype=torch.bfloat16, device=device)
+    x, a, b = projection[:, :channels], projection[:, -heads:], projection[:, -heads * 2 : -heads]
+    a.copy_(torch.linspace(-100, 100, tokens * heads, device=device).reshape(tokens, heads))
+    b.copy_(a)
+    weight = torch.randn(channels, 4, dtype=torch.bfloat16, device=device) * 0.1
+    bias = torch.randn(heads, device=device)
+    a_log = torch.randn(heads, device=device) * 0.1
+    initial = torch.randn(7, 6, channels, dtype=torch.bfloat16, device=device)
+    state = initial.clone()
+    slots = torch.tensor([5, -1, 4, 1, 2, 3], dtype=torch.int32, device=device)
+    warm = torch.tensor([True, True, False, True, False, True], device=device)
+    cu = torch.tensor(bounds, dtype=torch.int32, device=device)
+
+    def _reference() -> tuple[torch.Tensor, ...]:
+        reference_state = initial.clone()
+        mixed = causal_conv1d_prefill(x, weight, reference_state[:, :3], slots, warm, cu)
+        query, key, value = mixed.split((key_heads * 128, key_heads * 128, heads * 128), dim=-1)
+        query, key = (part.contiguous().view(1, tokens, key_heads, 128) for part in (query, key))
+        gdn_l2norm_(query)
+        gdn_l2norm_(key)
+        values = prepare_gdn_prefill_inputs(mixed, a, b, bias, a_log, key_heads, 128, 128, True)
+        unnormalized = prepare_gdn_prefill_inputs(mixed, a, b, bias, a_log, key_heads, 128, 128)
+        torch.testing.assert_close(values[4], b.sigmoid().float(), rtol=0, atol=0)
+        for actual, baseline in zip(unnormalized[3:], values[3:], strict=True):
+            torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+        for actual, baseline in zip(values[:3], (query.squeeze(0), key.squeeze(0), value.view(tokens, heads, 128))):
+            torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+        return (*values, reference_state)
+
+    def _fused() -> tuple[torch.Tensor, ...]:
+        state.copy_(initial)
+        q, k, v = gdn_prefill_conv_norm(x, weight, state[:, :3], slots, warm, cu, key_heads)
+        g, beta = prepare_gdn_prefill_gates(a, b, bias, a_log)
+        return q, k, v, g, beta, state
+
+    def _check(actual: tuple[torch.Tensor, ...], expected: tuple[torch.Tensor, ...]) -> None:
+        for value, baseline in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, baseline, rtol=0, atol=0)
+        torch.testing.assert_close(state[:, 3:], initial[:, 3:], rtol=0, atol=0)
+
+    expected = _reference()
+    _check(_fused(), expected)
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        captured = _fused()
+    projection.add_(0.125)
+    initial.add_(0.125)
+    slots[3] = 6
+    graph.replay()
+    _check(captured, _reference())
+
+    single_cu = torch.tensor([0, 0, 1], dtype=torch.int32, device=device)
+    single_warm = torch.tensor([True, True], device=device)
+    for owner in (4, -1):
+        single_slots = torch.tensor([5, owner], dtype=torch.int32, device=device)
+        reference_state = initial.clone()
+        fused_state = initial.clone()
+        mixed = causal_conv1d_prefill(x[:1], weight, reference_state[:, :3], single_slots, single_warm, single_cu)
+        actual = gdn_prefill_conv_norm(
+            x[:1], weight, fused_state[:, :3], single_slots, single_warm, single_cu, key_heads
+        )
+        expected = prepare_gdn_prefill_inputs(mixed, a[:1], b[:1], bias, a_log, key_heads, 128, 128, True)
+        for value, baseline in zip(actual, expected[:3], strict=True):
+            torch.testing.assert_close(value, baseline, rtol=0, atol=0)
+        torch.testing.assert_close(fused_state, reference_state, rtol=0, atol=0)
+        torch.testing.assert_close(reference_state[5], initial[5], rtol=0, atol=0)
+        if owner < 0:
+            torch.testing.assert_close(mixed, torch.zeros_like(mixed), rtol=0, atol=0)
+            torch.testing.assert_close(reference_state, initial, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+def test_gdn_fp8_gated_norm_preserves_rounding_and_graph_replay() -> None:
+    from xllm.python_v2.platforms.musa.ops.normalization import rms_norm_gated, rms_norm_gated_fp8
+    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import quantize_fp8
+
+    torch.manual_seed(321)
+    rows, heads = 129, 3
+    storage = torch.randn(rows, heads * 128 + 256, dtype=torch.bfloat16, device="musa")
+    value = storage[:, 128:-128].view(rows, heads, 128)
+    gate_storage = torch.randn_like(storage)
+    gate = gate_storage[:, 128:-128].view(rows, heads, 128)
+    weight = torch.randn(128, dtype=torch.bfloat16, device="musa")
+    value[0].zero_()
+    gate[1].fill_(-100)
+    gate[2].fill_(100)
+
+    def _reference(x: torch.Tensor, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        normalized = rms_norm_gated(x, z, weight, 1e-6)
+        return quantize_fp8(normalized.reshape(x.shape[0], heads * 128))
+
+    def _check(actual: tuple[torch.Tensor, ...], expected: tuple[torch.Tensor, ...]) -> None:
+        torch.testing.assert_close(actual[0].view(torch.uint8), expected[0].view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+        assert torch.isfinite(actual[1]).all()
+
+    _check(rms_norm_gated_fp8(value[:1], gate[:1], weight, 1e-6), _reference(value[:1], gate[:1]))
+    _check(rms_norm_gated_fp8(value, gate, weight, 1e-6), _reference(value, gate))
+    empty = rms_norm_gated_fp8(value[:0], gate[:0], weight, 1e-6)
+    assert empty[0].shape == (0, heads * 128) and empty[1].shape == (0, heads)
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        captured = rms_norm_gated_fp8(value, gate, weight, 1e-6)
+    storage.add_(0.125)
+    gate_storage.neg_()
+    graph.replay()
+    _check(captured, _reference(value, gate))
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+def test_gemma_fp8_input_norm_preserves_hidden_residual_and_graph_replay() -> None:
+    from xllm.python_v2.platforms.musa.ops.normalization import (
+        GemmaRMSNorm,
+        fused_add_gemma_rms_norm,
+        gemma_rms_norm,
+    )
+    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import quantize_fp8
+
+    torch.manual_seed(456)
+
+    def _check_case(rows: int, width: int, add_residual: bool) -> None:
+        norm = GemmaRMSNorm(width, 1e-6, dtype=torch.bfloat16, device="musa")
+        norm.weight.data.normal_(0, 0.1)
+        x = torch.randn(rows, width, dtype=torch.bfloat16, device="musa")
+        initial = torch.randn_like(x)
+        residual = initial.clone() if add_residual else None
+
+        def _reference() -> tuple[torch.Tensor, ...]:
+            if add_residual:
+                hidden, skip = fused_add_gemma_rms_norm(x.clone(), initial.clone(), norm.weight, norm.eps)
+            else:
+                hidden, skip = gemma_rms_norm(x, norm.weight, norm.eps), x
+            return *quantize_fp8(hidden), hidden, skip
+
+        def _fused(keep_hidden: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+            if residual is not None:
+                residual.copy_(initial)
+            return norm.forward_quantized(x, residual, keep_hidden=keep_hidden)
+
+        def _check(actual: tuple[torch.Tensor, ...], expected: tuple[torch.Tensor, ...]) -> None:
+            torch.testing.assert_close(actual[0].view(torch.uint8), expected[0].view(torch.uint8), rtol=0, atol=0)
+            for value, baseline in zip(actual[1:], expected[1:], strict=True):
+                torch.testing.assert_close(value, baseline, rtol=0, atol=0)
+
+        expected = _reference()
+        original = x.clone()
+        _check(_fused(), expected)
+        torch.testing.assert_close(x, original, rtol=0, atol=0)
+        without_hidden = _fused(False)
+        assert without_hidden[2] is None
+        _check((without_hidden[0], without_hidden[1], expected[2], without_hidden[3]), expected)
+        if add_residual:
+            graph = torch.musa.MUSAGraph()
+            with torch.musa.graph(graph):
+                captured = _fused()
+            x.add_(0.125)
+            initial.add_(0.125)
+            graph.replay()
+            _check(captured, _reference())
+
+    for rows, width, add_residual in ((2, 6144, False), (257, 4096, False), (2, 8192, True)):
+        _check_case(rows, width, add_residual)
+
+
 def test_qwen3_5_config_parses_nested_text_config() -> None:
     config = Qwen3_5Config.from_dict(
         {

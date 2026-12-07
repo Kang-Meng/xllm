@@ -221,6 +221,15 @@ torch::Tensor causal_conv1d(const torch::Tensor& x,
                             int64_t pad_slot_id,
                             int64_t run_mode);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gdn_prefill_conv_norm(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const torch::Tensor& state,
+    const torch::Tensor& slots,
+    const torch::Tensor& has_initial_state,
+    const torch::Tensor& starts,
+    int64_t key_heads);
+
 torch::Tensor causal_conv1d_prefill(const torch::Tensor& x,
                                     const torch::Tensor& weight,
                                     const torch::Tensor& conv_state,

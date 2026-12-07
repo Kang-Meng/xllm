@@ -17,6 +17,21 @@
 import torch
 
 
+def gdn_prefill_conv_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    key_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """GDN prefill: width-4 causal conv, SiLU, Q/K L2 norm and QKV split."""
+    return torch.ops.xllm_ops.gdn_prefill_conv_norm(
+        x, weight, conv_state, state_indices, has_initial_state, cu_seqlens, key_heads
+    )
+
+
 def causal_conv1d_spec_verify(
     x: torch.Tensor,
     weight: torch.Tensor,

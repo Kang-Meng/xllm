@@ -112,7 +112,9 @@ set(_TORCH_MUSA_KERNEL_SRCS
   gdn_decode.cu
   gdn_prefill.cpp
   causal_conv1d.cu
+  gdn_conv_prefill.cu
   gemma_norm.cu
+  gemma_norm_fp8.cu
   activation.cu
   custom_all_reduce_ops.cu
   rope.cu
