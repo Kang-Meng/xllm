@@ -123,23 +123,34 @@ class _LayerLoadSynchronizer(Protocol):
 class _LayerLoadContext:
     synchronizer: _LayerLoadSynchronizer
     layers_per_event: int
+    event_count: int | None = None
     _completed_events: set[int] = field(default_factory=set, init=False)
 
     def __post_init__(self) -> None:
         if self.layers_per_event <= 0:
             raise ValueError("Host-load layers_per_event must be positive")
+        if self.event_count is None:
+            self.event_count = self.synchronizer.size()
+        if not 0 < self.event_count <= self.synchronizer.size():
+            raise ValueError("Host-load event count is out of range")
 
-    def synchronize_layer(self, layer_id: int) -> None:
-        if layer_id < 0:
-            raise ValueError("Host-load layer_id must be non-negative")
-        event_index = layer_id // self.layers_per_event
+    def synchronize_event(self, event_index: int) -> None:
         if event_index in self._completed_events:
             return
-        if event_index >= self.synchronizer.size():
+        if event_index < 0 or event_index >= self.event_count:
             raise ValueError(f"Host-load event index out of range: {event_index}")
         if self.synchronizer.synchronize_layer(event_index) is False:
             raise RuntimeError(f"MUSA layer load interrupted at event {event_index}")
         self._completed_events.add(event_index)
+
+    def synchronize_layer(self, layer_id: int) -> None:
+        if layer_id < 0:
+            raise ValueError("Host-load layer_id must be non-negative")
+        self.synchronize_event(layer_id // self.layers_per_event)
+
+    def synchronize_all_layers(self) -> None:
+        for event_index in range(self.event_count):
+            self.synchronize_event(event_index)
 
 
 class MusaExecutor:
@@ -243,8 +254,6 @@ class MusaExecutor:
             raise NotImplementedError("python_v2 MUSA EPLB execution has not been migrated")
         if request.mtp_draft_step < 0 or (request.mtp_draft_step and not self._is_draft):
             raise ValueError("mtp_draft_step requires an MTP draft executor")
-        if request.draft_load_event_index is not None:
-            raise NotImplementedError("python_v2 MUSA draft layer offload has not been migrated")
         if request.adapter_ids is None:
             if request.q_seq_lens is not None:
                 raise ValueError("q_seq_lens requires adapter_ids")
@@ -252,11 +261,27 @@ class MusaExecutor:
             raise NotImplementedError("python_v2 MUSA LoRA execution has not been migrated")
 
         batch = _input_batch(request)
+        if request.draft_load_event_index is not None and (
+            request.layer_load_synchronizer is None
+            or request.draft_load_event_index <= 0
+            or request.draft_load_event_index + 1 != request.layer_load_synchronizer.size()
+        ):
+            raise ValueError("Host-load draft event must follow the target events")
         load_context = (
-            _LayerLoadContext(request.layer_load_synchronizer, request.layers_per_event)
+            _LayerLoadContext(
+                request.layer_load_synchronizer,
+                request.layers_per_event,
+                None if self._is_draft else request.draft_load_event_index,
+            )
             if request.layer_load_synchronizer is not None
             else None
         )
+        if self._is_draft and load_context is not None:
+            if request.draft_load_event_index is None:
+                load_context.synchronize_all_layers()
+            else:
+                load_context.synchronize_event(request.draft_load_event_index)
+            load_context = None
         model_input = ModelInput(
             input_ids=request.input_ids,
             positions=request.positions,

@@ -218,7 +218,7 @@ if(XLLM_ENABLE_MOONCAKE_INTEGRATION_TESTS)
   )
 endif()
 
-if(USE_NPU OR USE_MLU)
+if(USE_NPU OR USE_MLU OR USE_MUSA)
 cc_test(
   NAME
     basic_host_kv_transfer_test

@@ -26,6 +26,9 @@ class LayerSynchronizer {
  public:
   virtual ~LayerSynchronizer() = default;
 
+  // Orders device KV consumers after the copy: NPU waits on the host, while
+  // MLU/MUSA enqueue a dependency on the current compute stream. Async device
+  // failures are observed at the consumer stream's synchronization boundary.
   virtual bool synchronize_layer(int64_t layer_index) = 0;
   // Reports record failure without aborting pending waits. The stream owner
   // must first make any submitted work safe, then call abort().

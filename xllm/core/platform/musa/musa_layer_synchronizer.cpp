@@ -83,6 +83,22 @@ bool MUSALayerSynchronizer::synchronize_layer(int64_t layer_index) {
   return !aborted_.load(std::memory_order_acquire);
 }
 
+bool MUSALayerSynchronizer::wait_layer_on_current_stream(int64_t layer_index) {
+  const StreamEventPtr event = wait_for_recorded_event(layer_index);
+  if (event == nullptr) {
+    return false;
+  }
+  Stream compute_stream(
+      c10::musa::getCurrentMUSAStream(event->c10_event().device_index()));
+  if (!compute_stream.wait_event(event)) {
+    LOG(ERROR) << "MUSA compute stream failed to wait for copy event, layer="
+               << layer_index;
+    abort();
+    return false;
+  }
+  return !aborted_.load(std::memory_order_acquire);
+}
+
 bool MUSALayerSynchronizer::record_stream(int64_t layer_index, Stream* stream) {
   // Serialize writers without publishing readiness before the event exists.
   std::lock_guard<std::mutex> lock(record_mutex_);

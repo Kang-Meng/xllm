@@ -31,6 +31,7 @@ class MUSALayerSynchronizer final {
   explicit MUSALayerSynchronizer(int64_t num_layers);
 
   bool synchronize_layer(int64_t layer_index);
+  bool wait_layer_on_current_stream(int64_t layer_index);
   bool record_current(int64_t layer_index, int32_t device_index);
   bool record_stream(int64_t layer_index, Stream* stream);
   void abort();

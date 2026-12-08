@@ -366,6 +366,66 @@ def test_unwarmed_graph_execution_falls_back_to_eager() -> None:
     assert model.calls == 3
 
 
+def test_graph_host_load_precedes_capture_and_replay() -> None:
+    from xllm.python_v2.platforms.musa.executor import _LayerLoadContext
+    from xllm.python_v2.platforms.musa.runners.musa_graph import MusaGraphRunner
+
+    cache = torch.zeros(1)
+
+    class CacheModel(nn.Module):
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            assert get_forward_context().layer_load_context is None
+            return input_ids + positions + cache
+
+    runner = MusaGraphRunner(CacheModel(), (), RunnerConfig(torch.device("cpu"), enable_graph=True), _capture)
+    for step, value in enumerate((11, 23)):
+        synchronizer = Mock()
+        synchronizer.size.return_value = 2
+
+        def wait(event_index: int, loaded_value: int = value) -> bool:
+            assert event_index == 0
+            cache.fill_(loaded_value)
+            return True
+
+        synchronizer.synchronize_layer.side_effect = wait
+        context = _LayerLoadContext(synchronizer, 2, event_count=1)
+        inputs = replace(_inputs(requests=1, width=1), layer_load_context=context)
+        output = runner.warmup(inputs) if step == 0 else runner.execute(inputs)
+        torch.testing.assert_close(output, inputs.input_ids + inputs.positions + value, check_dtype=False)
+        context.synchronize_layer(0)
+        context.synchronize_layer(1)
+        synchronizer.synchronize_layer.assert_called_once_with(0)
+        assert all(entry.inputs.layer_load_context is None for entry in runner._entries.values())
+
+
+def test_host_load_abort_stops_graph_and_draft_execution() -> None:
+    from xllm.python_v2.platforms.musa.executor import _LayerLoadContext
+    from xllm.python_v2.platforms.musa.runners.musa_graph import MusaGraphRunner
+
+    model = _Model()
+    capture = Mock(wraps=_capture)
+    runner = MusaGraphRunner(model, (), RunnerConfig(torch.device("cpu"), enable_graph=True), capture)
+    synchronizer = Mock()
+    synchronizer.size.return_value = 2
+    synchronizer.synchronize_layer.return_value = False
+    inputs = replace(_inputs(requests=1, width=1), layer_load_context=_LayerLoadContext(synchronizer, 1, 1))
+    with pytest.raises(RuntimeError, match="load interrupted at event 0"):
+        runner.warmup(inputs)
+    capture.assert_not_called()
+
+    runner.warmup(replace(inputs, layer_load_context=None))
+    calls = model.calls
+    with pytest.raises(RuntimeError, match="load interrupted at event 0"):
+        runner.execute(inputs)
+    assert model.calls == calls
+
+    with pytest.raises(RuntimeError, match="load interrupted at event 1"):
+        _LayerLoadContext(synchronizer, 1).synchronize_event(1)
+    assert synchronizer.synchronize_layer.call_args.args == (1,)
+
+
 def test_replay_updates_registered_graph_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
     fake_stream = _FakeStream(events)

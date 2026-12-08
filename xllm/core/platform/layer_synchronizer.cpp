@@ -87,7 +87,7 @@ class MUSALayerSynchronizerAdapter final : public LayerSynchronizer {
       : impl_(num_layers) {}
 
   bool synchronize_layer(int64_t layer_index) override {
-    return impl_.synchronize_layer(layer_index);
+    return impl_.wait_layer_on_current_stream(layer_index);
   }
 
   bool record_stream(int64_t layer_index, Stream* stream) override {

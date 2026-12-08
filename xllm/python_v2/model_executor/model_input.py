@@ -29,6 +29,8 @@ class LayerSynchronizer(Protocol):
 class LayerLoadContext(Protocol):
     def synchronize_layer(self, layer_id: int) -> None: ...
 
+    def synchronize_all_layers(self) -> None: ...
+
 
 @runtime_checkable
 class ModelInputMetadata(Protocol):

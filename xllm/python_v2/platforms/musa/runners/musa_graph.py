@@ -188,7 +188,6 @@ class MusaGraphRunner:
                     and not getattr(inputs.metadata, "is_chunked_prefill", False)
                 )
             )
-            and inputs.layer_load_context is None
             and inputs.layer_synchronizer is None
             and can_execute_graph(self.model, inputs)
         )
@@ -308,7 +307,14 @@ class MusaGraphRunner:
             num_tokens_after_padding=rows,
             is_padding=torch.ones(rows, dtype=torch.bool, device=tokens.device),
         )
-        static = replace(inputs, input_ids=tokens, positions=positions, input_embedding=embedding, input_batch=batch)
+        static = replace(
+            inputs,
+            input_ids=tokens,
+            positions=positions,
+            input_embedding=embedding,
+            input_batch=batch,
+            layer_load_context=None,
+        )
         contexts = {}
         for builder in self.builders:
             value = builder.allocate_persistent(batch, inputs.metadata)
@@ -363,9 +369,14 @@ class MusaGraphRunner:
     def _trim(self, output: StageOutput, inputs: ModelInput) -> StageOutput:
         return _trim_graph_output(output, inputs, self.config.query_width)
 
+    def _wait_for_host_load(self, inputs: ModelInput) -> None:
+        if inputs.layer_load_context is not None:
+            inputs.layer_load_context.synchronize_all_layers()
+
     def warmup(self, inputs: ModelInput) -> StageOutput:
         key, rows = self._entry_spec(inputs)
         with self._lane():
+            self._wait_for_host_load(inputs)
             entry = self._entries.get(key)
             if entry is None:
                 entry = self._capture_entry(inputs, key, rows)
@@ -382,6 +393,7 @@ class MusaGraphRunner:
         with self._lane():
             if key not in self._entries:
                 raise RuntimeError("MUSA graph must be warmed up before replay")
+            self._wait_for_host_load(inputs)
             entry = self._entries[key]
             self._update(entry, inputs)
             entry.graph.replay()
