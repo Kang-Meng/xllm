@@ -218,6 +218,27 @@ class PackedAttentionMeta(NamedTuple):
     mix: AttentionMeta
 
 
+def _first_cfg_refiner_meta(meta: AttentionMeta) -> AttentionMeta | None:
+    """Build the single-latent view used by CFG-invariant video/audio refiners."""
+    lengths = meta.lengths
+    if len(lengths) != 2 or lengths[0] != lengths[1]:
+        return None
+    length = lengths[0]
+    bounds = [0, length]
+    padding = (-length) % meta.sp_size
+    if padding:
+        bounds.append(length + padding)
+    return AttentionMeta(
+        lengths=(length,),
+        position_id=meta.position_id[:, :length],
+        sp_size=meta.sp_size,
+        sample_ids=meta.sample_ids[:length],
+        cu_seqlens=meta.cu_seqlens.new_tensor(bounds),
+        cu_host=(0, length),
+        freqs=meta.freqs[:length] if meta.freqs is not None else None,
+    )
+
+
 def tp_group_size(device: torch.device | str | None) -> int:
     if device is None:
         return 1
@@ -1837,6 +1858,8 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self._request_attn_meta: PackedAttentionMeta | None = None
         self._cached_text_input: torch.Tensor | None = None
         self._cached_text_emb: torch.Tensor | None = None
+        self._cfg_pixel_meta: AttentionMeta | None = None
+        self._cfg_audio_meta: AttentionMeta | None = None
         use_npu_ops = device is not None and device.type == "npu"
         self._native_qkv_enabled = use_npu_ops and kernels.supports_qkv_projection_rmsnorm_rope_gate(device)
         # Fused operators ship per SoC. Resolve them once here; the blocks
@@ -2072,9 +2095,19 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         return torch.cat([pack(cos), pack(sin)], dim=-1)
 
     @staticmethod
-    def _pack_modalities(streams: list[torch.Tensor], lengths: list[list[int]]) -> torch.Tensor:
-        """Pack full refiner outputs in sample-major text/pixel/audio order."""
-        samples = [stream.split(lens, dim=0) for stream, lens in zip(streams, lengths)]
+    def _pack_modalities(
+        streams: list[torch.Tensor],
+        lengths: list[list[int]],
+    ) -> torch.Tensor:
+        """Pack refiner outputs in sample-major order, reusing single CFG outputs."""
+        samples = []
+        for stream, lens in zip(streams, lengths):
+            if stream.size(0) == lens[0] and len(lens) == 2 and lens[0] == lens[1]:
+                # The pipeline mirrors the updated latent onto both CFG halves.
+                # Text-independent refiners return one output for both samples.
+                samples.append((stream, stream))
+            else:
+                samples.append(stream.split(lens, dim=0))
         return torch.cat([chunk for sample in zip(*samples) for chunk in sample], dim=0)
 
     # ---- forward -------------------------------------------------------------
@@ -2129,6 +2162,8 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             self._request_attn_meta = attn_meta
             self._cached_text_input = text_embeddings
             self._cached_text_emb = None
+            self._cfg_pixel_meta = _first_cfg_refiner_meta(attn_meta.pixel)
+            self._cfg_audio_meta = _first_cfg_refiner_meta(attn_meta.audio) if attn_meta.audio is not None else None
 
         # Text conditioning is invariant across denoise steps. Cache both the
         # projection and the complete refiner output once per request.
@@ -2144,21 +2179,26 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             )
             self._cached_text_emb = text_emb
 
+        pixel_meta = self._cfg_pixel_meta
+        pixel_input = hidden_states[: pixel_lens[0]] if pixel_meta is not None else hidden_states
         pixel_emb = self._run_sp_stage(
             self.noise_refiner,
-            hidden_states,
+            pixel_input,
             timestep_emb,
-            attn_meta.pixel,
+            pixel_meta if pixel_meta is not None else attn_meta.pixel,
             embedder=self.x_embedder,
         )
 
         audio_emb = None
         if has_audio:
+            audio_input = (
+                audio_hidden_states[: audio_lens[0]] if self._cfg_audio_meta is not None else audio_hidden_states
+            )
             audio_emb = self._run_sp_stage(
                 self.audio_refiner,
-                audio_hidden_states,
+                audio_input,
                 timestep_emb,
-                audio_meta,
+                self._cfg_audio_meta if self._cfg_audio_meta is not None else audio_meta,
                 embedder=self.audio_embedder,
             )
         lengths = [text_lens, pixel_lens]
