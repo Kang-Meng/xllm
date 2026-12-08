@@ -104,7 +104,7 @@ class DiTConfig final {
 
   PROPERTY(int64_t, dit_vae_image_size) = 1048576;
 
-  PROPERTY(std::string, dit_vae_dtype) = "bfloat16";
+  PROPERTY(std::string, dit_vae_dtype) = "auto";
 
   PROPERTY(bool, dit_enable_vae_tiling) = false;
 

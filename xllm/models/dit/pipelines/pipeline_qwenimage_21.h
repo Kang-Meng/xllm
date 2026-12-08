@@ -457,7 +457,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         options_(context.get_tensor_options()),
         scheduler_context_(context.get_model_context("scheduler")) {
     const std::string& dtype = DiTConfig::get_instance().dit_vae_dtype();
-    const auto parsed = try_get_scalar_type_from_string(dtype);
+    const auto parsed =
+        try_get_scalar_type_from_string(dtype == "auto" ? "bfloat16" : dtype);
     CHECK(parsed.has_value())
         << "Unsupported dit_vae_dtype='" << dtype
         << "'; expected a recognized dtype name, e.g. float32 or bfloat16";

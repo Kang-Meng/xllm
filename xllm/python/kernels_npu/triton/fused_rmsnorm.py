@@ -1,0 +1,1 @@
+../../../../third_party/torch_npu_ops/triton_npu/triton_src/fused_rmsnorm.py

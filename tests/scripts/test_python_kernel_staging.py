@@ -17,6 +17,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -48,6 +49,16 @@ class PythonKernelStagingTest(unittest.TestCase):
 
     def test_only_the_devices_own_package_is_staged(self) -> None:
         self.assertEqual(self._stage("cuda", peers=("cuda", "npu")), ["kernels_cuda"])
+
+    def test_npu_wheel_contains_standalone_joyo_triton_sources(self) -> None:
+        root = Path(_REPO_ROOT)
+        source = root / "third_party/torch_npu_ops/triton_npu/triton_src"
+        with tempfile.TemporaryDirectory() as dest:
+            self.setup._stage_python_kernel_package(str(root / "xllm/python"), dest, "npu")
+            for name in ("expert_choice_routing.py", "fused_rmsnorm.py", "_npu_utils.py"):
+                staged = Path(dest) / "kernels_npu/triton" / name
+                self.assertFalse(staged.is_symlink())
+                self.assertEqual(staged.read_bytes(), (source / name).read_bytes())
 
     def test_device_without_a_package_stages_none(self) -> None:
         # xLLM builds for more devices than the Python model executor covers,

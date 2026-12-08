@@ -132,6 +132,9 @@ def test_separate_vision_connector_rotates_once_in_fp32(
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert calls == [model.dtype, model.dtype]
     torch.testing.assert_close(features, original, rtol=0, atol=0)
+    with torch.no_grad():
+        weight = model.model.embed_tokens.weight
+        weight.copy_(torch.arange(weight.numel()).reshape_as(weight))
     prepared = model.prepare_multimodal_inputs(
         torch.tensor([0, 1, 2]),
         {"image|embedding": expected[:1], "image|mask": torch.tensor([False, True, False])},

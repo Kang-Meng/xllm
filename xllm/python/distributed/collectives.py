@@ -365,8 +365,6 @@ def init_group(
     global_rank: int,
     global_world_size: int,
     timeout: timedelta = timedelta(minutes=5),
-    *,
-    reuse_group: str | None = None,
 ) -> ProcessGroup:
     """Register named subgroups with an explicit rank layout.
 
@@ -380,24 +378,17 @@ def init_group(
     """
     device_obj = torch.device(device)
     group_key = (group_name, str(device_obj))
-    # The caller selects reuse only after comparing every ordered subgroup.
-    source_key = (reuse_group, group_key[1]) if reuse_group is not None else group_key
-    group = _groups[source_key] if reuse_group is not None else _groups.get(group_key)
+    group = _groups.get(group_key)
     if group is not None:
         requested = [ranks for ranks in group_ranks if global_rank in ranks]
         if len(requested) != 1:
             raise RuntimeError(f"{group_name} layout must contain global rank {global_rank} exactly once")
-        if _group_members.get(source_key) != list(requested[0]):
+        if _group_members.get(group_key) != list(requested[0]):
             raise RuntimeError(f"{group_name} group for {group_key[1]} is already initialized with different members")
         if group.rank() != rank or group.size() != len(requested[0]):
             raise RuntimeError(
                 f"{group_name} group for {group_key[1]} is already initialized as rank {group.rank()}/{group.size()}"
             )
-        if reuse_group is not None:
-            if group_key in _groups and _groups[group_key] is not group:
-                raise RuntimeError(f"{group_name} already points to a different process group")
-            _groups[group_key] = group
-            _group_members[group_key] = _group_members[source_key]
         return group
 
     _ensure_world(host, port, device_obj, global_rank, global_world_size, timeout)

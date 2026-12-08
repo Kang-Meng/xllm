@@ -125,6 +125,9 @@ TEST(TestDiTMapping, ExpertMeshIsIndependentOfAttentionMesh) {
   }
   EXPECT_EQ(other_mapping.get_parallel_info("moe_tp").group_size(), 1);
   EXPECT_EQ(other_mapping.get_parallel_info("ep").group_size(), 4);
+  const auto layout = other_mapping.to_json();
+  EXPECT_EQ(layout.at("ep_size"), 4);
+  EXPECT_EQ(layout.at("moe_tp_size"), 1);
 }
 
 TEST(TestDiTMapping, SequenceAndExpertGroupsCanAlignWithTensorParallelism) {

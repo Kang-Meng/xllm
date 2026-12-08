@@ -164,23 +164,19 @@ def test_broadcast_reports_invalid_rank_map(
         collectives.broadcast_(torch.zeros(1), 0, key[0])
 
 
-def _check_subgroup_broadcast(rank: int, rendezvous: str, reuse_tp: bool) -> None:
+def _check_subgroup_broadcast(rank: int, rendezvous: str, same_layout: bool) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=30))
     try:
         moe_layout = [[0, 2], [1, 3]]
-        tp_layout = moe_layout if reuse_tp else [[0, 1], [2, 3]]
+        tp_layout = moe_layout if same_layout else [[0, 1], [2, 3]]
         tp_rank = next(members.index(rank) for members in tp_layout if rank in members)
         tp_group = collectives.init_group("dit_tp", "", 0, tp_layout, tp_rank, "cpu", rank, 4)
         for name, layouts in (("dit_moe_tp", moe_layout), ("tp", [[0, 1], [2, 3]])):
             members = next(group for group in layouts if rank in group)
             local_rank = members.index(rank)
             if name == "dit_moe_tp":
-                with patch.object(dist, "new_group", wraps=dist.new_group) as new_group:
-                    group = collectives.init_group(
-                        name, "", 0, layouts, local_rank, "cpu", rank, 4, reuse_group="dit_tp" if reuse_tp else None
-                    )
-                assert (group is tp_group) == reuse_tp
-                assert new_group.call_count == (0 if reuse_tp else len(layouts))
+                group = collectives.init_group(name, "", 0, layouts, local_rank, "cpu", rank, 4)
+                assert group is not tp_group
             else:
                 group = collectives.init_process_group(name, "", 0, local_rank, 2, "cpu", rank, 4, rank // 2)
             assert dist.get_process_group_ranks(group) == members
@@ -192,13 +188,13 @@ def _check_subgroup_broadcast(rank: int, rendezvous: str, reuse_tp: bool) -> Non
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("reuse_tp", [True, False], ids=["shared-tp", "distinct-tp"])
-def test_broadcast_uses_group_local_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse_tp: bool) -> None:
+@pytest.mark.parametrize("same_layout", [True, False], ids=["same-layout", "different-layout"])
+def test_broadcast_uses_group_local_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_layout: bool) -> None:
     monkeypatch.setattr(collectives, "_world_initialized", True)
     monkeypatch.setattr(collectives, "_backend_for", lambda device: "gloo")
     monkeypatch.setattr(collectives, "_groups", {})
     torch.multiprocessing.start_processes(
-        _check_subgroup_broadcast, args=((tmp_path / "store").as_uri(), reuse_tp), nprocs=4, start_method="fork"
+        _check_subgroup_broadcast, args=((tmp_path / "store").as_uri(), same_layout), nprocs=4, start_method="fork"
     )
 
 

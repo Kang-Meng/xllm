@@ -30,9 +30,7 @@ import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
-from importlib import import_module, util
-from types import ModuleType
+from importlib.util import find_spec
 from typing import Literal, NamedTuple
 
 import torch
@@ -53,7 +51,7 @@ TP_GROUP = "dit_tp"
 EP_GROUP = "dit_ep"
 MOE_TP_GROUP = "dit_moe_tp"
 SP_GROUP = "dit_sp"
-_HAS_TRITON = util.find_spec("triton") is not None
+_HAS_TRITON = find_spec("triton") is not None
 _SHARED_EXPERT_STREAMS = threading.local()
 _MOE_PREP_STREAMS = threading.local()
 
@@ -108,14 +106,6 @@ class PackedRopeMeta(NamedTuple):
     pixel: RopeMeta | None
     audio: RopeMeta | None
     mix: RopeMeta
-
-
-@lru_cache(maxsize=2)
-def _triton_operator_module(name: Literal["fused_rmsnorm", "expert_choice_routing"]) -> ModuleType:
-    packaged = f"xllm.python.kernels_npu.triton.{name}"
-    if util.find_spec(packaged) is not None:
-        return import_module(packaged)
-    return import_module(f"third_party.torch_npu_ops.triton_npu.triton_src.{name}")
 
 
 class ECFusedMeta(NamedTuple):
@@ -1125,10 +1115,11 @@ def _build_ec_routing_meta(
 
 def _fused_ec_routing(gate, meta, local_rows, first, ep_size):
     """Route with the Python Triton interfaces and cached request metadata."""
+    from xllm.python.kernels_npu.triton import expert_choice_routing as ops
+
     fused = meta.fused
     assert fused is not None
     capacity = meta.kept_columns.numel()
-    ops = _triton_operator_module("expert_choice_routing")
     sort_key = (gate.transpose(0, 1) - meta.sample_offsets).contiguous()
     values, ids = torch.sort(sort_key, dim=1, descending=True, stable=True)
     mask, thresholds, tie = ops.ec_owner_mask_thresholds(
@@ -1725,11 +1716,9 @@ class JoyOV2TransformerBlock(nn.Module):
 
         s = x.size(1)
         sample_ids = token_sample_ids if token_sample_ids is not None else attn_meta.sample_ids
-        ops = (
-            _triton_operator_module("fused_rmsnorm")
-            if _HAS_TRITON and self._fuse_rms and x.device.type == "npu" and x.dtype == torch.bfloat16
-            else None
-        )
+        ops = None
+        if _HAS_TRITON and self._fuse_rms and x.device.type == "npu" and x.dtype == torch.bfloat16:
+            from xllm.python.kernels_npu.triton import fused_rmsnorm as ops
         use_fused_rms = ops is not None and ops.supports_device(x.device)
 
         def expand(t: torch.Tensor) -> torch.Tensor:
@@ -1944,14 +1933,16 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 and (self.moe_hidden_size // moe_tp_size) % 16 == 0
                 and xllm_runtime.supports_expert_bmm_nz()
             )
-            self.routing_pack = (
+            if (
                 _HAS_TRITON
                 and ep_size == sp_size > 1
                 and tp_size == moe_tp_size == 1
                 and self.num_experts == 48
                 and self.top_p > 0
-                and _triton_operator_module("expert_choice_routing").supports_device(device)
-            )
+            ):
+                from xllm.python.kernels_npu.triton import expert_choice_routing
+
+                self.routing_pack = expert_choice_routing.supports_device(device)
             overlap_dispatch = (
                 sp_mode == "kv_allgather"
                 and ep_size == sp_size == 2

@@ -75,9 +75,8 @@ DEFINE_int64(dit_generation_image_area_max,
              "Maximum allowed image area (width * height) for image generation "
              "requests. If set to 0, there is no limit.");
 DEFINE_string(dit_vae_dtype,
-              "bfloat16",
-              "Video or image VAE dtype override (e.g. float32 or bfloat16). "
-              "Defaults to the model-specific precision.");
+              "auto",
+              "Video or image VAE dtype. Use auto for the model default.");
 
 // --- dit vae tiling ---
 

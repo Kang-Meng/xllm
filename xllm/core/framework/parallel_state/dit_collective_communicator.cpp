@@ -125,15 +125,8 @@ void DiTCollectiveCommunicator::create_process_groups(
       create_process_group_by_type("vae", dit_vae_group_, device);
   parallel_args_->dit_text_encoder_tp_group_ = create_process_group_by_type(
       "text_encoder_tp", dit_text_encoder_tp_group_, device);
-  const auto& moe_tp_layout =
-      dit_mapping_->get_parallel_info("moe_tp").rank_per_group();
-  if (moe_tp_layout == dit_mapping_->get_parallel_info("tp").rank_per_group()) {
-    parallel_args_->python_group_layouts_["dit_moe_tp"] = moe_tp_layout;
-    parallel_args_->moe_tp_group_ = dit_tp_group_.get();
-  } else {
-    parallel_args_->moe_tp_group_ =
-        create_process_group_by_type("moe_tp", dit_moe_tp_group_, device);
-  }
+  parallel_args_->moe_tp_group_ =
+      create_process_group_by_type("moe_tp", dit_moe_tp_group_, device);
   parallel_args_->dit_ep_group_ =
       create_process_group_by_type("ep", dit_ep_group_, device);
 }

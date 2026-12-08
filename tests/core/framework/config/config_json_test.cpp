@@ -27,6 +27,7 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -40,6 +41,32 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+TEST(DiTConfigTest, PreservesExplicitVaeDtypeAcrossWorkerStartup) {
+  for (const std::string dtype : {"auto", "bfloat16", "float16"}) {
+    SCOPED_TRACE(dtype);
+    nlohmann::ordered_json payload = nlohmann::ordered_json::object();
+    {
+      google::FlagSaver parent_flags;
+      DiTConfig parent;
+      if (dtype == "bfloat16") {
+        google::SetCommandLineOption("dit_vae_dtype", dtype.c_str());
+      }
+      parent.from_flags();
+      if (dtype == "float16") {
+        parent.from_json(
+            config::parse_json_string(R"({"dit_vae_dtype":"float16"})"));
+      }
+      parent.append_config_json(payload);
+    }
+    EXPECT_EQ(payload.contains("dit_vae_dtype"), dtype != "auto");
+    google::FlagSaver worker_flags;
+    DiTConfig worker;
+    worker.from_flags();
+    worker.from_json(config::parse_json_string(payload.dump()));
+    EXPECT_EQ(worker.dit_vae_dtype(), dtype);
+  }
+}
 
 TEST(GraphCaptureConfigTest, DefaultAndFlagParsing) {
   google::FlagSaver flag_saver;

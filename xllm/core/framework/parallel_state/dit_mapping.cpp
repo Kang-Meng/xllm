@@ -233,11 +233,11 @@ const ParallelInfo& DiTMapping::get_parallel_info(
 nlohmann::json DiTMapping::to_json() {
   nlohmann::json data;
 
-  data["SpSize"] = options_.dit_sp_size();
-  data["TpSize"] = options_.dit_tp_size();
-  data["CfgSize"] = options_.dit_cfg_size();
-  data["TextEncoderTpSize"] = options_.dit_text_encoder_tp_size();
-  data["worldSize"] = world_size_;
+  data["sp_size"] = options_.dit_sp_size();
+  data["tp_size"] = options_.dit_tp_size();
+  data["cfg_size"] = options_.dit_cfg_size();
+  data["text_encoder_tp_size"] = options_.dit_text_encoder_tp_size();
+  data["world_size"] = world_size_;
   data["rank"] = rank_;
   data["sp"] = sp_.to_json();
   data["tp"] = tp_.to_json();
@@ -245,8 +245,8 @@ nlohmann::json DiTMapping::to_json() {
   data["dp"] = dp_.to_json();
   data["vae"] = vae_.to_json();
   data["text_encoder_tp"] = text_encoder_tp_.to_json();
-  data["EpSize"] = ep_.group_size();
-  data["moeTpSize"] = moe_tp_.group_size();
+  data["ep_size"] = ep_.group_size();
+  data["moe_tp_size"] = moe_tp_.group_size();
   data["ep"] = ep_.to_json();
   data["moe_tp"] = moe_tp_.to_json();
   return data;

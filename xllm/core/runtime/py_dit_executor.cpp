@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
-#include "core/framework/config/config_utils.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/runtime/py_dit_types.h"
@@ -115,10 +114,6 @@ void PyDiTExecutor::register_python_process_groups() {
     CHECK_GE(rank_in_group, 0)
         << "python group layout " << group_name
         << " does not contain global rank " << global_rank;
-    // Mirror native MoE TP reuse in c10d; dit_tp is registered first.
-    const bool reuse_tp =
-        group_name == "dit_moe_tp" && parallel_args_.dit_tp_group_ != nullptr &&
-        parallel_args_.moe_tp_group_ == parallel_args_.dit_tp_group_;
     init_group(py::str(group_name),
                parallel_args_.python_rendezvous_host_,
                parallel_args_.python_rendezvous_port_,
@@ -127,8 +122,7 @@ void PyDiTExecutor::register_python_process_groups() {
                device_str,
                global_rank,
                global_world_size,
-               py::arg("timeout") = group_timeout,
-               py::arg("reuse_group") = (reuse_tp ? "dit_tp" : nullptr));
+               py::arg("timeout") = group_timeout);
   }
 }
 
@@ -156,10 +150,9 @@ void PyDiTExecutor::load_model(std::unique_ptr<DiTModelLoader> loader) {
   config["dit_moe_tp_group"] = py::str("dit_moe_tp");
 
   // A Python VAE keeps its component precision unless the user overrides it.
-  const auto& json = config::get_parsed_json_config();
-  if (config::is_flag_specified("dit_vae_dtype") ||
-      (json && json->contains("dit_vae_dtype"))) {
-    config["vae_dtype"] = py::str(DiTConfig::get_instance().dit_vae_dtype());
+  const auto& vae_dtype = DiTConfig::get_instance().dit_vae_dtype();
+  if (vae_dtype != "auto") {
+    config["vae_dtype"] = py::str(vae_dtype);
   }
 
   config["dit_text_encoder_tp_group"] = "dit_text_encoder_tp";
