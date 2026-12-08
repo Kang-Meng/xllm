@@ -15,10 +15,12 @@ limitations under the License.
 #include "deepseek_sparse_attention.h"
 
 #include <glog/logging.h>
+#include <torch_npu/csrc/aten/CustomFunctions.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -34,6 +36,13 @@ DECLARE_bool(enable_chunked_prefill);
 namespace xllm {
 namespace layer {
 namespace {
+
+// A3 ScatterNdUpdateV2's small BF16 cache-write path.
+constexpr int64_t kDecodeScatterMaxRows = 32;
+constexpr int64_t kDecodeScatterKvRowWidth = 512;
+constexpr int64_t kDecodeOutputProjectionTokenLimit = 65536;
+// TransposeBatchMatMul on A3 requires B * K < 65536 for [M, B, K] input.
+constexpr int64_t kTransposeBatchMatmulGroupedInputLimit = 65536;
 
 struct Dsv4PreprocessOutputs {
   torch::Tensor qr;
@@ -200,7 +209,8 @@ void apply_partial_rope(torch::Tensor& input,
 
 void scatter_by_slot(torch::Tensor& cache,
                      const torch::Tensor& slot_mapping,
-                     const torch::Tensor& value) {
+                     const torch::Tensor& value,
+                     bool use_decode_scatter = false) {
   if (!cache.defined() || !slot_mapping.defined() || !value.defined()) {
     return;
   }
@@ -227,6 +237,18 @@ void scatter_by_slot(torch::Tensor& cache,
                           << cache.sizes();
 
   if (!cache.device().is_cpu()) {
+    if (use_decode_scatter && update_rows <= kDecodeScatterMaxRows &&
+        cache_2d.scalar_type() == torch::kBFloat16 &&
+        cache_2d.size(1) == kDecodeScatterKvRowWidth &&
+        cache_2d.is_contiguous() && value_slice.is_contiguous() &&
+        cache_2d.numel() <= std::numeric_limits<int32_t>::max()) {
+      // The xllm_ops ScatterNdUpdateV2 small path (tiling keys 40 and 41)
+      // skips negative linear offsets in CopyOutRows. A -1 slot produces
+      // offset -cache_2d.stride(0), so padding leaves the cache unchanged.
+      xllm::kernel::npu::scatter_nd_update(
+          cache_2d, slots_slice.reshape({-1, 1}), value_slice);
+      return;
+    }
     auto safe_slots = slots_slice.clamp_min(0);
     auto valid_mask = slots_slice.ge(0).unsqueeze(1);
     auto old_values = cache_2d.index_select(/*dim=*/0, safe_slots);
@@ -525,7 +547,10 @@ DSAttentionImpl::DSAttentionImpl(const ModelContext& context, int32_t layer_id)
                       context.get_quant_args(),
                       context.get_parallel_args(),
                       context.get_tensor_options(),
-                      layer_id) {}
+                      layer_id) {
+  enable_decode_scatter_ =
+      context.get_optimization_config().deepseek_v4_decode_mc2_capacity > 0;
+}
 
 DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
                                  const QuantArgs& quant_args,
@@ -815,6 +840,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   torch::Tensor ori_block_table_for_attn = ori_block_table;
   const std::string ori_kv_layout = "PA_ND";
   const bool use_prefill_attn = is_prefill || is_chunked_prefill;
+  const bool use_decode_scatter = !use_prefill_attn && enable_decode_scatter_;
   const bool use_temporary_prefill_kv = is_prefill && !is_chunked_prefill;
   if (use_temporary_prefill_kv) {
     const int64_t block_size =
@@ -835,7 +861,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
     CHECK(ori_kv_for_attn.defined())
         << "Failed to build PA_ND KV for DeepSeek V4 prefill attention.";
   } else {
-    scatter_by_slot(ori_kv, ori_slot, kv);
+    scatter_by_slot(ori_kv, ori_slot, kv, use_decode_scatter);
     ori_kv_for_attn = ori_kv;
   }
 
@@ -874,7 +900,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
         compress_cos,
         cp_enabled ? cp_ctx->global_q_cu_seq_lens
                    : attn_metadata.actual_seq_lengths_query);
-    scatter_by_slot(cmp_kv, cmp_slot, compressed_kv);
+    scatter_by_slot(cmp_kv, cmp_slot, compressed_kv, use_decode_scatter);
     cmp_kv_for_attn = cmp_kv;
   }
 
@@ -1012,8 +1038,29 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
 
   const int64_t num_tokens = o.size(0);
   auto o_group = o.view({num_tokens, n_local_groups_, -1});
-  auto wo_a = o_a_proj_->weight().view({n_local_groups_, o_lora_rank_, -1});
-  auto o_low_rank = torch::einsum("tgd,grd->tgr", {o_group, wo_a});
+  const auto wo_a = o_a_proj_->weight();
+  torch::Tensor o_low_rank;
+  if (wo_a.dim() == 3) {
+    if (!is_prefill && !is_chunked_prefill &&
+        num_tokens < kDecodeOutputProjectionTokenLimit &&
+        o_group.scalar_type() == torch::kBFloat16) {
+      o_low_rank = at_npu::native::custom_ops::npu_transpose_batchmatmul(
+          o_group,
+          wo_a,
+          /*bias=*/std::nullopt,
+          /*scale=*/std::nullopt,
+          at::IntArrayRef({1, 0, 2}),
+          at::IntArrayRef({0, 1, 2}),
+          at::IntArrayRef({1, 0, 2}),
+          /*batch_split_factor=*/1);
+    } else {
+      o_low_rank = torch::einsum("tgd,gdr->tgr", {o_group, wo_a});
+    }
+  } else {
+    o_low_rank = torch::einsum(
+        "tgd,grd->tgr",
+        {o_group, wo_a.view({n_local_groups_, o_lora_rank_, -1})});
+  }
   torch::Tensor output;
   const FlashComm1Context* fc1_ctx = get_current_flash_comm1_context();
   if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
@@ -1097,6 +1144,25 @@ void DSAttentionImpl::load_state_dict(const StateDict& state_dict) {
 
   if (indexer_ && compress_ratio_ == 4) {
     indexer_->load_state_dict(state_dict.get_dict_with_prefix("indexer."));
+  }
+}
+
+void DSAttentionImpl::prepare_decode_weights() {
+  if (tp_size_ != 1) {
+    return;
+  }
+  auto weight = o_a_proj_->weight();
+  if (weight.dim() != 2) {
+    return;
+  }
+  if (weight.scalar_type() == torch::kBFloat16 &&
+      weight.size(0) == n_local_groups_ * o_lora_rank_ &&
+      n_local_groups_ * weight.size(1) <
+          kTransposeBatchMatmulGroupedInputLimit) {
+    // VA projects [tokens, group, input] against [group, input, output].
+    weight.set_data(weight.view({n_local_groups_, o_lora_rank_, -1})
+                        .transpose(1, 2)
+                        .contiguous());
   }
 }
 

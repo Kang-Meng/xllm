@@ -826,6 +826,8 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
   BatchForwardType batch_forward_type;
   bool has_non_empty_batch = false;
   bool all_non_empty_batches_are_decode = true;
+  bool dp_prefill_only = cp_size_ > 1;
+  int32_t dp_prefill_max_num_sequences = 0;
 
   // build model input for every single micro batch
   for (auto dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
@@ -871,6 +873,12 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
       has_non_empty_batch = true;
       all_non_empty_batches_are_decode = all_non_empty_batches_are_decode &&
                                          current_batch_forward_type.is_decode();
+      if (dp_prefill_only) {
+        dp_prefill_only = current_batch_forward_type.no_decode();
+        dp_prefill_max_num_sequences =
+            std::max(dp_prefill_max_num_sequences,
+                     batched_inputs[dp_rank].input_params.meta.num_sequences);
+      }
     }
     dp_is_decode[dp_rank] =
         current_batch_forward_type.is_decode() &&
@@ -943,6 +951,8 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
         dp_global_token_nums;
     batched_inputs[dp_rank].input_params.parallel.raw_dp_global_token_nums =
         dp_global_token_nums;
+    batched_inputs[dp_rank].input_params.parallel.dp_prefill_max_num_sequences =
+        dp_prefill_only ? dp_prefill_max_num_sequences : 0;
     batched_inputs[dp_rank].input_params.parallel.dp_global_batch_generations =
         dp_batch_generations_;
     batched_inputs[dp_rank].input_params.parallel.dp_global_kv_max_seq_lens =

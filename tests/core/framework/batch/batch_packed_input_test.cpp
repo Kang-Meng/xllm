@@ -463,6 +463,8 @@ TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
   const std::string payload = packed_input.payload();
   ASSERT_GE(payload.size(), kRawLayoutHeaderBytes);
+  uint64_t current_tag = 0;
+  std::memcpy(&current_tag, payload.data(), sizeof(current_tag));
 
   const auto deferred_input = [](std::string& bytes) {
     ForwardInput input;
@@ -473,7 +475,7 @@ TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
   };
 
   // Reject both the previous layout and an unknown newer layout before parsing.
-  for (const uint64_t tag : {0x584C4C4D00000010ULL, 0x584C4C4D00000012ULL}) {
+  for (const uint64_t tag : {current_tag - 1, current_tag + 1}) {
     SCOPED_TRACE(tag);
     std::string other_payload = payload;
     std::memcpy(other_payload.data(), &tag, sizeof(tag));

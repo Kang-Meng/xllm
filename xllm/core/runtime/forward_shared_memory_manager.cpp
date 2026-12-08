@@ -149,7 +149,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // per multimodal item.
 // v16: removes the per-entry transfer fields and retains the item index.
 // v17: adds the per-sequence request IDs used to attach received embeddings.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000011ULL;
+// v18: dp_prefill_max_num_sequences follows the original DP token counts.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000012ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -2475,6 +2476,7 @@ inline void deserialize_forward_input_payload(
   read_tensor(context, input_params.embedding.input_embedding, stream);
   read_vector(context, input_params.parallel.dp_global_token_nums);
   read_vector(context, input_params.parallel.raw_dp_global_token_nums);
+  read_data(context, input_params.parallel.dp_prefill_max_num_sequences);
   read_vector(context, input_params.parallel.dp_global_batch_generations);
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
@@ -3049,6 +3051,8 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor, input_params.parallel.dp_global_token_nums);
   write_vector(context.descriptor,
                input_params.parallel.raw_dp_global_token_nums);
+  write_data(context.descriptor,
+             input_params.parallel.dp_prefill_max_num_sequences);
   write_vector(context.descriptor,
                input_params.parallel.dp_global_batch_generations);
   write_vector(context.descriptor,

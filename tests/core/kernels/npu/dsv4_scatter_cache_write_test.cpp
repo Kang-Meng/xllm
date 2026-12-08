@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/kernels/npu/utils.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 namespace {
@@ -253,4 +254,29 @@ TEST_F(Dsv4ScatterCacheWriteTest, PaddingSlotIsIgnored) {
                                     .head_dim = 576,
                                     .keep_update_head_dim = false};
   verify_cache_write_case_with_padding_slot(test_case);
+}
+
+TEST_F(Dsv4ScatterCacheWriteTest, A3SmallScatterSkipsNegativeSlots) {
+  if (!xllm::kernel::npu::is_ascend_a3()) {
+    GTEST_SKIP() << "Requires the Ascend A3 small scatter path.";
+  }
+
+  const torch::TensorOptions bf16 = torch::TensorOptions()
+                                        .dtype(torch::kBFloat16)
+                                        .device(torch::Device("npu:0"));
+  for (const int64_t rows : {16, 32}) {
+    SCOPED_TRACE(rows);
+    torch::Tensor cache = torch::zeros({128, 512}, bf16);
+    const torch::Tensor updates = torch::ones({rows, 512}, bf16);
+    torch::Tensor slots = torch::full({rows, 1}, -1, bf16.dtype(torch::kLong));
+    slots.index_put_({0, 0}, 0);
+    slots.index_put_({1, 0}, 7);
+
+    xllm::kernel::npu::scatter_nd_update(cache, slots, updates);
+
+    torch::Tensor expected = torch::zeros({128, 512}, bf16);
+    expected.index_put_({0}, 1);
+    expected.index_put_({7}, 1);
+    EXPECT_TRUE(torch::equal(cache, expected));
+  }
 }

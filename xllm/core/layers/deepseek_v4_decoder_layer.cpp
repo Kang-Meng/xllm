@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "common/flash_comm1_context.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "kernels/ops_api.h"
 #include "npu_torch/deepseek_v4_cp_context.h"
 
@@ -27,7 +28,10 @@ namespace layer {
 DeepseekV4DecoderLayerImpl::DeepseekV4DecoderLayerImpl(
     const ModelContext& context,
     int32_t layer_id)
-    : layer_id_(layer_id) {
+    : enable_fused_hc_pre_(
+          context.get_optimization_config().deepseek_v4_decode_mc2_capacity >
+          0),
+      layer_id_(layer_id) {
   const auto& args = context.get_model_args();
   const auto& quant_args = context.get_quant_args();
   const auto& parallel_args = context.get_parallel_args();
@@ -132,6 +136,11 @@ void DeepseekV4DecoderLayerImpl::load_state_dict(const StateDict& state_dict) {
 
 void DeepseekV4DecoderLayerImpl::verify_loaded_weights() const {}
 
+void DeepseekV4DecoderLayerImpl::prepare_decode_weights(int64_t mc2_capacity) {
+  attention_->prepare_decode_weights();
+  moe_mlp_->prepare_decode_weights(mc2_capacity);
+}
+
 void DeepseekV4DecoderLayerImpl::prepare_expert_weight(
     const std::vector<int32_t>& expert_ids) {
   moe_mlp_->prepare_expert_weight(expert_ids);
@@ -161,10 +170,12 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
       << "DeepseekV4DecoderLayer requires DSA metadata for DSAttention path.";
 
   const FlashComm1Context* fc1_ctx = get_current_flash_comm1_context();
+  const bool use_fused_hc_pre =
+      enable_fused_hc_pre_ && input_params.meta.batch_forward_type.is_decode();
 
   auto residual_attn = x;
   auto [attn_input, post_attn, comb_attn] =
-      hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_);
+      hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_, use_fused_hc_pre);
   attn_input = std::get<0>(attn_norm_->forward(attn_input));
 
   if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
@@ -193,23 +204,24 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
 
   auto residual_ffn = x;
   auto [ffn_input, post_ffn, comb_ffn] =
-      hc_pre(x, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_);
+      hc_pre(x, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_, use_fused_hc_pre);
+
+  const v4_cp::DeepseekV4CpContext* cp_ctx = dsa.v4_cp_context;
+  const bool cp_bridge_ffn = cp_ctx != nullptr && cp_ctx->enabled();
+  const bool sequence_sharded = fc1_ctx && is_sequence_sharded(*fc1_ctx);
   ffn_input = std::get<0>(ffn_norm_->forward(ffn_input));
 
-  if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
+  if (sequence_sharded) {
     ffn_input = gather_sequence(ffn_input, *fc1_ctx);
   }
 
-  // Prefill CP shards the query axis, so ffn_input holds only this rank's rows.
-  // MoE cannot run on that shard: its expert reduce spans moe_ep_group, which
-  // crosses cp_rank, and partial expert sums are only addable when every group
-  // member holds the same tokens. Gather back to the full DP-local token set
-  // for the gate and the experts, then re-shard so the residual path stays
-  // CP-local. This mirrors what the ATB CP path does through
-  // CpEpMeta::ffn_padding_indices.
-  const v4_cp::DeepseekV4CpContext* cp_ctx = dsa.v4_cp_context;
-  const bool cp_bridge_ffn = cp_ctx != nullptr && cp_ctx->enabled();
-  if (cp_bridge_ffn) {
+  // The reduction-based MoE requires identical rows in each CP shard. Fused
+  // dispatch/combine returns each rank's own rows and can keep the CP split.
+  const bool dispatch_cp_shard =
+      cp_bridge_ffn && !sequence_sharded &&
+      moe_mlp_->can_dispatch_prefill_cp_shard(ffn_input, input_params);
+  const bool gather_cp_for_moe = cp_bridge_ffn && !dispatch_cp_shard;
+  if (gather_cp_for_moe) {
     ffn_input = cp_ctx->gather_restore(ffn_input);
   }
 
@@ -218,6 +230,10 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   if (input_ids.has_value() && input_ids.value().defined()) {
     auto flat_input_ids =
         input_ids.value().reshape({-1}).to(ffn_input.device());
+    if (dispatch_cp_shard) {
+      CHECK_EQ(flat_input_ids.size(0), cp_ctx->global_token_count);
+      flat_input_ids = cp_ctx->shard_rows(flat_input_ids);
+    }
     const int64_t token_count = flat_input_ids.size(0);
     const int64_t hidden_rows = ffn_input_2d.size(0);
     if (token_count == hidden_rows) {
@@ -237,11 +253,11 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   ffn_input = moe_mlp_->forward_with_selected_experts(
       ffn_input, topk_weights, topk_ids, input_params);
 
-  if (cp_bridge_ffn) {
+  if (gather_cp_for_moe) {
     ffn_input = cp_ctx->shard_rows(ffn_input);
   }
 
-  if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
+  if (sequence_sharded) {
     ffn_input = shard_sequence(ffn_input, *fc1_ctx);
   }
   x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
@@ -262,7 +278,21 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 DeepseekV4DecoderLayerImpl::hc_pre(const torch::Tensor& x,
                                    const torch::Tensor& hc_fn,
                                    const torch::Tensor& hc_scale,
-                                   const torch::Tensor& hc_base) {
+                                   const torch::Tensor& hc_base,
+                                   bool use_fused_hc_pre) {
+  if (use_fused_hc_pre && hc_mult_ == 4 &&
+      x.scalar_type() == torch::kBFloat16 && x.numel() > 0) {
+    auto outputs = kernel::npu::hc_pre_va(x.contiguous(),
+                                          hc_fn,
+                                          hc_scale,
+                                          hc_base,
+                                          /*pre_mix=*/std::nullopt,
+                                          hc_mult_,
+                                          hc_sinkhorn_iters_,
+                                          norm_eps_,
+                                          hc_eps_);
+    return {std::get<0>(outputs), std::get<1>(outputs), std::get<2>(outputs)};
+  }
   kernel::HcPreParams params;
   params.x = x;
   params.hc_fn = hc_fn;

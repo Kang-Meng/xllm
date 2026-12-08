@@ -174,6 +174,7 @@ class DeepseekV4DSparkForCausalLMImpl final
     CHECK(head_source_.loaded() && lm_head_->is_weight_loaded())
         << "Failed to load DeepSeek-V4 DSpark vocabulary head from mtp."
         << last_layer << ".head.weight or head.weight.";
+    model_->prepare_decode_weights();
     LOG(INFO) << "Loaded DeepSeek-V4 DSpark LM head from "
               << head_source_.source_name() << ".";
   }

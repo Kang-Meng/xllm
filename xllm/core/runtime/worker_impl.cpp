@@ -36,6 +36,7 @@ limitations under the License.
 #include "models/llm/py_causal_lm.h"
 #if defined(USE_NPU)
 #include "acl/acl.h"
+#include "core/kernels/npu/utils.h"
 #include "kernels/npu/xllm_ops/xllm_ops_api.h"
 #elif defined(USE_MLU)
 #include <framework/core/caching_allocator.h>
@@ -1643,6 +1644,10 @@ bool WorkerImpl::uses_npu_dp_ep_padding() const {
     return false;
   }
   const ParallelArgs& parallel_args = context_.get_parallel_args();
+  if (context_.get_optimization_config().deepseek_v4_decode_mc2_capacity > 0) {
+    // Native V4 attention uses runtime token metadata instead of ATB padding.
+    return false;
+  }
   return !parallel_args.mapping_data().empty() &&
          parallel_args.cp_size() <= 1 &&
          (parallel_args.dp_size() > 1 || parallel_args.ep_size() > 1);
@@ -2947,6 +2952,41 @@ bool WorkerImpl::init_model_from_path(
          weight_streaming_eligibility.buffer_layers});
   }
   context_.set_model_id(options_.model_id());
+#if defined(USE_NPU)
+  const auto& kernel_config = KernelConfig::get_instance();
+  const auto& eplb_config = EPLBConfig::get_instance();
+  if (options_.instance_role() == InstanceRole::DECODE &&
+      !ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      util::is_deepseek_v4_model_type(args.model_type()) &&
+      !util::is_deepseek_v41_family_model_type(args.model_type()) &&
+      parallel_args_.dp_size() > 1 && parallel_args_.ep_size() > 1 &&
+      parallel_args_.tp_size() == 1 && parallel_args_.cp_size() == 1 &&
+      kernel_config.npu_kernel_backend() == "TORCH" &&
+      kernel_config.enable_fused_mc2() == 0 &&
+      eplb_config.expert_parallel_degree() == 2 && !eplb_config.enable_eplb() &&
+      kernel::npu::is_ascend_a3()) {
+    const int64_t query_width =
+        static_cast<int64_t>(options_.num_speculative_tokens()) + 1;
+    const int64_t max_batch_rows =
+        std::min<int64_t>(options_.max_tokens_per_batch(),
+                          options_.max_seqs_per_batch() * query_width);
+    const auto& capture_sizes =
+        ExecutionConfig::get_instance().graph_capture_sizes();
+    // Use the same EP capacity on every rank. An explicit graph list bounds
+    // the captured rows; otherwise allow for the default graph bucket.
+    const int64_t rows =
+        options_.enable_graph() && !capture_sizes.empty()
+            ? *std::max_element(capture_sizes.begin(), capture_sizes.end())
+            : runtime::get_decode_graph_token_bucket(
+                  max_batch_rows,
+                  !options_.enable_graph() ||
+                      options_.enable_graph_mode_decode_no_padding());
+    if (rows > 0 && rows <= kernel::npu::kA3Mc2MaxTokensPerRank) {
+      context_.set_deepseek_v4_decode_mc2_capacity(rows);
+    }
+  }
+#endif
   SpeculativeRuntimeConfig speculative_runtime_config;
   speculative_runtime_config.is_draft_engine = options_.is_draft_engine();
   speculative_runtime_config.dflash_xfia_enabled =

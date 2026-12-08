@@ -128,9 +128,11 @@ TEST_F(ConstraintSnapshotTransportTest, PagedHostMirrorsRespectGraphOwnership) {
 }
 #endif
 
-TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV17WithAndWithoutIds) {
+TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV18WithAndWithoutIds) {
   ForwardInput input;
   input.input_params.adapter_ids = {5, 7};
+  input.input_params.parallel.dp_prefill_max_num_sequences = 3;
+  input.input_params.embedding.sequence_attach_ids = {"attach-0", "attach-1"};
   auto& sequence_ids = input.input_params.execution_batch.sequence_instance_ids;
   for (const bool has_sequence_ids : {true, false}) {
     sequence_ids = has_sequence_ids ? std::vector<uint64_t>{879, 880}
@@ -140,7 +142,7 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV17WithAndWithoutIds) {
     uint64_t tag = 0;
     ASSERT_GE(packed.payload().size(), sizeof(tag));
     std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-    EXPECT_EQ(tag, 0x584C4C4D00000011ULL);
+    EXPECT_EQ(tag, 0x584C4C4D00000012ULL);
     ForwardInput lazy = stage_packed_input_on_cpu(packed);
     lazy.input_params.execution_batch.sequence_instance_ids = {99};
     ForwardInput restored;
@@ -150,11 +152,14 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV17WithAndWithoutIds) {
               sequence_ids);
     EXPECT_EQ(restored.input_params.adapter_ids,
               input.input_params.adapter_ids);
+    EXPECT_EQ(restored.input_params.parallel.dp_prefill_max_num_sequences, 3);
+    EXPECT_EQ(restored.input_params.embedding.sequence_attach_ids,
+              input.input_params.embedding.sequence_attach_ids);
   }
   proto::PackedForwardInput packed;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
-  constexpr uint64_t kV13Tag = 0x584C4C4D0000000DULL;
-  std::memcpy(packed.mutable_payload()->data(), &kV13Tag, sizeof(kV13Tag));
+  constexpr uint64_t kV17Tag = 0x584C4C4D00000011ULL;
+  std::memcpy(packed.mutable_payload()->data(), &kV17Tag, sizeof(kV17Tag));
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput restored;
   EXPECT_DEATH(detail::unpack_from_input_host_buffer(
@@ -291,6 +296,46 @@ TEST_F(ConstraintSnapshotTransportTest,
 }
 
 TEST_F(ConstraintSnapshotTransportTest,
+       PrefillMaxSequenceCountFollowsEachInput) {
+  ForwardInput input;
+  input.input_params.parallel.raw_dp_global_token_nums = {6, 0};
+
+  bool creator = false;
+  const std::string name =
+      ForwardSharedMemoryManager::create_unique_name("prefill_only_metadata",
+                                                     /*dp_group=*/0,
+                                                     ForwardType::RAW_INPUT,
+                                                     /*rank=*/0);
+  ForwardSharedMemoryManager writer(
+      name, 1 << 20, creator, ForwardType::RAW_INPUT);
+  ForwardSharedMemoryManager reader(
+      name, 1 << 20, creator, ForwardType::RAW_INPUT);
+  const torch::Device cpu(torch::kCPU);
+  ForwardInput restored;
+  ForwardInput unpacked;
+  for (const int32_t max_num_sequences : {3, 0}) {
+    input.input_params.parallel.dp_prefill_max_num_sequences =
+        max_num_sequences;
+    ASSERT_TRUE(writer.input_write(input));
+    ASSERT_TRUE(reader.input_read(restored, cpu));
+    EXPECT_EQ(restored.input_params.parallel.dp_prefill_max_num_sequences,
+              max_num_sequences);
+
+    proto::PackedForwardInput packed;
+    ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
+    ForwardInput lazy = stage_packed_input_on_cpu(packed);
+    ASSERT_TRUE(detail::unpack_from_input_host_buffer(
+        lazy,
+        cpu,
+        torch::kFloat32,
+        unpacked,
+        /*materialize_device_buffer=*/false));
+    EXPECT_EQ(unpacked.input_params.parallel.dp_prefill_max_num_sequences,
+              max_num_sequences);
+  }
+}
+
+TEST_F(ConstraintSnapshotTransportTest,
        TransferMappingsKeepSharedPrefixAndCursorAcrossPackedAndSharedInput) {
   ForwardInput input;
   TransferKVInfo info;
@@ -321,7 +366,7 @@ TEST_F(ConstraintSnapshotTransportTest,
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000011ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000012ULL);
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput unpacked;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(

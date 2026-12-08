@@ -85,6 +85,7 @@ class DSAttentionImpl : public torch::nn::Module {
                         KVCache& kv_cache);
 
   void load_state_dict(const StateDict& state_dict);
+  void prepare_decode_weights();
   int64_t non_registered_weight_bytes() const;
 
  private:
@@ -111,6 +112,7 @@ class DSAttentionImpl : public torch::nn::Module {
   int64_t n_local_groups_;
   int64_t tp_rank_ = 0;
   int64_t tp_size_ = 1;
+  bool enable_decode_scatter_ = false;
   int64_t index_n_heads_ = 0;
   int64_t index_head_dim_ = 0;
   int64_t index_topk_ = 0;

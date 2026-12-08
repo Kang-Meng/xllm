@@ -39,6 +39,17 @@ TEST(DeepseekV4EplbTest, DispatchFfnWorkspaceRejectsInvalidDimensions) {
   EXPECT_EQ(dsv4_eplb::dispatch_ffn_max_output_size(40, 6, 0), 0);
 }
 
+TEST(DeepseekV4EplbTest, PrefillCpPaddingUsesSharedActualSequenceCount) {
+  // Three five-token sequences give the larger CP shard nine rows.
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(
+                /*max_batch_rows=*/15, /*max_num_sequences=*/3, /*cp_size=*/2),
+            10);
+  // A two-token batch stays unsharded when CP has more ranks than tokens.
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(
+                /*max_batch_rows=*/2, /*max_num_sequences=*/1, /*cp_size=*/8),
+            2);
+}
+
 TEST(DeepseekV4EplbTest, BuildsInitialExpertDistributionWithRedundantSlots) {
   const std::vector<int32_t> expert_ids =
       dsv4_eplb::build_initial_expert_ids(/*num_total_experts=*/8,

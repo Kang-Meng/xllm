@@ -684,6 +684,9 @@ struct ParallelInput {
   // Attention/FFN paths may need the padded counts, while lm_head output
   // compaction must skip true empty DP ranks.
   std::vector<int32_t> raw_dp_global_token_nums;
+  // Largest actual sequence count across DP shards for a pure CP prefill
+  // step. Zero if CP is disabled, the step is empty, or any shard has decode.
+  int32_t dp_prefill_max_num_sequences = 0;
   // Per-DP-shard generation derived from the local batch identity. Every shard
   // receives the full vector so speculative prelaunch reuse decisions remain
   // collective-order consistent when any shard changes its batch.
@@ -729,6 +732,7 @@ struct ParallelInput {
     ParallelInput out;
     out.dp_global_token_nums = dp_global_token_nums;
     out.raw_dp_global_token_nums = raw_dp_global_token_nums;
+    out.dp_prefill_max_num_sequences = dp_prefill_max_num_sequences;
     out.dp_global_batch_generations = dp_global_batch_generations;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
     out.dp_is_decode = dp_is_decode;

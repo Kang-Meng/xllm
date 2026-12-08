@@ -84,6 +84,8 @@ class FusedMoEImpl : public torch::nn::Module {
       const torch::Tensor& topk_weights,
       const torch::Tensor& topk_ids,
       const ModelInputParams& input_params);
+  bool can_dispatch_prefill_cp_shard(const torch::Tensor& hidden_states,
+                                     const ModelInputParams& input_params);
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const ModelInputParams& input_params);
   // Experimental FC1 path: quantize the local token shard, gather the
@@ -98,6 +100,7 @@ class FusedMoEImpl : public torch::nn::Module {
     return delayed_allgather_supported_;
   }
   void load_state_dict(const StateDict& state_dict);
+  void prepare_decode_weights(int64_t mc2_capacity);
   void set_eplb_layer_id(int32_t layer_id);
   void prepare_expert_weight(const std::vector<int32_t>& expert_ids);
   void start_expert_weight_transfer();
@@ -186,6 +189,7 @@ class FusedMoEImpl : public torch::nn::Module {
   int64_t num_experts_per_rank_;
   int64_t start_expert_id_;
   int64_t local_intermediate_size_;
+  int64_t decode_mc2_capacity_ = 0;
   bool w4a8_dynamic_preprocessed_ = false;
   bool w13_group_gemm_layout_prepared_ = false;
   bool w2_group_gemm_layout_prepared_ = false;
@@ -256,6 +260,8 @@ class FusedMoEImpl : public torch::nn::Module {
   bool prepare_eplb_pending_weights(const std::vector<int32_t>& source_slots);
   void update_eplb_active_weights();
   int32_t fused_mc2_mode() const;
+  int64_t decode_mc2_capacity(const ModelInputParams& input_params) const;
+  bool use_prefill_cp_dispatch(const ModelInputParams& input_params) const;
   bool prepare_dispatch_ffn_combine_inputs();
   bool prepare_dispatch_gmm_combine_decode_inputs();
   torch::Tensor forward_with_dispatch_ffn_combine(
@@ -274,6 +280,11 @@ class FusedMoEImpl : public torch::nn::Module {
       int64_t global_bs,
       const ModelInputParams& input_params);
   torch::Tensor forward_with_selected_experts_ep2(
+      const torch::Tensor& input,
+      const torch::Tensor& topk_weights,
+      const torch::Tensor& topk_ids,
+      const ModelInputParams& input_params);
+  torch::Tensor forward_routed_experts_ep2(
       const torch::Tensor& hidden_states,
       const torch::Tensor& topk_weights,
       const torch::Tensor& topk_ids,

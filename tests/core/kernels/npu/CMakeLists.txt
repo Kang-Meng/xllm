@@ -94,6 +94,7 @@ if(XLLM_ENABLE_DSV4_SCATTER_CACHE_WRITE_TEST)
       dsv4_scatter_cache_write_test.cpp
     DEPS
       ascendcl
+      nnopbase
       torch
       torch_npu
       xllm_ops

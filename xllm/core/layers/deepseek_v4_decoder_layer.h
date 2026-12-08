@@ -43,6 +43,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
+  void prepare_decode_weights(int64_t mc2_capacity);
   void prepare_expert_weight(const std::vector<int32_t>& expert_ids);
   void start_expert_weight_transfer();
   void update_expert_weight();
@@ -70,7 +71,8 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
       const torch::Tensor& x,
       const torch::Tensor& hc_fn,
       const torch::Tensor& hc_scale,
-      const torch::Tensor& hc_base);
+      const torch::Tensor& hc_base,
+      bool use_fused_hc_pre);
 
   torch::Tensor hc_post(const torch::Tensor& x,
                         const torch::Tensor& residual,
@@ -83,6 +85,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
   RMSNorm attn_norm_{nullptr};
   RMSNorm ffn_norm_{nullptr};
 
+  const bool enable_fused_hc_pre_;
   int64_t hc_mult_ = 1;
   int64_t hc_sinkhorn_iters_ = 0;
   double hc_eps_ = 0.0;

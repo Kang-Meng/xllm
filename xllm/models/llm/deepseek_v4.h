@@ -420,6 +420,8 @@ class DeepseekV4ModelImpl
             "deepseek_v4",
             context.get_model_args()),
         parallel_args_(context.get_parallel_args()),
+        decode_mc2_capacity_(
+            context.get_optimization_config().deepseek_v4_decode_mc2_capacity),
         flash_comm1_options_(context.get_flash_comm1_options()),
         aux_capture_(
             context.get_model_args(),
@@ -502,7 +504,6 @@ class DeepseekV4ModelImpl
               /*mscale_all_dim=*/1.0f,
               /*original_max_position_embeddings=*/original_max_pos,
               options);
-      dsa_cos_sin_ = dsa_rotary_embedding_->get_cos_sin_cache("default");
     }
 
     if (model_args.index_head_dim() > 0) {
@@ -544,6 +545,14 @@ class DeepseekV4ModelImpl
         state_dict);
     embed_tokens_->load_state_dict(state_dict.get_dict_with_prefix("embed."));
     load_hc_head_state_dict(state_dict);
+  }
+
+  void prepare_decode_weights() {
+    if (decode_mc2_capacity_ > 0) {
+      for (auto& layer : layers_) {
+        layer->prepare_decode_weights(decode_mc2_capacity_);
+      }
+    }
   }
 
   void prepare_expert_weight(int32_t layer_id,
@@ -631,7 +640,7 @@ class DeepseekV4ModelImpl
     auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::DSAMetadataBuilder::build(modified_input_params,
                                          positions,
-                                         dsa_cos_sin_,
+                                         /*dsa_cos_sin=*/{},
                                          caches_info_,
                                          group_infos_));
     if (attn_metadata->dsa_metadata) {
@@ -784,6 +793,14 @@ class DeepseekV4ModelImpl
           modified_input_params.attention.host.q_seq_lens,
           modified_input_params.attention.host.kv_seq_lens,
           dsa.input_positions);
+      // Native DSV4 kernels require non-empty local query tensors. Keep this
+      // decision identical across the CP group and retain global metadata if
+      // any rank would have no rows.
+      if (std::any_of(cp_ctx.tokens_per_rank.begin(),
+                      cp_ctx.tokens_per_rank.end(),
+                      [](int32_t rows) { return rows == 0; })) {
+        cp_ctx = {};
+      }
       if (cp_ctx.enabled()) {
         // Save the global-position RoPE per ratio before the query side is
         // rebuilt against local rows. The layer loop below picks the KV table
@@ -1152,7 +1169,7 @@ class DeepseekV4ModelImpl
     auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::DSAMetadataBuilder::build(modified_input_params,
                                          positions,
-                                         dsa_cos_sin_,
+                                         /*dsa_cos_sin=*/{},
                                          caches_info_,
                                          group_infos_));
     return attn_metadata;
@@ -1780,7 +1797,6 @@ class DeepseekV4ModelImpl
     return y.to(x.dtype());
   }
 
-  torch::Tensor dsa_cos_sin_;
   torch::Tensor dsa_hadamard_;
   std::shared_ptr<layer::DeepseekV4RotaryEmbedding> dsa_rotary_embedding_;
 
@@ -1802,6 +1818,7 @@ class DeepseekV4ModelImpl
   torch::Device device_{torch::kCPU};
 
   ParallelArgs parallel_args_;
+  const int64_t decode_mc2_capacity_;
   FlashComm1Options flash_comm1_options_;
 
   AuxHiddenCapture aux_capture_;
@@ -1835,6 +1852,7 @@ class DeepseekV4ForCausalLMImpl
                   std::string prefix = "model.") override {
     LlmForCausalLMImplBase<DeepseekV4Model>::load_model(std::move(loader),
                                                         std::move(prefix));
+    this->model_->prepare_decode_weights();
   }
 
   bool requires_graph_forward_metadata() {

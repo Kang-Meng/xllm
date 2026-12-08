@@ -43,6 +43,7 @@ struct OptimizationConfig {
   // Enable use of fused computation kernels.
   bool enable_fused_mla_kernel = false;
   bool enable_fused_indexer_qk = false;
+  int64_t deepseek_v4_decode_mc2_capacity = 0;
 
   // Broadcast speculative-decoding sampling results across the TP consensus
   // group so every rank adopts rank 0's accepted/draft tokens and avoids
@@ -108,6 +109,10 @@ class ModelContext {
 
   const std::shared_ptr<ModelStreamRegistry>& stream_registry() const {
     return stream_registry_;
+  }
+
+  void set_deepseek_v4_decode_mc2_capacity(int64_t capacity) {
+    optimization_config_.deepseek_v4_decode_mc2_capacity = capacity;
   }
 
   void set_flash_comm1_options(const FlashComm1Options& options) {
