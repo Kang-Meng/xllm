@@ -473,6 +473,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       }
     }
     std::unique_ptr<HostKVTransfer> host_backed_target_transfer;
+    bool has_host_backed_roles = false;
     for (size_t index = 0; index < domain_plans.size(); ++index) {
       CacheDomain& domain = cache_domains_[index];
       std::vector<HostKVGroupLayout>& groups = domain_plans[index];
@@ -483,7 +484,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
           layers,
           std::move(groups),
           domain.host_backed_device ? torch::Device(torch::kCPU)
-                                    : static_cast<torch::Device>(device_));
+                                    : static_cast<torch::Device>(device_),
+          /*allow_host_backed_roles=*/
+          domain.kv_cache_shape.uses_decode_dsa_host_kv());
       if (domain.host_backed_device) {
         CHECK(host_backed_target_transfer == nullptr)
             << "Only one Host-backed Device cache domain is supported.";
@@ -495,6 +498,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
             domain.restore_owner);
         continue;
       }
+      has_host_backed_roles |= domain.host_layout->has_host_backed_roles();
       max_layer_count = std::max(max_layer_count, layers);
       const std::vector<HostKVGroupLayout>& domain_groups =
           domain.host_layout->groups();
@@ -508,7 +512,10 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       config.layer_copy_batches = options_.layers_wise_copy_batchs();
       config.mode = HostKVTransferMode::AUTO;
       accelerator_transfer = create_host_kv_transfer(
-          HostKVLayout(max_layer_count, std::move(combined_groups), device_),
+          HostKVLayout(max_layer_count,
+                       std::move(combined_groups),
+                       device_,
+                       /*allow_host_backed_roles=*/has_host_backed_roles),
           device_,
           *producer_stream,
           config);

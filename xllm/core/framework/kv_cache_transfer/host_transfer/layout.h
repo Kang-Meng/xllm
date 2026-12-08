@@ -73,10 +73,12 @@ class HostKVLayout final {
  public:
   HostKVLayout(int64_t num_layers,
                std::vector<HostKVGroupLayout> groups,
-               const torch::Device& device);
+               const torch::Device& device,
+               bool allow_host_backed_roles = false);
   HostKVLayout(const HostKVLayoutInput& input, const torch::Device& device);
 
   int64_t num_layers() const { return num_layers_; }
+  bool has_host_backed_roles() const { return has_host_backed_roles_; }
   const std::vector<HostKVGroupLayout>& groups() const { return groups_; }
   const HostKVGroupLayout* find_group(int32_t group_id) const;
   const HostKVGroupLayout& group(int32_t group_id) const;
@@ -106,6 +108,7 @@ class HostKVLayout final {
   };
 
   int64_t num_layers_ = 0;
+  bool has_host_backed_roles_ = false;
   std::vector<HostKVGroupLayout> groups_;
   std::map<int32_t, GroupIndex> groups_by_id_;
 };

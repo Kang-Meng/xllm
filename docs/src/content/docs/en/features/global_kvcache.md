@@ -299,6 +299,16 @@ Normal non-speculative inference still registers only the `main` cache domain an
 
 In disaggregated PD, Mooncake Store admission and Host-to-HBM restore run on the **Prefill** instance. The Decode instance allocates destination Device blocks before Prefill starts and only probes its Device Prefix Cache during admission; it does not mount Host aliases, fetch a prefix from Mooncake, or schedule Host-to-Device restoration. Decode still enables Store and Host cache capacity for its write-back path.
 
+On Ascend, Python GLM DSA Decode with PD PUSH can set both `--decode_dsa_host_memory_gb` and `--max_host_memory_utilization`. The first allocates per-rank Host memory for live latent/RoPE KV. The second budgets the node-shared Host Prefix Cache. Write-back copies latent/RoPE from the live Host pool and copies the index and separate draft KV from HBM. With `--store_memory_utilization` enabled, Decode can publish complete blocks to Mooncake Store for Prefill to restore.
+
+When enabling Decode Host KV on CANN 9.1, set the following environment variable before launching both **Prefill and Decode** so that Mooncake PD PUSH uses the ADXL staging buffer pool.
+
+```bash
+export ASCEND_BUFFER_POOL=4:8
+```
+
+The transfer engine reads `ASCEND_BUFFER_POOL` at initialization. `4:8` configures four buffers of 8 MB each. The corresponding command-line flags still control the Decode Host KV and shared Host Prefix Cache capacities.
+
 ```mermaid
 sequenceDiagram
     autonumber

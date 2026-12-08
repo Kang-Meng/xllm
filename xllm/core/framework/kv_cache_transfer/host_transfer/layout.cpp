@@ -138,7 +138,8 @@ BlockTypeTensorMap get_device_transfer_tensors(const HostKVLayerLayout& layer,
 
 HostKVLayout::HostKVLayout(int64_t num_layers,
                            std::vector<HostKVGroupLayout> groups,
-                           const torch::Device& device)
+                           const torch::Device& device,
+                           bool allow_host_backed_roles)
     : num_layers_(num_layers), groups_(std::move(groups)) {
   CHECK_GT(num_layers_, 0) << "host KV layer count must be positive.";
   CHECK_LE(num_layers_,
@@ -222,6 +223,9 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
       }
       CHECK(ref_tensor != nullptr)
           << "active role is missing its device tensor.";
+      const bool host_backed =
+          allow_host_backed_roles && !device.is_cpu() && ref_tensor->is_cpu();
+      has_host_backed_roles_ |= host_backed;
       const auto segments = group.role_block_regions.find(role);
       CHECK(segments != group.role_block_regions.end())
           << "active role is missing canonical role_block_regions.";
@@ -229,7 +233,7 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
                     *ref_tensor,
                     group.layers,
                     role,
-                    device,
+                    host_backed ? torch::Device(torch::kCPU) : device,
                     segments->second);
       index.role_block_bytes.emplace(role, get_block_bytes(*ref_tensor));
     }

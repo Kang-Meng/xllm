@@ -105,6 +105,13 @@ class BlockCopyBatch final {
   bool append(torch::Tensor host,
               torch::Tensor device,
               const std::vector<HostCacheCopyRegion>& regions) {
+    if (device.is_cpu()) {
+      copy_host_block(static_cast<uint8_t*>(host.data_ptr()),
+                      static_cast<uint8_t*>(device.data_ptr()),
+                      regions,
+                      is_load_);
+      return true;
+    }
     const int64_t bytes = static_cast<int64_t>(device.nbytes());
     const HostCacheCopyRegion& first = regions.front();
     if (regions.size() == 1 && first.rows == 1 &&
@@ -332,6 +339,11 @@ class BasicHostKVTransfer::Impl final {
   bool offload(const HostKVRequest& request) {
     CopyStreamLease stream(&streams_);
     stream.get()->wait_stream(compute_stream_);
+    // DSA kernels write mapped Host KV on the producer stream. The CPU must
+    // wait for those writes before reading it.
+    if (layout_.has_host_backed_roles()) {
+      stream.drain_or_die("producer writes to mapped Host KV");
+    }
     const auto offload_mappings =
         [this, &stream](const std::vector<HostKVMapping>& mappings) {
           for (const LayerRange& range : ranges_) {

@@ -231,6 +231,136 @@ TEST(HierarchyKVCacheTransferTest,
   EXPECT_TRUE(torch::all(indexed.kpool_tail[1] == -1).item<bool>());
 }
 
+#if defined(USE_NPU)
+class DecodeDsaHierarchyTransferTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(DecodeDsaHierarchyTransferTest, RoundTripsMixedPlacementKv) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An NPU is required for Decode DSA Host KV transfer.";
+  }
+  const bool use_store = GetParam();
+  const char* master = std::getenv("XLLM_TEST_STORE_MASTER");
+  if (use_store && master == nullptr) {
+    GTEST_SKIP() << "Set XLLM_TEST_STORE_MASTER to an active Mooncake Store.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  std::unique_ptr<Stream> producer = device.get_stream_from_pool();
+  const c10::StreamGuard guard = producer->set_stream_guard();
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .enable_mla(true)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128);
+  KVCacheCapacity capacity;
+  capacity.block_size(128).n_blocks(2).decode_dsa_host_block_limit(2);
+  const KVCacheShape decode_shape(capacity, args, /*world_size=*/1);
+  capacity.decode_dsa_host_block_limit(0);
+  const KVCacheShape prefill_shape(capacity, args, /*world_size=*/1);
+  KVCacheCreateOptions prefill_options;
+  prefill_options.device(device.unwrap())
+      .dtype(torch::kBFloat16)
+      .num_layers(1)
+      .model_type(args.model_type())
+      .block_size(128)
+      .enable_lighting_indexer(true);
+  KVCacheCreateOptions decode_options = prefill_options;
+  decode_options.tensor_allocator(dsa_decode_host_kv_allocator());
+  std::vector<KVCache> decode_caches;
+  allocate_kv_caches(decode_caches, decode_shape, decode_options);
+  const BlockTypeTensorMap decode =
+      transfer_tensors(decode_caches[0], BlockType::KV);
+  ASSERT_TRUE(decode.at(KVCacheTensorRole::KEY).is_cpu());
+  ASSERT_TRUE(decode.at(KVCacheTensorRole::VALUE).is_cpu());
+  ASSERT_EQ(decode.at(KVCacheTensorRole::INDEX).device(), device.unwrap());
+  for (const auto& [role, tensor] : decode) {
+    tensor[0].fill_(static_cast<int32_t>(role) + 1);
+    tensor[1].zero_();
+  }
+
+  auto options = make_canonical_options("decode-dsa");
+  options.host_block_counts({{BlockType::KV, 2}})
+      .instance_role(InstanceRole::DECODE);
+  if (use_store) {
+    options.enable_kvcache_store(true)
+        .store_protocol("tcp")
+        .store_master_server_address(master)
+        .store_metadata_server("P2PHANDSHAKE")
+        .store_namespace(
+            options.host_cache_instance_key() + ":" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+  }
+  std::vector<KVCache> prefill_caches;
+  auto transfer = std::make_unique<HierarchyKVCacheTransfer>(
+      options,
+      device.unwrap(),
+      producer.get(),
+      &decode_caches,
+      decode_shape,
+      decode_options,
+      make_single_rank_layout(args, decode_shape, /*block_size=*/128));
+  std::array<uint8_t, XXH3_128BITS_HASH_VALUE_LEN> hash{};
+  BlockTransferInfo info(/*src_id=*/0,
+                         /*dst_id=*/1,
+                         hash.data(),
+                         TransferType::D2H,
+                         BlockType::KV);
+  ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/1, {info}), 1U);
+
+  const std::vector<KVCache>* restored = &decode_caches;
+  if (use_store) {
+    info.transfer_type = TransferType::H2G;
+    ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/1, {info}), 1U);
+    transfer.reset();
+    allocate_kv_caches(prefill_caches, prefill_shape, prefill_options);
+    options.instance_role(InstanceRole::PREFILL)
+        .host_cache_instance_key(unique_canonical_key("prefill-dsa"));
+    transfer = std::make_unique<HierarchyKVCacheTransfer>(
+        options,
+        device.unwrap(),
+        producer.get(),
+        &prefill_caches,
+        prefill_shape,
+        prefill_options,
+        make_single_rank_layout(args, prefill_shape, /*block_size=*/128));
+    std::vector<BlockTransferInfo> fetch{
+        {-1, 0, hash.data(), TransferType::G2H, BlockType::KV}};
+    Slice<BlockTransferInfo> fetch_slice(fetch);
+    ASSERT_EQ(transfer->prefetch_kv_blocks(fetch_slice, /*stats=*/nullptr),
+              (std::vector<uint8_t>{1}));
+    restored = &prefill_caches;
+  }
+  const BlockTransferInfo load(/*src_id=*/use_store ? 0 : 1,
+                               /*dst_id=*/1,
+                               hash.data(),
+                               TransferType::H2D,
+                               BlockType::KV);
+  ASSERT_EQ(transfer->transfer_kv_blocks(/*batch_id=*/2, {load}), 1U);
+  ModelInputParams params;
+  params.meta.batch_id = 2;
+  params.meta.requires_host_restore = true;
+  transfer->set_layer_synchronizer(params);
+  ASSERT_TRUE(params.synchronize_all_layers());
+  const BlockTypeTensorMap restored_tensors =
+      transfer_tensors(restored->front(), BlockType::KV);
+  ASSERT_EQ(restored_tensors.size(), decode.size());
+  for (const auto& [role, tensor] : decode) {
+    EXPECT_TRUE(
+        torch::equal(tensor[0].cpu(), restored_tensors.at(role)[1].cpu()))
+        << KVCacheTensorRole(role).to_string();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(HostCacheAndStore,
+                         DecodeDsaHierarchyTransferTest,
+                         ::testing::Bool());
+#endif
+
 class V41HierarchyTransferTest : public ::testing::TestWithParam<bool> {};
 
 TEST_P(V41HierarchyTransferTest, TokenSourceLayersRoundTripAllRoles) {

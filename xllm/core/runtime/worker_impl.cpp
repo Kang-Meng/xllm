@@ -823,6 +823,19 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
   }
   if (!target_configures_layerwise || options_.host_cache_enabled()) {
+    if (kv_cache_shape.uses_decode_dsa_host_kv() &&
+        options_.max_host_memory_utilization() > 0.0 &&
+        parallel_args_.world_size() > 1) {
+      // The arena owner budgets from memory.current after all ranks have
+      // allocated their mapped Decode KV.
+      ProcessGroup* group = parallel_args_.process_group_;
+      CHECK(group != nullptr);
+      torch::Tensor ready =
+          torch::ones({1}, torch::dtype(torch::kInt32).device(group->device()));
+      group->allreduce(ready);
+      // Wait on the host for the collective before reading the memory budget.
+      static_cast<void>(ready.item<int32_t>());
+    }
     init_hierarchy_kv_cache_transfer(kv_cache_shape, create_options);
   }
 
@@ -1088,15 +1101,11 @@ KVCacheCapacity WorkerImpl::estimate_model_cache_capacity(
         << options_.cp_size()
         << ", kv_split=" << parallel.kv_split_size_effective()
         << ", layerwise_split=" << parallel.layerwise_split_size();
-    CHECK(!options_.enable_sleep_mode() && !options_.cache_store_enabled() &&
-          !options_.host_cache_enabled() &&
+    CHECK(!options_.enable_sleep_mode() &&
           estimate.prefill_layerwise_num_buffers == 0)
-        << "Decode DSA Host KV conflicts with sleep mode or another Host KV "
-           "tier: enable_sleep_mode="
-        << options_.enable_sleep_mode()
-        << ", enable_kvcache_store=" << options_.cache_store_enabled()
-        << ", hierarchical_host_cache=" << options_.host_cache_enabled()
-        << ", prefill_layerwise_num_buffers="
+        << "Decode DSA Host KV conflicts with sleep mode or Prefill layerwise "
+           "KV: enable_sleep_mode="
+        << options_.enable_sleep_mode() << ", prefill_layerwise_num_buffers="
         << estimate.prefill_layerwise_num_buffers;
     CHECK(options_.num_speculative_tokens() == 0 ||
           SpeculativeConfig::draft_manages_own_kv_shape(
