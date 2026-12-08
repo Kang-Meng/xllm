@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,7 +32,6 @@ from xllm.python.models.kimi_k3_vit import (
     KimiK3VisionModel,
     KimiK3VisionRotaryEmbedding,
     _encoder_attention,
-    _get_load_balance_assignment,
     _run_data_parallel_vision_tower,
     tpool_patch_merger,
 )
@@ -173,7 +174,7 @@ def test_single_encoder_rank_preserves_media_attention_boundaries(monkeypatch: p
 
 
 def test_encoder_data_mode_matches_va_greedy_assignment() -> None:
-    assignment, image_counts, rank_loads = _get_load_balance_assignment(
+    assignment, image_counts, rank_loads = _vision_parallel.lpt_item_assignment(
         [1000, 100, 200, 50],
         num_ranks=2,
     )
@@ -427,6 +428,52 @@ def test_single_encoder_rank_keeps_original_pixels_and_media_order() -> None:
     torch.testing.assert_close(result[1], torch.full_like(result[1], 20))
 
 
+def test_encoder_dp_matches_replicated_vision_and_projector(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(23)
+    reference = KimiK3VisionModel(_tiny_config())
+    for parameter in reference.parameters():
+        torch.nn.init.uniform_(parameter, -0.1, 0.1)
+    grids = [[2, 2, 2], [1, 2, 2], [1, 2, 4]]
+    pixels = torch.randn(20, 3, 2, 2)
+    with torch.inference_mode():
+        expected = reference(pixels, grids)
+
+    world_size = 4
+    models = []
+    for rank in range(world_size):
+        config = _tiny_config()
+        config.update(tp_size=world_size, tp_rank=rank)
+        model = KimiK3VisionModel(config)
+        model.load_state_dict(reference.state_dict())
+        models.append(model)
+
+    barrier = threading.Barrier(world_size, timeout=30)
+    local = threading.local()
+    pending: dict[int, torch.Tensor] = {}
+
+    def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:
+        assert dim == 0 and world_size == 4
+        pending[local.rank] = value.detach().clone()
+        barrier.wait()
+        result = torch.cat([pending[rank] for rank in range(world_size)])
+        barrier.wait()
+        return result
+
+    monkeypatch.setattr(_vision_parallel.distributed, "tp_all_gather", all_gather)
+
+    def encode(rank: int) -> list[torch.Tensor]:
+        local.rank = rank
+        with torch.inference_mode():
+            return models[rank](pixels, grids)
+
+    with ThreadPoolExecutor(max_workers=world_size) as executor:
+        actual = list(executor.map(encode, range(world_size)))
+    for outputs in actual:
+        assert [output.shape for output in outputs] == [output.shape for output in expected]
+        for output, reference_output in zip(outputs, expected):
+            torch.testing.assert_close(output, reference_output, rtol=1e-5, atol=1e-6)
+
+
 def test_encoder_dp_rejects_wrong_tower_row_count_before_gather(monkeypatch: pytest.MonkeyPatch) -> None:
     class Tower:
         merge_kernel_size = (2, 2)
@@ -437,7 +484,7 @@ def test_encoder_dp_rejects_wrong_tower_row_count_before_gather(monkeypatch: pyt
 
     gather = MagicMock()
     monkeypatch.setattr(_vision_parallel.distributed, "tp_all_gather", gather)
-    with pytest.raises(ValueError, match="pooled grids"):
+    with pytest.raises(ValueError, match="output shape"):
         _run_data_parallel_vision_tower(Tower(), torch.ones(8, 1), [[2, 2, 2]], 0, 2)
     gather.assert_not_called()
 

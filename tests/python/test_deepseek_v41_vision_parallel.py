@@ -358,7 +358,7 @@ def test_encoder_tp_matches_replicated(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(actual[0], expected, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize("grids", [[(4, 4)], [(4, 4), (2, 4), (4, 2)]])
+@pytest.mark.parametrize("grids", [[(4, 4)], [(4, 4), (2, 4), (4, 2)], [(4, 4), (2, 4), (4, 2), (2, 2), (2, 2)]])
 def test_encoder_dp_matches_replicated(
     monkeypatch: pytest.MonkeyPatch,
     grids: list[tuple[int, int]],
@@ -386,11 +386,13 @@ def test_encoder_dp_matches_replicated(
     )
     grid = torch.tensor(grids)
     expected = DeepseekV41ForCausalLM.encode(full, pixels, grid)
-    actual = _run_ranks(
-        holders,
-        group,
-        lambda holder: DeepseekV41ForCausalLM.encode(holder, pixels, grid),
-    )
-    for output in actual[1:]:
-        torch.testing.assert_close(output, actual[0], rtol=0, atol=0)
-    torch.testing.assert_close(actual[0], expected, rtol=1e-4, atol=1e-5)
+    for threshold in (_v41_module._VISION_BATCH_MAX_TOTAL_PATCHES, 1):
+        monkeypatch.setattr(_v41_module, "_VISION_BATCH_MAX_TOTAL_PATCHES", threshold)
+        actual = _run_ranks(
+            holders,
+            group,
+            lambda holder: DeepseekV41ForCausalLM.encode(holder, pixels, grid),
+        )
+        for output in actual[1:]:
+            torch.testing.assert_close(output, actual[0], rtol=0, atol=0)
+        torch.testing.assert_close(actual[0], expected, rtol=1e-4, atol=1e-5)

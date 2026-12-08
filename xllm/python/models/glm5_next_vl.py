@@ -40,6 +40,7 @@ Data flow:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -67,6 +68,7 @@ from xllm.python.models.multimodal import (
     encode_batched_vision,
     merge_multimodal_embeddings,
 )
+from xllm.python.models.vision_parallel import data_parallel_encode
 
 # ---------------------------------------------------------------------------
 # Position helpers (mirror transformers.vision_utils, pure-tensor, no dep)
@@ -85,6 +87,16 @@ def get_vision_cu_seqlens(grid_thw: torch.Tensor) -> torch.Tensor:
     return F.pad(cu_seqlens, (1, 0), value=0)
 
 
+def _validated_vision_grids(grid_thw: torch.Tensor, spatial_merge_size: int) -> list[list[int]]:
+    """Validate during a host conversion already needed for positions or DP."""
+    if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
+        raise ValueError("GLM vision expects [items, 3] grids")
+    grids = grid_thw.tolist()
+    if any(t <= 0 or h <= 0 or w <= 0 or h % spatial_merge_size or w % spatial_merge_size for t, h, w in grids):
+        raise ValueError("GLM vision grids must be positive and spatially divisible by the merge size")
+    return grids
+
+
 def get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
     """(row, col) position ids for the vision RoPE.
 
@@ -95,7 +107,7 @@ def get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) -> 
     """
     device = grid_thw.device
     position_ids: list[torch.Tensor] = []
-    for t, h, w in grid_thw.tolist():
+    for t, h, w in _validated_vision_grids(grid_thw, spatial_merge_size):
         t, h, w = int(t), int(h), int(w)
         hpos_ids = torch.arange(h, device=device).unsqueeze(1).expand(-1, w)
         hpos_ids = (
@@ -167,6 +179,8 @@ class Glm5NextVisionConfig:
     swiglu_limit: float = 10.0
     tp_size: int = 1
     tp_rank: int = 0
+    encoder_dp_size: int = 1
+    encoder_dp_rank: int = 0
 
     @classmethod
     def from_dict(cls, d: dict) -> Glm5NextVisionConfig:
@@ -953,13 +967,19 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         vision_cfg_dict = config.get("vision_config", config)
 
         vcfg = Glm5NextVisionConfig.from_dict(vision_cfg_dict)
-        vcfg.tp_size = int(config.get("tp_size", 1))
-        vcfg.tp_rank = int(config.get("tp_rank", 0))
 
         # Merge runtime overrides before deriving MoE-TP defaults or validating
         # the text configuration. Mutating attention TP afterwards leaves the
         # derived MoE axes stale for nested text_config inputs.
         tcfg = Glm5NextConfig.from_dict(config)
+        use_encoder_dp = bool(config.get("enable_mm_encoder_dp", False))
+        # Topology comes from the validated text configuration.
+        vcfg.encoder_dp_size = tcfg.tp_size if use_encoder_dp else 1
+        vcfg.encoder_dp_rank = tcfg.tp_rank if use_encoder_dp else 0
+        # Replicate the complete tower, including its merger, on the text TP
+        # ranks in encoder DP mode. The LLM retains its original TP/DP/EP axes.
+        vcfg.tp_size = 1 if use_encoder_dp else tcfg.tp_size
+        vcfg.tp_rank = 0 if use_encoder_dp else tcfg.tp_rank
 
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         device = torch.device(config.get("device", "cuda"))
@@ -1024,14 +1044,58 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
             ``image_embeds`` of shape ``(total_image_tokens, out_hidden_size)``
             where ``total_image_tokens = sum(grid_thw.prod(-1) // merge**2)``.
         """
+        if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
+            raise ValueError("GLM vision expects [items, 3] grids")
         pixel_values = pixel_values.type(self.vision_model.dtype)
-        out = self.vision_model(pixel_values, grid_thw)
-        features = out.pooler_output
+        if self.vision_cfg.encoder_dp_size > 1:
+            features = self._encode_data_parallel(pixel_values, grid_thw)
+        else:
+            features = self.vision_model(pixel_values, grid_thw).pooler_output
         if self._vision_output_rotation is not None:
             if features.shape[-1] != self._vision_output_rotation.shape[0]:
                 raise ValueError("GLM vision feature width does not match global_rotation")
             features = (features.float() @ self._vision_output_rotation).to(dtype=features.dtype)
         return features
+
+    def _encode_data_parallel(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        """Validate grids and encode whole media items on text TP ranks.
+
+        Like vLLM's mRoPE vision DP, assign largest items first by patch count.
+        Images and video grids stay whole so RoPE and spatial merging retain
+        their existing semantics. Idle ranks skip the tower but join AllGather.
+
+        All ranks in the text TP group must call this method in the same order
+        with identical global pixels, grids and item order. VLMEngine's
+        execute_batch sends the same ForwardInput to every TP/CP worker in a
+        model replica; the encoder input gather preserves that media order.
+        Local shape checks below do not verify agreement across ranks. Any
+        other caller must preserve this replicated-input contract so that
+        every rank derives the same assignments and gather row counts.
+
+        This path shards tower computation, not pixel transport or storage:
+        each rank retains the full pixel input, and may concatenate its local
+        slices. Sending only local pixels would require an upstream transport
+        protocol carrying the global grids and assignment metadata; passing
+        pre-sharded inputs to this method is not supported.
+        """
+        merge_size = self.vision_cfg.spatial_merge_size
+        grids = _validated_vision_grids(grid_thw, merge_size)
+        patch_counts = [math.prod(grid) for grid in grids]
+        output_counts = [count // (merge_size * merge_size) for count in patch_counts]
+
+        def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
+            return self.vision_model(local_pixels, grid_thw[indices]).pooler_output
+
+        outputs = data_parallel_encode(
+            pixel_values,
+            patch_counts,
+            output_counts,
+            run_local=_run_local,
+            output_shape=(self.vision_cfg.out_hidden_size,),
+            rank=self.vision_cfg.encoder_dp_rank,
+            world_size=self.vision_cfg.encoder_dp_size,
+        )
+        return torch.cat(outputs, dim=0) if outputs else pixel_values.new_empty((0, self.vision_cfg.out_hidden_size))
 
     def encode_multimodal(self, data: MultimodalData, token_counts: EncoderTokenCounts) -> EncoderOutputs:
         return encode_batched_vision(self.encode, data, token_counts)
@@ -1057,10 +1121,8 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
             ``model.`` ↔ ``model.language_model.`` so both prefixes load)
           - ``lm_head.*``           → lm_head (or tied to embed_tokens)
         """
-        # 1. Vision tower — TP-sharded per rank (reads self.cfg.tp_size /
-        #    tp_rank set in __init__ from the flat ModelArgs). Conv + norms +
-        #    merger.proj stay replicated; qkv/proj/gate/up/down shard per the
-        #    va Qwen2-VL ViT map (see Glm5NextVisionModel.load_weights).
+        # 1. The vision loader uses its own config: full weights in encoder DP,
+        #    otherwise shards by text TP. LLM loader rank/size stay unchanged.
         self.vision_model.load_weights(state_dicts, prefix="model.visual.")
 
         # 2. LLM + lm_head: delegate to the full Glm5NextForCausalLM loader

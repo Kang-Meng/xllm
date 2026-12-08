@@ -137,10 +137,7 @@ from xllm.python.models.swa_bounded_replay import (
     should_run_swa_bounded_replay,
     validate_swa_bounded_replay,
 )
-from xllm.python.models.vision_parallel import (
-    all_gather_variable_rows,
-    lpt_item_assignment,
-)
+from xllm.python.models.vision_parallel import data_parallel_encode
 from xllm.python.models.weight_utils import W8A8WeightLoader
 from xllm.python.npu_streams import shared_expert_stream
 
@@ -4264,50 +4261,6 @@ def _run_vision_tower(
         offset += size
 
 
-def _data_parallel_tower_outputs(
-    vision_model: DeepseekV41VisionTower,
-    cfg: DeepseekV41VisionConfig,
-    patches: torch.Tensor,
-    grids: list[tuple[int, int]],
-) -> list[torch.Tensor]:
-    """Encode a disjoint media subset per TP rank, then AllGather the rows.
-
-    The assignment is deterministic (largest item first, least-loaded rank),
-    so every rank derives the same buckets and padded row counts without
-    extra communication.
-    """
-    world_size = cfg.tp_size
-    rank = cfg.tp_rank
-    sizes = [n_h * n_w for n_h, n_w in grids]
-    item_to_rank, item_counts, _ = lpt_item_assignment(sizes, world_size)
-    cumulative_sizes = [0, *accumulate(sizes)]
-    cumulative_counts = [0, *accumulate(item_counts)]
-    local_items = item_to_rank[cumulative_counts[rank] : cumulative_counts[rank + 1]]
-    rows_per_rank = [
-        sum(sizes[item] for item in item_to_rank[cumulative_counts[source] : cumulative_counts[source + 1]])
-        for source in range(world_size)
-    ]
-    if local_items:
-        local_pixels = torch.cat(
-            [patches[cumulative_sizes[item] : cumulative_sizes[item + 1]] for item in local_items],
-            dim=0,
-        )
-        local_outputs = list(_run_vision_tower(vision_model, local_pixels, [grids[item] for item in local_items]))
-        local_rows = torch.cat(local_outputs, dim=0)
-    else:
-        local_rows = patches.new_empty((0, cfg.hidden_size))
-    blocks = all_gather_variable_rows(local_rows, rows_per_rank, rank=rank, world_size=world_size)
-    outputs: list[torch.Tensor | None] = [None] * len(grids)
-    for source, block in enumerate(blocks):
-        offset = 0
-        for item in item_to_rank[cumulative_counts[source] : cumulative_counts[source + 1]]:
-            outputs[item] = block[offset : offset + sizes[item]]
-            offset += sizes[item]
-    if any(output is None for output in outputs):
-        raise RuntimeError("DeepSeek-V4.1 encoder DP left an image output unassigned")
-    return [output for output in outputs if output is not None]
-
-
 def _vision_tower_outputs(
     vision_model: DeepseekV41VisionTower,
     cfg: DeepseekV41VisionConfig,
@@ -4316,7 +4269,20 @@ def _vision_tower_outputs(
 ) -> list[torch.Tensor] | Iterator[torch.Tensor]:
     """Per-image ViT outputs for the whole batch, split by encoder mode."""
     if cfg.encoder_parallel == "dp" and cfg.tp_size > 1:
-        return _data_parallel_tower_outputs(vision_model, cfg, patches, grids)
+        sizes = [n_h * n_w for n_h, n_w in grids]
+
+        def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
+            return torch.cat(list(_run_vision_tower(vision_model, local_pixels, [grids[i] for i in indices])))
+
+        return data_parallel_encode(
+            patches,
+            sizes,
+            sizes,
+            run_local=_run_local,
+            output_shape=(cfg.hidden_size,),
+            rank=cfg.tp_rank,
+            world_size=cfg.tp_size,
+        )
     return _run_vision_tower(vision_model, patches, grids)
 
 

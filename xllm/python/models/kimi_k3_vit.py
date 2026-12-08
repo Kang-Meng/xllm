@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,12 +29,7 @@ from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
 from xllm.python.model_loader import ScopedWeightLoader
 from xllm.python.models.base import PyModelBase
-from xllm.python.models.vision_parallel import (
-    all_gather_variable_rows,
-)
-from xllm.python.models.vision_parallel import (
-    lpt_item_assignment as _get_load_balance_assignment,
-)
+from xllm.python.models.vision_parallel import data_parallel_encode
 
 
 def _encoder_attention(
@@ -693,70 +687,25 @@ def _run_data_parallel_vision_tower(
     grids = _grid_thw_list(grid_thws)
     if not grids:
         return []
-    if world_size <= 0 or not 0 <= rank < world_size:
-        raise ValueError("Kimi K3 encoder DP rank and size are invalid")
     if world_size == 1:
         return vision_tower(pixel_values, grids)
 
     patches_per_image = [math.prod(grid) for grid in grids]
     output_lengths = _merged_rows_per_item(grids, vision_tower.merge_kernel_size)
-    # Input patches are media-major. Prefix sums locate each original item's
-    # patch slice; assignment prefix sums locate this rank's media indices.
-    cumulative_patches = [0, *itertools.accumulate(patches_per_image)]
-    image_to_rank, image_counts, _ = _get_load_balance_assignment(patches_per_image, world_size)
-    cumulative_image_counts = [0, *itertools.accumulate(image_counts)]
-    rows_per_rank = [
-        sum(
-            output_lengths[index]
-            for index in image_to_rank[cumulative_image_counts[r] : cumulative_image_counts[r + 1]]
-        )
-        for r in range(world_size)
-    ]
-    local_image_indices = image_to_rank[cumulative_image_counts[rank] : cumulative_image_counts[rank + 1]]
-    local_grids = [grids[index] for index in local_image_indices]
-
-    if local_image_indices:
-        local_pixel_values = torch.cat(
-            [pixel_values[cumulative_patches[index] : cumulative_patches[index + 1]] for index in local_image_indices],
-            dim=0,
-        )
-    else:
-        local_pixel_values = pixel_values.new_empty((0, *pixel_values.shape[1:]))
-
     merge_size = math.prod(vision_tower.merge_kernel_size)
-    if local_image_indices:
-        local_outputs = vision_tower(local_pixel_values, local_grids)
-        local_embeddings = torch.cat(local_outputs, dim=0)
-    else:
-        local_embeddings = pixel_values.new_empty((0, merge_size, vision_tower.config.hidden_size))
-    if local_embeddings.shape[0] != rows_per_rank[rank]:
-        raise ValueError("Kimi K3 encoder output rows do not match temporally pooled grids")
-    # Encoder data parallelism reuses the text TP ranks and their mainline
-    # group: pad to the busiest rank's merged row count, AllGather, then strip
-    # each bucket's padding using its real pooled row count.
-    rank_embeddings = all_gather_variable_rows(
-        local_embeddings,
-        rows_per_rank,
+
+    def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
+        return torch.cat(vision_tower(local_pixels, [grids[i] for i in indices]))
+
+    return data_parallel_encode(
+        pixel_values,
+        patches_per_image,
+        output_lengths,
+        run_local=_run_local,
+        output_shape=(merge_size, vision_tower.config.hidden_size),
         rank=rank,
         world_size=world_size,
     )
-
-    outputs: list[torch.Tensor | None] = [None] * len(grids)
-    assignment_offset = 0
-    # Undo the rank-major assignment: split each rank's packed embeddings by
-    # media length and write them back at their original request/media index.
-    for source_rank in range(world_size):
-        rank_image_indices = image_to_rank[assignment_offset : assignment_offset + image_counts[source_rank]]
-        embedding_offset = 0
-        for image_index in rank_image_indices:
-            output_length = output_lengths[image_index]
-            outputs[image_index] = rank_embeddings[source_rank][embedding_offset : embedding_offset + output_length]
-            embedding_offset += output_length
-        assignment_offset += image_counts[source_rank]
-
-    if any(output is None for output in outputs):
-        raise RuntimeError("Kimi K3 encoder DP left an image output unassigned")
-    return [output for output in outputs if output is not None]
 
 
 class KimiK3MultiModalProjector(nn.Module):
