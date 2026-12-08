@@ -32,12 +32,13 @@ class MUSALayerSynchronizer final {
 
   bool synchronize_layer(int64_t layer_index);
   bool record_current(int64_t layer_index, int32_t device_index);
+  bool record_stream(int64_t layer_index, Stream* stream);
   void abort();
+  uint32_t size() const { return static_cast<uint32_t>(events_.size()); }
 
  private:
   bool valid_index(int64_t layer_index) const;
   StreamEventPtr wait_for_recorded_event(int64_t layer_index);
-  bool record_stream(int64_t layer_index, Stream* stream);
 
   std::mutex record_mutex_;
   std::vector<StreamEventPtr> events_;

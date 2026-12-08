@@ -57,6 +57,11 @@ namespace mlu {
 class MLUHostMemoryRegion;
 }
 #endif
+#if defined(USE_MUSA)
+namespace musa {
+class MUSAHostMemoryRegion;
+}
+#endif
 
 struct KVCacheCreateOptions {
   PROPERTY(torch::Device, device) = torch::Device(torch::kCPU);
@@ -209,6 +214,9 @@ struct HostPageAlignedRegion {
  private:
 #if defined(USE_MLU)
   std::unique_ptr<mlu::MLUHostMemoryRegion> mlu_region_;
+#endif
+#if defined(USE_MUSA)
+  std::unique_ptr<musa::MUSAHostMemoryRegion> musa_region_;
 #endif
 };
 

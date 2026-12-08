@@ -40,6 +40,9 @@ limitations under the License.
 #if defined(USE_MLU)
 #include "platform/mlu/mlu_host_memory.h"
 #endif
+#if defined(USE_MUSA)
+#include "platform/musa/musa_host_memory.h"
+#endif
 
 namespace xllm {
 namespace {
@@ -506,7 +509,7 @@ std::shared_ptr<KVCacheTensorAllocator> dsa_decode_host_kv_allocator() {
 
 namespace {
 
-#if !defined(USE_MLU)
+#if !defined(USE_MLU) && !defined(USE_MUSA)
 void release_host_region(void*& base_ptr, size_t& total_bytes) {
   if (base_ptr == nullptr || total_bytes == 0) {
     base_ptr = nullptr;
@@ -535,6 +538,10 @@ HostPageAlignedRegion::HostPageAlignedRegion(size_t bytes) {
   mlu_region_ = std::make_unique<mlu::MLUHostMemoryRegion>(bytes);
   base_ptr = mlu_region_->data();
   total_bytes = mlu_region_->size();
+#elif defined(USE_MUSA)
+  musa_region_ = std::make_unique<musa::MUSAHostMemoryRegion>(bytes);
+  base_ptr = musa_region_->data();
+  total_bytes = musa_region_->size();
 #else
   const size_t page_size = static_cast<size_t>(host_page_size());
   CHECK_LE(bytes, std::numeric_limits<size_t>::max() - (page_size - 1))
@@ -581,6 +588,9 @@ HostPageAlignedRegion::HostPageAlignedRegion(
 #if defined(USE_MLU)
       ,
       mlu_region_(std::move(other.mlu_region_))
+#elif defined(USE_MUSA)
+      ,
+      musa_region_(std::move(other.musa_region_))
 #endif
 {
   other.base_ptr = nullptr;
@@ -592,10 +602,12 @@ HostPageAlignedRegion& HostPageAlignedRegion::operator=(
   if (this == &other) {
     return *this;
   }
-#if !defined(USE_MLU)
+#if !defined(USE_MLU) && !defined(USE_MUSA)
   release_host_region(base_ptr, total_bytes);
-#else
+#elif defined(USE_MLU)
   mlu_region_ = std::move(other.mlu_region_);
+#elif defined(USE_MUSA)
+  musa_region_ = std::move(other.musa_region_);
 #endif
   base_ptr = other.base_ptr;
   total_bytes = other.total_bytes;
@@ -605,7 +617,7 @@ HostPageAlignedRegion& HostPageAlignedRegion::operator=(
 }
 
 HostPageAlignedRegion::~HostPageAlignedRegion() {
-#if !defined(USE_MLU)
+#if !defined(USE_MLU) && !defined(USE_MUSA)
   release_host_region(base_ptr, total_bytes);
 #endif
 }
