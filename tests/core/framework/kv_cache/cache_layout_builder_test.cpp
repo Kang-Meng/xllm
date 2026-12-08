@@ -218,7 +218,7 @@ TEST(CacheLayoutBuilderTest,
     PrefillLayerwiseKVCache offload(shape,
                                     options,
                                     buffers,
-                                    /*host_memory_bytes=*/1024 * 1024,
+                                    /*host_memory_bytes=*/0,
                                     caches);
     ASSERT_EQ(caches.size(), 5);
     EXPECT_EQ(offload.device_bytes() * 5,
@@ -821,61 +821,82 @@ namespace {
 
 class PrefillRestoreSynchronizer final : public LayerSynchronizer {
  public:
-  explicit PrefillRestoreSynchronizer(const HostKVLayout& layout)
-      : layout_(layout) {}
-
-  bool synchronize_layer(int64_t layer_index) override {
-    return layer_index == 0 && copy_host_backed_device_blocks(
-                                   layout_, {{0, 3, 1}}, /*is_load=*/true);
+  bool synchronize_layer(int64_t /*layer_index*/) override {
+    ADD_FAILURE() << "Layerwise prefill must not wait on the whole restore";
+    return false;
   }
   bool record_stream(int64_t /*layer_index*/, Stream* /*stream*/) override {
     return false;
   }
   void abort() override {}
   uint32_t size() const override { return 1; }
-
- private:
-  const HostKVLayout& layout_;
 };
 
-TEST(CacheLayoutBuilderTest, PrefillRestoresLogicalDeviceFromIndependentHost) {
+class PrefillHostRestoreTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(PrefillHostRestoreTest,
+       PrefillRestoresLogicalDeviceFromIndependentHost) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
   const torch::Device cpu(torch::kCPU);
   const KVCacheShape shape(KVCacheShapeDimensions{
-      .key_cache_shape = {2, 2, 1, 8}, .value_cache_shape = {2, 2, 1, 8}});
+      .key_cache_shape = {3, 2, 1, 8}, .value_cache_shape = {3, 2, 1, 8}});
   KVCacheCreateOptions options;
-  options.device(cpu).dtype(torch::kFloat32).num_layers(2).block_size(2);
+  options.device(cpu).dtype(torch::kFloat32).num_layers(kLayers).block_size(2);
   std::vector<KVCache> caches;
   PrefillLayerwiseKVCache owner(shape,
                                 options,
-                                /*num_buffers=*/1,
+                                kBuffers,
                                 /*host_memory_bytes=*/1024 * 1024,
                                 caches,
                                 /*host_group=*/nullptr,
                                 /*kv_split_size=*/1,
                                 /*kv_split_rank=*/0,
-                                /*load_resident_layer=*/true);
+                                /*enable_host_restore=*/true);
+  ASSERT_TRUE(
+      owner.begin(std::vector<int64_t>{}, {0}, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(owner.synchronize_layer(layer));
+    for (const KVCacheTensor& plane : caches[layer].get_cache_tensors()) {
+      plane.tensor[0][0].fill_(7 + layer);
+      plane.tensor[0][1].fill_(17 + layer);
+    }
+  }
+  ASSERT_TRUE(owner.finish());
+
   HostKVGroupLayout group{0};
+  const bool canonical = GetParam();
   for (const KVCacheTensorRole::Value role :
        {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
-    torch::Tensor host = torch::zeros({4, 2, 2, 1, 8});
-    const size_t bytes = static_cast<size_t>(host[0][0].nbytes());
-    group.role_block_regions[role] = {
-        HostCacheCopyRegion{0, 0, bytes, /*write_host=*/true, 1, 0}};
-    group.host_roles.emplace(role, std::move(host));
+    group.host_roles.emplace(
+        role, torch::full({4, kLayers, canonical ? 4 : 2, 1, 8}, -99.0F));
+    constexpr size_t kRowBytes = 8 * sizeof(float);
+    if (canonical) {
+      group.role_block_regions[role] = {
+          {kRowBytes, 0, kRowBytes, true, 2, 2 * kRowBytes}};
+    } else {
+      group.role_block_regions[role] = {{0, 0, 2 * kRowBytes, true, 1, 0}};
+    }
   }
-  group.layers.reserve(2);
-  for (int64_t layer = 0; layer < 2; ++layer) {
+  group.layers.reserve(kLayers);
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
     BlockTypeTensorMap planes =
         owner.host_caches()[layer].get_block_type_tensors(BlockType::KV);
-    for (const auto& [role, plane] : planes) {
-      plane[0].fill_(7 + layer);
-    }
     group.layers.emplace_back(
         HostKVLayerLayout{layer, layer, std::move(planes)});
   }
-  const HostKVLayout layout(2, {std::move(group)}, cpu);
+  const auto layout = std::make_shared<HostKVLayout>(
+      kLayers, std::vector<HostKVGroupLayout>{std::move(group)}, cpu);
   ASSERT_TRUE(
-      copy_host_backed_device_blocks(layout, {{0, 3, 0}}, /*is_load=*/false));
+      copy_host_backed_device_blocks(*layout, {{0, 3, 0}}, /*is_load=*/false));
+  if (canonical) {
+    const auto& key =
+        layout->groups().front().host_roles.at(KVCacheTensorRole::KEY);
+    EXPECT_TRUE(key[3][0][0].eq(-99).all().item<bool>());
+    EXPECT_TRUE(key[3][0][1].eq(7).all().item<bool>());
+    EXPECT_TRUE(key[3][0][2].eq(-99).all().item<bool>());
+    EXPECT_TRUE(key[3][0][3].eq(17).all().item<bool>());
+  }
   const torch::Tensor untouched_key = owner.host_caches()[0].get_k_cache()[0];
   untouched_key.fill_(25);
 
@@ -883,23 +904,124 @@ TEST(CacheLayoutBuilderTest, PrefillRestoresLogicalDeviceFromIndependentHost) {
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
   params.meta.batch_id = 9;
   params.parallel.layer_wise_load_batch_id = params.meta.batch_id;
+  params.parallel.host_backed_restore = std::make_shared<HostBackedKVRestore>(
+      HostBackedKVRestore{layout, {{0, 3, 1}}});
   params.parallel.layer_wise_load_synchronizer =
-      std::make_shared<PrefillRestoreSynchronizer>(layout);
-  params.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
-  params.attention.host.kv_seq_lens = {2};
+      std::make_shared<PrefillRestoreSynchronizer>();
+  params.parallel.layers_per_event = 1;
+  params.attention.host.block_tables =
+      torch::tensor({{0, 2, 1}}, torch::kInt32);
+  params.attention.host.kv_seq_lens = {6};
   params.attention.host.q_seq_lens = {1};
-  ASSERT_TRUE(
-      owner.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr));
-  for (int64_t layer = 0; layer < 2; ++layer) {
-    ASSERT_TRUE(owner.synchronize_layer(layer));
+  constexpr uint64_t kPreviousBatchId = 8;
+  BlockTransferInfo previous_transfer(/*src_block_id=*/3, /*dst_block_id=*/2);
+  previous_transfer.transfer_type = TransferType::H2D;
+  owner.register_host_restore(kPreviousBatchId, {previous_transfer});
+  BlockTransferInfo transfer(/*src_block_id=*/3, /*dst_block_id=*/1);
+  transfer.transfer_type = TransferType::H2D;
+  owner.register_host_restore(params.meta.batch_id, {transfer});
+  std::promise<void> allow_previous_restore;
+  auto previous_gate = allow_previous_restore.get_future();
+  std::promise<void> allow_tail_restore;
+  auto tail_gate = allow_tail_restore.get_future();
+  auto restore = std::async(std::launch::async, [&] {
+    if (!copy_host_backed_device_blocks(
+            *layout, {{0, 3, 2}}, /*is_load=*/true, [&](int64_t layer) {
+              owner.publish_host_restore_layer(kPreviousBatchId, layer);
+              if (layer == 0) {
+                previous_gate.wait();
+              }
+            })) {
+      return false;
+    }
+    return copy_host_backed_device_blocks(
+        *layout, {{0, 3, 1}}, /*is_load=*/true, [&](int64_t layer) {
+          owner.publish_host_restore_layer(params.meta.batch_id, layer);
+          if (layer == kBuffers) {
+            tail_gate.wait();
+          }
+        });
+  });
+  const auto run_layer = [&](int64_t layer) {
+    if (!owner.synchronize_layer(layer)) {
+      return false;
+    }
     for (const KVCacheTensor& plane : caches[layer].get_cache_tensors()) {
-      EXPECT_TRUE(plane.tensor[1].eq(7 + layer).all().item<bool>());
+      EXPECT_TRUE(plane.tensor[0][0].eq(7 + layer).all().item<bool>());
+      EXPECT_TRUE(plane.tensor[0][1].eq(17 + layer).all().item<bool>());
+      EXPECT_TRUE(plane.tensor[1].equal(plane.tensor[0]));
+      EXPECT_TRUE(plane.tensor[2].equal(plane.tensor[0]));
       plane.tensor[1][1].fill_(13 + layer);
     }
-  }
+    return true;
+  };
+  auto resident_layer = std::async(std::launch::async, [&] {
+    if (!owner.begin(params, /*block_size=*/2, /*compute_stream=*/nullptr)) {
+      return false;
+    }
+    return run_layer(0);
+  });
+  EXPECT_EQ(resident_layer.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  allow_previous_restore.set_value();
+  const bool resident_loaded = resident_layer.get();
+  auto first_buffers = std::async(std::launch::async, [&] {
+    if (!resident_loaded) {
+      return false;
+    }
+    for (int64_t layer = 1; layer <= kBuffers; ++layer) {
+      if (!run_layer(layer)) {
+        return false;
+      }
+    }
+    return true;
+  });
+  EXPECT_EQ(first_buffers.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  EXPECT_TRUE(owner.host_caches()[3].get_k_cache()[1].eq(0).all().item<bool>());
+  allow_tail_restore.set_value();
+  ASSERT_TRUE(first_buffers.get());
+  ASSERT_TRUE(run_layer(3));
+  ASSERT_TRUE(restore.get());
   ASSERT_TRUE(owner.finish());
   EXPECT_TRUE(untouched_key.eq(25).all().item<bool>());
+  EXPECT_EQ(owner.host_caches()[0].get_k_cache()[1][1][0][0].item<float>(), 13);
+
+  ModelInputParams invalid = params;
+  invalid.parallel.host_backed_restore =
+      std::make_shared<HostBackedKVRestore>(HostBackedKVRestore{
+          layout, {{0, /*host_block_id=*/4, /*device_block_id=*/1}}});
+  PreparationProcessGroup preparation_group(/*rank=*/0,
+                                            /*world_size=*/2,
+                                            /*peer_prepared=*/true);
+  EXPECT_FALSE(owner.begin(invalid,
+                           /*block_size=*/2,
+                           /*compute_stream=*/nullptr,
+                           /*expect_push=*/false,
+                           &preparation_group));
+  EXPECT_EQ(preparation_group.allgather_count(), 1);
+
+  constexpr uint64_t kAbandonedBatchId = 10;
+  owner.register_host_restore(kAbandonedBatchId, {transfer});
+  for (const auto& [role, tensor] : layout->groups().front().host_roles) {
+    tensor[3].fill_(37);
+  }
+  ASSERT_TRUE(copy_host_backed_device_blocks(
+      *layout, {{0, 3, 1}}, /*is_load=*/true, [&](int64_t layer) {
+        owner.publish_host_restore_layer(kAbandonedBatchId, layer);
+      }));
+  ASSERT_TRUE(
+      owner.begin(std::vector<int64_t>{1}, {}, /*compute_stream=*/nullptr));
+  for (int64_t layer = 0; layer < kLayers; ++layer) {
+    ASSERT_TRUE(owner.synchronize_layer(layer));
+    EXPECT_TRUE(caches[layer].get_k_cache()[1].eq(37).all().item<bool>());
+  }
+  EXPECT_TRUE(owner.finish());
 }
+
+INSTANTIATE_TEST_SUITE_P(HostLayouts,
+                         PrefillHostRestoreTest,
+                         ::testing::Bool());
 
 TEST(CacheLayoutBuilderTest, HostBackedCopyRespectsSharedHostBlockRegions) {
   constexpr auto kKey = KVCacheTensorRole::KEY;

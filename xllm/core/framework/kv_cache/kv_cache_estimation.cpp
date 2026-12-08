@@ -731,15 +731,23 @@ void init_standard_counts(const ModelArgs& model_args,
     const int64_t device_block_bytes =
         prefill_layerwise_device_block_size_in_bytes(
             model_args, *kv_cache_cap, buffers);
+    const int64_t device_blocks =
+        available_full_cache_size_in_bytes / device_block_bytes;
     // Every layer, including resident layer 0, keeps a complete Host mirror.
     // Reserve one rounding unit for K, V, INDEX and INDEX_SCALE per layer.
-    const int64_t alignment_headroom_per_layer = 4 * host_page_size();
-    const int64_t host_budget = options.prefill_layerwise_host_memory_bytes -
-                                layers * alignment_headroom_per_layer;
-    CHECK_GT(host_budget, 0) << "Prefill Host budget is too small.";
-    kv_cache_cap->n_blocks(
-        std::min(available_full_cache_size_in_bytes / device_block_bytes,
-                 host_budget / full_cache_block_size_in_bytes));
+    const int64_t alignment_headroom = layers * 4 * host_page_size();
+    const int64_t host_cap = options.prefill_layerwise_host_memory_bytes;
+    CHECK_GE(host_cap, 0);
+    int64_t blocks = device_blocks;
+    if (host_cap > 0) {
+      CHECK_GT(host_cap, alignment_headroom)
+          << "Prefill Host budget is too small: " << host_cap << " bytes for "
+          << alignment_headroom << " bytes of alignment.";
+      blocks = std::min(
+          blocks,
+          (host_cap - alignment_headroom) / full_cache_block_size_in_bytes);
+    }
+    kv_cache_cap->n_blocks(blocks);
   } else if (options.layerwise_split_size > 1) {
     kv_cache_cap->n_blocks(
         layerwise_split_block_count(model_args,

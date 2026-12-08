@@ -28,19 +28,21 @@ limitations under the License.
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <sstream>
 #include <utility>
 
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/kv_cache_transfer/host_transfer/transfer.h"
 #include "framework/model/model_input_params.h"
 #include "framework/parallel_state/process_group.h"
 #include "platform/device.h"
+#include "util/threadpool.h"
 #if defined(USE_NPU)
 #include <c10/core/DeviceGuard.h>
 
-#include "platform/npu/npu_batch_memcpy.h"
 #include "platform/npu/npu_host_registration.h"
 #endif
 
@@ -48,6 +50,36 @@ namespace xllm {
 namespace {
 
 constexpr int32_t kCopyStreamTimeoutMs = 60000;
+constexpr size_t kLoadWorker = 0;
+constexpr size_t kSaveWorker = 1;
+
+template <typename Copy>
+std::shared_future<bool> schedule_copy(ThreadPool& workers,
+                                       size_t worker,
+                                       Copy copy) {
+  std::promise<bool> completion;
+  std::shared_future<bool> ready = completion.get_future();
+  workers.schedule_with_tid(
+      [copy = std::move(copy), completion = std::move(completion)]() mutable {
+        torch::InferenceMode inference_guard;
+        completion.set_value(copy());
+      },
+      worker);
+  return ready;
+}
+
+bool wait_for_copy(const std::shared_future<bool>& ready,
+                   int64_t layer_index,
+                   const char* direction) {
+  if (!ready.valid()) {
+    return true;
+  }
+  CHECK(ready.wait_for(std::chrono::milliseconds(kCopyStreamTimeoutMs)) ==
+        std::future_status::ready)
+      << "Prefill KV copy timed out: layer=" << layer_index
+      << ", direction=" << direction;
+  return ready.get();
+}
 
 int64_t page_aligned_bytes(int64_t bytes) {
   const int64_t page = host_page_size();
@@ -165,12 +197,59 @@ void normalize_blocks(std::vector<int64_t>* blocks) {
   blocks->erase(std::unique(blocks->begin(), blocks->end()), blocks->end());
 }
 
+bool match_direct_blocks(const HostKVGroupLayout& group,
+                         const std::vector<HostKVMapping>& mappings,
+                         const std::vector<int64_t>& blocks,
+                         std::vector<std::pair<int64_t, int64_t>>& sources) {
+  sources.reserve(blocks.size());
+  const int64_t capacity = group.host_roles.begin()->second.size(0);
+  for (const HostKVMapping& mapping : mappings) {
+    if (mapping.group_id != group.group_id ||
+        !std::binary_search(
+            blocks.begin(), blocks.end(), mapping.device_block_id)) {
+      continue;
+    }
+    if (mapping.host_block_id < 0 || mapping.host_block_id >= capacity) {
+      return false;
+    }
+    sources.emplace_back(mapping.device_block_id, mapping.host_block_id);
+  }
+  std::sort(sources.begin(), sources.end());
+  return std::equal(
+      blocks.begin(),
+      blocks.end(),
+      sources.begin(),
+      sources.end(),
+      [](int64_t block, const auto& source) { return block == source.first; });
+}
+
 }  // namespace
+
+struct PrefillLayerwiseKVCache::InitialHostLoadPlan {
+  struct DirectLayer {
+    int64_t slot = -1;
+    size_t group_index = 0;
+  };
+
+  // Retain the canonical Host tensors and the storage behind the group views.
+  std::shared_ptr<const HostKVLayout> layout;
+  std::vector<DirectLayer> direct_layers;
+  std::vector<std::vector<std::pair<int64_t, int64_t>>> block_sources;
+  std::vector<int64_t> direct_blocks;
+  std::vector<int64_t> resident_pool_blocks;
+  std::vector<int64_t> buffer_pool_blocks;
+  uint64_t resident_dependency = 0;
+  uint64_t buffer_pool_dependency = 0;
+};
 
 struct PrefillLayerwiseHostPool::BatchState {
   pthread_mutex_t mutex;
   pthread_cond_t condition;
   uint64_t batch_id = 0;
+  uint64_t registered_restore = 0;
+  uint64_t completed_restore = 0;
+  uint64_t layer_restore = 0;
+  int64_t restored_layers = 0;
   int64_t read_size = 0;
   int64_t write_size = 0;
   int32_t arrivals = 0;
@@ -234,6 +313,37 @@ class PrefillLayerwiseHostPool::Mapping final {
 PrefillLayerwiseHostPool::PrefillLayerwiseHostPool(ProcessGroup* process_group)
     : process_group_(process_group) {}
 
+PrefillLayerwiseHostPool::~PrefillLayerwiseHostPool() {
+  if (local_batch_ != nullptr) {
+    pthread_cond_destroy(&local_batch_->condition);
+    pthread_mutex_destroy(&local_batch_->mutex);
+  }
+}
+
+void PrefillLayerwiseHostPool::initialize_batch_state() {
+  pthread_mutexattr_t mutex_attributes;
+  pthread_condattr_t condition_attributes;
+  CHECK_EQ(pthread_mutexattr_init(&mutex_attributes), 0);
+  CHECK_EQ(pthread_condattr_init(&condition_attributes), 0);
+  if (shared()) {
+    CHECK_EQ(
+        pthread_mutexattr_setpshared(&mutex_attributes, PTHREAD_PROCESS_SHARED),
+        0);
+    CHECK_EQ(
+        pthread_mutexattr_setrobust(&mutex_attributes, PTHREAD_MUTEX_ROBUST),
+        0);
+    CHECK_EQ(pthread_condattr_setpshared(&condition_attributes,
+                                         PTHREAD_PROCESS_SHARED),
+             0);
+  }
+  CHECK_EQ(pthread_condattr_setclock(&condition_attributes, CLOCK_MONOTONIC),
+           0);
+  CHECK_EQ(pthread_mutex_init(&batch_->mutex, &mutex_attributes), 0);
+  CHECK_EQ(pthread_cond_init(&batch_->condition, &condition_attributes), 0);
+  CHECK_EQ(pthread_mutexattr_destroy(&mutex_attributes), 0);
+  CHECK_EQ(pthread_condattr_destroy(&condition_attributes), 0);
+}
+
 bool PrefillLayerwiseHostPool::is_writer(int64_t layer) const {
   return layer % rank_count_ == local_rank_;
 }
@@ -241,7 +351,8 @@ bool PrefillLayerwiseHostPool::is_writer(int64_t layer) const {
 void PrefillLayerwiseHostPool::initialize(
     const std::vector<KVCache>& device_caches,
     int64_t host_memory_bytes,
-    int32_t kv_split_rank) {
+    int32_t kv_split_rank,
+    bool enable_host_restore) {
   {
     layers_ = static_cast<int64_t>(device_caches.size());
     const torch::Tensor& first_key = device_caches.front().get_k_cache();
@@ -249,8 +360,30 @@ void PrefillLayerwiseHostPool::initialize(
     const auto& device = first_key.device();
     int32_t descriptor = -1;
     int64_t control_bytes = 0;
-    bool owner = true;
-    int64_t host_data_bytes = 0;
+    int32_t leader = -1;
+    int64_t aligned_host_bytes = 0;
+    int64_t unaligned_host_bytes = 0;
+    std::ostringstream layout;
+    layout << enable_host_restore << '|';
+    for (const KVCache& cache : device_caches) {
+      for (const KVCacheTensor& entry : cache.get_cache_tensors()) {
+        const torch::Tensor& tensor = entry.tensor;
+        const int64_t bytes = page_aligned_bytes(tensor.nbytes());
+        CHECK_LE(bytes,
+                 std::numeric_limits<int64_t>::max() - aligned_host_bytes);
+        aligned_host_bytes += bytes;
+        unaligned_host_bytes += static_cast<int64_t>(tensor.nbytes());
+        if (process_group_ != nullptr) {
+          CHECK(tensor.is_contiguous());
+          layout << static_cast<int32_t>(entry.role) << ':'
+                 << static_cast<int32_t>(tensor.scalar_type()) << ':'
+                 << tensor.sizes() << ';';
+        }
+      }
+      if (process_group_ != nullptr) {
+        layout << '|';
+      }
+    }
     if (process_group_ != nullptr) {
       ProcessGroup& group = *process_group_;
       std::ifstream boot_file("/proc/sys/kernel/random/boot_id");
@@ -258,18 +391,6 @@ void PrefillLayerwiseHostPool::initialize(
       CHECK(std::getline(boot_file, boot_id) && !boot_id.empty());
       struct stat pid_namespace{};
       PCHECK(stat("/proc/self/ns/pid", &pid_namespace) == 0);
-      std::ostringstream layout;
-      for (const KVCache& cache : device_caches) {
-        for (const KVCacheTensor& entry : cache.get_cache_tensors()) {
-          const torch::Tensor& tensor = entry.tensor;
-          CHECK(tensor.is_contiguous());
-          host_data_bytes += page_aligned_bytes(tensor.nbytes());
-          layout << static_cast<int32_t>(entry.role) << ':'
-                 << static_cast<int32_t>(tensor.scalar_type()) << ':'
-                 << tensor.sizes() << ';';
-        }
-        layout << '|';
-      }
       const int64_t host_tag =
           static_cast<int64_t>(std::hash<std::string>{}(boot_id));
       const int64_t namespace_tag = static_cast<int64_t>(pid_namespace.st_ino);
@@ -281,11 +402,10 @@ void PrefillLayerwiseHostPool::initialize(
           torch::tensor({host_tag,
                          namespace_tag,
                          layout_tag,
-                         host_data_bytes,
+                         aligned_host_bytes,
                          static_cast<int64_t>(kv_split_rank)},
                         integer));
       const auto ranks = info.accessor<int64_t, 2>();
-      int32_t leader = -1;
       rank_count_ = 0;
       for (int32_t index = 0; index < group.world_size(); ++index) {
         if (ranks[index][0] != host_tag || ranks[index][1] != namespace_tag ||
@@ -293,7 +413,7 @@ void PrefillLayerwiseHostPool::initialize(
           continue;
         }
         CHECK(ranks[index][2] == layout_tag &&
-              ranks[index][3] == host_data_bytes)
+              ranks[index][3] == aligned_host_bytes)
             << "Inconsistent Prefill Host KV layout on local rank " << index;
         if (leader < 0) {
           leader = index;
@@ -308,11 +428,30 @@ void PrefillLayerwiseHostPool::initialize(
       if (shared()) {
         control_bytes = page_aligned_bytes(
             sizeof(BatchState) +
-            (rank_count_ + layers_ + 2 * blocks_) * sizeof(int64_t));
-        CHECK_LE(host_data_bytes, host_memory_bytes);
-        owner = group.rank() == leader;
+            (rank_count_ + layers_ + 2 * blocks_) * sizeof(int64_t) +
+            (enable_host_restore ? blocks_ * sizeof(uint64_t) : 0));
       }
-      const int64_t mapping_bytes = control_bytes + host_data_bytes;
+    }
+    const bool owner = !shared() || process_group_->rank() == leader;
+    const int64_t host_data_bytes = shared() || !device.is_cpu()
+                                        ? aligned_host_bytes
+                                        : unaligned_host_bytes;
+    CHECK_LE(control_bytes,
+             std::numeric_limits<int64_t>::max() - host_data_bytes);
+    const int64_t mapping_bytes = control_bytes + host_data_bytes;
+    LOG(INFO) << "Prefill layerwise Host allocation: blocks=" << blocks_
+              << ", host_data_bytes=" << host_data_bytes
+              << ", control_bytes=" << control_bytes
+              << ", host_cap_bytes=" << host_memory_bytes
+              << ", local_host_ranks=" << rank_count_
+              << ", kv_split_rank=" << kv_split_rank;
+    CHECK(host_memory_bytes == 0 || host_data_bytes <= host_memory_bytes)
+        << "Prefill layerwise Host cache requires " << host_data_bytes
+        << " bytes for " << blocks_ << " blocks, exceeding the configured "
+        << host_memory_bytes << " byte cap.";
+    if (process_group_ != nullptr) {
+      ProcessGroup& group = *process_group_;
+      const auto integer = torch::TensorOptions().dtype(torch::kInt64);
       struct stat identity{};
       if (shared() && owner) {
         descriptor = memfd_create("xllm-prefill-host-kv", MFD_CLOEXEC);
@@ -341,33 +480,23 @@ void PrefillLayerwiseHostPool::initialize(
       }
     }
     if (shared()) {
-      mapping_ = std::make_shared<Mapping>(
-          descriptor, control_bytes + host_data_bytes, device);
+      mapping_ = std::make_shared<Mapping>(descriptor, mapping_bytes, device);
       batch_ = static_cast<BatchState*>(mapping_->at(0));
       if (owner) {
         new (batch_) BatchState{};
-        pthread_mutexattr_t mutex_attributes;
-        pthread_condattr_t condition_attributes;
-        CHECK_EQ(pthread_mutexattr_init(&mutex_attributes), 0);
-        CHECK_EQ(pthread_condattr_init(&condition_attributes), 0);
-        CHECK_EQ(pthread_mutexattr_setpshared(&mutex_attributes,
-                                              PTHREAD_PROCESS_SHARED),
-                 0);
-        CHECK_EQ(pthread_mutexattr_setrobust(&mutex_attributes,
-                                             PTHREAD_MUTEX_ROBUST),
-                 0);
-        CHECK_EQ(pthread_condattr_setpshared(&condition_attributes,
-                                             PTHREAD_PROCESS_SHARED),
-                 0);
-        CHECK_EQ(
-            pthread_condattr_setclock(&condition_attributes, CLOCK_MONOTONIC),
-            0);
-        CHECK_EQ(pthread_mutex_init(&batch_->mutex, &mutex_attributes), 0);
-        CHECK_EQ(pthread_cond_init(&batch_->condition, &condition_attributes),
-                 0);
-        CHECK_EQ(pthread_mutexattr_destroy(&mutex_attributes), 0);
-        CHECK_EQ(pthread_condattr_destroy(&condition_attributes), 0);
+        initialize_batch_state();
       }
+      if (enable_host_restore) {
+        restore_blocks_ = static_cast<uint64_t*>(mapping_->at(
+            sizeof(BatchState) +
+            (rank_count_ + layers_ + 2 * blocks_) * sizeof(int64_t)));
+      }
+    } else if (enable_host_restore) {
+      local_batch_ = std::make_unique<BatchState>();
+      batch_ = local_batch_.get();
+      local_restore_blocks_.resize(blocks_, 0);
+      restore_blocks_ = local_restore_blocks_.data();
+      initialize_batch_state();
     }
     const auto host_tensor = [&](const torch::Tensor& tensor) -> torch::Tensor {
       if (!tensor.defined()) {
@@ -396,20 +525,15 @@ void PrefillLayerwiseHostPool::initialize(
       }
       caches_.emplace_back(
           make_cache(kv, host_tensor(cache.get_index_cache()), scale));
-      CHECK_LE(bytes_, host_memory_bytes)
-          << "Prefill layerwise Host cache exceeds its configured budget.";
     }
+    CHECK_EQ(bytes_, host_data_bytes);
     if (process_group_ != nullptr) {
-      if (shared()) {
-        CHECK_EQ(bytes_, host_data_bytes);
-      }
       gather_host_metadata(*process_group_, torch::ones({1}, torch::kInt64));
     }
   }
   if (!shared()) {
     return;
   }
-  CHECK_LE(bytes_, host_memory_bytes);
   CHECK_EQ(caches_.size(), device_caches.size());
   for (size_t layer = 0; layer < caches_.size(); ++layer) {
     const std::vector<KVCacheTensor> host = caches_[layer].get_cache_tensors();
@@ -507,6 +631,104 @@ bool PrefillLayerwiseHostPool::read_complete(int64_t layer) {
   return !state.failed;
 }
 
+void PrefillLayerwiseHostPool::register_restore(
+    uint64_t batch_id,
+    const std::vector<BlockTransferInfo>& transfers) {
+  HostBatchLock lock(batch_->mutex);
+  CHECK_GT(batch_id, batch_->registered_restore)
+      << "Out-of-order H2H restore would invalidate Prefill Host progress";
+  batch_->registered_restore = batch_id;
+  for (const auto& transfer : transfers) {
+    if (transfer.block_type == BlockType::KV && transfer.dst_block_id >= 0 &&
+        transfer.dst_block_id < blocks_) {
+      restore_blocks_[transfer.dst_block_id] = batch_id;
+    }
+  }
+}
+
+void PrefillLayerwiseHostPool::publish_restore_layer(uint64_t batch_id,
+                                                     int64_t layer) {
+  HostBatchLock lock(batch_->mutex);
+  batch_->layer_restore = batch_id;
+  batch_->restored_layers = layer + 1;
+  if (batch_->restored_layers == layers_) {
+    batch_->completed_restore = batch_id;
+  }
+  CHECK_EQ(pthread_cond_broadcast(&batch_->condition), 0);
+}
+
+void PrefillLayerwiseHostPool::complete_restore(uint64_t batch_id) {
+  HostBatchLock lock(batch_->mutex);
+  CHECK_GT(batch_id, batch_->completed_restore);
+  batch_->completed_restore = batch_id;
+  CHECK_EQ(pthread_cond_broadcast(&batch_->condition), 0);
+}
+
+PrefillLayerwiseHostPool::RestoreDependencies
+PrefillLayerwiseHostPool::restore_dependencies(
+    const std::vector<int64_t>& read_blocks,
+    const std::vector<int64_t>& write_blocks,
+    const std::vector<int64_t>& resident_blocks,
+    const std::vector<int64_t>* buffer_blocks) const {
+  // Resident and buffer loads are subsets of the read blocks.
+  if (restore_blocks_ == nullptr ||
+      (read_blocks.empty() && write_blocks.empty())) {
+    return {};
+  }
+  HostBatchLock lock(batch_->mutex);
+  const uint64_t completed = batch_->completed_restore;
+  if (completed == batch_->registered_restore) {
+    return {};
+  }
+  const auto dependency = [this,
+                           completed](const std::vector<int64_t>& blocks) {
+    uint64_t latest = completed;
+    for (int64_t block : blocks) {
+      latest = std::max(latest, restore_blocks_[block]);
+    }
+    return latest > completed ? latest : 0;
+  };
+  const uint64_t read = dependency(read_blocks);
+  return {read,
+          dependency(write_blocks),
+          dependency(resident_blocks),
+          buffer_blocks == nullptr ? read : dependency(*buffer_blocks)};
+}
+
+bool PrefillLayerwiseHostPool::restore_ready(uint64_t batch_id,
+                                             int64_t layer,
+                                             bool wait) const {
+  if (batch_id == 0) {
+    return true;
+  }
+  HostBatchLock lock(batch_->mutex);
+  const auto ready = [&] {
+    return batch_->completed_restore >= batch_id ||
+           (batch_->layer_restore == batch_id &&
+            batch_->restored_layers > layer);
+  };
+  if (!wait) {
+    return !batch_->failed && ready();
+  }
+  CHECK(lock.wait(batch_->condition, [&] { return batch_->failed || ready(); }))
+      << "Cannot release or reuse Prefill Host KV during H2H, batch_id="
+      << batch_id << ", layer=" << layer;
+  return !batch_->failed;
+}
+
+void PrefillLayerwiseHostPool::wait_for_restore_completion(
+    uint64_t batch_id) const {
+  if (batch_id == 0) {
+    return;
+  }
+  // Failure releases consumers, but H2H can still be writing the pool. A
+  // timed-out cleanup must stop before those pages can be recycled.
+  HostBatchLock lock(batch_->mutex);
+  CHECK(lock.wait(batch_->condition,
+                  [&] { return batch_->completed_restore >= batch_id; }))
+      << "Cannot release Prefill Host KV during H2H, batch_id=" << batch_id;
+}
+
 void PrefillLayerwiseHostPool::leave() {
   HostBatchLock lock(batch_->mutex);
   if (--batch_->remaining == 0) {
@@ -531,11 +753,10 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
     ProcessGroup* host_group,
     int32_t kv_split_size,
     int32_t kv_split_rank,
-    bool load_resident_layer)
+    bool enable_host_restore)
     : device_caches_(&device_caches),
       host_pool_(host_group),
       kv_split_size_(kv_split_size),
-      load_resident_layer_(load_resident_layer),
       num_buffers_(num_buffers),
       block_count_(shape.key_cache_shape().at(0)) {
   // These are startup allocation invariants, not request validation.
@@ -543,7 +764,7 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
   CHECK_GT(options.num_layers(), 0);
   CHECK_GT(num_buffers_, 0);
   CHECK_LE(num_buffers_, options.num_layers());
-  CHECK_GT(host_memory_bytes, 0);
+  CHECK_GE(host_memory_bytes, 0);
   CHECK_GT(block_count_, 0);
   CHECK_GT(kv_split_size_, 0);
   CHECK_GE(kv_split_rank, 0);
@@ -553,6 +774,9 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
   CHECK(!options.enable_linear_attention());
   CHECK(!options.enable_kv_cache_quant());
   CHECK(options.layer_cache_owned().empty());
+  if (enable_host_restore) {
+    resident_valid_.resize(static_cast<size_t>(block_count_), false);
+  }
 
   const int64_t layers = options.num_layers();
   const std::vector<bool>& index_mask = options.indexer_cache_enabled_layers();
@@ -621,20 +845,30 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
         has_index(layer) ? slot.get_indexer_cache_scale() : std::nullopt;
     device_caches.emplace_back(make_cache(device_kv, index, scale));
   }
-  host_pool_.initialize(device_caches, host_memory_bytes, kv_split_rank);
+  host_pool_.initialize(
+      device_caches, host_memory_bytes, kv_split_rank, enable_host_restore);
   load_ready_.resize(static_cast<size_t>(layers));
   save_ready_.resize(static_cast<size_t>(layers));
   push_completed_layers_.resize(static_cast<size_t>(layers), 0);
   if (!device.is_cpu()) {
     Device platform_device(device);
 #if defined(USE_NPU)
-    batch_memcpy_ =
-        std::make_unique<npu::NPUBatchMemcpy>(/*submit_asynchronously=*/true);
-    batch_memcpy_->init(device.index());
+    batch_memcpy_ = create_batch_memcpy(platform_device);
 #endif
     CHECK(batch_memcpy_ != nullptr);
     load_stream_ = platform_device.get_stream_from_pool(kCopyStreamTimeoutMs);
     save_stream_ = platform_device.get_stream_from_pool(kCopyStreamTimeoutMs);
+  }
+  if (!device.is_cpu() || enable_host_restore) {
+    copy_workers_ = std::make_unique<ThreadPool>(
+        device.is_cpu() ? 1 : 2,
+        [device] {
+          if (!device.is_cpu()) {
+            Device(device).set_device();
+          }
+        },
+        /*cpu_binding=*/false,
+        "prefill-kv-copy");
   }
   LOG(INFO) << "Prefill layerwise KV cache: layers=" << layers
             << ", resident_layer=0, shared_buffers=" << num_buffers_
@@ -646,13 +880,7 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
             << ", kv_split_rank=" << kv_split_rank << ", PD PUSH source=Device";
 }
 
-PrefillLayerwiseKVCache::~PrefillLayerwiseKVCache() {
-  if (in_host_batch_) {
-    host_pool_.fail();
-  }
-  drain();
-  leave_host_batch();
-}
+PrefillLayerwiseKVCache::~PrefillLayerwiseKVCache() { abort(); }
 
 uint32_t PrefillLayerwiseKVCache::size() const {
   return static_cast<uint32_t>(host_caches().size());
@@ -665,20 +893,41 @@ void PrefillLayerwiseKVCache::require_usable() const {
   }
 }
 
+void PrefillLayerwiseKVCache::register_host_restore(
+    uint64_t batch_id,
+    const std::vector<BlockTransferInfo>& transfers) {
+  if (resident_valid_.empty()) {
+    return;
+  }
+  if (owns_host_pool_restore()) {
+    host_pool_.register_restore(batch_id, transfers);
+  }
+  std::lock_guard<std::mutex> lock(resident_mutex_);
+  for (const BlockTransferInfo& transfer : transfers) {
+    if (transfer.transfer_type == TransferType::H2D &&
+        transfer.block_type == BlockType::KV && transfer.dst_block_id >= 0 &&
+        transfer.dst_block_id < block_count_) {
+      resident_valid_[transfer.dst_block_id] = false;
+    }
+  }
+}
+
+void PrefillLayerwiseKVCache::publish_host_restore_layer(uint64_t batch_id,
+                                                         int64_t layer) {
+  host_pool_.publish_restore_layer(batch_id, layer);
+}
+
+void PrefillLayerwiseKVCache::complete_host_restore(uint64_t batch_id) {
+  host_pool_.complete_restore(batch_id);
+}
+
+void PrefillLayerwiseKVCache::fail_host_restore() { host_pool_.fail(); }
+
 bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
                                     int64_t block_size,
                                     const Stream* compute_stream,
                                     bool expect_push) {
   require_usable();
-  const bool restored_from_hierarchy =
-      params.parallel.layer_wise_load_synchronizer != nullptr &&
-      params.parallel.layer_wise_load_batch_id == params.meta.batch_id;
-  const bool hierarchy_ready =
-      !restored_from_hierarchy || params.synchronize_layer(0);
-  if (!hierarchy_ready) {
-    LOG(ERROR) << "Failed to restore logical Prefill KV from Host, batch_id="
-               << params.meta.batch_id;
-  }
   if (!params.block_copy.swap_blocks.empty()) {
     LOG(ERROR) << "Prefill layerwise KV offload does not support beam-search "
                   "block copy, batch_id="
@@ -687,7 +936,7 @@ bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
                    {},
                    compute_stream,
                    expect_push,
-                   params.meta.batch_id,
+                   &params,
                    /*metadata_valid=*/false);
   }
   std::vector<int64_t> read_blocks;
@@ -742,8 +991,8 @@ bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
                  std::move(write_blocks),
                  compute_stream,
                  expect_push,
-                 params.meta.batch_id,
-                 valid && hierarchy_ready);
+                 &params,
+                 valid);
 }
 
 bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
@@ -790,7 +1039,7 @@ bool PrefillLayerwiseKVCache::begin(std::vector<int64_t> read_blocks,
                  std::move(write_blocks),
                  compute_stream,
                  expect_push,
-                 /*batch_id=*/0,
+                 /*params=*/nullptr,
                  /*metadata_valid=*/true);
 }
 
@@ -798,7 +1047,7 @@ bool PrefillLayerwiseKVCache::prepare(std::vector<int64_t> read_blocks,
                                       std::vector<int64_t> write_blocks,
                                       const Stream* compute_stream,
                                       bool expect_push,
-                                      uint64_t batch_id,
+                                      const ModelInputParams* params,
                                       bool metadata_valid) {
   require_usable();
   normalize_blocks(&read_blocks);
@@ -807,9 +1056,9 @@ bool PrefillLayerwiseKVCache::prepare(std::vector<int64_t> read_blocks,
     return blocks.empty() ||
            (blocks.front() >= 0 && blocks.back() < block_count_);
   };
-  const bool valid = metadata_valid && !active_ && valid_blocks(read_blocks) &&
-                     valid_blocks(write_blocks) &&
-                     (batch_memcpy_ == nullptr || compute_stream != nullptr);
+  bool valid = metadata_valid && !active_ && valid_blocks(read_blocks) &&
+               valid_blocks(write_blocks) &&
+               (batch_memcpy_ == nullptr || compute_stream != nullptr);
   if (!valid) {
     LOG(ERROR) << "Invalid prefill layerwise KV batch: active=" << active_
                << ", failed=" << failed_ << ", block_count=" << block_count_;
@@ -822,12 +1071,58 @@ bool PrefillLayerwiseKVCache::prepare(std::vector<int64_t> read_blocks,
     }
     return false;
   }
+  auto cancel = folly::makeGuard([this] { cancel_preparation(); });
+  const uint64_t batch_id = params == nullptr ? 0 : params->meta.batch_id;
+  const bool restore_batch =
+      params != nullptr &&
+      params->parallel.layer_wise_load_synchronizer != nullptr &&
+      params->parallel.layer_wise_load_batch_id == batch_id;
+  const HostBackedKVRestore* direct =
+      restore_batch ? params->parallel.host_backed_restore.get() : nullptr;
+  restore_batch_id_ = direct != nullptr ? batch_id : 0;
+  std::fill(load_ready_.begin(), load_ready_.end(), std::shared_future<bool>{});
+  std::fill(save_ready_.begin(), save_ready_.end(), std::shared_future<bool>{});
+  next_load_layer_ = std::min<int64_t>(1 + num_buffers_, size());
+  if (restore_batch && params->parallel.host_restore_rejected) {
+    valid = false;
+  }
+  InitialHostLoadPlan plan;
+  if (valid && !resident_valid_.empty()) {
+    std::lock_guard<std::mutex> lock(resident_mutex_);
+    for (int64_t block : read_blocks) {
+      if (!resident_valid_[block]) {
+        plan.resident_pool_blocks.emplace_back(block);
+      }
+    }
+  }
+  if (valid && direct != nullptr) {
+    plan.direct_blocks.reserve(direct->mappings.size());
+    for (const HostKVMapping& mapping : direct->mappings) {
+      if (std::binary_search(read_blocks.begin(),
+                             read_blocks.end(),
+                             mapping.device_block_id)) {
+        plan.direct_blocks.emplace_back(mapping.device_block_id);
+      }
+    }
+    normalize_blocks(&plan.direct_blocks);
+    if (!plan.direct_blocks.empty() && !plan_direct_load(*direct, plan)) {
+      LOG(ERROR) << "Invalid Prefill direct Host restore plan, batch_id="
+                 << batch_id;
+      valid = false;
+    }
+  }
+  if (restore_batch && direct == nullptr &&
+      !params->parallel.host_restore_rejected &&
+      !params->synchronize_layer(0)) {
+    LOG(ERROR) << "Failed to restore logical Prefill KV from Host, batch_id="
+               << batch_id;
+    valid = false;
+  }
   if (host_pool_.shared()) {
     const bool accepted =
         host_pool_.enter(batch_id, read_blocks, write_blocks, valid);
     in_host_batch_ = true;
     if (!accepted) {
-      leave_host_batch();
       return false;
     }
   } else if (!valid) {
@@ -837,27 +1132,65 @@ bool PrefillLayerwiseKVCache::prepare(std::vector<int64_t> read_blocks,
   read_blocks_ = std::move(read_blocks);
   write_blocks_ = std::move(write_blocks);
   host_read_write_overlap_ =
-      host_pool_.shared() && (size() > 1 || load_resident_layer_) &&
+      host_pool_.shared() && (size() > 1 || !resident_valid_.empty()) &&
       std::any_of(
           read_blocks_.begin(), read_blocks_.end(), [this](int64_t block) {
             return std::binary_search(
                 write_blocks_.begin(), write_blocks_.end(), block);
           });
   current_layer_ = -1;
-  next_load_layer_ = std::min<int64_t>(1 + num_buffers_, size());
-  std::fill(load_ready_.begin(), load_ready_.end(), nullptr);
-  std::fill(save_ready_.begin(), save_ready_.end(), nullptr);
-  // Without hierarchy, layer 0 already holds its resident prefix and can
-  // compute while the initial shared-buffer loads run on the H2D stream.
-  const bool load_layer_zero = load_resident_layer_ && !read_blocks_.empty();
-  for (int64_t layer = load_layer_zero ? 0 : 1; layer < next_load_layer_;
-       ++layer) {
-    if (!load_layer(layer)) {
-      // Only private Device scratch has been touched so far. Drain it before
-      // returning a request error; no persistent Host data needs repair.
-      cancel_preparation();
+  if (plan.layout != nullptr) {
+    const auto exclude_direct_blocks =
+        [&plan](const std::vector<int64_t>& blocks) {
+          std::vector<int64_t> pool_blocks;
+          pool_blocks.reserve(blocks.size());
+          std::set_difference(blocks.begin(),
+                              blocks.end(),
+                              plan.direct_blocks.begin(),
+                              plan.direct_blocks.end(),
+                              std::back_inserter(pool_blocks));
+          return pool_blocks;
+        };
+    plan.buffer_pool_blocks = exclude_direct_blocks(read_blocks_);
+    plan.resident_pool_blocks =
+        exclude_direct_blocks(plan.resident_pool_blocks);
+  }
+  if (VLOG_IS_ON(1) && !resident_valid_.empty()) {
+    VLOG(1) << "Prefill KV initial load: batch_id=" << batch_id
+            << ", direct_blocks=" << plan.direct_blocks.size()
+            << ", resident_pool_reload_blocks="
+            << plan.resident_pool_blocks.size() << ", resident_hit_blocks="
+            << read_blocks_.size() - plan.direct_blocks.size() -
+                   plan.resident_pool_blocks.size();
+  }
+  const auto dependencies = host_pool_.restore_dependencies(
+      read_blocks_,
+      write_blocks_,
+      plan.resident_pool_blocks,
+      plan.layout == nullptr ? nullptr : &plan.buffer_pool_blocks);
+  read_restore_dependency_ = dependencies.read;
+  write_restore_dependency_ = dependencies.write;
+  plan.resident_dependency = dependencies.resident;
+  plan.buffer_pool_dependency = dependencies.buffer;
+  std::shared_ptr<const InitialHostLoadPlan> background_plan;
+  if (!read_blocks_.empty() &&
+      (batch_memcpy_ != nullptr || plan.layout != nullptr)) {
+    background_plan =
+        std::make_shared<const InitialHostLoadPlan>(std::move(plan));
+  }
+  for (int64_t layer = 0; layer < next_load_layer_; ++layer) {
+    if (background_plan != nullptr) {
+      load_ready_[layer] = schedule_copy(
+          *copy_workers_, kLoadWorker, [this, background_plan, layer] {
+            return load_initial_layer(layer, *background_plan);
+          });
+    } else if (!load_initial_layer(layer, plan)) {
       return false;
     }
+  }
+  // Include the L0 copy outcome in the preparation vote.
+  if (!wait_for_copy(load_ready_.front(), /*layer_index=*/0, "H2D")) {
+    return false;
   }
   {
     std::lock_guard<std::mutex> lock(push_mutex_);
@@ -866,7 +1199,77 @@ bool PrefillLayerwiseKVCache::prepare(std::vector<int64_t> read_blocks,
     std::fill(push_completed_layers_.begin(), push_completed_layers_.end(), 0);
   }
   active_ = true;
+  cancel.dismiss();
   return true;
+}
+
+bool PrefillLayerwiseKVCache::load_initial_layer(
+    int64_t layer_index,
+    const InitialHostLoadPlan& plan) {
+  const bool direct = plan.layout != nullptr;
+  if (direct &&
+      !copy_layer(layer_index, /*load=*/true, plan.direct_blocks, &plan)) {
+    return false;
+  }
+  const auto& buffer_blocks = direct ? plan.buffer_pool_blocks : read_blocks_;
+  const auto& pool_blocks =
+      layer_index == 0 ? plan.resident_pool_blocks : buffer_blocks;
+  const uint64_t dependency =
+      layer_index == 0 ? plan.resident_dependency : plan.buffer_pool_dependency;
+  return pool_blocks.empty() ||
+         (host_pool_.restore_ready(dependency, layer_index, /*wait=*/true) &&
+          copy_layer(layer_index, /*load=*/true, pool_blocks));
+}
+
+bool PrefillLayerwiseKVCache::plan_direct_load(
+    const HostBackedKVRestore& direct,
+    InitialHostLoadPlan& plan) const {
+  if (direct.layout == nullptr) {
+    return false;
+  }
+  plan.layout = direct.layout;
+  plan.direct_layers.resize(next_load_layer_);
+  const auto& groups = plan.layout->groups();
+  plan.block_sources.resize(groups.size());
+  // Use the first group covering each layer. Retain its mapping once for
+  // all initial layers that source from it.
+  for (size_t group_index = 0; group_index < groups.size(); ++group_index) {
+    const HostKVGroupLayout& group = groups[group_index];
+    auto& sources = plan.block_sources[group_index];
+    for (const HostKVLayerLayout& source : group.layers) {
+      const int64_t layer = source.absolute_layer_id;
+      // HostKVLayout orders each group's layers by absolute layer id.
+      if (layer >= next_load_layer_) {
+        break;
+      }
+      if (plan.direct_layers[layer].slot >= 0) {
+        continue;
+      }
+      if (sources.empty() &&
+          !match_direct_blocks(
+              group, direct.mappings, plan.direct_blocks, sources)) {
+        return false;
+      }
+      for (const KVCacheTensor& entry :
+           (*device_caches_)[layer].get_cache_tensors()) {
+        const auto host = group.host_roles.find(entry.role);
+        const auto device = source.device_roles.find(entry.role);
+        if (host == group.host_roles.end() ||
+            device == source.device_roles.end() ||
+            host->second.scalar_type() != entry.tensor.scalar_type() ||
+            device->second.size(0) != block_count_ ||
+            device->second.nbytes() != entry.tensor.nbytes()) {
+          return false;
+        }
+      }
+      plan.direct_layers[layer] = {source.group_layer_slot, group_index};
+    }
+  }
+  return std::all_of(plan.direct_layers.begin(),
+                     plan.direct_layers.end(),
+                     [](const InitialHostLoadPlan::DirectLayer& layer) {
+                       return layer.slot >= 0;
+                     });
 }
 
 bool PrefillLayerwiseKVCache::synchronize_layer(int64_t layer_index) {
@@ -882,12 +1285,16 @@ bool PrefillLayerwiseKVCache::synchronize_layer(int64_t layer_index) {
   }
   // Prefetch available slots, but do not stall an already-loaded layer behind
   // a future layer's network write. Wait only when the current layer needs
-  // that slot. Local save events fence its D2H consumer independently.
+  // that slot. The H2D worker waits for the previous layer's D2H completion.
   const int64_t last_prefetch = std::min<int64_t>(
       layer_index + num_buffers_ - 1, static_cast<int64_t>(size()) - 1);
   while (next_load_layer_ <= last_prefetch) {
-    if (next_load_layer_ > layer_index &&
-        !push_layer_complete(next_load_layer_ - num_buffers_)) {
+    const bool future_layer = next_load_layer_ > layer_index;
+    if (future_layer &&
+        (!push_layer_complete(next_load_layer_ - num_buffers_) ||
+         !host_pool_.restore_ready(read_restore_dependency_,
+                                   next_load_layer_,
+                                   /*wait=*/false))) {
       break;
     }
     if (!load_layer(next_load_layer_)) {
@@ -896,30 +1303,41 @@ bool PrefillLayerwiseKVCache::synchronize_layer(int64_t layer_index) {
     }
     ++next_load_layer_;
   }
-  if (batch_memcpy_ != nullptr &&
-      (layer_index > 0 || (load_resident_layer_ && !read_blocks_.empty())) &&
-      !compute_stream_->wait_event(
-          load_ready_[static_cast<size_t>(layer_index)])) {
-    abort();
-    return false;
+  if (!wait_for_copy(load_ready_[layer_index], layer_index, "H2D")) {
+    // Peers may already be entering this layer's collectives. Invalidate the
+    // shared pool and wake its waiters before stopping this worker.
+    host_pool_.fail();
+    LOG(FATAL)
+        << "Prefill KV load failed after the rank-wide preparation vote, layer="
+        << layer_index;
   }
   current_layer_ = layer_index;
   return true;
 }
 
-bool PrefillLayerwiseKVCache::copy_layer(int64_t layer_index, bool load) {
-  const std::vector<KVCacheTensor> device =
-      (*device_caches_)[static_cast<size_t>(layer_index)].get_cache_tensors();
-  const std::vector<KVCacheTensor> host =
-      host_caches()[static_cast<size_t>(layer_index)].get_cache_tensors();
-  const std::vector<int64_t>& blocks = load ? read_blocks_ : write_blocks_;
+bool PrefillLayerwiseKVCache::copy_layer(int64_t layer_index,
+                                         bool load,
+                                         const std::vector<int64_t>& blocks,
+                                         const InitialHostLoadPlan* direct) {
   if (blocks.empty()) {
     return true;
   }
+  const std::vector<KVCacheTensor> device =
+      (*device_caches_)[static_cast<size_t>(layer_index)].get_cache_tensors();
+  const std::vector<KVCacheTensor> host =
+      direct == nullptr
+          ? host_caches()[static_cast<size_t>(layer_index)].get_cache_tensors()
+          : std::vector<KVCacheTensor>{};
   std::vector<torch::Tensor> sources;
   std::vector<torch::Tensor> destinations;
   sources.reserve(device.size() * blocks.size());
   destinations.reserve(device.size() * blocks.size());
+  const InitialHostLoadPlan::DirectLayer* source_layer =
+      direct == nullptr ? nullptr : &direct->direct_layers[layer_index];
+  const HostKVGroupLayout* source_group =
+      source_layer == nullptr
+          ? nullptr
+          : &direct->layout->groups()[source_layer->group_index];
   for (size_t role = 0; role < device.size(); ++role) {
     const torch::Tensor device_rows =
         kv_split_size_ == 1
@@ -927,6 +1345,48 @@ bool PrefillLayerwiseKVCache::copy_layer(int64_t layer_index, bool load) {
             : fold_tensor_rows_for_transfer(device[role].tensor,
                                             device[role].role,
                                             /*replicated_block_pages=*/1);
+    if (source_group != nullptr) {
+      const torch::Tensor& source =
+          source_group->host_roles.at(device[role].role);
+      const auto& regions =
+          source_group->role_block_regions.at(device[role].role);
+      const size_t element_size = source.element_size();
+      const size_t host_row_bytes = source[0][source_layer->slot].nbytes();
+      const size_t device_row_bytes = device_rows[0].nbytes();
+      const bool full_block =
+          regions.size() == 1 && regions.front().host_offset == 0 &&
+          regions.front().device_offset == 0 && regions.front().rows == 1 &&
+          regions.front().bytes == host_row_bytes &&
+          host_row_bytes == device_row_bytes;
+      for (const auto& [block, source_block] :
+           direct->block_sources[source_layer->group_index]) {
+        torch::Tensor source_row = source[source_block][source_layer->slot];
+        torch::Tensor destination_row = device_rows[block];
+        if (full_block) {
+          sources.emplace_back(std::move(source_row));
+          destinations.emplace_back(std::move(destination_row));
+          continue;
+        }
+        source_row = source_row.view({-1});
+        destination_row = destination_row.view({-1});
+        for (const HostCacheCopyRegion& region : regions) {
+          const bool contiguous = region.host_stride == region.bytes;
+          const size_t rows = contiguous ? 1 : region.rows;
+          const int64_t elements = static_cast<int64_t>(
+              region.bytes / element_size * (contiguous ? region.rows : 1));
+          for (size_t row = 0; row < rows; ++row) {
+            const int64_t source_offset = static_cast<int64_t>(
+                (region.host_offset + row * region.host_stride) / element_size);
+            const int64_t destination_offset = static_cast<int64_t>(
+                (region.device_offset + row * region.bytes) / element_size);
+            sources.emplace_back(source_row.narrow(0, source_offset, elements));
+            destinations.emplace_back(
+                destination_row.narrow(0, destination_offset, elements));
+          }
+        }
+      }
+      continue;
+    }
     const torch::Tensor host_rows =
         kv_split_size_ == 1
             ? host[role].tensor
@@ -944,10 +1404,15 @@ bool PrefillLayerwiseKVCache::copy_layer(int64_t layer_index, bool load) {
     }
     return true;
   }
-  const bool success = load ? batch_memcpy_->submit_h2d(
-                                  sources, destinations, load_stream_.get())
-                            : batch_memcpy_->submit_d2h(
-                                  sources, destinations, save_stream_.get());
+  const bool success =
+      load
+          ? batch_memcpy_->submit_h2d(sources, destinations, load_stream_.get())
+          : batch_memcpy_->copy_d2h(sources, destinations, save_stream_.get());
+  // A partially completed writeback can corrupt authoritative Host data.
+  if (!success && !load) {
+    host_pool_.fail();
+    LOG(FATAL) << "Prefill KV Host writeback failed, layer=" << layer_index;
+  }
   if (!success) {
     LOG(ERROR) << "Prefill KV copy failed: layer=" << layer_index
                << ", direction=" << (load ? "H2D" : "D2H")
@@ -957,56 +1422,66 @@ bool PrefillLayerwiseKVCache::copy_layer(int64_t layer_index, bool load) {
 }
 
 bool PrefillLayerwiseKVCache::load_layer(int64_t layer_index) {
-  if (layer_index > num_buffers_ &&
-      !wait_push_completion(layer_index - num_buffers_)) {
-    return false;
-  }
-  if (batch_memcpy_ != nullptr && layer_index > num_buffers_) {
-    const StreamEventPtr& saved =
-        save_ready_[static_cast<size_t>(layer_index - num_buffers_)];
-    if (saved == nullptr || !load_stream_->wait_event(saved)) {
+  const int64_t previous_layer = layer_index - num_buffers_;
+  const std::shared_future<bool>& saved = save_ready_[previous_layer];
+  auto load = [this, layer_index, previous_layer, saved] {
+    if (!wait_push_completion(previous_layer) ||
+        !wait_for_copy(saved, previous_layer, "D2H")) {
       return false;
     }
+    return host_pool_.restore_ready(
+               read_restore_dependency_, layer_index, /*wait=*/true) &&
+           copy_layer(layer_index, /*load=*/true, read_blocks_);
+  };
+  if (batch_memcpy_ == nullptr) {
+    return load();
   }
-  if (!copy_layer(layer_index, /*load=*/true)) {
-    return false;
-  }
-  if (batch_memcpy_ != nullptr) {
-    load_ready_[static_cast<size_t>(layer_index)] =
-        load_stream_->record_event_or_sync();
-    return load_ready_[static_cast<size_t>(layer_index)] != nullptr;
-  }
+  CHECK(saved.valid());
+  load_ready_[layer_index] =
+      schedule_copy(*copy_workers_, kLoadWorker, std::move(load));
   return true;
 }
 
 bool PrefillLayerwiseKVCache::save_layer(int64_t layer_index) {
-  if ((layer_index > 0 || load_resident_layer_) && host_read_write_overlap_) {
-#if defined(USE_NPU)
-    if (batch_memcpy_ != nullptr) {
-      const StreamEventPtr& loaded =
-          load_ready_[static_cast<size_t>(layer_index)];
-      if (!loaded->synchronize(kCopyStreamTimeoutMs)) {
-        LOG(ERROR) << "Cannot confirm Prefill Host KV read, layer="
-                   << layer_index << ", local_rank=" << host_pool_.local_rank_;
-        return false;
-      }
-    }
-#endif
-    if (!host_pool_.read_complete(layer_index)) {
-      return false;
-    }
+  if (batch_memcpy_ == nullptr) {
+    return save_layer_to_host(layer_index, /*computed=*/nullptr);
   }
-  if (batch_memcpy_ != nullptr) {
-    save_stream_->wait_stream(*compute_stream_);
-  }
-  if (host_pool_.is_writer(layer_index) &&
-      !copy_layer(layer_index, /*load=*/false)) {
+  StreamEventPtr computed = compute_stream_->record_event();
+  if (computed == nullptr) {
     return false;
   }
-  if (batch_memcpy_ != nullptr) {
-    save_ready_[static_cast<size_t>(layer_index)] =
-        save_stream_->record_event_or_sync();
-    return save_ready_[static_cast<size_t>(layer_index)] != nullptr;
+  save_ready_[layer_index] =
+      schedule_copy(*copy_workers_,
+                    kSaveWorker,
+                    [this, layer_index, computed = std::move(computed)] {
+                      return save_layer_to_host(layer_index, computed);
+                    });
+  return true;
+}
+
+bool PrefillLayerwiseKVCache::save_layer_to_host(
+    int64_t layer_index,
+    const StreamEventPtr& computed) {
+  // An H2D future completes after DMA, and each rank waits for it before
+  // running the layer. All ranks acknowledge that read before Host writeback.
+  if ((layer_index > 0 || !resident_valid_.empty()) &&
+      host_read_write_overlap_ && !host_pool_.read_complete(layer_index)) {
+    return false;
+  }
+#if defined(USE_NPU)
+  if (computed != nullptr) {
+    CHECK(computed->synchronize(kCopyStreamTimeoutMs))
+        << "Cannot confirm Prefill KV compute completion, layer="
+        << layer_index;
+  }
+#else
+  CHECK(computed == nullptr);
+#endif
+  if (host_pool_.is_writer(layer_index)) {
+    return host_pool_.restore_ready(write_restore_dependency_,
+                                    layer_index,
+                                    /*wait=*/true) &&
+           copy_layer(layer_index, /*load=*/false, write_blocks_);
   }
   return true;
 }
@@ -1014,7 +1489,7 @@ bool PrefillLayerwiseKVCache::save_layer(int64_t layer_index) {
 void PrefillLayerwiseKVCache::cancel_preparation() {
   // No model or PUSH has started, so only scratch loads need draining. This
   // is distinct from execution abort: authoritative Host data is intact.
-  drain();
+  static_cast<void>(drain());
   {
     std::lock_guard<std::mutex> lock(push_mutex_);
     expect_push_ = false;
@@ -1027,21 +1502,21 @@ void PrefillLayerwiseKVCache::cancel_preparation() {
 }
 
 void PrefillLayerwiseKVCache::leave_host_batch() {
+  host_pool_.wait_for_restore_completion(restore_batch_id_);
+  restore_batch_id_ = 0;
   if (in_host_batch_) {
     host_pool_.leave();
     in_host_batch_ = false;
   }
 }
 
-void PrefillLayerwiseKVCache::drain() {
-  // Failure to establish completion can corrupt shared cache or release live
-  // DMA memory; it cannot safely be converted to a single-request error.
-  if (load_stream_ != nullptr) {
-    CHECK_EQ(load_stream_->synchronize(), 0) << "Cannot drain prefill KV H2D.";
+bool PrefillLayerwiseKVCache::drain() {
+  bool copied = true;
+  for (int64_t layer = 0; layer < static_cast<int64_t>(size()); ++layer) {
+    copied = wait_for_copy(load_ready_[layer], layer, "H2D") && copied;
+    copied = wait_for_copy(save_ready_[layer], layer, "D2H") && copied;
   }
-  if (save_stream_ != nullptr) {
-    CHECK_EQ(save_stream_->synchronize(), 0) << "Cannot drain prefill KV D2H.";
-  }
+  return copied;
 }
 
 bool PrefillLayerwiseKVCache::finish() {
@@ -1054,8 +1529,20 @@ bool PrefillLayerwiseKVCache::finish() {
     abort();
     return false;
   }
-  drain();
+  if (!drain()) {
+    abort();
+    return false;
+  }
   const bool pushed = wait_push_completion(std::nullopt);
+  if (pushed && !resident_valid_.empty()) {
+    std::lock_guard<std::mutex> lock(resident_mutex_);
+    for (int64_t block : read_blocks_) {
+      resident_valid_[block] = true;
+    }
+    for (int64_t block : write_blocks_) {
+      resident_valid_[block] = true;
+    }
+  }
   active_ = false;
   failed_ = !pushed;
   if (!pushed && in_host_batch_) {
@@ -1071,10 +1558,10 @@ void PrefillLayerwiseKVCache::abort() {
     failed_ = true;
   }
   push_cv_.notify_all();
-  if (in_host_batch_) {
+  if (active_ || in_host_batch_) {
     host_pool_.fail();
   }
-  drain();
+  static_cast<void>(drain());
   active_ = false;
   leave_host_batch();
 }

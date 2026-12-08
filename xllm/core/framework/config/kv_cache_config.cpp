@@ -86,9 +86,11 @@ DEFINE_int32(
     "num_speculative_tokens counts as speculative intent.");
 
 DEFINE_double(prefill_layerwise_host_memory_gb,
-              8.0,
-              "Maximum pinned Host KV memory per prefill worker in GiB when "
-              "prefill_layerwise_num_buffers is positive.");
+              0.0,
+              "Cap in GiB on the Prefill layerwise Host KV data pool visible "
+              "to each worker when prefill_layerwise_num_buffers is positive. "
+              "Zero sizes the pool to the block count allowed by the Device "
+              "KV budget and skips the Host cap.");
 
 DEFINE_double(decode_dsa_host_memory_gb,
               0.0,
@@ -192,9 +194,12 @@ void KVCacheConfig::validate() const {
       << decode_dsa_host_memory_gb_ << " GiB.";
   CHECK_GE(prefill_layerwise_num_buffers_, 0);
   CHECK(std::isfinite(prefill_layerwise_host_memory_gb_));
-  CHECK_GT(prefill_layerwise_host_memory_gb_, 0.0);
+  CHECK_GE(prefill_layerwise_host_memory_gb_, 0.0);
   CHECK_LE(prefill_layerwise_host_memory_gb_, 1048576.0)
       << "Prefill Host budget must fit in an int64 byte count.";
+  CHECK(prefill_layerwise_host_memory_gb_ == 0.0 ||
+        prefill_layerwise_host_memory_bytes() > 0)
+      << "A positive Prefill Host budget must be at least one byte.";
   // MUSA only implements the model-dtype KV cache today: kv_cache_dtype
   // feeds the size estimator but not the allocation, so a non-auto value
   // would under-count the block budget while tensors stay in the model

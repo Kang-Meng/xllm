@@ -112,6 +112,11 @@ TEST(KVCacheEstimationTest,
   const KVCacheCapacity host_limited =
       estimate_kv_cache_capacity(args, options);
   EXPECT_EQ(host_limited.n_blocks(), 64);
+  options.prefill_layerwise_host_memory_bytes = 0;
+  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
+  options.prefill_layerwise_host_memory_bytes = host_page_size();
+  EXPECT_DEATH(estimate_kv_cache_capacity(args, options),
+               "Prefill Host budget is too small");
   // At B=N the shared pool is capped at N-1. A one-layer model still needs
   // its complete Host mirror, whose budget can limit resident block count.
   options.prefill_layerwise_num_buffers = 4;

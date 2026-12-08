@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -175,6 +176,22 @@ inline int64_t host_page_size() {
   const int64_t page_size = sysconf(_SC_PAGESIZE);
   CHECK_GT(page_size, 0) << "Failed to query system page size.";
   return page_size;
+}
+
+// Byte size of one logical block in a block-dimensioned tensor. Both the
+// Host KV layout and the layerwise Host pool derive their per-block geometry
+// from this, so callers stay independent of either ownership path.
+inline size_t get_block_bytes(const torch::Tensor& tensor) {
+  CHECK_GT(tensor.dim(), 1) << "device tensor must contain block dimensions.";
+  const torch::Tensor block = tensor[0];
+  const int64_t elements = block.numel();
+  CHECK_GT(elements, 0) << "tensor must contain elements.";
+  const size_t element_size = block.element_size();
+  CHECK_GT(element_size, static_cast<size_t>(0)) << "tensor dtype is invalid.";
+  CHECK_LE(static_cast<uint64_t>(elements),
+           std::numeric_limits<size_t>::max() / element_size)
+      << "tensor byte count overflows.";
+  return static_cast<size_t>(elements) * element_size;
 }
 
 struct HostPageAlignedRegion {

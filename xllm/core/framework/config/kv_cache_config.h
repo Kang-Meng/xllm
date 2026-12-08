@@ -74,7 +74,7 @@ class KVCacheConfig final {
   // Zero preserves the ordinary per-layer Device cache allocation.
   PROPERTY(int32_t, prefill_layerwise_num_buffers) = 0;
 
-  PROPERTY(double, prefill_layerwise_host_memory_gb) = 8.0;
+  PROPERTY(double, prefill_layerwise_host_memory_gb) = 0.0;
 
   [[nodiscard]] int64_t prefill_layerwise_host_memory_bytes() const {
     return static_cast<int64_t>(prefill_layerwise_host_memory_gb() * 1024 *

@@ -151,17 +151,17 @@ Prefill 和 Decode 都需要使用上一节的 Store 参数，并额外配置：
 ```text
 --enable_disagg_pd=true
 --instance_role=PREFILL              # Decode 进程使用 DECODE
---kv_cache_transfer_type=Mooncake
 --kv_cache_transfer_mode=PUSH
 --etcd_addr=<xllm-service使用的etcd地址>
 --transfer_listen_port=<每个rank唯一端口>
 --disagg_pd_port=<每个rank唯一端口>
 ```
 
-Prefill 启用 `prefill_layerwise_num_buffers` 时仍需要 `host_blocks_factor > 1`
-和 `enable_prefix_cache=true` 才能使用 Store。`prefill_layerwise_host_memory_gb`
-只约束 target 的逐层 KV 池；普通层级缓存的 Host 层仍按 worker 另行分配，
-块数由 `host_blocks_factor` 控制。部署时需为两层都预留 Host 内存。
+Prefill 启用逐层 KV offload 时，使用上一节的 `--max_host_memory_utilization`、
+`--store_memory_utilization` 和 `--enable_prefix_cache=true` 配置 Host prefix cache 和 Store。
+`--prefill_layerwise_host_memory_gb` 控制逐层 Host KV 数据池，默认 `0` 时按设备侧 KV
+预算确定块数。正数作为每个 worker 可见的逐层数据池上限，必要时减小块数。
+部署时需为逐层 Host KV 池和层级缓存的 Host 层分别预留内存。
 
 每个 xLLM rank 的 `store_local_hostname` 必须唯一，Prefill 和 Decode 也不能复用 endpoint。例如 TP2：
 

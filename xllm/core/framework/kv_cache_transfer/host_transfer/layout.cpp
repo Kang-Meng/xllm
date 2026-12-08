@@ -26,22 +26,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-size_t get_tensor_bytes(const torch::Tensor& tensor) {
-  const int64_t elements = tensor.numel();
-  CHECK_GT(elements, 0) << "tensor must contain elements.";
-  const size_t element_size = tensor.element_size();
-  CHECK_GT(element_size, static_cast<size_t>(0)) << "tensor dtype is invalid.";
-  CHECK_LE(static_cast<uint64_t>(elements),
-           std::numeric_limits<size_t>::max() / element_size)
-      << "tensor byte count overflows.";
-  return static_cast<size_t>(elements) * element_size;
-}
-
-size_t get_block_bytes(const torch::Tensor& tensor) {
-  CHECK_GT(tensor.dim(), 1) << "device tensor must contain block dimensions.";
-  return get_tensor_bytes(tensor[0]);
-}
-
 void validate_host_tensor(const torch::Tensor& tensor) {
   CHECK(tensor.defined()) << "host tensor must be defined.";
   CHECK(tensor.is_cpu()) << "host tensor must be on CPU.";

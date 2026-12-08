@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -27,6 +28,11 @@ namespace xllm {
 class Device;
 class LayerSynchronizer;
 class Stream;
+
+struct HostBackedKVRestore {
+  std::shared_ptr<const HostKVLayout> layout;
+  std::vector<HostKVMapping> mappings;
+};
 
 // HostKVTransfer strategy hierarchy:
 //   HostKVTransfer (validates request/handle, dispatches load/offload)
@@ -42,6 +48,10 @@ struct HostKVLoadHandle {
   std::shared_ptr<LayerSynchronizer> synchronizer;
   uint32_t layers_per_event = 1;
   std::optional<uint32_t> draft_event_index;
+  std::shared_ptr<const HostBackedKVRestore> host_backed_restore{};
+  std::function<void(int64_t)> target_layer_ready{};
+  // A rejected Prefill registration still delivers a handle to the rank vote.
+  bool rejected = false;
 };
 
 enum class HostKVTransferMode : uint8_t {
@@ -59,6 +69,8 @@ class HostKVTransfer {
   virtual ~HostKVTransfer() = default;
 
   virtual HostKVLoadHandle prepare_load(bool draft = false) = 0;
+  bool validate_load(const HostKVRequest& request,
+                     const HostKVLoadHandle& handle) const;
   // Success means all layer-ready events have been recorded.
   bool load(const HostKVRequest& request, const HostKVLoadHandle& handle);
   // Success means Host data is safe for CPU and Store access.
@@ -107,8 +119,10 @@ std::unique_ptr<HostKVTransfer> create_composite_host_kv_transfer(
     std::unique_ptr<HostKVTransfer> target_transfer,
     std::unique_ptr<HostKVTransfer> draft_transfer);
 
-bool copy_host_backed_device_blocks(const HostKVLayout& layout,
-                                    const std::vector<HostKVMapping>& mappings,
-                                    bool is_load);
+bool copy_host_backed_device_blocks(
+    const HostKVLayout& layout,
+    const std::vector<HostKVMapping>& mappings,
+    bool is_load,
+    const std::function<void(int64_t)>& layer_ready = {});
 
 }  // namespace xllm

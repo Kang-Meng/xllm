@@ -202,6 +202,14 @@ HierarchyKVCacheTransfer::CacheHandle HierarchyKVCacheTransfer::register_cache(
   CHECK(!registration.host_backed_device ||
         registration.role == CacheRole::TARGET)
       << "Only the target can register a Host-backed Device cache.";
+  if (registration.restore_callbacks.has_value()) {
+    const auto& callbacks = *registration.restore_callbacks;
+    CHECK(registration.host_backed_device && callbacks.register_restore &&
+          callbacks.layer_ready && callbacks.complete_rejected_restore &&
+          callbacks.fail_restore)
+        << "Progressive Host restore requires a Host-backed cache and all "
+           "restore callbacks.";
+  }
   const auto duplicate_role =
       std::find_if(cache_domains_.begin(),
                    cache_domains_.end(),
@@ -219,6 +227,7 @@ HierarchyKVCacheTransfer::CacheHandle HierarchyKVCacheTransfer::register_cache(
   domain.device_kv_caches = registration.device_kv_caches;
   domain.host_backed_device = registration.host_backed_device;
   domain.restore_owner = registration.restore_owner;
+  domain.restore_callbacks = std::move(registration.restore_callbacks);
   domain.kv_cache_shape = std::move(registration.kv_cache_shape);
   domain.create_options = std::move(registration.create_options);
   domain.tensor_layout = registration.tensor_layout;
@@ -438,7 +447,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         payload_bytes = bytes_for_groups(groups);
         store_bytes = budget.store_bytes;
       }
-      host_cache_arena_ = std::make_unique<HostCacheSharedArena>(
+      host_cache_arena_ = std::make_shared<HostCacheSharedArena>(
           options_.host_cache_instance_key() + ":canonical",
           options_.host_cache_local_rank(),
           local_world,
@@ -470,7 +479,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       allocate_host_kv_groups(&domain, &groups);
       const int64_t layers =
           static_cast<int64_t>(domain.device_kv_caches->size());
-      domain.host_layout = std::make_unique<HostKVLayout>(
+      domain.host_layout = std::make_shared<const HostKVLayout>(
           layers,
           std::move(groups),
           domain.host_backed_device ? torch::Device(torch::kCPU)
@@ -827,6 +836,13 @@ void HierarchyKVCacheTransfer::allocate_host_kv_groups(
       shape.front() = blocks;
       torch::Tensor host_tensor =
           host_cache_arena_->allocate(shape, plane.dtype);
+      if (domain->host_backed_device) {
+        host_tensor = torch::from_blob(
+            host_tensor.data_ptr(),
+            shape,
+            [arena = host_cache_arena_](void*) { (void)arena; },
+            host_tensor.options());
+      }
       const auto& copies = plan.copies_by_stripe.at(local_stripe);
       group.role_block_regions.emplace(role, copies);
       if (!plane.local_writer ||
@@ -909,6 +925,38 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
           host_kv_transfer_->prepare_load(!request.draft_mappings.empty());
       CHECK(handle.synchronizer != nullptr)
           << "Failed to create Host KV load synchronizer.";
+      const auto host_backed = std::find_if(
+          cache_domains_.begin(), cache_domains_.end(), [](const auto& domain) {
+            return domain.restore_callbacks.has_value();
+          });
+      const bool progressive = host_backed != cache_domains_.end() &&
+                               !request.target_mappings.empty();
+      // Registration is finalized and shutdown drains tasks before releasing
+      // the domains that hold the callbacks.
+      const RestoreCallbacks* callbacks =
+          progressive ? &*host_backed->restore_callbacks : nullptr;
+      // Preserve the registration acknowledgement. All Prefill ranks must
+      // reach the preparation vote even if only one rank rejects the mapping.
+      handle.rejected =
+          progressive && !host_kv_transfer_->validate_load(request, handle);
+      if (progressive && !handle.rejected) {
+        handle.host_backed_restore =
+            std::make_shared<HostBackedKVRestore>(HostBackedKVRestore{
+                host_backed->host_layout, request.target_mappings});
+        if (host_backed->restore_owner) {
+          handle.target_layer_ready = [callbacks, batch_id](int64_t layer) {
+            callbacks->layer_ready(batch_id, layer);
+          };
+        }
+      }
+      auto load = [this, request = std::move(request), handle, callbacks]() {
+        if (!load_from_host(request, handle) && callbacks != nullptr) {
+          // Validation succeeded before registration. Execution may already
+          // have modified the shared Host pool or submitted draft copies.
+          callbacks->fail_restore();
+          LOG(FATAL) << "Failed to restore layerwise Prefill Host KV.";
+        }
+      };
       {
         std::lock_guard<std::mutex> lock(mutex_);
         auto existing = load_handles_.find(batch_id);
@@ -918,13 +966,29 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
           existing->second.synchronizer->abort();
         }
         load_handles_[batch_id] = handle;
+        if (handle.rejected) {
+          handle.synchronizer->abort();
+          if (host_backed->restore_owner) {
+            // A peer may have accepted the same registration and entered
+            // cleanup. Retire this rejected restore after earlier H2H tasks.
+            callbacks->register_restore(batch_id, /*transfers=*/{});
+            load_threadpool_->schedule_with_tid(
+                [callbacks, batch_id] {
+                  callbacks->complete_rejected_restore(batch_id);
+                },
+                /*tid=*/0);
+          }
+          return static_cast<uint32_t>(block_transfer_info.size());
+        }
+        if (progressive) {
+          callbacks->register_restore(batch_id, block_transfer_info);
+        }
+        if (progressive && host_backed->restore_owner) {
+          load_threadpool_->schedule_with_tid(std::move(load), 0);
+        } else {
+          load_threadpool_->schedule(std::move(load));
+        }
       }
-      load_threadpool_->schedule(
-          [this, request = std::move(request), handle]() mutable {
-            if (!load_from_host(std::move(request), handle)) {
-              handle.synchronizer->abort();
-            }
-          });
       return static_cast<uint32_t>(block_transfer_info.size());
     }
     default:
@@ -1049,7 +1113,7 @@ bool HierarchyKVCacheTransfer::offload_to_host(const HostKVRequest& request) {
   return host_kv_transfer_->offload(request);
 }
 
-bool HierarchyKVCacheTransfer::load_from_host(HostKVRequest request,
+bool HierarchyKVCacheTransfer::load_from_host(const HostKVRequest& request,
                                               const HostKVLoadHandle& handle) {
   return host_kv_transfer_->load(request, handle);
 }
@@ -1111,6 +1175,8 @@ void HierarchyKVCacheTransfer::set_layer_synchronizer(
   params.parallel.layer_wise_load_batch_id = params.meta.batch_id;
   params.parallel.layers_per_event = handle->layers_per_event;
   params.parallel.draft_load_event_index = handle->draft_event_index;
+  params.parallel.host_backed_restore = std::move(handle->host_backed_restore);
+  params.parallel.host_restore_rejected = handle->rejected;
   // Derived target/draft inputs retain the synchronizer, not a second request
   // to consume the same batch's handle.
   params.meta.requires_host_restore = false;

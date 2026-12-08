@@ -72,15 +72,19 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `block_size` | `int32` | `128` | 每个 KV Cache block 的 slot 数。 |
-| `max_cache_size` | `int64` | `0` | KV Cache 可使用的 GPU 显存大小；`0` 表示根据可用显存自动计算。 |
+| `max_cache_size` | `int64` | `0` | 单个 worker 的设备侧 KV Cache 显存上限，单位为字节。`0` 表示根据可用显存计算预算。 |
 | `max_memory_utilization` | `double` | `0.8` | 模型推理可使用的 GPU 显存比例，包括模型权重和 KV Cache。 |
 | `kv_cache_dtype` | `string` | `"auto"` | KV Cache 量化数据类型；`auto` 表示与模型 dtype 对齐且不量化，`int8` 表示启用 INT8 量化，仅 MLU 后端支持。 |
 | `indexer_cache_dtype` | `string` | `"auto"` | 带 indexer cache 的模型所使用的 indexer cache 数据类型。支持 `auto` 和 `int8`；`auto` 表示与模型 dtype 对齐且不量化，`int8` 表示启用 INT8 indexer cache 量化。 |
 | `enable_prefix_cache` | `bool` | `true` | 是否在 block manager 中启用 prefix cache；详见 [Prefix Cache](/zh/features/prefix_cache/)。 |
 | `enable_in_batch_prefix_cache` | `bool` | `false` | 是否将已准入的 prefill 完整 block 缓存进 prefix cache，使同一 batch 内的后续请求可以共享。 |
 | `max_linear_state_cache_slots` | `int64` | `0` | linear-attention state cache 的最大活跃槽位数；`0` 表示根据可用 KV Cache 预算自动推导容量。 |
+| `prefill_layerwise_num_buffers` | `int32` | `0` | 除 L0 专属常驻 buffer 外，其余层共用的设备 KV buffer 数。正数在支持的 NPU TORCH `glm_moe_dsa` Prefill 部署上启用逐层 offload，要求 PD `PUSH` 和 `dp_size=1`。 |
+| `prefill_layerwise_host_memory_gb` | `double` | `0.0` | 每个 Prefill worker 可见的逐层 Host KV 数据池上限，单位为 GiB。`0` 按设备侧 KV 预算确定块数，Host 侧不设上限。正数作为硬上限，必要时自动减小块数。 |
 | `xxh3_128bits_seed` | `uint32` | `1024` | XXH3 128-bit 哈希的默认 seed。 |
 | `phy_page_granularity_size` | `int64` | `2097152` | 单个物理页的粒度大小，单位 byte，默认 2 MiB；用于连续 KV Cache。 |
+
+原来依赖默认 8 GiB 上限的部署，可显式设置 `--prefill_layerwise_host_memory_gb=8` 保留该上限。启动日志 `Prefill layerwise Host allocation` 在分配前报告最终块数、Host KV 数据字节数和控制区字节数。
 
 ## KVCacheStoreConfig
 

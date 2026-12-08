@@ -18,6 +18,7 @@ limitations under the License.
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,21 +30,33 @@ limitations under the License.
 
 namespace xllm {
 
+struct BlockTransferInfo;
+struct HostBackedKVRestore;
 struct ModelInputParams;
 class ProcessGroup;
+class ThreadPool;
 
 class PrefillLayerwiseHostPool final {
  public:
   explicit PrefillLayerwiseHostPool(ProcessGroup* process_group);
+  ~PrefillLayerwiseHostPool();
 
  private:
   friend class PrefillLayerwiseKVCache;
   class Mapping;
   struct BatchState;
+  struct RestoreDependencies {
+    uint64_t read = 0;
+    uint64_t write = 0;
+    uint64_t resident = 0;
+    uint64_t buffer = 0;
+  };
 
   void initialize(const std::vector<KVCache>& device_caches,
                   int64_t host_memory_bytes,
-                  int32_t kv_split_rank);
+                  int32_t kv_split_rank,
+                  bool enable_host_restore);
+  void initialize_batch_state();
   bool shared() const { return rank_count_ > 1; }
   bool is_writer(int64_t layer) const;
   bool enter(uint64_t batch_id,
@@ -51,6 +64,17 @@ class PrefillLayerwiseHostPool final {
              const std::vector<int64_t>& write_blocks,
              bool valid);
   bool read_complete(int64_t layer);
+  void register_restore(uint64_t batch_id,
+                        const std::vector<BlockTransferInfo>& transfers);
+  void publish_restore_layer(uint64_t batch_id, int64_t layer);
+  void complete_restore(uint64_t batch_id);
+  RestoreDependencies restore_dependencies(
+      const std::vector<int64_t>& read_blocks,
+      const std::vector<int64_t>& write_blocks,
+      const std::vector<int64_t>& resident_blocks,
+      const std::vector<int64_t>* buffer_blocks) const;
+  bool restore_ready(uint64_t batch_id, int64_t layer, bool wait) const;
+  void wait_for_restore_completion(uint64_t batch_id) const;
   void leave();
   void fail();
 
@@ -63,6 +87,9 @@ class PrefillLayerwiseHostPool final {
   int64_t blocks_ = 0;
   std::shared_ptr<Mapping> mapping_;
   BatchState* batch_ = nullptr;
+  std::unique_ptr<BatchState> local_batch_;
+  std::vector<uint64_t> local_restore_blocks_;
+  uint64_t* restore_blocks_ = nullptr;
 };
 
 class PrefillLayerwiseKVCache final : public LayerSynchronizer {
@@ -75,7 +102,7 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
                           ProcessGroup* host_group = nullptr,
                           int32_t kv_split_size = 1,
                           int32_t kv_split_rank = 0,
-                          bool load_resident_layer = false);
+                          bool enable_host_restore = false);
   ~PrefillLayerwiseKVCache() override;
 
   // Validate all block ids before changing cache state. Blocks use the same
@@ -98,6 +125,12 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
              const Stream* compute_stream,
              bool expect_push,
              ProcessGroup* preparation_group);
+  void register_host_restore(uint64_t batch_id,
+                             const std::vector<BlockTransferInfo>& transfers);
+  void publish_host_restore_layer(uint64_t batch_id, int64_t layer);
+  // Retire a rejected restore in the same FIFO as accepted restores.
+  void complete_host_restore(uint64_t batch_id);
+  void fail_host_restore();
   void notify_push_completion(std::optional<int64_t> layer, bool safe_to_reuse);
   bool finish();
   bool synchronize_layer(int64_t layer_index) override;
@@ -111,39 +144,53 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
   int64_t host_bytes() const { return host_pool_.bytes_; }
 
  private:
+  struct InitialHostLoadPlan;
+
   bool prepare(std::vector<int64_t> read_blocks,
                std::vector<int64_t> write_blocks,
                const Stream* compute_stream,
                bool expect_push,
-               uint64_t batch_id,
+               const ModelInputParams* params,
                bool metadata_valid);
   void require_usable() const;
+  bool plan_direct_load(const HostBackedKVRestore& direct,
+                        InitialHostLoadPlan& plan) const;
+  bool load_initial_layer(int64_t layer_index, const InitialHostLoadPlan& plan);
   bool load_layer(int64_t layer_index);
   bool save_layer(int64_t layer_index);
-  bool copy_layer(int64_t layer_index, bool load);
+  bool save_layer_to_host(int64_t layer_index, const StreamEventPtr& computed);
+  bool copy_layer(int64_t layer_index,
+                  bool load,
+                  const std::vector<int64_t>& blocks,
+                  const InitialHostLoadPlan* direct = nullptr);
   bool push_layer_complete(int64_t layer_index);
   bool wait_push_completion(std::optional<int64_t> layer);
   void cancel_preparation();
   void leave_host_batch();
-  void drain();
+  bool drain();
 
   std::vector<KVCache>* device_caches_;
   PrefillLayerwiseHostPool host_pool_;
   const int32_t kv_split_size_;
-  const bool load_resident_layer_;
   int32_t num_buffers_;
   int64_t block_count_;
   int64_t device_bytes_ = 0;
   std::unique_ptr<BatchMemcpy> batch_memcpy_;
   std::unique_ptr<Stream> load_stream_;
   std::unique_ptr<Stream> save_stream_;
+  std::unique_ptr<ThreadPool> copy_workers_;
   const Stream* compute_stream_ = nullptr;
-  std::vector<StreamEventPtr> load_ready_;
-  std::vector<StreamEventPtr> save_ready_;
+  std::vector<std::shared_future<bool>> load_ready_;
+  std::vector<std::shared_future<bool>> save_ready_;
   std::vector<int64_t> read_blocks_;
   std::vector<int64_t> write_blocks_;
+  std::mutex resident_mutex_;
+  std::vector<char> resident_valid_;
   int64_t current_layer_ = -1;
   int64_t next_load_layer_ = 0;
+  uint64_t restore_batch_id_ = 0;
+  uint64_t read_restore_dependency_ = 0;
+  uint64_t write_restore_dependency_ = 0;
   bool in_host_batch_ = false;
   bool host_read_write_overlap_ = false;
   bool active_ = false;

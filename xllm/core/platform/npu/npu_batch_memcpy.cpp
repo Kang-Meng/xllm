@@ -17,17 +17,63 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace xllm {
 namespace npu {
+namespace {
+
+constexpr size_t kMaxBatchCopyCount = 4096;
+
+bool copy_batch(const std::vector<torch::Tensor>& sources,
+                const std::vector<torch::Tensor>& destinations,
+                aclrtMemcpyBatchAttr attr) {
+  const size_t count = sources.size();
+  size_t attr_index = 0;
+  std::vector<void*> srcs;
+  std::vector<void*> dsts;
+  std::vector<size_t> sizes;
+  srcs.reserve(std::min(count, kMaxBatchCopyCount));
+  dsts.reserve(std::min(count, kMaxBatchCopyCount));
+  sizes.reserve(std::min(count, kMaxBatchCopyCount));
+
+  for (size_t offset = 0; offset < count; offset += kMaxBatchCopyCount) {
+    const size_t chunk = std::min(kMaxBatchCopyCount, count - offset);
+    srcs.clear();
+    dsts.clear();
+    sizes.clear();
+    for (size_t index = offset; index < offset + chunk; ++index) {
+      srcs.emplace_back(sources[index].data_ptr());
+      dsts.emplace_back(destinations[index].data_ptr());
+      sizes.emplace_back(static_cast<size_t>(sources[index].nbytes()));
+    }
+
+    size_t fail_index = SIZE_MAX;
+    const aclError status = aclrtMemcpyBatch(dsts.data(),
+                                             sizes.data(),
+                                             srcs.data(),
+                                             sizes.data(),
+                                             chunk,
+                                             &attr,
+                                             &attr_index,
+                                             /*attrsCount=*/1,
+                                             &fail_index);
+    if (status != ACL_SUCCESS || fail_index != SIZE_MAX) {
+      LOG(ERROR) << "aclrtMemcpyBatch failed: ret=" << status << ", fail_index="
+                 << (fail_index == SIZE_MAX ? fail_index : offset + fail_index);
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 void NPUBatchMemcpy::init(int32_t device_id) {
   if (initialized_) {
     return;
   }
-  device_id_ = device_id;
-
   memset(&h2d_attr_, 0, sizeof(h2d_attr_));
   h2d_attr_.dstLoc.id = device_id;
   h2d_attr_.dstLoc.type = aclrtMemLocationType::ACL_MEM_LOCATION_TYPE_DEVICE;
@@ -46,29 +92,19 @@ void NPUBatchMemcpy::init(int32_t device_id) {
 bool NPUBatchMemcpy::submit_h2d(const std::vector<torch::Tensor>& src_tensors,
                                 const std::vector<torch::Tensor>& dst_tensors,
                                 Stream* stream) {
-  return copy(
-      src_tensors, dst_tensors, h2d_attr_, stream, submit_asynchronously_);
+  return copy(src_tensors, dst_tensors, h2d_attr_, stream);
 }
 
 bool NPUBatchMemcpy::copy_d2h(const std::vector<torch::Tensor>& src_tensors,
                               const std::vector<torch::Tensor>& dst_tensors,
                               Stream* stream) {
-  return copy(
-      src_tensors, dst_tensors, d2h_attr_, stream, /*asynchronous=*/false);
-}
-
-bool NPUBatchMemcpy::submit_d2h(const std::vector<torch::Tensor>& src_tensors,
-                                const std::vector<torch::Tensor>& dst_tensors,
-                                Stream* stream) {
-  return copy(
-      src_tensors, dst_tensors, d2h_attr_, stream, submit_asynchronously_);
+  return copy(src_tensors, dst_tensors, d2h_attr_, stream);
 }
 
 bool NPUBatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
                           const std::vector<torch::Tensor>& dst_tensors,
                           const aclrtMemcpyBatchAttr& attr,
-                          Stream* stream,
-                          bool asynchronous) {
+                          Stream* stream) {
   CHECK(initialized_) << "NPUBatchMemcpy not initialized.";
   CHECK(stream != nullptr) << "Stream must not be null.";
   CHECK_EQ(src_tensors.size(), dst_tensors.size())
@@ -78,78 +114,10 @@ bool NPUBatchMemcpy::copy(const std::vector<torch::Tensor>& src_tensors,
     return true;
   }
 
-  const size_t count = src_tensors.size();
-
   c10::StreamGuard guard = stream->set_stream_guard();
-  if (!asynchronous) {
-    // aclrtMemcpyBatch has no stream argument. Its first read or write must
-    // follow any producer event or prior copy queued on the caller's stream.
-    CHECK_EQ(stream->synchronize(), 0)
-        << "Cannot establish NPU stream readiness before synchronous copy.";
-  }
-
-  aclrtMemcpyBatchAttr attrs[1] = {attr};
-  size_t attrs_indexes[1] = {0};
-
-  // aclrtMemcpyBatch caps a single call at kMaxBatchCopyCount descriptors, so a
-  // large transfer (e.g. a many-block prefix reload) is split into fixed-size
-  // chunks. Submit-only callers own the completion/lifetime fence.
-  std::vector<void*> srcs;
-  std::vector<void*> dsts;
-  std::vector<size_t> sizes;
-  srcs.reserve(std::min(count, kMaxBatchCopyCount));
-  dsts.reserve(std::min(count, kMaxBatchCopyCount));
-  sizes.reserve(std::min(count, kMaxBatchCopyCount));
-
-  for (size_t offset = 0; offset < count; offset += kMaxBatchCopyCount) {
-    const size_t chunk = std::min(kMaxBatchCopyCount, count - offset);
-    srcs.clear();
-    dsts.clear();
-    sizes.clear();
-    for (size_t i = 0; i < chunk; ++i) {
-      srcs.emplace_back(src_tensors[offset + i].data_ptr());
-      dsts.emplace_back(dst_tensors[offset + i].data_ptr());
-      sizes.emplace_back(static_cast<size_t>(src_tensors[offset + i].nbytes()));
-    }
-
-    size_t fail_index = SIZE_MAX;
-    const auto submit = [&](bool async) {
-      if (async) {
-        return aclrtMemcpyBatchAsync(dsts.data(),
-                                     sizes.data(),
-                                     srcs.data(),
-                                     sizes.data(),
-                                     chunk,
-                                     attrs,
-                                     attrs_indexes,
-                                     /*attrsCount=*/1,
-                                     &fail_index,
-                                     stream->get_stream()->stream());
-      }
-      return aclrtMemcpyBatch(dsts.data(),
-                              sizes.data(),
-                              srcs.data(),
-                              sizes.data(),
-                              chunk,
-                              attrs,
-                              attrs_indexes,
-                              /*attrsCount=*/1,
-                              &fail_index);
-    };
-    const aclError ret = submit(asynchronous);
-    if (ret != ACL_SUCCESS || fail_index != SIZE_MAX) {
-      // fail_index is chunk-local; report the position within the full batch.
-      LOG(ERROR) << "aclrtMemcpyBatch failed: ret=" << ret << ", fail_index="
-                 << (fail_index == SIZE_MAX ? fail_index : offset + fail_index);
-      // An earlier chunk may already be in flight. Returning false without
-      // draining it would let callers free or reuse live DMA buffers.
-      CHECK_EQ(stream->synchronize(), 0)
-          << "Cannot drain a failed NPU batch copy; DMA lifetime is unknown.";
-      return false;
-    }
-  }
-
-  return true;
+  CHECK_EQ(stream->synchronize(), 0)
+      << "Cannot establish NPU stream readiness before synchronous copy.";
+  return copy_batch(src_tensors, dst_tensors, attr);
 }
 
 }  // namespace npu

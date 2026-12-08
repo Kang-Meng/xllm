@@ -72,15 +72,19 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `block_size` | `int32` | `128` | Number of slots per KV Cache block. |
-| `max_cache_size` | `int64` | `0` | Maximum GPU memory size for KV Cache. `0` means calculated from available memory. |
+| `max_cache_size` | `int64` | `0` | Per-worker device memory cap for KV cache, in bytes. `0` derives the budget from available device memory. |
 | `max_memory_utilization` | `double` | `0.8` | Fraction of GPU memory used for model inference, including model weights and KV Cache. |
 | `kv_cache_dtype` | `string` | `"auto"` | KV Cache dtype for quantization. `auto` aligns with model dtype and disables quantization. `int8` enables INT8 quantization and is only supported on the MLU backend. |
 | `indexer_cache_dtype` | `string` | `"auto"` | Indexer cache dtype for models with an indexer cache. Supported values are `auto` and `int8`. `auto` aligns with model dtype and disables indexer cache quantization. `int8` enables INT8 indexer cache quantization. |
 | `enable_prefix_cache` | `bool` | `true` | Whether to enable prefix cache in the block manager. See [Prefix Cache](/en/features/prefix_cache/). |
 | `enable_in_batch_prefix_cache` | `bool` | `false` | Whether to cache admitted prefill full blocks into the prefix cache so that later requests in the same batch can share them. |
 | `max_linear_state_cache_slots` | `int64` | `0` | Maximum number of active linear-attention state cache slots. `0` derives an automatic capacity from the available KV Cache budget. |
+| `prefill_layerwise_num_buffers` | `int32` | `0` | Number of shared device KV buffers for layers after the dedicated layer-0 buffer. A positive value enables layerwise offload for supported NPU TORCH `glm_moe_dsa` Prefill deployments with PD `PUSH` and `dp_size=1`. |
+| `prefill_layerwise_host_memory_gb` | `double` | `0.0` | Cap in GiB on the layerwise Host KV data pool visible to each Prefill worker. `0` derives the block count from the device KV budget and applies no Host cap. A positive value reduces the block count when needed to fit the Host cap. |
 | `xxh3_128bits_seed` | `uint32` | `1024` | Default XXH3 128-bit hash seed. |
 | `phy_page_granularity_size` | `int64` | `2097152` | Granularity size of one physical page in bytes, default 2 MiB, for continuous KV Cache. |
+
+For deployments that relied on the previous 8 GiB default, set `--prefill_layerwise_host_memory_gb=8` to retain that cap. The `Prefill layerwise Host allocation` startup log reports the final block count, Host KV data bytes, and control bytes before allocation.
 
 ## KVCacheStoreConfig
 

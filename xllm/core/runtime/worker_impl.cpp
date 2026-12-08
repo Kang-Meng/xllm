@@ -758,7 +758,7 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         host_group,
         parallel_args_.kv_split_size_effective(),
         parallel_args_.kv_split_rank(),
-        /*load_resident_layer=*/options_.host_cache_enabled());
+        /*enable_host_restore=*/options_.host_cache_enabled());
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
   }
@@ -3360,10 +3360,26 @@ void WorkerImpl::register_hierarchy_kv_cache(
   HierarchyKVCacheTransfer::CacheRegistration registration;
   registration.role = role;
   if (prefill_layerwise_kv_cache_ != nullptr) {
-    registration.device_kv_caches = &prefill_layerwise_kv_cache_->host_caches();
+    auto& prefill_cache = *prefill_layerwise_kv_cache_;
+    registration.device_kv_caches = &prefill_cache.host_caches();
     registration.host_backed_device = true;
-    registration.restore_owner =
-        prefill_layerwise_kv_cache_->owns_host_pool_restore();
+    registration.restore_owner = prefill_cache.owns_host_pool_restore();
+    registration.restore_callbacks = HierarchyKVCacheTransfer::RestoreCallbacks{
+        .register_restore =
+            [&prefill_cache](uint64_t batch_id,
+                             const std::vector<BlockTransferInfo>& transfers) {
+              prefill_cache.register_host_restore(batch_id, transfers);
+            },
+        .layer_ready =
+            [&prefill_cache](uint64_t batch_id, int64_t layer) {
+              prefill_cache.publish_host_restore_layer(batch_id, layer);
+            },
+        .complete_rejected_restore =
+            [&prefill_cache](uint64_t batch_id) {
+              prefill_cache.complete_host_restore(batch_id);
+            },
+        .fail_restore =
+            [&prefill_cache] { prefill_cache.fail_host_restore(); }};
   } else {
     registration.device_kv_caches = &kv_caches_;
   }

@@ -59,6 +59,7 @@ limitations under the License.
 
 namespace xllm {
 class GraphEagerContext;
+struct HostBackedKVRestore;
 namespace npu {
 struct AclGraphTaskUpdateContext;
 }  // namespace npu
@@ -724,6 +725,8 @@ struct ParallelInput {
   // different batch is never silently trusted.
   uint64_t layer_wise_load_batch_id = std::numeric_limits<uint64_t>::max();
   std::optional<uint32_t> draft_load_event_index;
+  std::shared_ptr<const HostBackedKVRestore> host_backed_restore;
+  bool host_restore_rejected = false;
 #if defined(USE_NPU) || defined(USE_MUSA)
   std::vector<int64_t> query_start_loc;
 #endif
@@ -747,6 +750,8 @@ struct ParallelInput {
     out.layer_wise_load_synchronizer = layer_wise_load_synchronizer;
     out.layer_wise_load_batch_id = layer_wise_load_batch_id;
     out.draft_load_event_index = draft_load_event_index;
+    out.host_backed_restore = host_backed_restore;
+    out.host_restore_rejected = host_restore_rejected;
 #if defined(USE_NPU) || defined(USE_MUSA)
     out.query_start_loc = query_start_loc;
 #endif

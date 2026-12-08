@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -52,6 +53,16 @@ class HierarchyKVCacheTransfer final {
     DRAFT,
   };
 
+  // All callbacks, and the cache storage they refer to, must remain valid
+  // until the transfer has drained its load tasks during shutdown.
+  struct RestoreCallbacks {
+    std::function<void(uint64_t, const std::vector<BlockTransferInfo>&)>
+        register_restore;
+    std::function<void(uint64_t, int64_t)> layer_ready;
+    std::function<void(uint64_t)> complete_rejected_restore;
+    std::function<void()> fail_restore;
+  };
+
   struct CacheRegistration {
     CacheRole role = CacheRole::TARGET;
     const std::vector<KVCache>* device_kv_caches = nullptr;
@@ -62,6 +73,7 @@ class HierarchyKVCacheTransfer final {
     CacheTensorLayoutContext tensor_layout;
     const Stream* producer_stream = nullptr;
     std::string store_key_component;
+    std::optional<RestoreCallbacks> restore_callbacks;
   };
 
   struct Options {
@@ -143,7 +155,8 @@ class HierarchyKVCacheTransfer final {
     std::map<int32_t, BlockType> group_resources;
     std::map<int32_t, std::map<KVCacheTensorRole::Value, HostPlanePlan>>
         canonical_planes;
-    std::unique_ptr<HostKVLayout> host_layout;
+    std::shared_ptr<const HostKVLayout> host_layout;
+    std::optional<RestoreCallbacks> restore_callbacks;
     const Stream* producer_stream = nullptr;
     std::string store_key_component;
   };
@@ -163,13 +176,14 @@ class HierarchyKVCacheTransfer final {
   uint32_t put_to_store(
       const std::vector<BlockTransferInfo>& block_transfer_info);
   bool offload_to_host(const HostKVRequest& request);
-  bool load_from_host(HostKVRequest request, const HostKVLoadHandle& handle);
+  bool load_from_host(const HostKVRequest& request,
+                      const HostKVLoadHandle& handle);
 
   Options options_;
   Device device_;
   std::unique_ptr<ThreadPool> load_threadpool_;
 
-  std::unique_ptr<HostCacheSharedArena> host_cache_arena_;
+  std::shared_ptr<HostCacheSharedArena> host_cache_arena_;
   std::vector<CacheDomain> cache_domains_;
   bool registration_finalized_ = false;
   bool shutdown_ = false;
