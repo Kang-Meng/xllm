@@ -1157,6 +1157,231 @@ void MluGraphExecutorTest::check_replays_shrunk_rows_and_clears_table_tails() {
   EXPECT_FALSE(torch::equal(saved_outputs[0], saved_outputs[2]));
 }
 
+namespace {
+class MetadataContractState final : public ModelGraphMetadataState {
+ public:
+  explicit MetadataContractState(int32_t* finishes) : finishes_(finishes) {}
+
+  void finish_input_consumption() override { ++(*finishes_); }
+
+ private:
+  int32_t* finishes_ = nullptr;
+};
+
+class MetadataContractModel final : public MockCausalLM {
+ public:
+  MetadataContractModel(const torch::TensorOptions& options, bool metadata)
+      : MockCausalLM(options), metadata_(metadata) {}
+
+  bool requires_graph_forward_metadata() override { return metadata_; }
+
+  std::unique_ptr<ModelGraphMetadataState> create_graph_forward_metadata_state()
+      override {
+    if (!metadata_) {
+      return nullptr;
+    }
+    return std::make_unique<MetadataContractState>(&finishes_);
+  }
+
+  void prepare_graph_forward_metadata(ModelGraphMetadataState*,
+                                      const torch::Tensor&,
+                                      ModelInputParams& params) override {
+    ++prepares_;
+    read_ids_ = params.embedding.linear_state_read_ids;
+  }
+
+  int32_t prepares() const { return prepares_; }
+  int32_t finishes() const { return finishes_; }
+  const std::vector<int32_t>& read_ids() const { return read_ids_; }
+
+ private:
+  bool metadata_;
+  int32_t prepares_ = 0;
+  int32_t finishes_ = 0;
+  std::vector<int32_t> read_ids_;
+};
+}  // namespace
+
+TEST_F(MluGraphExecutorTest, MetadataAndStateSlotRequirementsAreIndependent) {
+  options_.is_draft_engine(true);
+  for (bool metadata : {false, true}) {
+    for (bool slots_required : {false, true}) {
+      MtpModelCapabilities capabilities;
+      capabilities.supports_grouped_mtp_graph = true;
+      ModelRegistry::register_mtp_capabilities("test_metadata_contract",
+                                               capabilities);
+      model_args_.model_type("test_metadata_contract");
+      model_args_.layer_types(slots_required
+                                  ? std::vector<std::string>{"linear_attention"}
+                                  : std::vector<std::string>{"full_attention"});
+      MetadataContractModel model(tensor_options_, metadata);
+      mlu::MluGraphExecutorImpl executor(
+          &model, model_args_, tensor_options_.device(), options_);
+      for (int32_t step = 0; step < 3; ++step) {
+        auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/401 + step);
+        input.input_params.embedding.linear_state_read_ids = {step + 3,
+                                                              step + 4};
+        const auto actual = executor.run(
+            input.token_ids, input.positions, kv_caches_, input.input_params);
+        EXPECT_EQ(actual.hidden_states.size(0), 2);
+        const bool graph_allowed = !slots_required;
+        EXPECT_EQ(model.finishes(), metadata && graph_allowed ? step + 1 : 0);
+        if (metadata && graph_allowed) {
+          EXPECT_EQ(model.read_ids(),
+                    input.input_params.embedding.linear_state_read_ids);
+        }
+      }
+      const bool graph_allowed = !slots_required;
+      EXPECT_EQ(model.forward_cnt(), graph_allowed ? 1 : 3);
+      EXPECT_EQ(model.prepares(), metadata && graph_allowed ? 3 : 0);
+    }
+  }
+}
+
+TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
+  auto full = prepare_inputs(/*batch_size=*/4, /*seed=*/114);
+  const auto ints = tensor_options_.dtype(torch::kInt32);
+  full.positions =
+      torch::tensor({{1, 2, 3, 4}, {11, 12, 13, 14}, {21, 22, 23, 24}}, ints);
+  auto& full_params = full.input_params;
+  full_params.attention.device.new_cache_slots = torch::full({4}, 8, ints);
+  full_params.attention.device.block_tables = torch::full({4, 5}, 9, ints);
+  full_params.embedding.input_embedding =
+      torch::full({4, 1024}, 7, tensor_options_);
+  full_params.embedding.linear_state_ids = {1, 2, 3, 4};
+  full_params.embedding.linear_state_indices =
+      torch::tensor({1, 2, 3, 4}, ints);
+  full_params.num_accepted_tokens = torch::full({4}, 8, ints);
+  full_params.linear_state_validity_mask = {1, 1, 1, 1};
+  full_params.linear_state_validity_mask_tensor =
+      torch::ones({4}, ints.dtype(torch::kBool));
+  full_params.multi_block_tables = {torch::full({4, 2}, 8, ints),
+                                    torch::full({4, 3}, 9, ints)};
+  mlu::GraphLayout layout;
+  layout.num_reqs = 4;
+  layout.padded_num_reqs = 4;
+  layout.padded_num_tokens = 4;
+  layout.cache_pad_slot = -7;
+  mlu::GraphPersistentParam buffers(full.token_ids,
+                                    full.positions,
+                                    full_params,
+                                    layout,
+                                    /*main_block_table_columns=*/5);
+  buffers.update_input_buffer(
+      full.token_ids, full.positions, full_params, layout);
+
+  auto short_input = prepare_inputs(/*batch_size=*/2, /*seed=*/115);
+  short_input.token_ids = torch::tensor({21, 22}, ints);
+  short_input.positions = torch::tensor({{5, 6}, {15, 16}, {25, 26}}, ints);
+  auto& short_params = short_input.input_params;
+  short_params.attention.host.kv_seq_lens = {0, 4, 8};
+  short_params.attention.device.kv_seq_lens = torch::tensor({0, 2, 4}, ints);
+  short_params.attention.device.new_cache_slots = torch::tensor({31, 32}, ints);
+  short_params.attention.device.block_tables = torch::full({2, 2}, 3, ints);
+  short_params.embedding.linear_state_ids = {11, 12};
+  short_params.embedding.linear_state_read_ids = {8, 9};
+  short_params.embedding.linear_state_indices = torch::Tensor();
+  short_params.num_accepted_tokens = torch::tensor({4, 5}, ints);
+  short_params.linear_state_validity_mask = {1, 0};
+  short_params.linear_state_validity_mask_tensor = torch::Tensor();
+  short_params.multi_block_tables = {torch::full({2, 2}, 4, ints),
+                                     torch::full({2, 3}, 5, ints)};
+  short_params.embedding.input_embedding =
+      torch::full({2, 1024}, 2, tensor_options_);
+  layout.num_reqs = 2;
+  buffers.update_input_buffer(
+      short_input.token_ids, short_input.positions, short_params, layout);
+  torch_mlu::synchronize();
+
+  EXPECT_TRUE(
+      torch::equal(buffers.tokens_, torch::tensor({21, 22, 0, 0}, ints)));
+  EXPECT_TRUE(torch::equal(
+      buffers.positions_,
+      torch::tensor({{5, 6, 0, 0}, {15, 16, 0, 0}, {25, 26, 0, 0}}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.attention.device.new_cache_slots,
+                           torch::tensor({31, 32, -7, -7}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.attention.device.q_seq_lens,
+                           torch::tensor({0, 1, 2, 3, 4}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.attention.device.kv_seq_lens,
+                           torch::tensor({0, 2, 4, 9, 10}, ints)));
+  EXPECT_TRUE(torch::equal(
+      buffers.params_.attention.device.block_tables,
+      torch::tensor(
+          {{3, 3, 0, 0, 0}, {3, 3, 0, 0, 0}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}},
+          ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_indices,
+                           torch::tensor({11, 12, 0, 0}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_read_indices,
+                           torch::tensor({8, 9, 0, 0}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.num_accepted_tokens,
+                           torch::tensor({4, 5, 1, 1}, ints)));
+  EXPECT_TRUE(torch::equal(
+      buffers.params_.linear_state_validity_mask_tensor,
+      torch::tensor({true, false, false, false}, ints.dtype(torch::kBool))));
+  EXPECT_TRUE(
+      torch::equal(buffers.params_.embedding.input_embedding,
+                   torch::cat({short_params.embedding.input_embedding,
+                               torch::zeros({2, 1024}, tensor_options_)})));
+  EXPECT_TRUE(torch::equal(buffers.params_.multi_block_tables[0],
+                           torch::cat({short_params.multi_block_tables[0],
+                                       torch::zeros({2, 2}, ints)})));
+  EXPECT_TRUE(torch::equal(buffers.params_.multi_block_tables[1],
+                           torch::cat({short_params.multi_block_tables[1],
+                                       torch::zeros({2, 3}, ints)})));
+
+  short_params.embedding.linear_state_indices = torch::tensor({13, 14}, ints);
+  short_params.embedding.linear_state_read_indices =
+      torch::tensor({3, 4}, ints);
+  short_params.num_accepted_tokens = torch::Tensor();
+  short_params.num_accepted_tokens_host = {9, 9};
+  short_params.linear_state_validity_mask_tensor =
+      torch::tensor({false, true}, ints.dtype(torch::kBool));
+  buffers.update_input_buffer(
+      short_input.token_ids, short_input.positions, short_params, layout);
+  torch_mlu::synchronize();
+  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_indices,
+                           torch::tensor({13, 14, 0, 0}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_read_indices,
+                           torch::tensor({3, 4, 0, 0}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.num_accepted_tokens,
+                           torch::ones({4}, ints)));
+  EXPECT_TRUE(torch::equal(
+      buffers.params_.linear_state_validity_mask_tensor,
+      torch::tensor({false, true, false, false}, ints.dtype(torch::kBool))));
+  EXPECT_TRUE(
+      torch::equal(buffers.params_.embedding.input_embedding,
+                   torch::cat({short_params.embedding.input_embedding,
+                               torch::zeros({2, 1024}, tensor_options_)})));
+
+  short_params.attention.device.block_tables = torch::full({2, 7}, 6, ints);
+  torch_mlu::synchronize();
+  EXPECT_DEATH(
+      buffers.update_input_buffer(
+          short_input.token_ids, short_input.positions, short_params, layout),
+      "block_tables graph input exceeds column capacity");
+  short_params.attention.device.block_tables = torch::full({2, 5}, 6, ints);
+  short_params.embedding.linear_state_indices = torch::Tensor();
+  short_params.embedding.linear_state_read_indices = torch::Tensor();
+  short_params.embedding.linear_state_read_ids.clear();
+  short_params.embedding.linear_state_ids.clear();
+  short_params.linear_state_validity_mask_tensor = torch::Tensor();
+  short_params.linear_state_validity_mask.clear();
+  buffers.update_input_buffer(
+      short_input.token_ids, short_input.positions, short_params, layout);
+  torch_mlu::synchronize();
+  EXPECT_TRUE(torch::equal(
+      buffers.params_.attention.device.block_tables,
+      torch::tensor(
+          {{6, 6, 6, 6, 6}, {6, 6, 6, 6, 6}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}},
+          ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_indices,
+                           torch::zeros({4}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.embedding.linear_state_read_indices,
+                           torch::zeros({4}, ints)));
+  EXPECT_TRUE(torch::equal(buffers.params_.linear_state_validity_mask_tensor,
+                           torch::zeros({4}, ints.dtype(torch::kBool))));
+}
+
 TEST_F(MluGraphExecutorTest, RejectsHostEmbeddingAtExecutorBoundary) {
   auto input = prepare_inputs(/*batch_size=*/2, /*seed=*/272);
   input.input_params.embedding.input_embedding = torch::ones({2, 1024});
@@ -2059,6 +2284,26 @@ void MluGraphExecutorTest::
     EXPECT_EQ(model_->forward_cnt(), 1);
     EXPECT_EQ(model_->last_tokens_size(), 4);
     EXPECT_EQ(model_->last_dp_token_nums(), std::vector<int32_t>({4, 4}));
+  }
+}
+
+TEST_F(MluGraphExecutorTest, MetadataOnlyDraftReplaysWithoutLinearStateSlots) {
+  options_.is_draft_engine(true);
+  model_args_.index_kpool(4).index_kpool_compress(false).layer_types(
+      {"full_attention"});
+  model_ = std::make_unique<GroupedCausalLM>(tensor_options_);
+  rebuild_impl();
+  for (int32_t round = 0; round < 3; ++round) {
+    auto input = prepare_inputs(/*batch_size=*/4, /*seed=*/71 + round);
+    input.input_params.clear_linear_attention_state();
+    kv_caches_.clear();
+    auto expected = base_impl_->run(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    const int32_t before = model_->forward_cnt();
+    auto actual = impl_->run(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    EXPECT_TRUE(torch::equal(expected.hidden_states, actual.hidden_states));
+    EXPECT_EQ(model_->forward_cnt(), before + (round == 0 ? 1 : 0));
   }
 }
 

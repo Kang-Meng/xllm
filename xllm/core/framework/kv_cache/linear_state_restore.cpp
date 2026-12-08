@@ -30,6 +30,14 @@ namespace {
 int32_t discover_num_slots(const std::vector<KVCache>& kv_caches) {
   int32_t num_slots = 0;
   for (const KVCache& kv_cache : kv_caches) {
+    const int64_t request_slots = kv_cache.request_state_slots();
+    if (request_slots > 0) {
+      CHECK_LE(request_slots, std::numeric_limits<int32_t>::max());
+      if (num_slots == 0) {
+        num_slots = static_cast<int32_t>(request_slots);
+      }
+      CHECK_EQ(num_slots, request_slots);
+    }
     const torch::Tensor kpool_tail = kv_cache.get_kpool_tail();
     const torch::Tensor conv_cache = kv_cache.get_conv_cache();
     const torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
@@ -206,6 +214,7 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
     if (source_ids[row] == write_ids[row]) {
       if (*mask_begin == 0) {
         for (const KVCache& kv_cache : kv_caches) {
+          kv_cache.reset_request_state_slot(write_ids[row]);
           const torch::Tensor kpool_tail = kv_cache.get_kpool_tail();
           if (kpool_tail.defined()) {
             torch::Tensor tail_slot = kpool_tail.select(0, write_ids[row]);

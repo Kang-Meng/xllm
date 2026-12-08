@@ -761,6 +761,16 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         /*enable_host_restore=*/options_.host_cache_enabled());
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
+    const auto state_specs = model_request_state_specs(
+        args, dtype_, options_.num_speculative_tokens());
+    if (!state_specs.empty()) {
+      CHECK(kv_cache_shape.has_conv_cache_shape());
+      allocate_request_states(kv_caches_,
+                              state_specs,
+                              kv_cache_shape.conv_cache_shape().front(),
+                              create_options);
+      model_->initialize_request_state(kv_caches_);
+    }
   }
   const int32_t worker_rank = parallel_args_.rank();
   const char* model_role =
@@ -1329,8 +1339,10 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
        params.meta.batch_forward_type.no_decode() && !params.is_spec_verify) ||
       is_qwen_target;
 #elif defined(USE_MLU)
-  reads_distinct_state = is_glm5_next_target_model(context_.get_model_args()) &&
-                         is_prefill && !params.is_spec_verify;
+  const auto& args = context_.get_model_args();
+  reads_distinct_state =
+      args.model_type() == "qwen4_exp" ||
+      (is_glm5_next_target_model(args) && is_prefill && !params.is_spec_verify);
 #endif
   if (is_prefill && params.meta.requires_host_restore) {
     CHECK(hierarchy_kv_cache_transfer_ != nullptr)

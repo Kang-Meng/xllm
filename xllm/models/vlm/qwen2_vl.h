@@ -333,7 +333,7 @@ class Qwen2_VisionTransformerImpl : public torch::nn::Module {
     m_cos = m_cos.repeat({1, 2});
     auto m_sin = rotary_pos_emb.sin().type_as(hidden_states);
     m_sin = m_sin.repeat({1, 2});
-    const auto cu_seqlens_vec = tensor_to_vector<int32_t>(cu_seqlens);
+    auto cu_seqlens_vec = tensor_to_vector<int32_t>(cu_seqlens);
     for (int idx = 0; idx < blocks_->size(); ++idx) {
       hidden_states = layers_[idx](
           hidden_states, m_cos, m_sin, cu_seqlens, cu_seqlens_vec, idx);

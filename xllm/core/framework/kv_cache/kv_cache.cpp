@@ -275,7 +275,8 @@ torch::Tensor KVCache::get_kpool_tail() const {
 }
 
 bool KVCache::has_request_state() const {
-  return get_ssm_cache().defined() || get_kpool_tail().defined();
+  return get_ssm_cache().defined() || get_kpool_tail().defined() ||
+         !request_states_.empty();
 }
 
 torch::Tensor KVCache::get_index_cache() const {
@@ -283,7 +284,76 @@ torch::Tensor KVCache::get_index_cache() const {
 }
 
 std::vector<KVCacheTensor> KVCache::get_cache_tensors() const {
-  return impl_->get_cache_tensors();
+  auto tensors = impl_->get_cache_tensors();
+  tensors.reserve(tensors.size() + request_states_.size());
+  for (const auto& [role, state] : request_states_) {
+    tensors.emplace_back(KVCacheTensor{
+        role, state.tensor, cache_group_id(BlockType::LINEAR), true});
+  }
+  return tensors;
+}
+
+void KVCache::allocate_request_state(const RequestStateSpec& spec,
+                                     int64_t num_slots,
+                                     const KVCacheCreateOptions& options) {
+  CHECK_GT(num_slots, kPaddingLinearStateId);
+  CHECK(owns_layer_cache_);
+  CHECK(spec.role != KVCacheTensorRole::INVALID);
+  CHECK(!request_states_.contains(spec.role));
+  CHECK_GT(request_state_slot_bytes(spec), 0);
+  CHECK(request_states_.empty() || request_state_slots() == num_slots);
+  std::vector<int64_t> shape;
+  shape.reserve(spec.shape.size() + 1);
+  shape.emplace_back(num_slots);
+  shape.insert(shape.end(), spec.shape.begin(), spec.shape.end());
+  auto allocator = options.tensor_allocator();
+  if (!allocator) {
+    allocator = default_kv_tensor_allocator();
+  }
+  auto tensor =
+      allocator->allocate(spec.role, shape, spec.dtype, options.device());
+  CHECK(tensor.is_contiguous());
+  CHECK(tensor.sizes().vec() == shape);
+  CHECK(tensor.scalar_type() == spec.dtype);
+  CHECK(tensor.device() == options.device());
+  tensor.fill_(spec.initial_value);
+  request_states_.emplace(spec.role,
+                          RequestState{std::move(tensor), spec.initial_value});
+}
+
+torch::Tensor KVCache::get_request_state(KVCacheTensorRole role) const {
+  const auto it = request_states_.find(role);
+  CHECK(it != request_states_.end())
+      << "Missing framework request state: " << role.to_string();
+  return it->second.tensor;
+}
+
+int64_t KVCache::request_state_slots() const {
+  return request_states_.empty()
+             ? 0
+             : request_states_.begin()->second.tensor.size(0);
+}
+
+void KVCache::reset_request_state_slot(int64_t slot) const {
+  if (request_states_.empty()) {
+    return;
+  }
+  CHECK_GE(slot, 0);
+  CHECK_LT(slot, request_state_slots());
+  for (const auto& [role, state] : request_states_) {
+    state.tensor.select(0, slot).fill_(state.initial_value);
+  }
+}
+
+void allocate_request_states(std::vector<KVCache>& kv_caches,
+                             const std::vector<RequestStateSpec>& specs,
+                             int64_t num_slots,
+                             const KVCacheCreateOptions& options) {
+  for (const auto& spec : specs) {
+    CHECK_GE(spec.layer_id, 0);
+    CHECK_LT(spec.layer_id, kv_caches.size());
+    kv_caches[spec.layer_id].allocate_request_state(spec, num_slots, options);
+  }
 }
 
 std::optional<torch::Tensor> KVCache::get_k_cache_scale() const {

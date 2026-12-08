@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <array>
 
+#include "core/framework/model/mtp_utils.h"
 #include "core/framework/speculative/mtp_async_replay_builder.h"
 #include "core/runtime/forward_params.h"
 
@@ -402,6 +403,34 @@ TEST(EmbeddingCacheTest, BuildsDraftReplayInputPlanWithoutRuntimeState) {
   EXPECT_EQ(plan.source_sequences, std::vector<int32_t>({0, 0, 0}));
   EXPECT_EQ(plan.valid_rows, std::vector<int32_t>({0, 1, 1}));
   EXPECT_EQ(plan.kpool_query_lens, std::vector<int32_t>({3}));
+}
+
+TEST(EmbeddingCacheTest, Qwen4ReplayStacksPaddingWithFullTargetState) {
+  ModelArgs args;
+  args.model_type() = "qwen4_exp";
+  args.hidden_size() = 2560;
+  args.hc_mult() = 4;
+  EmbeddingCache cache(/*total_nums=*/1, /*retain_replay_span=*/true);
+  const torch::Tensor hidden = torch::arange(10240, torch::kFloat).unsqueeze(0);
+  cache.write_prefill_target_context(
+      {0}, {"request"}, torch::tensor({42}, torch::kInt), hidden);
+  const auto states = cache.read_decode_states({0}, {"request"});
+  const auto input = make_replay_input({42}, {5});
+  const auto plan = mtp_async::build_draft_replay_input_plan(
+      input,
+      states,
+      torch::zeros({mtp_hidden_state_width(args)}),
+      /*logical_block_size=*/4,
+      /*uniform_width=*/3,
+      /*graph_warmup=*/false,
+      /*pad_cache_slot=*/-1);
+
+  const torch::Tensor replay = torch::stack(plan.embeddings);
+  EXPECT_EQ(replay.sizes(), torch::IntArrayRef({3, 10240}));
+  EXPECT_TRUE(torch::equal(replay.select(0, 2), hidden.select(0, 0)));
+  EXPECT_EQ(replay.slice(0, 0, 2).count_nonzero().item<int64_t>(), 0);
+  EXPECT_EQ(plan.valid_rows, std::vector<int32_t>({0, 0, 1}));
+  EXPECT_EQ(plan.rows.out_new_cache_slots, std::vector<int32_t>({-1, -1, 20}));
 }
 
 TEST(EmbeddingCacheTest,

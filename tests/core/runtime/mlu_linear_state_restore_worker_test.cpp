@@ -459,6 +459,14 @@ TEST_F(MluGlmPrefillRestoreTest, DecodeAndVerifyRestoreAcceptedCheckpoint) {
   verify_restore(BatchForwardType::CHUNKED_PREFILL, true, "glm5_next", true);
 }
 
+TEST_F(MluGlmPrefillRestoreTest, Qwen4ExpLeavesRestoreToTheKernels) {
+  verify_restore(
+      BatchForwardType::CHUNKED_PREFILL, false, "qwen4_exp", false, 4);
+  verify_restore(BatchForwardType::DECODE, false, "qwen4_exp", false);
+  verify_restore(
+      BatchForwardType::CHUNKED_PREFILL, true, "qwen4_exp", false, 1, 2);
+}
+
 TEST_F(MluGlmPrefillRestoreTest, OtherModelsRestoreAcceptedCheckpoint) {
   verify_restore(BatchForwardType::CHUNKED_PREFILL, false, "qwen3_5", true);
 }

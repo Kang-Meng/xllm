@@ -61,6 +61,12 @@ class CausalVLMImpl : public CausalVLM {
     return model_->forward(tokens, positions, kv_caches, parameters);
   }
 
+  void initialize_request_state(std::vector<KVCache>& caches) override {
+    if constexpr (requires { model_->initialize_request_state(caches); }) {
+      model_->initialize_request_state(caches);
+    }
+  }
+
   bool requires_graph_forward_metadata() override {
     if constexpr (detail::has_requires_graph_forward_metadata<Model>::value) {
       return model_->requires_graph_forward_metadata();

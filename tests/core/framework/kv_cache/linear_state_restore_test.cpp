@@ -404,5 +404,33 @@ TEST(LinearStateRestoreTest, KPoolOnlyCachePreservesWarmAndPaddingSlots) {
   EXPECT_TRUE(torch::equal(tensors.kpool_tail[0], padding));
 }
 
+TEST(LinearStateRestoreTest, ResetsPleCheckpointsOnlyForColdSlots) {
+  std::vector<KVCache> caches(1);
+  const std::vector<RequestStateSpec> specs = {
+      {0, KVCacheTensorRole::PLE_TOKENS, {4, 2}, torch::kLong, 42},
+      {0, KVCacheTensorRole::PLE_CONV, {4, 6, 8}, torch::kFloat32, 0},
+      {0, KVCacheTensorRole::PLE_LENGTH, {4}, torch::kLong, -1}};
+  allocate_request_states(
+      caches, specs, /*num_slots=*/3, KVCacheCreateOptions{});
+  const KVCache& cache = caches.front();
+  for (const auto& spec : specs) {
+    cache.get_request_state(spec.role).fill_(17);
+  }
+
+  std::vector<int64_t> validity_mask = {1, 0, 0};
+  restore_linear_state_slots(caches,
+                             /*write_ids=*/{1, 2, 0},
+                             /*read_ids=*/{},
+                             validity_mask,
+                             /*reads_distinct_state=*/true);
+
+  for (const auto& spec : specs) {
+    const torch::Tensor tensor = cache.get_request_state(spec.role);
+    EXPECT_TRUE(tensor[2].eq(spec.initial_value).all().item<bool>());
+    EXPECT_TRUE(tensor[1].eq(17).all().item<bool>());
+    EXPECT_TRUE(tensor[0].eq(17).all().item<bool>());
+  }
+}
+
 }  // namespace
 }  // namespace xllm

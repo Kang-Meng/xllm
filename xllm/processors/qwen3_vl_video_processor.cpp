@@ -114,13 +114,25 @@ Qwen3VLVideoProcessor::Qwen3VLVideoProcessor(const ModelArgs& args,
   temporal_patch_size_ = args.mm_image_temporal_patch_size();
   merge_size_ = args.mm_image_merge_size();
   size_ = {{"longest_edge", 12845056}, {"shortest_edge", 3136}};
-  if (enable_sampled_decode_) {
+  match_hf_preprocessing_ = args.model_type() == "qwen4_exp";
+  if (match_hf_preprocessing_) {
+    CHECK_GT(args.mm_video_patch_size(), 0);
+    CHECK_GT(args.mm_video_temporal_patch_size(), 0);
+    CHECK_GT(args.mm_video_merge_size(), 0);
+    CHECK_GT(args.mm_video_shortest_edge(), 0);
+    CHECK_GE(args.mm_video_longest_edge(), args.mm_video_shortest_edge());
+    size_ = {
+        {"longest_edge", static_cast<int32_t>(args.mm_video_longest_edge())},
+        {"shortest_edge", static_cast<int32_t>(args.mm_video_shortest_edge())}};
+  } else if (enable_sampled_decode_) {
     size_ = {{"longest_edge",
               args.mm_video_longest_edge() > 0 ? args.mm_video_longest_edge()
                                                : 25165824},
              {"shortest_edge",
               args.mm_video_shortest_edge() > 0 ? args.mm_video_shortest_edge()
                                                 : 4096}};
+  }
+  if (match_hf_preprocessing_ || enable_sampled_decode_) {
     if (args.mm_video_patch_size() > 0) {
       patch_size_ = args.mm_video_patch_size();
     }
@@ -140,6 +152,10 @@ Qwen3VLVideoProcessor::Qwen3VLVideoProcessor(const ModelArgs& args,
     }
   }
 
+  if (match_hf_preprocessing_ && do_normalize_) {
+    CHECK_EQ(image_mean_.numel(), 3);
+    CHECK_EQ(image_std_.numel(), 3);
+  }
   if (do_rescale_ && do_normalize_) {
     image_mean_.mul_(1.0 / rescale_factor_);
     image_std_.mul_(1.0 / rescale_factor_);
@@ -237,6 +253,9 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
     LOG(FATAL) << "video must be TCHW";
   }
 
+  if (match_hf_preprocessing_ && !(metadata.fps > 0.0)) {
+    metadata.fps = 24.0;
+  }
   torch::Tensor indices;
   if (metadata.frames_preselected) {
     if (!metadata.frame_indices.defined() ||
@@ -246,8 +265,10 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
     }
     indices = metadata.frame_indices;
   } else if (do_sample_frame_) {
-    indices = sample_frames(
-        metadata, min_frames_, max_frames_, enable_sampled_decode_);
+    indices = sample_frames(metadata,
+                            min_frames_,
+                            max_frames_,
+                            enable_sampled_decode_ || match_hf_preprocessing_);
   } else {
     indices = torch::arange(0,
                             static_cast<int64_t>(origin_video.size(0)),
@@ -281,6 +302,11 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
   auto resized_width = shape[3];
 
   if (do_resize_) {
+    if (match_hf_preprocessing_ && video.size(0) < temporal_patch_size_) {
+      LOG(ERROR) << "Video needs at least " << temporal_patch_size_
+                 << " frames";
+      return false;
+    }
     auto size = smart_resize(static_cast<int32_t>(video.size(0)),
                              static_cast<int32_t>(resized_height),
                              static_cast<int32_t>(resized_width),
@@ -288,7 +314,7 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
                              patch_size_ * merge_size_,
                              size_.at("shortest_edge"),
                              size_.at("longest_edge"),
-                             enable_sampled_decode_);
+                             enable_sampled_decode_ || match_hf_preprocessing_);
     if (!size) {
       return false;
     }

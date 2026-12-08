@@ -47,7 +47,7 @@ torch::Tensor gather_sequence_rows(const torch::Tensor& values,
 TargetSpecVerifyMode classify_target_spec_verify_mode(
     std::string_view model_type,
     bool is_python_model) {
-  if (is_qwen3_5_target_model_type(model_type)) {
+  if (is_qwen3_5_target_model_type(model_type) || model_type == "qwen4_exp") {
     return TargetSpecVerifyMode::EXPANDED_VERIFY;
   }
   if (is_glm5_next_target_model_type(model_type) ||

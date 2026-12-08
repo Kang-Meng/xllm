@@ -214,6 +214,14 @@ struct ModelArgs {
   PROPERTY(float, beta_slow) = 0.0f;
   PROPERTY(std::string, scale_fmt);
   PROPERTY(int32_t, hc_mult) = 0;
+  // Qwen4 experimental gated residual, PLE, and QSA geometry.
+  PROPERTY(std::vector<int64_t>, ple_layer_ids);
+  PROPERTY(int64_t, ngram_size) = 3;
+  PROPERTY(int64_t, heads_per_ngram) = 8;
+  PROPERTY(int64_t, split_ngram_parts) = 128;
+  PROPERTY(int64_t, ple_conv_kernel_size) = 4;
+  PROPERTY(int64_t, qsa_head_dim) = 0;
+  PROPERTY(std::string, linear_output_gate) = "silu";
   PROPERTY(int32_t, hc_sinkhorn_iters) = 0;
   PROPERTY(float, hc_eps) = 1e-6f;
   PROPERTY(int64_t, max_batch_size) = 0;

@@ -20,6 +20,9 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "core/framework/model/causal_vlm.h"
+#include "models/vlm/qwen3_vl_base.h"
+
 namespace xllm {
 namespace {
 
@@ -78,6 +81,97 @@ class CausalLMImplLogitsWithHiddenTest : public ::testing::Test {
         .reshape({4, 3});
   }
 };
+
+class PlainVlmModel : public TwoArgLogitsModel {
+ public:
+  MMDict get_multimodal_embeddings(const ModelInputParams&) { return {}; }
+  torch::Tensor get_input_embeddings(const torch::Tensor& tokens,
+                                     const ModelInputParams&) {
+    return tokens;
+  }
+};
+
+class VlmGraphState final : public ModelGraphMetadataState {
+ public:
+  void finish_input_consumption() override { finished += pending; }
+
+  int32_t prepared = 0;
+  int32_t pending = 0;
+  int32_t finished = 0;
+};
+
+class TestVisionImpl final : public torch::nn::Module {
+ public:
+  explicit TestVisionImpl(const ModelContext&) {}
+  torch::Tensor forward(const torch::Tensor& pixels, const torch::Tensor&) {
+    return pixels;
+  }
+  void load_state_dict(const StateDict&) {}
+};
+TORCH_MODULE(TestVision);
+
+class MetadataLanguageModelImpl final : public torch::nn::Module,
+                                        public TwoArgLogitsModel {
+ public:
+  explicit MetadataLanguageModelImpl(const ModelContext&) {}
+  torch::Tensor get_input_embeddings(const torch::Tensor& tokens) {
+    return tokens;
+  }
+  layer::LmHead get_lm_head() { return nullptr; }
+  layer::WordEmbedding get_word_embedding() { return nullptr; }
+  void load_model(std::unique_ptr<ModelLoader>, const std::string&) {}
+  void initialize_request_state(std::vector<KVCache>& caches) {
+    caches.clear();
+  }
+
+  bool requires_graph_forward_metadata() { return true; }
+  std::unique_ptr<ModelGraphMetadataState>
+  create_graph_forward_metadata_state() {
+    return std::make_unique<VlmGraphState>();
+  }
+  void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
+                                      const torch::Tensor& positions,
+                                      ModelInputParams& params) {
+    auto* metadata = static_cast<VlmGraphState*>(state);
+    ++metadata->prepared;
+    metadata->pending = positions.item<int32_t>();
+    params.graph.num_valid_token_rows = positions;
+  }
+};
+
+TORCH_MODULE(MetadataLanguageModel);
+
+TEST(CausalVLMImplGraphTest,
+     ForwardsRequestStateAndGraphMetadataThroughQwenVL) {
+  using Wrapped =
+      Qwen3VLForConditionalGenerationBase<TestVision, MetadataLanguageModel>;
+  CausalVLMImpl<std::shared_ptr<Wrapped>> vlm(
+      std::make_shared<Wrapped>(ModelContext{}), torch::TensorOptions());
+  CausalLM& model = vlm;
+  std::vector<KVCache> caches(1);
+  model.initialize_request_state(caches);
+  EXPECT_TRUE(caches.empty());
+  EXPECT_TRUE(model.requires_graph_forward_metadata());
+  auto state = model.create_graph_forward_metadata_state();
+  auto* metadata = dynamic_cast<VlmGraphState*>(state.get());
+  ASSERT_NE(metadata, nullptr);
+  ModelInputParams params;
+  auto positions = torch::tensor({2}, torch::kInt32);
+  model.prepare_graph_forward_metadata(state.get(), positions, params);
+  state->finish_input_consumption();
+  EXPECT_EQ(metadata->prepared, 1);
+  EXPECT_EQ(metadata->finished, 2);
+  EXPECT_TRUE(torch::equal(params.graph.num_valid_token_rows, positions));
+}
+
+TEST(CausalVLMImplGraphTest, KeepsMetadataOptionalForOtherModels) {
+  CausalVLMImpl<std::shared_ptr<PlainVlmModel>> vlm(
+      std::make_shared<PlainVlmModel>(), torch::TensorOptions());
+  EXPECT_FALSE(vlm.requires_graph_forward_metadata());
+  EXPECT_EQ(vlm.create_graph_forward_metadata_state(), nullptr);
+  ModelInputParams params;
+  vlm.prepare_graph_forward_metadata(nullptr, {}, params);
+}
 
 TEST_F(CausalLMImplLogitsWithHiddenTest,
        GathersSelectedHiddenWhenModelLacksFusedVariant) {

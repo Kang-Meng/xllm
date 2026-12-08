@@ -70,6 +70,7 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
   std::unordered_map<std::string, int32_t> size_;
   int32_t temporal_patch_size_ = 2;
 
+  bool match_hf_preprocessing_ = false;
   bool do_sample_frame_ = true;
   const bool enable_sampled_decode_;
   int32_t min_frames_ = 4;

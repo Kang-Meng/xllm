@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "common/types.h"
 #include "framework/kv_cache/cache_layout_types.h"
+#include "framework/kv_cache/cache_tensor_allocation_spec.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache/layerwise_split_layout.h"
 
@@ -79,6 +80,13 @@ struct SharedKPoolPlan {
   KVCacheCapacity target;
   KVCacheCapacity draft;
 };
+
+// Model-declared geometry shared by capacity estimation and worker allocation.
+// PLE is replicated regardless of attention TP/CP widths.
+std::vector<RequestStateSpec> model_request_state_specs(
+    const ModelArgs& args,
+    torch::ScalarType dtype,
+    int64_t speculative_tokens);
 
 std::vector<bool> resolve_indexer_cache_enabled_layers(
     const ModelArgs& model_args,

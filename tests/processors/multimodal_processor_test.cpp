@@ -225,6 +225,33 @@ TYPED_TEST(VideoPixelDtypeTest, MatchesFinalFloat32CastAndPreservesMetadata) {
                            expected_metadata->frame_indices));
 }
 
+TEST(MultimodalProcessorTest,
+     Qwen4VideoDefaultsMatchExplicitStatsAndSourceFps) {
+  ModelArgs args = pixel_dtype_args();
+  args.model_type("qwen4_exp");
+  const auto video = torch::zeros({48, 3, 28, 28}, torch::kUInt8);
+  VideoMetadata metadata;
+  metadata.total_num_frames = 48;
+  metadata.fps = 24.0;
+  MMDataItem expected(MMType::VIDEO);
+  ASSERT_TRUE(Qwen3VLVideoProcessor(args).process(video, metadata, expected));
+
+  args.mm_video_normalize_mean({}).mm_video_normalize_std({});
+  metadata.fps = 0.0;
+  MMDataItem actual(MMType::VIDEO);
+  ASSERT_TRUE(Qwen3VLVideoProcessor(args).process(video, metadata, actual));
+  const auto sampled = actual.get_metadata<VideoMetadata>();
+  ASSERT_TRUE(sampled.has_value());
+  EXPECT_DOUBLE_EQ(sampled->sampled_fps, 2.0);
+  EXPECT_EQ(sampled->timestamps,
+            expected.get_metadata<VideoMetadata>()->timestamps);
+  EXPECT_FLOAT_EQ(
+      actual.get<torch::Tensor>("second_per_grid_ts")->item<float>(), 1.0f);
+  EXPECT_TRUE(
+      torch::equal(*actual.get<torch::Tensor>("pixel_values_videos"),
+                   *expected.get<torch::Tensor>("pixel_values_videos")));
+}
+
 TEST(MultimodalProcessorTest, Qwen3VLPreselectedVideoMatchesLegacyOutput) {
   ModelArgs args = pixel_dtype_args();
   args.model_type("qwen3_vl")

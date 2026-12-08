@@ -276,6 +276,10 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
     embedding.linear_state_indices =
         torch::empty({layout.padded_num_reqs}, attention.q_seq_lens.options());
   }
+  if (embedding.linear_state_indices.defined()) {
+    embedding.linear_state_read_indices =
+        torch::empty_like(embedding.linear_state_indices);
+  }
   params_.num_accepted_tokens =
       allocate_rows(params_.num_accepted_tokens, layout.padded_num_reqs);
   params_.linear_state_validity_mask_tensor = allocate_rows(
@@ -522,6 +526,27 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
         params_.embedding.linear_state_indices.narrow(0, 0, layout.num_reqs),
         params.embedding.linear_state_ids);
   }
+  auto& read_buffer = params_.embedding.linear_state_read_indices;
+  const auto& embedding = params.embedding;
+  if (read_buffer.defined()) {
+    if (embedding.linear_state_read_indices.defined()) {
+      check_graph_tensor(read_buffer,
+                         embedding.linear_state_read_indices,
+                         "state_read_indices");
+      copy_rows(read_buffer,
+                embedding.linear_state_read_indices,
+                kPaddingLinearStateId);
+    } else if (!embedding.linear_state_read_ids.empty()) {
+      CHECK_EQ(embedding.linear_state_read_ids.size(), layout.num_reqs);
+      if (padded_reqs) {
+        read_buffer.fill_(kPaddingLinearStateId);
+      }
+      copy_host(read_buffer.narrow(0, 0, layout.num_reqs),
+                embedding.linear_state_read_ids);
+    } else {
+      read_buffer.copy_(params_.embedding.linear_state_indices);
+    }
+  }
   copy_rows(params_.num_accepted_tokens, params.num_accepted_tokens, 1);
   copy_rows(params_.embedding.input_embedding, input_embedding, 0);
   if (params.linear_state_validity_mask_tensor.defined() ||
@@ -561,6 +586,12 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
   }
   if (!params_.linear_state_validity_mask.empty()) {
     params_.linear_state_validity_mask.resize(layout.padded_num_reqs, 0);
+  }
+  params_.embedding.linear_state_read_ids =
+      params.embedding.linear_state_read_ids;
+  if (!params_.embedding.linear_state_read_ids.empty()) {
+    params_.embedding.linear_state_read_ids.resize(layout.padded_num_reqs,
+                                                   kPaddingLinearStateId);
   }
   params_.embedding.linear_state_ids = params.embedding.linear_state_ids;
   if (!params_.embedding.linear_state_ids.empty()) {
@@ -605,6 +636,7 @@ std::size_t GraphPersistentParam::get_persistent_tensor_bytes() const {
                              params_.attention.device.new_cache_slots,
                              params_.attention.device.block_tables,
                              params_.embedding.linear_state_indices,
+                             params_.embedding.linear_state_read_indices,
                              params_.embedding.input_embedding,
                              params_.num_accepted_tokens,
                              params_.linear_state_validity_mask_tensor}) {
@@ -735,11 +767,11 @@ ModelOutput MluGraph::capture(CausalLM* model,
   torch_mlu::MLUEvent capture_ready;
   capture_ready.place(capture_stream);
   capture_ready.wait(caller_stream);
-  if (model_graph_metadata_state_) {
-    model_graph_metadata_state_->finish_input_consumption();
-  }
   if (!has_state) {
     return replay();
+  }
+  if (model_graph_metadata_state_) {
+    model_graph_metadata_state_->finish_input_consumption();
   }
   return output();
 }
@@ -897,7 +929,8 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
   const uint32_t graph_tokens = static_cast<uint32_t>(layout.padded_num_tokens);
   const bool canonical_model =
       mtp_capabilities_.replay_family == MtpReplayFamily::GLM5 ||
-      mtp_capabilities_.replay_family == MtpReplayFamily::QWEN35;
+      mtp_capabilities_.replay_family == MtpReplayFamily::QWEN35 ||
+      mtp_capabilities_.replay_family == MtpReplayFamily::QWEN4;
   const GraphKey& key = plan->key;
   auto it = graphs_.find(key);
   ModelOutput result;

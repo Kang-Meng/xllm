@@ -58,6 +58,7 @@ enum class MtpReplayFamily : int8_t {
   NONE,
   GLM5,
   QWEN35,
+  QWEN4,
 };
 
 struct MtpModelCapabilities {

@@ -213,6 +213,40 @@ class Qwen3VLForConditionalGenerationBase : public torch::nn::Module {
     }
   }
 
+  void initialize_request_state(std::vector<KVCache>& caches) {
+    if constexpr (requires {
+                    language_model_->initialize_request_state(caches);
+                  }) {
+      language_model_->initialize_request_state(caches);
+    }
+  }
+
+  bool requires_graph_forward_metadata() {
+    if constexpr (detail::has_requires_graph_forward_metadata<
+                      LanguageModel>::value) {
+      return language_model_->requires_graph_forward_metadata();
+    }
+    return false;
+  }
+
+  std::unique_ptr<ModelGraphMetadataState>
+  create_graph_forward_metadata_state() {
+    if constexpr (detail::has_create_graph_forward_metadata_state<
+                      LanguageModel>::value) {
+      return language_model_->create_graph_forward_metadata_state();
+    }
+    return nullptr;
+  }
+
+  void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
+                                      const torch::Tensor& positions,
+                                      ModelInputParams& params) {
+    if constexpr (detail::has_prepare_graph_forward_metadata<
+                      LanguageModel>::value) {
+      language_model_->prepare_graph_forward_metadata(state, positions, params);
+    }
+  }
+
   bool is_hybrid_linear_attention() {
     if constexpr (detail::has_is_hybrid_linear_attention<
                       LanguageModel>::value) {

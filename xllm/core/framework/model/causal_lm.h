@@ -93,6 +93,8 @@ class CausalLM : public torch::nn::Module {
                               std::vector<KVCache>& kv_caches,
                               const ModelInputParams& parameters) = 0;
 
+  virtual void initialize_request_state(std::vector<KVCache>&) {}
+
   virtual bool requires_graph_forward_metadata() { return false; }
 
   virtual bool is_hybrid_linear_attention() { return false; }
@@ -268,6 +270,12 @@ class CausalLMImpl : public CausalLM {
                       std::vector<KVCache>& kv_caches,
                       const ModelInputParams& parameters) override {
     return model_->forward(tokens, positions, kv_caches, parameters);
+  }
+
+  void initialize_request_state(std::vector<KVCache>& caches) override {
+    if constexpr (requires { model_->initialize_request_state(caches); }) {
+      model_->initialize_request_state(caches);
+    }
   }
 
   bool requires_graph_forward_metadata() override {

@@ -39,6 +39,7 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_tensor_allocator.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/model/model_args.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -1802,5 +1803,50 @@ TEST(KVCacheTest, NonDivisiblePoolEstimateMatchesAllocation) {
   EXPECT_LE(allocated_bytes, options.cache_size_in_bytes);
 }
 #endif
+
+TEST(KVCacheTest, ModelRequestStateBudgetMatchesAllocatedTensors) {
+  ModelArgs args;
+  args.model_type("model_with_ple")
+      .n_layers(3)
+      .ple_layer_ids({1, 3})
+      .ngram_size(3)
+      .ple_conv_kernel_size(4)
+      .hc_mult(2)
+      .hidden_size(8)
+      .eos_token_id(42);
+  const auto specs = model_request_state_specs(args, torch::kBFloat16, 3);
+  std::vector<KVCache> caches(3);
+  KVCacheCreateOptions options;
+  allocate_request_states(caches, specs, 5, options);
+  int64_t expected_bytes = 0;
+  for (const auto& spec : specs) {
+    expected_bytes += request_state_slot_bytes(spec) * 5;
+  }
+  int64_t actual_bytes = 0;
+  for (const auto& cache : caches) {
+    for (const auto& tensor : cache.get_cache_tensors()) {
+      if (!tensor.tensor.defined()) {
+        continue;
+      }
+      EXPECT_TRUE(tensor.sequence_scoped);
+      EXPECT_EQ(cache.get_request_state(tensor.role).data_ptr(),
+                tensor.tensor.data_ptr());
+      actual_bytes += tensor.tensor.nbytes();
+    }
+  }
+  EXPECT_EQ(actual_bytes, expected_bytes);
+  EXPECT_EQ(caches[1].request_state_slots(), 0);
+  for (const auto& spec : specs) {
+    const torch::Tensor tensor =
+        caches[spec.layer_id].get_request_state(spec.role);
+    EXPECT_TRUE(tensor.eq(spec.initial_value).all().item<bool>());
+  }
+}
+
+TEST(KVCacheTest, ModelsWithoutPleDeclareNoRequestState) {
+  ModelArgs args;
+  args.model_type("other_model");
+  EXPECT_TRUE(model_request_state_specs(args, torch::kBFloat16, 3).empty());
+}
 
 }  // namespace xllm

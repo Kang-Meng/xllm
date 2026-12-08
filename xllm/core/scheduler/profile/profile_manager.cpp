@@ -534,6 +534,34 @@ double ProfileManager::predict_copy_blocks_time(
                                    : a * num_copy_blocks;
 }
 
+void ProfileManager::prefill_profile_prefix(
+    const std::shared_ptr<Request>& request,
+    int32_t prefix_length) {
+  // PLE checkpoints are produced by the model. Run the actual prefix on the
+  // sequence and slot that the timed continuation will use.
+  auto* sequence = request->sequences().front().get();
+  int32_t chunk_limit = options_.max_tokens_per_batch();
+  const auto& scheduler = SchedulerConfig::get_instance();
+  if (scheduler.enable_chunked_prefill() &&
+      scheduler.max_tokens_per_chunk_for_prefill() > 0) {
+    chunk_limit =
+        std::min(chunk_limit, scheduler.max_tokens_per_chunk_for_prefill());
+  }
+  CHECK_GT(chunk_limit, 0);
+  for (int32_t offset = 0; offset < prefix_length;) {
+    const int32_t count = std::min(prefix_length - offset, chunk_limit);
+    auto batches = BatchFactory::get_instance(options_.dp_size())
+                       ->create_batches(
+                           {request}, {sequence}, {static_cast<size_t>(count)});
+    engine_->step(batches);
+    if (options_.enable_schedule_overlap()) {
+      engine_->update_last_step_result(batches);
+    }
+    offset += count;
+    CHECK_EQ(sequence->kv_state().kv_cache_tokens_num(), offset);
+  }
+}
+
 std::shared_ptr<Request> ProfileManager::generate_single_request(
     int32_t token_length,
     int32_t prefix_length,
@@ -564,8 +592,9 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
       /*x_request_time=*/"",
       std::move(req_state));
 
-  // TODO: better disable prefix cache
-  if (prefix_length > 0) {
+  const bool prefill_prefix =
+      prefix_length > 0 && !model_args.ple_layer_ids().empty();
+  if (prefix_length > 0 && !prefill_prefix) {
     if (!block_manager_pool_->BlockManagerPool::allocate(
             request->sequences()[0].get(), prefix_length)) {
       LOG(FATAL) << "Profiling time failed! Not enough blocks, prefix length : "
@@ -580,6 +609,9 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
                << token_length;
   }
 
+  if (prefill_prefix) {
+    prefill_profile_prefix(request, prefix_length);
+  }
   return request;
 }
 
@@ -648,21 +680,26 @@ std::shared_ptr<Request> ProfileManager::try_generate_single_decode_request(
                                                        seq_capacity)) {
     return nullptr;
   }
-  sequence->kv_state().incr_kv_cache_tokens_num(prompt_length);
+  if (!model_args.ple_layer_ids().empty()) {
+    // Completing the prompt samples the first decode token and primes MTP.
+    prefill_profile_prefix(request, prompt_length);
+  } else {
+    sequence->kv_state().incr_kv_cache_tokens_num(prompt_length);
 
-  int32_t generated_token = dis(gen);
-  generated_token =
-      generated_token == eos_token_id ? generated_token + 1 : generated_token;
-  sequence->append_token(generated_token);
+    int32_t generated_token = dis(gen);
+    generated_token =
+        generated_token == eos_token_id ? generated_token + 1 : generated_token;
+    sequence->append_token(generated_token);
 
-  // With MTP speculative decoding the worker's decode path requires a valid
-  // decode state written via the MTP bootstrap channel before validating the
-  // per-token decode state. Inject a placeholder bootstrap embedding so the
-  // synthetic warmup/profile request takes the same bootstrap path as a real
-  // disagg PD decode request instead of reading stale recycled decode state.
-  const int64_t bootstrap_width = mtp_hidden_state_width(model_args);
-  prepare_warmup_decode_sequence(
-      sequence, bootstrap_width, num_speculative_tokens);
+    // With MTP speculative decoding the worker's decode path requires a valid
+    // decode state written via the MTP bootstrap channel before validating the
+    // per-token decode state. Inject a placeholder bootstrap embedding so the
+    // synthetic warmup/profile request takes the same bootstrap path as a real
+    // disagg PD decode request instead of reading stale recycled decode state.
+    const int64_t bootstrap_width = mtp_hidden_state_width(model_args);
+    prepare_warmup_decode_sequence(
+        sequence, bootstrap_width, num_speculative_tokens);
+  }
 
   CHECK(sequence->stage() == SequenceStage::DECODE)
       << "Decode profiling request is not in DECODE stage. total_length: "
@@ -900,6 +937,13 @@ void ProfileManager::warmup_for_eager() {
 }
 
 void ProfileManager::warmup_for_graph() {
+  if (!engine_->model_args().ple_layer_ids().empty()) {
+    // PLE checkpoints require real request state from prefill or PD handoff.
+    // Warm up the eager path here and let the first real decode in each bucket
+    // capture its graph.
+    warmup_for_eager();
+    return;
+  }
   const GraphWarmupPlan plan = graph_warmup_plan(options_.instance_role());
   if (plan == GraphWarmupPlan::PREFILL_ONLY) {
     LOG(INFO) << "PREFILL graph warmup: prefill only";

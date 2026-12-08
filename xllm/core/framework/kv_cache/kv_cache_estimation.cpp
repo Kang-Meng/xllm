@@ -266,7 +266,8 @@ int64_t linear_cache_speculative_tokens(const ModelArgs& model_args,
   if (num_speculative_tokens == 0 || options.is_draft_engine) {
     return 0;
   }
-  return (is_qwen3_5_target_model_type(model_args.model_type()) ||
+  return (model_args.model_type() == "qwen4_exp" ||
+          is_qwen3_5_target_model_type(model_args.model_type()) ||
           model_args.model_type() == "glm5_next" ||
           model_args.model_type() == "glm5_next_text")
              ? num_speculative_tokens
@@ -632,7 +633,13 @@ void init_standard_counts(const ModelArgs& model_args,
                                   kv_cache_cap->linear_slot_size();
   const int64_t kpool_state_bytes =
       kv_cache_cap->num_indexer_layers() * kv_cache_cap->kpool_tail_slot_size();
-  const int64_t total_state_bytes = gdn_state_bytes + kpool_state_bytes;
+  int64_t request_state_bytes = 0;
+  for (const auto& spec : model_request_state_specs(
+           model_args, options.dtype, options.num_speculative_tokens)) {
+    request_state_bytes += request_state_slot_bytes(spec);
+  }
+  const int64_t total_state_bytes =
+      gdn_state_bytes + kpool_state_bytes + request_state_bytes;
   const bool auto_linear_state_slots =
       options.max_linear_state_cache_slots == 0;
   int64_t effective_max_linear_state_cache_slots =
@@ -862,6 +869,43 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
   target_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
   draft_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
   return {std::move(target_cap), std::move(draft_cap)};
+}
+
+std::vector<RequestStateSpec> model_request_state_specs(
+    const ModelArgs& args,
+    torch::ScalarType dtype,
+    int64_t speculative_tokens) {
+  std::vector<RequestStateSpec> specs;
+  if (args.ple_layer_ids().empty()) {
+    return specs;
+  }
+  CHECK_GE(speculative_tokens, 0);
+  CHECK_GT(args.ngram_size(), 1);
+  CHECK_GT(args.ple_conv_kernel_size(), 1);
+  const int64_t checkpoints = speculative_tokens + 1;
+  const int64_t history = (args.ple_conv_kernel_size() - 1) * args.ngram_size();
+  const int64_t channels = args.hc_mult() * args.hidden_size();
+  specs.reserve(args.ple_layer_ids().size() * 3);
+  for (int64_t layer : args.ple_layer_ids()) {
+    CHECK_GT(layer, 0);
+    CHECK_LE(layer, args.n_layers());
+    specs.emplace_back(RequestStateSpec{layer - 1,
+                                        KVCacheTensorRole::PLE_TOKENS,
+                                        {checkpoints, args.ngram_size() - 1},
+                                        torch::kLong,
+                                        args.eos_token_id()});
+    specs.emplace_back(RequestStateSpec{layer - 1,
+                                        KVCacheTensorRole::PLE_CONV,
+                                        {checkpoints, history, channels},
+                                        dtype,
+                                        0});
+    specs.emplace_back(RequestStateSpec{layer - 1,
+                                        KVCacheTensorRole::PLE_LENGTH,
+                                        {checkpoints},
+                                        torch::kLong,
+                                        -1});
+  }
+  return specs;
 }
 
 std::vector<bool> resolve_indexer_cache_enabled_layers(

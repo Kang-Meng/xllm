@@ -1491,6 +1491,72 @@ TEST(ReshardPlannerTest, KeepsCacheNamespacesIsolated) {
   EXPECT_FALSE(regions.empty());
 }
 
+TEST(ReshardPlannerTest, PleReplicasTransferFromPcp4ToEveryTp4Rank) {
+  auto sources = make_cp_instance(4, 1, 1, 1, 3, "source");
+  auto destinations = make_instance(4, 1, 17, "destination");
+  const std::vector<KVCacheTensorRole> roles = {KVCacheTensorRole::PLE_TOKENS,
+                                                KVCacheTensorRole::PLE_CONV,
+                                                KVCacheTensorRole::PLE_LENGTH};
+  for (auto* manifests : {&sources, &destinations}) {
+    for (auto& manifest : *manifests) {
+      const auto base = manifest.tensors.front();
+      manifest.tensors.clear();
+      manifest.tensors.reserve(roles.size());
+      for (size_t index = 0; index < roles.size(); ++index) {
+        auto tensor = base;
+        tensor.role = static_cast<int32_t>(
+            static_cast<KVCacheTensorRole::Value>(roles[index]));
+        tensor.group_id = cache_group_id(BlockType::LINEAR);
+        tensor.mooncake_buffer_id += static_cast<int64_t>(index);
+        CacheTensorLayoutContext context;
+        context.tp_rank = manifest.coordinates.tp_rank;
+        context.tp_size = manifest.coordinates.tp_size;
+        KVCacheTensor cache_tensor{roles[index],
+                                   torch::zeros(tensor.shape, torch::kUInt8),
+                                   tensor.group_id,
+                                   /*sequence_scoped=*/true};
+        std::string error;
+        ASSERT_TRUE(describe_cache_tensor(context, &cache_tensor, &error))
+            << error;
+        ASSERT_TRUE(cache_tensor.shard_descriptor.has_value());
+        tensor.shard = *cache_tensor.shard_descriptor;
+        EXPECT_EQ(tensor.shard.kind, LogicalShardKind::REPLICATED);
+        EXPECT_EQ(tensor.shard.resource_scope, CacheResourceScope::SEQUENCE);
+        manifest.tensors.emplace_back(std::move(tensor));
+      }
+    }
+  }
+  for (const auto& destination : destinations) {
+    std::vector<size_t> selected;
+    const Status status =
+        ReshardPlanner().select_sources(sources, destination, &selected);
+    ASSERT_TRUE(status.ok()) << status.message();
+    ASSERT_EQ(selected, std::vector<size_t>({0}));
+    ReshardPlanTemplate plan;
+    ASSERT_TRUE(ReshardPlanner()
+                    .build_outgoing_plan(sources[0], destination, &plan)
+                    .ok());
+    KVTransferMapping mapping;
+    mapping.group_id = cache_group_id(BlockType::LINEAR);
+    mapping.local_ids = {3};
+    mapping.remote_ids = {1};
+    std::vector<ByteRegion> regions;
+    ASSERT_TRUE(RequestRegionBinder()
+                    .bind(plan,
+                          {mapping},
+                          CacheNamespace::MAIN,
+                          /*layer_id=*/0,
+                          &regions)
+                    .ok());
+    ASSERT_EQ(regions.size(), roles.size());
+    for (const auto& region : regions) {
+      EXPECT_EQ(region.local_offset, 3 * kTokenCount);
+      EXPECT_EQ(region.remote_offset, kTokenCount);
+      EXPECT_EQ(region.length, kTokenCount);
+    }
+  }
+}
+
 TEST(ReshardPlannerTest, SupportsSequenceScopedResources) {
   WorkerCacheLayoutManifest source = make_head_manifest(0, 1, 1, 3, "source");
   WorkerCacheLayoutManifest destination =

@@ -445,6 +445,39 @@ TEST(KVCacheEstimationTest, ReservesLinearAttentionState) {
             (CacheBlockCounts{{BlockType::KV, 227}, {BlockType::LINEAR, 229}}));
 }
 
+TEST(KVCacheEstimationTest, Qwen4PdPrefillKeepsAllPleCheckpoints) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("qwen4_exp")
+      .ngram_size(3)
+      .ple_conv_kernel_size(4)
+      .hc_mult(4)
+      .hidden_size(16);
+  KVCacheEstimateOptions options = make_linear_attention_options();
+  options.max_linear_state_cache_slots = 4;
+  options.num_speculative_tokens = 3;
+  options.instance_role = InstanceRole::PREFILL;
+
+  const auto without_ple = estimate_kv_cache_capacity(args, options);
+  args.ple_layer_ids({2});
+  const auto ordinary = estimate_kv_cache_capacity(args, options);
+  options.enable_disagg_pd = true;
+  const auto pd_prefill = estimate_kv_cache_capacity(args, options);
+
+  EXPECT_LT(ordinary.n_blocks(), without_ple.n_blocks());
+  EXPECT_EQ(ordinary.linear_ssm_checkpoint_stride(), 4);
+  EXPECT_EQ(pd_prefill.linear_ssm_checkpoint_stride(), 1);
+  // Each PLE checkpoint holds 9 by 64 FP16 conv values, two token IDs
+  // and one length. Both serving modes need all four checkpoints.
+  constexpr int64_t kPleSlotBytes = 4 * (9 * 64 * 2 + 3 * 8);
+  for (const auto* capacity : {&ordinary, &pd_prefill}) {
+    const int64_t gdn_slot_bytes =
+        capacity->num_linear_attention_layers() * capacity->linear_slot_size();
+    EXPECT_EQ(
+        capacity->linear_cache_size_in_bytes(),
+        capacity->num_linear_state_blocks() * (gdn_slot_bytes + kPleSlotBytes));
+  }
+}
+
 TEST(KVCacheEstimationTest, LinearStateCapacityDoesNotDependOnPrefixCache) {
   const ModelArgs model_args = make_linear_attention_args(1);
   for (const int64_t explicit_slots : {0, 32}) {

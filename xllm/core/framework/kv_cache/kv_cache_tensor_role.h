@@ -41,12 +41,21 @@ class KVCacheTensorRole {
     COMPRESS_STATE = 15,
     COMPRESS_INDEX_STATE = 16,
     KPOOL_TAIL = 17,
+    PLE_TOKENS = 18,
+    PLE_CONV = 19,
+    PLE_LENGTH = 20,
     INVALID = -1,
   };
 
   constexpr KVCacheTensorRole(Value v) : value_(v) {}
   KVCacheTensorRole(const std::string& str) {
-    if (str == "KPOOL_TAIL" || str == "kpool_tail") {
+    if (str == "PLE_TOKENS" || str == "ple_tokens") {
+      value_ = PLE_TOKENS;
+    } else if (str == "PLE_CONV" || str == "ple_conv") {
+      value_ = PLE_CONV;
+    } else if (str == "PLE_LENGTH" || str == "ple_length") {
+      value_ = PLE_LENGTH;
+    } else if (str == "KPOOL_TAIL" || str == "kpool_tail") {
       value_ = KPOOL_TAIL;
     } else if (str == "KEY" || str == "key") {
       value_ = KEY;
@@ -96,7 +105,13 @@ class KVCacheTensorRole {
   bool operator!=(Value rhs) const { return value_ != rhs; }
 
   constexpr const char* to_string() const {
-    if (this->value_ == KPOOL_TAIL) {
+    if (this->value_ == PLE_TOKENS) {
+      return "ple_tokens";
+    } else if (this->value_ == PLE_CONV) {
+      return "ple_conv";
+    } else if (this->value_ == PLE_LENGTH) {
+      return "ple_length";
+    } else if (this->value_ == KPOOL_TAIL) {
       return "kpool_tail";
     } else if (this->value_ == KEY) {
       return "key";

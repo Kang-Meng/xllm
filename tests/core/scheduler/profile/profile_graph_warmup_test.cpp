@@ -19,8 +19,10 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -131,10 +133,12 @@ runtime::DecodeGraphWarmupConfig make_decode_graph_warmup_config(
 
 class RecordingProfileEngine final : public Engine {
  public:
-  explicit RecordingProfileEngine(bool linear_attention = false,
-                                  InstanceRole role = InstanceRole::DEFAULT,
-                                  int32_t num_speculative_tokens = 0,
-                                  bool enable_prefix_cache = false)
+  explicit RecordingProfileEngine(
+      bool linear_attention = false,
+      InstanceRole role = InstanceRole::DEFAULT,
+      int32_t num_speculative_tokens = 0,
+      bool enable_prefix_cache = false,
+      std::optional<bool> ple_history = std::nullopt)
       : linear_attention_(linear_attention),
         num_speculative_tokens_(num_speculative_tokens) {
     BlockManagerPool::Options options;
@@ -157,6 +161,12 @@ class RecordingProfileEngine final : public Engine {
           .layer_types({"linear_attention"})
           .max_position_embeddings(64);
     }
+    if (ple_history.has_value()) {
+      model_args_.model_type("qwen4_exp").hc_mult(4);
+      if (*ple_history) {
+        model_args_.ple_layer_ids({1});
+      }
+    }
   }
 
   ForwardOutput step(std::vector<Batch>& batches) override {
@@ -176,6 +186,9 @@ class RecordingProfileEngine final : public Engine {
         } else {
           ++decode_sequences_;
         }
+      }
+      if (!batch.empty() && !model_args_.ple_layer_ids().empty()) {
+        record_ple_step(batch);
       }
       if (!prefill_lengths.empty()) {
         prefill_batches_.emplace_back(std::move(prefill_lengths));
@@ -223,6 +236,34 @@ class RecordingProfileEngine final : public Engine {
   }
 
  private:
+  void record_ple_step(Batch& batch) {
+    constexpr int32_t kSampledToken = 37;
+    const auto sequences = batch.get_sequences();
+    const auto& budgets = batch.get_allowed_max_tokens();
+    for (size_t i = 0; i < sequences.size(); ++i) {
+      Sequence* sequence = sequences[i];
+      const int32_t slot = sequence->get_linear_state_slot_id();
+      auto& history =
+          histories_.try_emplace(sequence->request_id(), slot, 0).first->second;
+      EXPECT_EQ(history.first, slot);
+      size_t& computed = history.second;
+      EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), computed);
+      if (!sequence->is_prefill_stage()) {
+        EXPECT_EQ(sequence->tokens().back(), kSampledToken);
+        EXPECT_FALSE(sequence->get_mtp_bootstrap_embedding().defined());
+      }
+      const size_t scheduled =
+          std::min<size_t>(budgets[i], sequence->num_need_compute_tokens());
+      sequence->kv_state().incr_kv_cache_tokens_num(scheduled);
+      computed += scheduled;
+      if (computed == sequence->num_prompt_tokens() &&
+          sequence->num_generated_tokens() == 0) {
+        sequence->append_token(kSampledToken);
+      }
+    }
+  }
+
+  std::unordered_map<std::string, std::pair<int32_t, size_t>> histories_;
   std::unique_ptr<BlockManagerPool> block_manager_;
   ModelArgs model_args_;
   bool all_requests_marked_ = true;
@@ -347,6 +388,74 @@ TEST_P(LinearProfileGraphWarmupTest, DecodeOnlyWarmupAllocatesWorkingSlots) {
   EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
             (std::vector<size_t>{0}));
 }
+
+#if defined(USE_MLU)
+TEST_P(LinearProfileGraphWarmupTest, PleGraphWarmupRunsPrefillOnlyAcrossRoles) {
+  for (InstanceRole role :
+       {InstanceRole::DEFAULT, InstanceRole::PREFILL, InstanceRole::DECODE}) {
+    RecordingProfileEngine engine(true,
+                                  role,
+                                  std::get<1>(GetParam()),
+                                  /*enable_prefix_cache=*/false,
+                                  /*ple_history=*/true);
+    ProfileManager profile_manager(&engine, options(role, 64, 4));
+    EXPECT_EQ(engine.prefill_batches(),
+              (std::vector<std::vector<int32_t>>{{64}}));
+    EXPECT_EQ(engine.decode_sequences(), 0);
+    EXPECT_TRUE(engine.all_requests_marked());
+    EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
+              (std::vector<size_t>{0}));
+  }
+}
+
+TEST_P(LinearProfileGraphWarmupTest, NoPleLayersPermitDecodeGraphWarmup) {
+  RecordingProfileEngine engine(true,
+                                InstanceRole::DECODE,
+                                std::get<1>(GetParam()),
+                                /*enable_prefix_cache=*/false,
+                                /*ple_history=*/false);
+  ProfileManager profile_manager(&engine, options(InstanceRole::DECODE));
+  EXPECT_GT(engine.decode_sequences(), 0);
+}
+
+TEST_P(LinearProfileGraphWarmupTest, PleGraphWarmupHonorsDisableOption) {
+  ExecutionConfig::get_instance().disable_graph_warmup() = true;
+  RecordingProfileEngine engine(true,
+                                InstanceRole::DEFAULT,
+                                std::get<1>(GetParam()),
+                                /*enable_prefix_cache=*/false,
+                                /*ple_history=*/true);
+  ProfileManager profile_manager(&engine,
+                                 options(InstanceRole::DEFAULT, 64, 4));
+  EXPECT_TRUE(engine.prefill_batches().empty());
+  EXPECT_EQ(engine.decode_sequences(), 0);
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
+            (std::vector<size_t>{0}));
+}
+
+TEST_P(LinearProfileGraphWarmupTest,
+       PleProfilingBuildsTheMeasuredRequestsHistory) {
+  ExecutionConfig::get_instance().disable_graph_warmup() = true;
+  RecordingProfileEngine engine(true,
+                                InstanceRole::DEFAULT,
+                                std::get<1>(GetParam()),
+                                /*enable_prefix_cache=*/false,
+                                /*ple_history=*/true);
+  ProfileManager profile_manager(&engine, options(InstanceRole::DEFAULT, 4));
+  profile_manager.run_request(/*token_length=*/9, /*prefix_length=*/6);
+  // The six-token prefix requires two steps before the measured suffix.
+  EXPECT_EQ(engine.prefill_batches(),
+            (std::vector<std::vector<int32_t>>{{9}, {9}, {9}}));
+
+  profile_manager.profile_decode_step_time(/*token_length=*/5,
+                                           /*batch_size=*/2,
+                                           /*min_context_len=*/5,
+                                           /*max_context_len=*/5);
+  EXPECT_GT(engine.decode_sequences(), 0);
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks(),
+            (std::vector<size_t>{0}));
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(OverlapAndSpeculation,
                          LinearProfileGraphWarmupTest,
@@ -709,6 +818,17 @@ TEST(GraphWarmupTest, OtherMtpModelsUseDenseHiddenWidth) {
   model_args.hc_mult() = 4;
 
   EXPECT_EQ(mtp_hidden_state_width(model_args), 128);
+}
+
+TEST(GraphWarmupTest, Qwen4MtpUsesFlattenedHyperConnectionWidth) {
+  ModelArgs model_args;
+  model_args.hidden_size() = 2560;
+  model_args.hc_mult() = 4;
+
+  model_args.model_type() = "qwen4_exp";
+  EXPECT_EQ(mtp_hidden_state_width(model_args), 10240);
+  model_args.model_type() = "qwen4_exp_mtp";
+  EXPECT_EQ(mtp_hidden_state_width(model_args), 10240);
 }
 
 TEST(GraphWarmupTest, SkipsBootstrapEmbeddingWhenSpeculativeDisabled) {

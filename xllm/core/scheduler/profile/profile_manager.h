@@ -143,6 +143,8 @@ class ProfileManager {
           time_profiling_data,
       bool is_prefill);
 
+  void prefill_profile_prefix(const std::shared_ptr<Request>& request,
+                              int32_t prefix_length);
   std::shared_ptr<Request> generate_single_request(int32_t token_length,
                                                    int32_t prefix_length,
                                                    bool is_graph_warmup = true);

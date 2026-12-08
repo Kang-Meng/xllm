@@ -16,11 +16,13 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
 
 #include "common/global_flags.h"
+#include "framework/kv_cache/cache_tensor_allocation_spec.h"
 #include "framework/kv_cache/kv_cache_impl.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -64,7 +66,12 @@ class KVCache final {
   torch::Tensor get_conv_cache() const;
   torch::Tensor get_ssm_cache() const;
   std::vector<KVCacheTensor> get_cache_tensors() const;
-
+  void allocate_request_state(const RequestStateSpec& spec,
+                              int64_t num_slots,
+                              const KVCacheCreateOptions& options);
+  torch::Tensor get_request_state(KVCacheTensorRole role) const;
+  int64_t request_state_slots() const;
+  void reset_request_state_slot(int64_t slot) const;
   torch::Tensor get_swa_cache() const;
   torch::Tensor get_compress_kv_state() const;
   torch::Tensor get_compress_score_state() const;
@@ -90,11 +97,22 @@ class KVCache final {
 
   bool owns_layer_cache_ = true;
   std::shared_ptr<KVCacheImpl> impl_;
+  struct RequestState {
+    torch::Tensor tensor;
+    int64_t initial_value = 0;
+  };
+  // Preserve role order when enumerating the PD cache layout.
+  std::map<KVCacheTensorRole::Value, RequestState> request_states_;
 
   friend void allocate_kv_caches(std::vector<KVCache>& kv_caches,
                                  const KVCacheShape& kv_cache_shape,
                                  const KVCacheCreateOptions& create_options);
 };
+
+void allocate_request_states(std::vector<KVCache>& kv_caches,
+                             const std::vector<RequestStateSpec>& specs,
+                             int64_t num_slots,
+                             const KVCacheCreateOptions& options);
 
 void allocate_kv_caches(std::vector<KVCache>& kv_caches,
                         const KVCacheShape& kv_cache_shape,
