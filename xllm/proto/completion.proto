@@ -206,4 +206,8 @@ message CompletionResponse {
   reserved 7;
   reserved "output_tensors";
   RequestTraceResponse xllm_trace = 8 [json_name = "xllm_trace"];
+
+  // Request-level response metrics. Present only when at least one enabled
+  // metric family is valid.
+  optional PerRequestMetrics metrics = 9;
 }

@@ -37,6 +37,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/framework/batch/batch.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/observability/batch_observation.h"
 #include "core/framework/observability/request_observation_collector.h"
 #include "core/framework/request/request.h"
@@ -96,6 +97,21 @@ class PhaseTokenizer final : public Tokenizer {
   }
 };
 
+class PerRequestMetricsConfigGuard final {
+ public:
+  explicit PerRequestMetricsConfigGuard(bool enabled = true)
+      : previous_(ServiceConfig::get_instance().enable_per_request_metrics()) {
+    ServiceConfig::get_instance().enable_per_request_metrics(enabled);
+  }
+
+  ~PerRequestMetricsConfigGuard() {
+    ServiceConfig::get_instance().enable_per_request_metrics(previous_);
+  }
+
+ private:
+  bool previous_ = false;
+};
+
 std::shared_ptr<Request> make_request(
     int32_t max_tokens = 2,
     bool stream = false,
@@ -131,6 +147,7 @@ std::shared_ptr<Request> make_request(
 void commit_token(Request& request, int32_t token, int64_t milliseconds) {
   request.sequences().front()->append_token(Token(token));
   request.state().timing->record_core_output(at_ms(milliseconds));
+  request.sequences().front()->record_core_output_time(at_ms(milliseconds));
 }
 
 std::shared_ptr<RequestObservationCollector> returned_trace_context() {
@@ -420,8 +437,9 @@ TEST(RequestPhaseOutputTest, ClientTraceKeepsPdTimingBoundaries) {
   EXPECT_EQ(decode_steps[2].stage(), "prefill");
   EXPECT_TRUE(decode_steps[2].has_decode_tokens());
   EXPECT_EQ(decode_steps[2].decode_tokens(), 0);
-  EXPECT_EQ(returned->decode().sequences(0).steps(0).receive_to_first_dispatch_ms(),
-            30.0);
+  EXPECT_EQ(
+      returned->decode().sequences(0).steps(0).receive_to_first_dispatch_ms(),
+      30.0);
   const auto& prefill_sequence = returned->prefill().sequences(0);
   EXPECT_EQ(prefill_sequence.step_format(), "compact_v1");
   EXPECT_EQ(prefill_sequence.step_defaults().tokens(), 1);
@@ -476,6 +494,26 @@ TEST(RequestPhaseOutputTest, ClientTraceKeepsPdTimingBoundaries) {
   EXPECT_EQ(returned->decode().timing().receive_to_first_decode_token_ms(),
             82.0);
   EXPECT_EQ(returned->timing_summary().tpot_ms(), 80.0);
+}
+
+TEST(RequestPhaseOutputTest, PropagatesEngineUsagePublishDecision) {
+  PhaseTokenizer tokenizer;
+  auto request = make_request(/*max_tokens=*/2, /*stream=*/true);
+  request->sequences().front()->finish();
+
+  request->state().publish_usage = true;
+  RequestOutput published = request->generate_output(tokenizer);
+  ASSERT_TRUE(published.publish_usage.has_value());
+  EXPECT_TRUE(*published.publish_usage);
+
+  request->state().publish_usage = false;
+  RequestOutput omitted = request->generate_output(tokenizer);
+  ASSERT_TRUE(omitted.publish_usage.has_value());
+  EXPECT_FALSE(*omitted.publish_usage);
+
+  request->state().publish_usage.reset();
+  RequestOutput unknown = request->generate_output(tokenizer);
+  EXPECT_FALSE(unknown.publish_usage.has_value());
 }
 
 void publish_concurrently(const std::shared_ptr<Request>& request,
@@ -627,6 +665,150 @@ TEST(RequestPhaseOutputTest, TerminalCompletionDoesNotOvertakeBatchedStream) {
   EXPECT_EQ(request->confirmed_output_tokens(), 1u);
   EXPECT_EQ(HISTOGRAM_num_generated_tokens_per_request.count(),
             samples_before + 1);
+}
+
+TEST(RequestPhaseOutputTest, StreamOutputCarriesCoreTimeToApiParser) {
+  PerRequestMetricsConfigGuard metrics_config;
+  PhaseTokenizer tokenizer;
+  AsyncResponseProcessor processor(&tokenizer,
+                                   std::nullopt,
+                                   /*enable_service_routing=*/false,
+                                   /*disable_log_stats=*/true,
+                                   [](std::shared_ptr<Request>) {});
+  auto request = make_request(/*max_tokens=*/2, /*stream=*/true);
+  RequestOutput observed;
+  request->state().output_func = [&](const RequestOutput& output) {
+    observed = output;
+    return true;
+  };
+  commit_token(*request, /*token=*/65, /*milliseconds=*/30);
+
+  processor.process_stream_request(request);
+  processor.wait_completion();
+
+  const auto snapshot = request->state().timing->snapshot();
+  EXPECT_FALSE(snapshot.first_content_time.has_value());
+  EXPECT_FALSE(snapshot.first_content_time_ms.valid);
+  ASSERT_EQ(observed.outputs.size(), 1u);
+  EXPECT_EQ(observed.outputs.front().core_output_time, at_ms(30));
+}
+
+TEST(RequestPhaseOutputTest,
+     StreamOutputSkipsUnusedCoreTimeWhenMetricsAreDisabled) {
+  PerRequestMetricsConfigGuard metrics_config(/*enabled=*/false);
+  PhaseTokenizer tokenizer;
+  AsyncResponseProcessor processor(&tokenizer,
+                                   std::nullopt,
+                                   /*enable_service_routing=*/false,
+                                   /*disable_log_stats=*/true,
+                                   [](std::shared_ptr<Request>) {});
+  auto request = make_request(/*max_tokens=*/2, /*stream=*/true);
+  RequestOutput observed;
+  request->state().output_func = [&](const RequestOutput& output) {
+    observed = output;
+    return true;
+  };
+  commit_token(*request, /*token=*/65, /*milliseconds=*/30);
+
+  processor.process_stream_request(request);
+  processor.wait_completion();
+
+  ASSERT_EQ(observed.outputs.size(), 1u);
+  EXPECT_FALSE(observed.outputs.front().core_output_time.has_value());
+}
+
+TEST(RequestPhaseOutputTest, PdStreamOutputCarriesDecodeCandidateForService) {
+  PerRequestMetricsConfigGuard metrics_config;
+  PhaseTokenizer tokenizer;
+  auto request = make_request(/*max_tokens=*/2,
+                              /*stream=*/true,
+                              /*overlap=*/false,
+                              "pd-first-content");
+  request->state().timing->restore_pd(RequestTimingSnapshot{});
+  request->state().timing->record_queued(at_ms(100));
+  commit_token(*request, /*token=*/65, /*milliseconds=*/150);
+
+  const RequestOutput output = request->generate_output(tokenizer);
+
+  ASSERT_TRUE(output.first_content_candidate_ms.has_value());
+  EXPECT_DOUBLE_EQ(*output.first_content_candidate_ms, 50.0);
+}
+
+TEST(RequestPhaseOutputTest,
+     PdStreamingCallbackCarriesDecodeCandidateBeforeWireEncoding) {
+  PerRequestMetricsConfigGuard metrics_config;
+  PhaseTokenizer tokenizer;
+  AsyncResponseProcessor processor(&tokenizer,
+                                   std::nullopt,
+                                   /*enable_service_routing=*/false,
+                                   /*disable_log_stats=*/true,
+                                   [](std::shared_ptr<Request>) {});
+  auto request = make_request(/*max_tokens=*/2,
+                              /*stream=*/true,
+                              /*overlap=*/false,
+                              "pd-stream-first-content");
+  request->state().timing->restore_pd(RequestTimingSnapshot{});
+  request->state().timing->record_queued(at_ms(100));
+  RequestOutput observed;
+  request->state().output_func = [&](const RequestOutput& output) {
+    observed = output;
+    return true;
+  };
+  commit_token(*request, /*token=*/65, /*milliseconds=*/150);
+
+  processor.process_stream_request(request);
+  processor.wait_completion();
+
+  ASSERT_TRUE(observed.first_content_candidate_ms.has_value());
+  EXPECT_DOUBLE_EQ(*observed.first_content_candidate_ms, 50.0);
+}
+
+TEST(RequestPhaseOutputTest, EmptyStreamDeltaDoesNotRecordFirstContentToken) {
+  PhaseTokenizer tokenizer;
+  AsyncResponseProcessor processor(&tokenizer,
+                                   std::nullopt,
+                                   /*enable_service_routing=*/false,
+                                   /*disable_log_stats=*/true,
+                                   [](std::shared_ptr<Request>) {});
+  auto request = make_request(/*max_tokens=*/2, /*stream=*/true);
+
+  processor.process_stream_request(request);
+  processor.wait_completion();
+
+  const auto snapshot = request->state().timing->snapshot();
+  EXPECT_FALSE(snapshot.first_content_time.has_value());
+  EXPECT_FALSE(snapshot.first_content_time_ms.valid);
+}
+
+TEST(RequestPhaseOutputTest, BatchedStreamOutputCarriesCoreTimeToApiParser) {
+  PerRequestMetricsConfigGuard metrics_config;
+  PhaseTokenizer tokenizer;
+  AsyncResponseProcessor processor(&tokenizer,
+                                   std::nullopt,
+                                   /*enable_service_routing=*/true,
+                                   /*disable_log_stats=*/true,
+                                   [](std::shared_ptr<Request>) {});
+  auto request = make_request(/*max_tokens=*/2,
+                              /*stream=*/true,
+                              /*overlap=*/false,
+                              "service-first-content");
+  request->state().outputs_func =
+      [](const std::vector<RequestOutput>& outputs) {
+        EXPECT_EQ(outputs.size(), 1u);
+        EXPECT_EQ(outputs.front().outputs.size(), 1u);
+        EXPECT_EQ(outputs.front().outputs.front().text, "A");
+        EXPECT_EQ(outputs.front().outputs.front().core_output_time, at_ms(30));
+        return std::vector<bool>{true};
+      };
+  commit_token(*request, /*token=*/65, /*milliseconds=*/30);
+
+  std::vector<std::shared_ptr<Request>> requests{request};
+  processor.process_stream_requests(requests);
+  processor.wait_completion();
+
+  const auto snapshot = request->state().timing->snapshot();
+  EXPECT_FALSE(snapshot.first_content_time.has_value());
+  EXPECT_FALSE(snapshot.first_content_time_ms.valid);
 }
 
 TEST(RequestPhaseOutputTest, ConcurrentOfflineTerminalLengthPublishesOnce) {

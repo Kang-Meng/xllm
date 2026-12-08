@@ -83,6 +83,46 @@ curl http://127.0.0.1:9977/v1/completions \
   }'
 ```
 
+### 请求级时延指标
+
+启动服务时设置 `--enable_per_request_metrics=true`，响应 body 会包含时延指标。流式请求会将这些指标放在最终的 usage chunk 中，因此需要设置 `stream=true` 和 `stream_options.include_usage=true`。`time_to_first_content_token_ms` 仅适用于流式请求，表示从调度到第一个可见普通文本内容的时间；只有 reasoning 或工具调用输出时会省略该字段。非流式请求会省略该字段。
+
+首内容是否可见由最终生成 HTTP chunk 的 parser 决定；Engine 只提供对应
+core-output 批次的 duration candidate。这样 reasoning、工具调用、DeepSeek
+DSML 以及 Service 特殊 token 过滤不会因为 metrics parser 与响应 parser
+不同而产生偏差。
+
+设置 `--enable_force_include_usage=true` 后，即使客户端未设置 `stream_options.include_usage` 或将其设为 false，服务端也会发送最终 usage chunk。该行为与 vLLM 的 `--enable-force-include-usage` 对齐。此参数只控制 usage chunk 的发送，时延指标和投机指标仍由各自开关独立控制。
+
+PD 分离部署中，响应会组合导入的上游 Prefill 计时和 Decode 本地时间。
+`generation_time_ms` 表示 Decode 本地生成时间，`mean_itl_ms` 只使用迁移后
+新提交的 token 计算，`tokens_per_second` 使用 Prefill 加 Decode 本地时间。
+handoff 传输时间有意不计入；这些字段不能与角色本地 bvar 序列或客户端观测
+延迟混用。
+
+### 请求级投机解码指标
+
+启动投机解码服务时设置 `--per_request_spec_decode_metrics=summary` 或
+`--per_request_spec_decode_metrics=detailed`，成功的单输出响应会包含
+`metrics.speculative_decoding`。默认值 `none` 会关闭响应级采集。该选项与
+`--enable_per_request_metrics` 相互独立；后者仍只控制时延指标。
+
+`summary` 返回 `mean_acceptance_length`、`draft_acceptance_rate`、
+`acceptance_histogram`、`num_spec_steps`、`num_accepted_draft_tokens`、
+`num_draft_tokens`、`num_spec_tokens` 和 `num_verified_draft_tokens`。
+`detailed` 额外按验证顺序返回 `per_step_accepted`、`per_step_drafted` 和
+`per_step_verified`。`acceptance_histogram` 固定有 `num_spec_tokens + 1` 个
+元素；请求没有验证轮次时为全零，且 `mean_acceptance_length` 为 `1.0`。
+
+流式请求会将投机解码指标放在最终 usage chunk 中，因此需要设置
+`stream=true` 和 `stream_options.include_usage=true`。多输出、beam search、
+sample mode、embedding 以及图预热请求不返回该指标。当前 MTP 验证路径中，
+`num_verified_draft_tokens` 保守地按提议 draft token 数上报。
+
+PD 分离部署中，请在 Decode 实例上开启该模式；投机验证发生在 Decode，
+Prefill 不携带验证轮次。迁移协议不包含 beam width，因此迁移后的 beam
+search 请求仍不支持该指标。
+
 sample模式：
 ```bash
 curl http://127.0.0.1:9977/v1/sample \

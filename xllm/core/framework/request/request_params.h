@@ -54,6 +54,7 @@ enum class ResponseFormatType : int8_t {
 // every translation unit that only needs RequestParams.
 struct RequestSamplingParam;
 struct SchedulerParam;
+class RequestSpeculativeMetrics;
 
 struct RequestParams {
   RequestParams() = default;
@@ -111,11 +112,19 @@ struct RequestParams {
   // Request-scoped collector for ingress correlation and diagnostic counters.
   std::shared_ptr<RequestObservationCollector> observation;
   std::shared_ptr<RequestTiming> timing;
+  // Optional response-only collector; nullptr for suppressed cohorts.
+  std::shared_ptr<RequestSpeculativeMetrics> speculative_metrics;
   // Service-rendered text tokens bypass local templating and tokenization.
   // Typed media retains its own token/span validation and never uses this.
   std::optional<std::vector<int32_t>> prompt_tokens;
 
   bool streaming = false;
+
+  // Resolved by the API ingress from the request stream_options and the Engine
+  // force-include policy. Nullopt means the decision is unknown, which must be
+  // preserved through P/D migration so Service can use its client-option
+  // fallback instead of treating unknown as false.
+  std::optional<bool> publish_usage;
 
   // number of tokens to generate. truncated to model's max context length.
   uint32_t max_tokens = 5120;

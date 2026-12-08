@@ -408,6 +408,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                          sp.decode_address,
                          call);
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
+  req_state.publish_usage = sp.publish_usage;
   if (json_object &&
       !apply_json_object_grammar(req_state, sp, generation_mode, callback)) {
     return nullptr;
@@ -418,6 +419,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
       std::move(response_format_spec));
   req_state.sample_slots = sp.sample_slots;
   req_state.timing = sp.timing;
+  req_state.speculative_metrics = sp.speculative_metrics;
   if (sp.adapter_id.has_value()) {
     req_state.adapter_id = sp.adapter_id.value();
   }

@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/framework/config/service_config.h"
 
+#include <glog/logging.h>
+
 #include <cstdlib>
 
 #include "core/common/global_flags.h"
@@ -67,6 +69,23 @@ DEFINE_bool(enable_json_object_output,
             "Enable response_format json_object constrained decoding. When "
             "disabled, builtin accepts json_object requests without "
             "constraints; xgrammar rejects them.");
+
+DEFINE_bool(enable_per_request_metrics,
+            false,
+            "Return request-level timing metrics in public response bodies. "
+            "Timing fields are omitted when their source sample is missing, "
+            "partial, or unsupported.");
+
+DEFINE_bool(enable_force_include_usage,
+            false,
+            "Always emit the final streaming usage chunk, including when the "
+            "client omits stream_options.include_usage.");
+
+DEFINE_string(per_request_spec_decode_metrics,
+              "none",
+              "Per-request speculative-decoding response metrics: none, "
+              "summary, or detailed. Requires speculative decoding to be "
+              "enabled.");
 
 DEFINE_string(
     structured_output_backend,
@@ -143,6 +162,9 @@ void ServiceConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(num_response_handling_threads);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(health_check_interval_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_json_object_output);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_per_request_metrics);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_force_include_usage);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(per_request_spec_decode_metrics);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(structured_output_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(xgrammar_cache_max_memory_bytes);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_verbose_trace_log);
@@ -168,6 +190,9 @@ void ServiceConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(num_response_handling_threads);
   XLLM_CONFIG_ASSIGN_FROM_JSON(health_check_interval_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_json_object_output);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_per_request_metrics);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_force_include_usage);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(per_request_spec_decode_metrics);
   XLLM_CONFIG_ASSIGN_FROM_JSON(structured_output_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(xgrammar_cache_max_memory_bytes);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_verbose_trace_log);
@@ -204,6 +229,12 @@ void ServiceConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_json_object_output);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_per_request_metrics);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_force_include_usage);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, per_request_spec_decode_metrics);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, structured_output_backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, xgrammar_cache_max_memory_bytes);
@@ -231,6 +262,16 @@ void ServiceConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  validate();
+}
+
+void ServiceConfig::validate() const {
+  const std::string& metrics_level = per_request_spec_decode_metrics();
+  CHECK(metrics_level == "none" || metrics_level == "summary" ||
+        metrics_level == "detailed")
+      << "per_request_spec_decode_metrics must be none, summary, or detailed; "
+         "current value='"
+      << metrics_level << "'";
 }
 
 }  // namespace xllm

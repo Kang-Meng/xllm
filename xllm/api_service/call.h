@@ -85,6 +85,13 @@ class Call {
       const {
     return observation_collector_;
   }
+  void note_first_content_token(
+      RequestTiming::TimePoint content_time = RequestTiming::Clock::now()) {
+    request_timing_->record_first_content_token(content_time);
+  }
+  std::optional<RequestTiming::TimePoint> first_content_token_time() const {
+    return request_timing_->first_content_time();
+  }
   const Status& request_payload_status() const {
     return request_payload_status_;
   }
@@ -104,10 +111,10 @@ class Call {
   bool has_response_error() const { return error_status_.has_value(); }
 
  protected:
-  void init(std::string body_x_request_id,
-           bool is_http_request,
-           std::optional<proto::RequestObservationContext>
-               wire_observation_context);
+  void init(
+      std::string body_x_request_id,
+      bool is_http_request,
+      std::optional<proto::RequestObservationContext> wire_observation_context);
   void record_result(bool connected,
                      bool stream_disconnected = false,
                      bool controller_released = false) const;

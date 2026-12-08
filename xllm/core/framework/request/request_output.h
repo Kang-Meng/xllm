@@ -26,6 +26,8 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/embedding_output.h"
+#include "core/framework/request/request_speculative_metrics.h"
+#include "core/framework/request/request_timing.h"
 #include "core/framework/request/usage.h"
 #include "observability.pb.h"
 
@@ -82,6 +84,11 @@ struct SequenceOutput {
   // confirmed tokens hidden by decoding or stop rules. Internal only.
   uint64_t generated_token_count = 0;
 
+  // Earliest core-output batch timestamp represented by this streaming delta.
+  // The API parser uses it when parser-visible content first appears so the
+  // metric measures Engine generation time, not response-thread latency.
+  std::optional<RequestTiming::TimePoint> core_output_time;
+
   // HTTP streaming handlers acknowledge each completed sequence delta, so a
   // later write failure does not discard earlier deltas in the same callback.
   // Same-thread receipt; see RequestOutput's callback-scoped contract below.
@@ -120,6 +127,30 @@ struct RequestOutput {
 
   // the statistics for the request.
   std::optional<Usage> usage;
+
+  // Engine-owned decision for whether Service may publish this request's
+  // terminal streaming usage chunk. Nullopt means the decision is unknown and
+  // must stay absent on the wire so Service can fall back to the original
+  // client stream_options.
+  std::optional<bool> publish_usage;
+
+  // Complete request-level timing sample, captured after scheduler ownership
+  // is finalized. Only successful single-output requests populate this.
+  std::optional<RequestTimingSnapshot> timing;
+
+  // Frontend-confirmed visible content boundary. API parsers populate this
+  // after reasoning/tool-call text has been separated from ordinary content;
+  // it is internal and is never serialized as a raw timestamp.
+  std::optional<RequestTiming::TimePoint> first_content_token_time;
+
+  // Engine-clock duration candidate for Service-owned response parsing. A new
+  // Service copies this value only when its actual response parser emits
+  // ordinary content; absence keeps the older Engine-parser fallback.
+  std::optional<double> first_content_candidate_ms;
+
+  // Request-level speculative verify rounds, captured on the same boundary.
+  // has_value distinguishes a valid zero-round snapshot from no collector.
+  std::optional<RequestSpeculativeMetricsSnapshot> speculative_metrics;
 
   // whether the request is finished.
   bool finished = false;

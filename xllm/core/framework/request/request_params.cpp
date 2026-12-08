@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/request/request.h"
+#include "core/framework/request/request_speculative_metrics.h"
 #include "core/util/uuid.h"
 // Pulls in RequestSamplingParam and SchedulerParam definitions for the
 // projection helpers below.
@@ -37,6 +38,11 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+void initialize_speculative_metrics(RequestParams& params) {
+  params.speculative_metrics = make_speculative_metrics(
+      params.n, params.best_of.value_or(params.n), params.beam_width);
+}
 thread_local ShortUUID short_uuid;
 
 std::string generate_completion_request_id() {
@@ -268,6 +274,7 @@ RequestParams::RequestParams(const proto::CompletionRequest& request,
   } else {
     add_special_tokens = true;
   }
+  initialize_speculative_metrics(*this);
 }
 
 namespace {
@@ -548,6 +555,7 @@ void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
     params.chat_template_kwargs =
         proto_struct_to_json(request.chat_template_kwargs());
   }
+  initialize_speculative_metrics(params);
 }
 }  // namespace
 

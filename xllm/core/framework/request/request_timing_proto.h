@@ -78,6 +78,8 @@ inline void request_timing_to_proto(const RequestTimingSnapshot& snapshot,
   write_sample(snapshot.queued_time, output->mutable_queued_time());
   write_sample(snapshot.prefill_time, output->mutable_prefill_time());
   write_sample(snapshot.decode_time, output->mutable_decode_time());
+  write_sample(snapshot.first_content_time_ms,
+               output->mutable_first_content_time_ms());
 }
 
 inline RequestTimingSnapshot request_timing_from_proto(
@@ -92,6 +94,8 @@ inline RequestTimingSnapshot request_timing_from_proto(
       detail::request_timing_sample_from_proto(input->prefill_time());
   result.decode_time =
       detail::request_timing_sample_from_proto(input->decode_time());
+  result.first_content_time_ms =
+      detail::request_timing_sample_from_proto(input->first_content_time_ms());
   return result;
 }
 

@@ -38,6 +38,7 @@ class ServiceConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
+  void validate() const;
 
   bool use_xgrammar() const {
     return structured_output_backend() == "xgrammar";
@@ -58,6 +59,9 @@ class ServiceConfig final {
          "num_response_handling_threads",
          "health_check_interval_ms",
          "enable_json_object_output",
+         "enable_per_request_metrics",
+         "enable_force_include_usage",
+         "per_request_spec_decode_metrics",
          "structured_output_backend",
          "xgrammar_cache_max_memory_bytes",
          "enable_verbose_trace_log",
@@ -98,6 +102,19 @@ class ServiceConfig final {
   PROPERTY(int32_t, health_check_interval_ms) = 3000;
 
   PROPERTY(bool, enable_json_object_output) = true;
+
+  // Return request-level timing metrics in the public response body. Keep
+  // this disabled by default for wire compatibility with existing clients.
+  PROPERTY(bool, enable_per_request_metrics) = false;
+
+  // Always emit the final streaming usage chunk, matching vLLM's
+  // --enable-force-include-usage behavior. Per-request metrics ride on this
+  // chunk when enabled independently.
+  PROPERTY(bool, enable_force_include_usage) = false;
+
+  // Response speculative-decoding metric level: none, summary, or detailed.
+  // This is independent of timing metrics and matches the vLLM option shape.
+  PROPERTY(std::string, per_request_spec_decode_metrics) = "none";
 
   PROPERTY(std::string, structured_output_backend) = "builtin";
 

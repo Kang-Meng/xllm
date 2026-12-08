@@ -594,8 +594,10 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                          /*decode_address=*/sp.decode_address,
                          call);
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
+  req_state.publish_usage = sp.publish_usage;
   req_state.scheduler_param = sp.to_scheduler_param();
   req_state.timing = sp.timing;
+  req_state.speculative_metrics = sp.speculative_metrics;
   if (json_object &&
       !apply_json_object_grammar(req_state, sp, generation_mode, callback)) {
     return nullptr;

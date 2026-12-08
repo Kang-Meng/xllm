@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/scheduler/disagg_pd_scheduler.h"
 #include "core/scheduler/perf_model.h"
 #include "core/util/scope_guard.h"
@@ -203,6 +204,38 @@ class ScopedConfigValue final {
  private:
   T& field_;
   T previous_;
+};
+
+class ScopedSpeculativeMetricsConfig final {
+ public:
+  ScopedSpeculativeMetricsConfig()
+      : metrics_mode_(
+            ServiceConfig::get_instance().per_request_spec_decode_metrics()),
+        draft_model_(SpeculativeConfig::get_instance().draft_model()),
+        speculative_algorithm_(
+            SpeculativeConfig::get_instance().speculative_algorithm()),
+        num_spec_tokens_(
+            SpeculativeConfig::get_instance().num_speculative_tokens()) {
+    ServiceConfig::get_instance().per_request_spec_decode_metrics("detailed");
+    SpeculativeConfig::get_instance().draft_model("draft-model");
+    SpeculativeConfig::get_instance().speculative_algorithm("MTP");
+    SpeculativeConfig::get_instance().num_speculative_tokens(3);
+  }
+
+  ~ScopedSpeculativeMetricsConfig() {
+    ServiceConfig::get_instance().per_request_spec_decode_metrics(
+        metrics_mode_);
+    SpeculativeConfig::get_instance().draft_model(draft_model_);
+    SpeculativeConfig::get_instance().speculative_algorithm(
+        speculative_algorithm_);
+    SpeculativeConfig::get_instance().num_speculative_tokens(num_spec_tokens_);
+  }
+
+ private:
+  std::string metrics_mode_;
+  std::string draft_model_;
+  std::string speculative_algorithm_;
+  int32_t num_spec_tokens_;
 };
 
 }  // namespace
@@ -379,6 +412,135 @@ TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
             output.service_request_id);
   server.Stop(0);
   server.Join();
+}
+
+TEST_F(DisaggPDServiceImplTest, DecodeRecreatesSpeculativeMetricsCollector) {
+  const ScopedSpeculativeMetricsConfig config;
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest wire_request;
+  wire_request.set_req_id("decode-speculative-metrics");
+  wire_request.set_prompt("prompt");
+  wire_request.add_prompt_tokens(1);
+  wire_request.set_n(1);
+  wire_request.set_best_of(1);
+  wire_request.set_max_tokens(16);
+  wire_request.set_max_context_len(64);
+  wire_request.set_seq_capacity(64);
+  const auto request = impl.generate_request(wire_request);
+  ASSERT_NE(request, nullptr);
+  ASSERT_NE(request->state().speculative_metrics, nullptr);
+
+  request->state().speculative_metrics->record(
+      SpeculativeTokenStats{/*accepted_tokens=*/2,
+                            /*proposed_tokens=*/3});
+  const auto snapshot = request->speculative_metrics_snapshot();
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->num_spec_tokens, 3);
+  EXPECT_EQ(snapshot->acceptance_histogram, std::vector<int64_t>({0, 0, 1, 0}));
+  EXPECT_EQ(snapshot->per_step_accepted, std::vector<int64_t>({2}));
+  EXPECT_EQ(snapshot->per_step_drafted, std::vector<int64_t>({3}));
+  EXPECT_EQ(snapshot->per_step_verified, std::vector<int64_t>({3}));
+}
+
+TEST_F(DisaggPDServiceImplTest, DecodePreservesEngineUsagePublishDecision) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest wire_request;
+  wire_request.set_req_id("decode-publish-usage");
+  wire_request.set_prompt("prompt");
+  wire_request.add_prompt_tokens(1);
+  wire_request.set_n(1);
+  wire_request.set_best_of(1);
+  wire_request.set_max_tokens(16);
+  wire_request.set_max_context_len(64);
+  wire_request.set_seq_capacity(64);
+  wire_request.set_publish_usage(true);
+
+  const auto request = impl.generate_request(wire_request);
+  ASSERT_NE(request, nullptr);
+  ASSERT_TRUE(request->state().publish_usage.has_value());
+  EXPECT_TRUE(*request->state().publish_usage);
+}
+
+TEST_F(DisaggPDServiceImplTest,
+       DecodePreservesExplicitUsageSuppressionDecision) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest wire_request;
+  wire_request.set_req_id("decode-suppress-usage");
+  wire_request.set_prompt("prompt");
+  wire_request.add_prompt_tokens(1);
+  wire_request.set_n(1);
+  wire_request.set_best_of(1);
+  wire_request.set_max_tokens(16);
+  wire_request.set_max_context_len(64);
+  wire_request.set_seq_capacity(64);
+  wire_request.set_publish_usage(false);
+
+  const auto request = impl.generate_request(wire_request);
+  ASSERT_NE(request, nullptr);
+  ASSERT_TRUE(request->state().publish_usage.has_value());
+  EXPECT_FALSE(*request->state().publish_usage);
+}
+
+TEST_F(DisaggPDServiceImplTest,
+       DecodeLeavesMissingUsageDecisionForServiceFallback) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest wire_request;
+  wire_request.set_req_id("decode-unknown-usage");
+  wire_request.set_prompt("prompt");
+  wire_request.add_prompt_tokens(1);
+  wire_request.set_n(1);
+  wire_request.set_best_of(1);
+  wire_request.set_max_tokens(16);
+  wire_request.set_max_context_len(64);
+  wire_request.set_seq_capacity(64);
+
+  const auto request = impl.generate_request(wire_request);
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(request->state().publish_usage.has_value());
 }
 
 }  // namespace

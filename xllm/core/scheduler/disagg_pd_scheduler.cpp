@@ -267,6 +267,9 @@ bool fill_decode_allocation_request(Request& request,
   req->set_echo(state.echo);
   req->set_skip_special_tokens(state.skip_special_tokens);
   req->set_include_stop_str_in_output(state.include_stop_str_in_output);
+  if (state.publish_usage.has_value()) {
+    req->set_publish_usage(*state.publish_usage);
+  }
   req->set_json_object(state.sampling_param.json_object);
   req->set_json_reasoning_enabled(state.json_reasoning_enabled);
   // Forward the grammar identity so Decode rebuilds the same constraint.
@@ -1390,7 +1393,8 @@ void DisaggPDScheduler::prefill_send_first_generation() {
       }
       const auto rpc_started = RequestTiming::Clock::now();
       stub->FirstGeneration(&cntl, &gens, &resp, nullptr);
-      attempt.record_rpc_elapsed(observe_pd_elapsed("prefill_first_generation_rpc", rpc_started));
+      attempt.record_rpc_elapsed(
+          observe_pd_elapsed("prefill_first_generation_rpc", rpc_started));
       const double rpc_seconds = rpc_timer.elapsed_seconds();
       VLOG(2) << "Prefill first-generation request_id=" << request->request_id()
               << ", prepare_ms=" << prepare_seconds * 1000.0
@@ -1995,9 +1999,8 @@ bool DisaggPDScheduler::decode_recv_first_generation(
       sequence->num_committed_generated_tokens(), receive_token_time);
   const double prepare_seconds = receive_timer.elapsed_seconds() - pull_seconds;
 
-  observe_pd_handoff_latency(
-      "decode_first_generation_prepare",
-      static_cast<int64_t>(prepare_seconds * 1000000.0));
+  observe_pd_handoff_latency("decode_first_generation_prepare",
+                             static_cast<int64_t>(prepare_seconds * 1000000.0));
   kv_restored = true;
   reason = "decode_queue_full";
   Timer enqueue_timer;

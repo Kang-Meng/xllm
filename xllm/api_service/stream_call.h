@@ -23,6 +23,7 @@ limitations under the License.
 #include <json2pb/pb_to_json.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>

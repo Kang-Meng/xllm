@@ -794,7 +794,8 @@ struct RawSampleOutput {
   // multimodal embedding output for this sequence
   std::vector<torch::Tensor> mm_embeddings;
   std::optional<EncoderResult> encoder_result;
-  SpeculativeTokenStats speculative_token_stats;
+  // Presence is distinct from a legitimate {0, 0} verify round.
+  std::optional<SpeculativeTokenStats> speculative_token_stats;
 };
 
 struct RawForwardOutput {

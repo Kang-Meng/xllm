@@ -2753,8 +2753,11 @@ size_t calculate_raw_sample_output_size(const RawSampleOutput& sample) {
     size += calculate_raw_token_size(token);
   }
   size += get_vector_tensor_size(sample.mm_embeddings);
-  size += type_size<int64_t>;  // accepted speculative tokens
-  size += type_size<int64_t>;  // proposed speculative tokens
+  size += type_size<bool>;
+  if (sample.speculative_token_stats.has_value()) {
+    size += type_size<int64_t>;  // accepted speculative tokens
+    size += type_size<int64_t>;  // proposed speculative tokens
+  }
   size += calculate_raw_encoder_result_size(sample.encoder_result);
   return size;
 }
@@ -2837,8 +2840,11 @@ void write_raw_sample_output(char*& buffer, const RawSampleOutput& sample) {
     write_raw_token(buffer, token);
   }
   write_vector_tensor(buffer, sample.mm_embeddings);
-  write_data(buffer, sample.speculative_token_stats.accepted_tokens);
-  write_data(buffer, sample.speculative_token_stats.proposed_tokens);
+  write_data(buffer, sample.speculative_token_stats.has_value());
+  if (sample.speculative_token_stats.has_value()) {
+    write_data(buffer, sample.speculative_token_stats->accepted_tokens);
+    write_data(buffer, sample.speculative_token_stats->proposed_tokens);
+  }
   write_raw_encoder_result(buffer, sample.encoder_result);
 }
 
@@ -2913,8 +2919,16 @@ void read_raw_sample_output(const char*& buffer, RawSampleOutput& sample) {
     read_raw_token(buffer, token);
   }
   read_vector_tensor(buffer, sample.mm_embeddings);
-  read_data(buffer, sample.speculative_token_stats.accepted_tokens);
-  read_data(buffer, sample.speculative_token_stats.proposed_tokens);
+  bool has_speculative_token_stats = false;
+  read_data(buffer, has_speculative_token_stats);
+  if (has_speculative_token_stats) {
+    SpeculativeTokenStats stats;
+    read_data(buffer, stats.accepted_tokens);
+    read_data(buffer, stats.proposed_tokens);
+    sample.speculative_token_stats = stats;
+  } else {
+    sample.speculative_token_stats.reset();
+  }
   read_raw_encoder_result(buffer, sample.encoder_result);
 }
 

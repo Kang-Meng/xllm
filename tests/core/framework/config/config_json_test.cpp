@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/platform/platform.h"
 
@@ -158,6 +159,38 @@ TEST(SpeculativeConfigValidationTest, AcceptsSupportedAlgorithms) {
     config.speculative_algorithm(algorithm);
     EXPECT_NO_FATAL_FAILURE(config.validate());
   }
+}
+
+TEST(ServiceConfigValidationTest, AcceptsSpeculativeMetricModes) {
+  ServiceConfig config;
+  for (const std::string mode : {"none", "summary", "detailed"}) {
+    SCOPED_TRACE(mode);
+    config.per_request_spec_decode_metrics(mode);
+    EXPECT_NO_FATAL_FAILURE(config.validate());
+  }
+  config.per_request_spec_decode_metrics("invalid");
+  EXPECT_DEATH(config.validate(), "per_request_spec_decode_metrics must");
+}
+
+TEST(ServiceConfigForceIncludeUsageTest, FlagAndJsonRoundTrip) {
+  google::FlagSaver flag_saver;
+  EXPECT_FALSE(ServiceConfig().enable_force_include_usage());
+  const auto& names = ServiceConfig::option_category().option_names;
+  EXPECT_NE(std::find(names.begin(), names.end(), "enable_force_include_usage"),
+            names.end());
+
+  ServiceConfig from_json;
+  from_json.from_json(config::parse_json_string(
+      R"json({"enable_force_include_usage":true})json"));
+  EXPECT_TRUE(from_json.enable_force_include_usage());
+  nlohmann::ordered_json output;
+  from_json.append_config_json(output);
+  EXPECT_TRUE(output.at("enable_force_include_usage").get<bool>());
+
+  google::SetCommandLineOption("enable_force_include_usage", "true");
+  ServiceConfig from_flag;
+  from_flag.from_flags();
+  EXPECT_TRUE(from_flag.enable_force_include_usage());
 }
 
 TEST(SpeculativeConfigValidationTest,

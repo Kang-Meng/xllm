@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/constraint/state_machine.h"
 #include "core/framework/embedding_transfer/embedding_receive_request.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
@@ -157,6 +158,11 @@ class RequestState final {
 
   bool stream = false;
 
+  // Engine-owned terminal streaming usage decision. Nullopt means unknown,
+  // including requests received from an older Prefill that cannot carry the
+  // field; preserve it so Service can apply its client-option fallback.
+  std::optional<bool> publish_usage;
+
   // max tokens for a seq
   size_t seq_capacity;
 
@@ -229,6 +235,7 @@ class RequestState final {
   // Remote encoder outputs this request receives, with the Service-owned
   // deadline that bounds the whole receive.
   EmbeddingReceiveRequest embedding_receive;
+  std::shared_ptr<RequestSpeculativeMetrics> speculative_metrics;
 
   std::vector<SampleSlot> sample_slots;
   // LoRA adapter int_id for this request. 0 = no adapter (base model).

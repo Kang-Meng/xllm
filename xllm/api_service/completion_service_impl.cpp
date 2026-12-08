@@ -27,12 +27,14 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/mm_service_utils.h"
+#include "api_service/per_request_metrics.h"
 #include "api_service/request_admission.h"
 #include "api_service/utils.h"
 #include "completion.pb.h"
 #include "core/common/instance_name.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/request_timing.h"
@@ -88,6 +90,10 @@ bool send_delta_to_client_brpc(std::shared_ptr<CompletionCall> call,
     // Byte fallback and stop withholding may commit tokens without text.
     if (!seq_output.text.empty() ||
         (seq_output.logprobs.has_value() && !seq_output.logprobs->empty())) {
+      if (!seq_output.text.empty()) {
+        call->note_first_content_token(
+            seq_output.core_output_time.value_or(RequestTiming::Clock::now()));
+      }
       response.Clear();
       response.set_object("text_completion");
       response.set_id(request_id);
@@ -136,6 +142,8 @@ bool send_delta_to_client_brpc(std::shared_ptr<CompletionCall> call,
     if (write_trace) {
       api_service::set_response_trace(response.mutable_xllm_trace(), output);
     }
+    api_service::attach_per_request_metrics(
+        &response, output, call->first_content_token_time());
     if (!call->write(response, /*empty_array_field=*/"choices")) {
       return false;
     }
@@ -191,6 +199,7 @@ bool send_result_to_client_brpc(std::shared_ptr<CompletionCall> call,
     auto* proto_usage = response.mutable_usage();
     api_service::set_proto_usage(proto_usage, usage);
   }
+  api_service::attach_per_request_metrics(&response, req_output);
 
   if (req_output.engine_trace.has_value()) {
     api_service::set_response_trace(response.mutable_xllm_trace(), req_output);
@@ -236,9 +245,23 @@ void CompletionServiceImpl::process_async_rpc_impl(
   // Native RPC bypasses Call::init(); resolve the Service context here.
   request_params.observation = resolve_ingress_observation(
       request_body_observation_context(request), /*controller=*/nullptr);
+  request_params.timing = std::make_shared<RequestTiming>();
+  request_params.timing->record_arrival(arrival_time);
+  request_params.publish_usage = api_service::should_include_usage(*request);
+  const bool timing_enabled =
+      ServiceConfig::get_instance().enable_per_request_metrics();
   OutputCallback callback =
-      [master = master_](const RequestOutput& req_output) -> bool {
+      [master = master_,
+       timing = request_params.timing,
+       stream = request_params.streaming,
+       timing_enabled](const RequestOutput& req_output) -> bool {
     req_output.log_request_status();
+    if (stream && timing_enabled) {
+      RequestOutput routed_output = req_output;
+      api_service::prepare_stream_output_metrics(
+          req_output, timing, /*parser=*/nullptr, &routed_output);
+      return master->handle_rpc_response(routed_output);
+    }
     return master->handle_rpc_response(req_output);
   };
   Status validation_status = api_service_internal::validate_text_prompt(
@@ -265,9 +288,6 @@ void CompletionServiceImpl::process_async_rpc_impl(
               target_xservice_addr});
     return;
   }
-
-  request_params.timing = std::make_shared<RequestTiming>();
-  request_params.timing->record_arrival(arrival_time);
 
   std::optional<std::vector<int>> prompt_tokens = std::nullopt;
   if (rpc_request.token_ids_size() > 0) {
@@ -309,10 +329,8 @@ void CompletionServiceImpl::process_async_impl(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
   request_params.timing = call->request_timing();
   request_params.observation = call->observation_collector();
-  bool include_usage = false;
-  if (rpc_request.has_stream_options()) {
-    include_usage = rpc_request.stream_options().include_usage();
-  }
+  const bool include_usage = api_service::should_include_usage(rpc_request);
+  request_params.publish_usage = include_usage;
 
   std::optional<std::vector<int>> prompt_tokens = std::nullopt;
   if (rpc_request.token_ids_size() > 0) {
@@ -371,8 +389,24 @@ MMCompletionServiceImpl::MMCompletionServiceImpl(
 void MMCompletionServiceImpl::process_async_rpc_impl(
     const proto::CompletionRequest* request) {
   const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
-  auto callback = [](const RequestOutput& output) {
+  RequestParams request_params(*request, "", "");
+  request_params.timing = std::make_shared<RequestTiming>();
+  request_params.timing->record_arrival(arrival_time);
+  request_params.publish_usage = api_service::should_include_usage(*request);
+  const bool timing_enabled =
+      ServiceConfig::get_instance().enable_per_request_metrics();
+  auto callback = [timing = request_params.timing,
+                   stream = request_params.streaming,
+                   timing_enabled](const RequestOutput& output) {
     output.log_request_status();
+    if (stream && timing_enabled) {
+      RequestOutput routed_output = output;
+      api_service::prepare_stream_output_metrics(
+          output, timing, /*parser=*/nullptr, &routed_output);
+      const auto accepted =
+          XServiceClient::get_instance()->generations({routed_output});
+      return accepted.size() == 1 && accepted.front();
+    }
     const auto accepted = XServiceClient::get_instance()->generations({output});
     return accepted.size() == 1 && accepted.front();
   };
@@ -398,10 +432,7 @@ void MMCompletionServiceImpl::process_async_rpc_impl(
   }
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
-  RequestParams request_params(*request, "", "");
   request_params.observation = observation;
-  request_params.timing = std::make_shared<RequestTiming>();
-  request_params.timing->record_arrival(arrival_time);
   if (request->has_multimodal_prompt()) {
     PreparedMultimodalInput input;
     Status status = mm_service_utils::decode_multimodal_prompt(
@@ -472,8 +503,8 @@ void MMCompletionServiceImpl::process_async_impl(
   }
   const bool stream = params.streaming;
   const std::string request_id = params.request_id;
-  const bool include_usage =
-      request.has_stream_options() && request.stream_options().include_usage();
+  const bool include_usage = api_service::should_include_usage(request);
+  params.publish_usage = include_usage;
   ingress_guard.dismiss();
   master_->handle_request(
       std::move(input),

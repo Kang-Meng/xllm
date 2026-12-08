@@ -100,6 +100,14 @@ bool AsyncResponseProcessor::prepare_completed_output(
   }
   const double end_2_end_latency_seconds = request.end_to_end_latency_seconds();
   *output = request.generate_output(*tokenizer_, generation_threadpool);
+  // Capture the finalized timing state after generate_output() but before the
+  // API callback serializes the response. Timing ownership remains internal.
+  if (terminal && output->finished && !output->cancelled &&
+      output->status.has_value() && output->status->ok() &&
+      request.supports_single_output_timing()) {
+    output->timing = request.timing_snapshot();
+    output->speculative_metrics = request.speculative_metrics_snapshot();
+  }
   if (terminal && !claim_and_log_terminal(
                       request, output->status, end_2_end_latency_seconds)) {
     return false;
@@ -145,6 +153,7 @@ void AsyncResponseProcessor::process_failed_request(
     // Preserve the originating attempt on errors just as generate_output()
     // does on the regular delivery path.
     output.observation_context = request->observation_context();
+    output.publish_usage = request->state().publish_usage;
     output.status = status;
     output.terminal_status_recorded = true;
     auto send_output = [request, output = std::move(output)]() {
@@ -354,6 +363,7 @@ void AsyncResponseProcessor::process_stream_request(
 
       RequestOutput req_output;
       req_output.request_id = request->request_id();
+      req_output.publish_usage = request->state().publish_usage;
       for (const size_t index : indexes) {
         auto& seq = request->sequences()[index];
         auto seq_output = seq->generate_streaming_output(*tokenizer_);
@@ -364,6 +374,7 @@ void AsyncResponseProcessor::process_stream_request(
       if (request->pd_decode_preempted()) {
         return;
       }
+      request->prepare_stream_output_candidate(&req_output);
       const bool submitted = request->state().output_func(req_output);
       request->record_token_output(req_output, submitted);
       if (!submitted) {
@@ -432,6 +443,7 @@ void AsyncResponseProcessor::batch_process_stream_requests(
           req_output->finished_on_prefill_instance = true;
         }
       }
+      request->prepare_stream_output_candidate(req_output);
       if (req_output->finished_on_prefill_instance) {
         VLOG(1) << "Prefill response generation request_id="
                 << request->request_id() << ", response_thread_id="

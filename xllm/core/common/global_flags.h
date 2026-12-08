@@ -430,6 +430,13 @@ DECLARE_int32(health_check_interval_ms);
 
 DECLARE_bool(enable_json_object_output);
 
+// --- per-request response metrics config ---
+DECLARE_bool(enable_per_request_metrics);
+
+DECLARE_bool(enable_force_include_usage);
+
+DECLARE_string(per_request_spec_decode_metrics);
+
 // --- verbose trace logging config ---
 DECLARE_bool(enable_verbose_trace_log);
 

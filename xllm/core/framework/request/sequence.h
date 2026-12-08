@@ -22,9 +22,11 @@ limitations under the License.
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -130,6 +132,11 @@ struct SequenceParams {
   // whether the request is streaming
   bool streaming = false;
 
+  // Core-output timestamps are only consumed by per-request metrics for
+  // single-output streaming requests. Keeping the decision per sequence avoids
+  // touching the default inference path and non-streaming requests.
+  bool collect_core_output_times = false;
+
   // enable_schedule_overlap or not. default = false.
   bool enable_schedule_overlap = false;
 
@@ -160,6 +167,7 @@ struct SequenceParams {
   std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
   bool json_reasoning_enabled = false;
   std::shared_ptr<RequestFailureState> request_failure_state;
+  std::shared_ptr<RequestSpeculativeMetrics> speculative_metrics;
   std::shared_ptr<SpeculativeTokenStats> speculative_token_stats;
   std::shared_ptr<RequestTiming> request_timing;
 };
@@ -384,6 +392,15 @@ class Sequence final {
   bool has_new_tokens_generated() const {
     return num_tokens_ > stream_output_token_offset_;
   }
+
+  bool should_collect_core_output_times() const {
+    return sequence_params_.collect_core_output_times;
+  }
+
+  // Attach the core-output batch boundary after confirmed tokens are appended.
+  // Streaming output consumes the earliest marker represented by its delta so
+  // delayed response callbacks do not inflate parser-owned timing metrics.
+  void record_core_output_time(RequestTiming::TimePoint now);
 
   // update mm embeddings to the sequence
   void update_mm_embeddings(const std::vector<torch::Tensor>& mm_embeddings,
@@ -752,6 +769,14 @@ class Sequence final {
   // This is independent from the decoder offset because hidden stop tokens
   // remain present in token_ids and logprobs.
   size_t stream_output_token_offset_ = 0;
+
+  struct CoreOutputMark {
+    size_t token_end;
+    RequestTiming::TimePoint time;
+  };
+  // Bounded by the number of core output batches not yet returned to a client.
+  mutable std::mutex core_output_marks_mutex_;
+  std::deque<CoreOutputMark> core_output_marks_;
 
   // token ids generated for the sequence
   std::vector<int32_t> tokens_;

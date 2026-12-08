@@ -36,6 +36,7 @@ limitations under the License.
 #include "api_service/call.h"
 #include "core/common/instance_name.h"
 #include "core/common/metrics.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/observability/batch_observation.h"
 #include "core/framework/request/sequence.h"
 #include "core/util/env_var.h"
@@ -278,6 +279,9 @@ void Request::create_sequences_group() {
   sequence_params.n = state_.n;
   sequence_params.best_of = state_.best_of;
   sequence_params.streaming = state_.stream;
+  sequence_params.collect_core_output_times =
+      state_.stream && supports_single_output_timing() &&
+      ServiceConfig::get_instance().enable_per_request_metrics();
   sequence_params.enable_schedule_overlap = state_.enable_schedule_overlap;
   sequence_params.is_graph_warmup = state_.is_graph_warmup;
   sequence_params.bos_token_id = state_.bos_token_id;
@@ -291,6 +295,7 @@ void Request::create_sequences_group() {
   sequence_params.xgrammar_constraint = state_.xgrammar_constraint;
   sequence_params.json_reasoning_enabled = state_.json_reasoning_enabled;
   sequence_params.request_failure_state = failure_state_;
+  sequence_params.speculative_metrics = state_.speculative_metrics;
   sequence_params.speculative_token_stats = speculative_token_stats_;
   sequence_params.request_timing = state_.timing;
   sequences_group_ =
@@ -559,6 +564,22 @@ bool Request::supports_single_output_timing() const {
   return state_.n == 1 && state_.best_of == 1 && !check_beam_search() &&
          state_.sample_slots.empty() && !state_.sampling_param.is_embeddings &&
          !state_.is_graph_warmup;
+}
+
+RequestTimingSnapshot Request::timing_snapshot() const {
+  // RequestTiming synchronizes its sampled fields; this read-only view is
+  // safe without an additional lock.
+  return state_.timing->snapshot();
+}
+
+std::optional<RequestSpeculativeMetricsSnapshot>
+Request::speculative_metrics_snapshot() const {
+  const std::shared_ptr<RequestSpeculativeMetrics> metrics =
+      state_.speculative_metrics;
+  if (!metrics) {
+    return std::nullopt;
+  }
+  return metrics->snapshot();
 }
 
 bool Request::record_server_first_token(RequestTiming::TimePoint observed_at) {
@@ -1011,7 +1032,7 @@ void append_trace_batch_fields(const SequenceStepRecord& record,
   }
   if (record.batch_elapsed_ns.has_value()) {
     step->set_elapsed_ms(static_cast<double>(*record.batch_elapsed_ns) /
-                               kNanosecondsPerMillisecond);
+                         kNanosecondsPerMillisecond);
   }
   if (record.batch_footprint.has_value()) {
     const auto& batch = *record.batch_footprint;
@@ -1094,7 +1115,8 @@ std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
   if (state_.decode_handoff || prefill_engine_trace_) {
     role = InstanceRole::DECODE;
   }
-  const bool separated = role == InstanceRole::PREFILL || role == InstanceRole::DECODE;
+  const bool separated =
+      role == InstanceRole::PREFILL || role == InstanceRole::DECODE;
   trace.set_mode(separated ? "pd-disagg" : "mix");
   proto::EngineTraceVisit* visit;
   if (role == InstanceRole::PREFILL) {
@@ -1137,7 +1159,7 @@ std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
     trace.set_attempt_seq(context.correlation().attempt_seq());
   }
   visit->set_producer_id(absl::AsciiStrToLower(role.to_string()) + ":" +
-                        InstanceName::name()->get_name_hash());
+                         InstanceName::name()->get_name_hash());
   if (prefill_engine_trace_ != nullptr) {
     *trace.mutable_prefill() = *prefill_engine_trace_;
   }
@@ -1239,7 +1261,8 @@ void Request::import_prefill_engine_trace(
             << request_id_;
     return;
   }
-  prefill_engine_trace_ = std::make_unique<proto::EngineTraceVisit>(trace->prefill());
+  prefill_engine_trace_ =
+      std::make_unique<proto::EngineTraceVisit>(trace->prefill());
 }
 
 RequestOutput Request::generate_output(const Tokenizer& tokenizer,
@@ -1263,6 +1286,7 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   output.target_xservice_addr = source_xservice_addr_;
   output.observation_context = observation_context();
   output.usage = usage;
+  output.publish_usage = state_.publish_usage;
   output.finished = finished();
   output.cancelled = cancelled();
   const std::optional<Status> request_error = error_status();
@@ -1276,7 +1300,34 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   }
   output.status = Status(StatusCode::OK);
   sequences_group_->generate_outputs(output.outputs, tokenizer, thread_pool);
+  prepare_stream_output_candidate(&output);
   return output;
+}
+
+void Request::prepare_stream_output_candidate(RequestOutput* output) const {
+  CHECK(output != nullptr);
+  if (!state_.stream || !supports_single_output_timing() ||
+      !ServiceConfig::get_instance().enable_per_request_metrics()) {
+    return;
+  }
+
+  std::optional<RequestTiming::TimePoint> candidate_time;
+  for (const SequenceOutput& sequence_output : output->outputs) {
+    if (!sequence_output.core_output_time.has_value()) {
+      continue;
+    }
+    if (!candidate_time.has_value() ||
+        *sequence_output.core_output_time < *candidate_time) {
+      candidate_time = sequence_output.core_output_time;
+    }
+  }
+  if (!candidate_time.has_value()) {
+    candidate_time = state_.timing->last_output_time();
+  }
+  if (candidate_time.has_value()) {
+    output->first_content_candidate_ms =
+        state_.timing->first_content_candidate_ms(*candidate_time);
+  }
 }
 
 void Request::record_num_prefix_cache_tokens() {

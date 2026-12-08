@@ -468,9 +468,23 @@ void validate_config(const std::string& model_type) {
 
   const std::string& structured_output_backend =
       ServiceConfig::get_instance().structured_output_backend();
+  const std::string& per_request_spec_decode_metrics =
+      ServiceConfig::get_instance().per_request_spec_decode_metrics();
   CHECK(structured_output_backend == "builtin" ||
         structured_output_backend == "xgrammar")
       << "structured_output_backend must be builtin or xgrammar";
+  if (per_request_spec_decode_metrics != "none") {
+    CHECK(SpeculativeConfig::uses_ssm_engine(
+        speculative_config.draft_model(),
+        speculative_config.speculative_algorithm(),
+        speculative_config.num_speculative_tokens()))
+        << "per_request_spec_decode_metrics=" << per_request_spec_decode_metrics
+        << " requires speculative decoding; configure draft_model or Suffix "
+           "speculative decoding";
+    CHECK_GT(speculative_config.num_speculative_tokens(), 0)
+        << "per_request_spec_decode_metrics=" << per_request_spec_decode_metrics
+        << " requires num_speculative_tokens > 0";
+  }
   if (ServiceConfig::get_instance().use_xgrammar()) {
 #if !defined(USE_XGRAMMAR) || !defined(USE_NPU)
     LOG(FATAL)

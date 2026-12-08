@@ -182,6 +182,41 @@ void RequestTiming::record_first_token_observed(TimePoint now) {
   }
 }
 
+void RequestTiming::record_first_content_token(TimePoint now) {
+  if (first_content_recorded_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (first_content_ts_.has_value()) {
+    first_content_recorded_.store(true, std::memory_order_release);
+    return;
+  }
+  set_timestamp_locked(first_content_ts_, first_content_recorded_, now);
+}
+
+std::optional<RequestTiming::TimePoint> RequestTiming::first_content_time()
+    const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return first_content_ts_;
+}
+
+std::optional<RequestTiming::TimePoint> RequestTiming::last_output_time()
+    const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return last_token_ts_;
+}
+
+std::optional<double> RequestTiming::first_content_candidate_ms(
+    TimePoint content_time) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const RequestTimingSample sample =
+      first_content_sample_at_locked(content_time);
+  if (!sample.valid || sample.partial || !sample.milliseconds.has_value()) {
+    return std::nullopt;
+  }
+  return sample.milliseconds;
+}
+
 void RequestTiming::update_from_finished_request(bool generation_complete,
                                                  TimePoint now) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -238,6 +273,9 @@ std::optional<double> RequestTiming::first_token_ready_ms() const {
 RequestTimingSnapshot RequestTiming::snapshot(TimePoint now) const {
   std::lock_guard<std::mutex> lock(mutex_);
   RequestTimingSnapshot result;
+  result.scheduled_time = scheduled_ts_;
+  result.first_content_time = first_content_ts_;
+  result.first_content_time_ms = first_content_sample_locked(now);
   result.terminal = finished_ts_.has_value();
   result.pd_local = pd_local_;
   result.pd_handoff_accepted = pd_handoff_accepted_;
@@ -308,6 +346,9 @@ void RequestTiming::restore_pd(const RequestTimingSnapshot& upstream) {
   pd_needs_scheduling_.store(true, std::memory_order_release);
   upstream_queue_ = upstream.queued_time;
   upstream_prefill_ = upstream.prefill_time;
+  imported_first_content_time_ms_ = upstream.first_content_time_ms;
+  set_timestamp_locked(
+      first_content_ts_, first_content_recorded_, std::nullopt);
   // Don't include generation timestamps from before the handoff in the new
   // local span.
   last_token_ts_.reset();
@@ -315,6 +356,43 @@ void RequestTiming::restore_pd(const RequestTimingSnapshot& upstream) {
   set_timestamp_locked(first_token_ts_, generated_, std::nullopt);
   pending_output_.store(false, std::memory_order_release);
   pd_handoff_accepted_ = false;
+}
+
+RequestTimingSample RequestTiming::first_content_sample_locked(
+    TimePoint /*now*/) const {
+  return first_content_sample_at_locked(first_content_ts_);
+}
+
+RequestTimingSample RequestTiming::first_content_sample_at_locked(
+    std::optional<TimePoint> content_time) const {
+  if (pd_imported_) {
+    if (imported_first_content_time_ms_.valid) {
+      return imported_first_content_time_ms_;
+    }
+    if (!content_time.has_value()) {
+      return {};
+    }
+    if (!pd_queued_ts_.has_value() || *content_time < *pd_queued_ts_) {
+      RequestTimingSample sample;
+      sample.reason = RequestTimingReason::UNKNOWN_BOUNDARY;
+      return sample;
+    }
+    RequestTimingSample sample;
+    sample.milliseconds = std::chrono::duration<double, std::milli>(
+                              *content_time - *pd_queued_ts_)
+                              .count();
+    sample.valid = true;
+    sample.reason = RequestTimingReason::COMPLETE;
+    return sample;
+  }
+  if (!content_time.has_value()) {
+    return {};
+  }
+  return span(scheduled_ts_,
+              *content_time,
+              *content_time,
+              RequestTimingReason::MISSING_END,
+              /*complete=*/true);
 }
 
 }  // namespace xllm

@@ -29,6 +29,8 @@ limitations under the License.
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/observability/request_observation_collector.h"
+#include "core/framework/request/request_params.h"
+#include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/util/log_field.h"
@@ -211,7 +213,19 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
     req_state.mm_data = std::move(*metadata);
     req_state.multimodal_metadata_only = true;
   }
+  // Decode owns speculative verify in a P/D pair. Prefill only migrates KV,
+  // so it cannot carry verify-round observations; recreate the response
+  // collector here using Decode's local speculative configuration.
+  req_state.speculative_metrics = make_speculative_metrics(
+      req_state.n, req_state.best_of, req_state.sampling_param.beam_width);
   req_state.include_stop_str_in_output = req.include_stop_str_in_output();
+  // New Prefill instances carry the Engine-owned terminal usage decision. A
+  // missing field means an older sender; keep the decision unknown so it stays
+  // absent on Decode's response wire and Service can fall back to the original
+  // client stream_options instead of treating unknown as false.
+  if (req.has_publish_usage()) {
+    req_state.publish_usage = req.publish_usage();
+  }
 
   if (json_object && req.grammar_source().empty()) {
     if (!ServiceConfig::get_instance().enable_json_object_output()) {
@@ -418,7 +432,8 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
                 : 0;
         CHECK_LE(shared_num, blocks.size());
         group->set_remote_shared_num(static_cast<uint32_t>(shared_num));
-        // Flat KV omits shared IDs; grouped SWA+KV responses keep full tables.
+        // Flat KV omits shared IDs; grouped SWA+KV responses keep full
+        // tables.
         const size_t start_idx =
             (block_type == BlockType::KV && !has_swa) ? shared_num : 0;
         group->mutable_ids()->Reserve(blocks.size() - start_idx);
@@ -427,7 +442,8 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
           const int64_t block_id = block.is_valid() ? block.id() : -1;
           if (!block.is_valid()) {
             CHECK(block_type == BlockType::SWA)
-                << "Decode allocated an invalid KV block under a non-SWA leaf, "
+                << "Decode allocated an invalid KV block under a non-SWA "
+                   "leaf, "
                 << "group_id=" << cache_group_id(block_type);
           }
           group->mutable_ids()->Add(static_cast<uint64_t>(block_id));
@@ -461,7 +477,8 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
       if (process_log || VerboseTraceLogger::get_instance().enabled()) {
         const auto& ids = gen.observation_context().correlation();
         std::ostringstream line;
-        line << "event=pd_handoff phase=decode_first_generation result=rejected"
+        line << "event=pd_handoff phase=decode_first_generation "
+                "result=rejected"
              << " reason=missing_token request_id="
              << encode_log_field(gen.req_id())
              << " request_uid=" << encode_log_field(ids.request_uid())

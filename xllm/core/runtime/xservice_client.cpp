@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/prefix_cache/prefix_cache_journal.h"
+#include "core/framework/request/request_metrics.h"
 #include "core/runtime/provider_contract.h"
 #include "util/env_var.h"
 #include "util/hash_util.h"
@@ -76,9 +77,11 @@ proto::KVEventReason prefix_cache_reason_to_proto(PrefixCacheEventKind kind) {
 }
 
 // Converts an Engine-local output to the Service wire representation used by
-// live delivery and D's bounded seq=0 recovery payload.
+// live delivery and D's bounded seq=0 recovery payload. Timing publication is
+// independent from speculative metrics and follows the Engine-owned switch.
 bool request_output_to_proto(const RequestOutput& output,
-                             proto::DisaggStreamGeneration* generation) {
+                             proto::DisaggStreamGeneration* generation,
+                             bool include_timing) {
   if (generation == nullptr ||
       output.outputs.size() >
           static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -137,6 +140,27 @@ bool request_output_to_proto(const RequestOutput& output,
       gen_obs->set_producer_id(
           (output.finished_on_prefill_instance ? "prefill:" : "decode:") +
           InstanceName::name()->get_name_hash());
+    }
+  }
+  if (output.publish_usage.has_value()) {
+    generation->set_publish_usage(*output.publish_usage);
+  }
+  if (output.first_content_candidate_ms.has_value()) {
+    generation->set_first_content_candidate_ms(
+        *output.first_content_candidate_ms);
+  }
+  // Only the terminal output carries a complete timing sample. Phase outputs
+  // leave this absent so Service cannot publish partial request metrics.
+  if (output.speculative_metrics.has_value() ||
+      (include_timing && output.timing.has_value())) {
+    proto::PerRequestMetrics metrics;
+    if (populate_request_metrics(&metrics,
+                                 output,
+                                 include_timing,
+                                 output.first_content_token_time)) {
+      // Reuse the direct-service conversion so both delivery paths publish
+      // identical timing and first-content semantics.
+      *generation->mutable_metrics() = std::move(metrics);
     }
   }
   if (output.usage.has_value()) {
@@ -1068,8 +1092,9 @@ void XServiceClient::heartbeat() {
     brpc::Controller cntl;
     // A stuck old Coordinator must not stall subsequent heartbeats.
     const int timeout = chan_options_.timeout_ms;
-    cntl.set_timeout_ms(timeout < 0 ? kHeartbeatRpcTimeoutMs
-                                    : std::min(timeout, kHeartbeatRpcTimeoutMs));
+    cntl.set_timeout_ms(timeout < 0
+                            ? kHeartbeatRpcTimeoutMs
+                            : std::min(timeout, kHeartbeatRpcTimeoutMs));
     xllm_service::proto::HeartbeatRequest req;
     req.set_name(instance_name_);
     req.set_incarnation_id(incarnation_id_);
@@ -1240,6 +1265,8 @@ std::vector<bool> XServiceClient::generations(
   };
   std::vector<PendingBatch> pending_batches;
   std::unordered_map<std::string, size_t> batch_by_service;
+  const bool include_timing =
+      ServiceConfig::get_instance().enable_per_request_metrics();
 
   auto mark_batch_failed = [&](const std::vector<size_t>& indices) {
     for (size_t idx : indices) {
@@ -1258,7 +1285,9 @@ std::vector<bool> XServiceClient::generations(
     const std::string& target_service = output.target_xservice_addr;
 
     proto::DisaggStreamGeneration generation;
-    if (!request_output_to_proto(output, &generation)) {
+    if (!request_output_to_proto(output,
+                                 &generation,
+                                 /*include_timing=*/include_timing)) {
       LOG(ERROR) << "Failed to encode generation output for request_id: "
                  << output.request_id;
       continue;

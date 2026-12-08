@@ -32,6 +32,7 @@ cc_library(
     serving_mode.h
     stream_call.h
     models_service_impl.h
+    per_request_metrics.h
     stream_output_parser.h
     stream_tool_args.h
     tool_parser_request_params.h
@@ -59,6 +60,7 @@ cc_library(
     text_generation_service_impl.cpp
     video_generation_service_impl.cpp
     models_service_impl.cpp
+    per_request_metrics.cpp
     rerank_service_impl.cpp
     multipart_parser.cpp
     speech_to_text_service_impl.cpp

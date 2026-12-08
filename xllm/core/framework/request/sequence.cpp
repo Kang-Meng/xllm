@@ -229,6 +229,10 @@ Sequence::Sequence(const Sequence& other, size_t index)
   kv_state_.erase_blocks(BlockType::LINEAR);
   host_kv_state_.erase_blocks(BlockType::EMBEDDING);
   host_kv_state_.erase_blocks(BlockType::LINEAR);
+  if (other.should_collect_core_output_times()) {
+    std::lock_guard<std::mutex> lock(other.core_output_marks_mutex_);
+    core_output_marks_ = other.core_output_marks_;
+  }
 }
 
 void Sequence::record_speculative_token_stats(
@@ -245,6 +249,9 @@ void Sequence::record_speculative_token_stats(
                                          std::memory_order_relaxed);
   speculative_proposed_tokens_.fetch_add(stats.proposed_tokens,
                                          std::memory_order_relaxed);
+  if (sequence_params_.speculative_metrics != nullptr) {
+    sequence_params_.speculative_metrics->record(stats);
+  }
   if (sequence_params_.speculative_token_stats == nullptr) {
     return;
   }
@@ -608,6 +615,19 @@ void Sequence::update_embeddings(const torch::Tensor& embeddings) {
   }
 }
 
+void Sequence::record_core_output_time(RequestTiming::TimePoint now) {
+  if (!should_collect_core_output_times()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(core_output_marks_mutex_);
+  const size_t token_end = num_valid_tokens();
+  if (!core_output_marks_.empty() &&
+      core_output_marks_.back().token_end == token_end) {
+    return;
+  }
+  core_output_marks_.push_back({token_end, now});
+}
+
 void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
   if (embedding.defined()) {
     mtp_bootstrap_embedding_ = embedding.detach().clone();
@@ -633,6 +653,17 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
   const auto decodable_ids = ids.slice(0, decodable_token_count);
 
   const size_t token_start = stream_output_token_offset_;
+  std::optional<RequestTiming::TimePoint> core_output_time;
+  if (should_collect_core_output_times()) {
+    std::lock_guard<std::mutex> lock(core_output_marks_mutex_);
+    while (!core_output_marks_.empty() &&
+           core_output_marks_.front().token_end <= token_start) {
+      core_output_marks_.pop_front();
+    }
+    if (!core_output_marks_.empty()) {
+      core_output_time = core_output_marks_.front().time;
+    }
+  }
   auto delta = decoder_.decode(decodable_ids, tokenizer);
   const size_t token_end = size;
   if (delta.empty() && token_start == token_end) {
@@ -641,6 +672,7 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
 
   output.index = index_;
   output.text = std::move(delta);
+  output.core_output_time = core_output_time;
   output.token_ids = ids.slice(token_start, token_end);
   generate_output_tokens_logprobs(
       token_start, token_end, tokenizer, output.logprobs);
@@ -963,8 +995,8 @@ void Sequence::note_rescheduled(PreemptionReason reason) {
       num_rescheduled_kv_capacity_.fetch_add(1, std::memory_order_relaxed);
       return;
     case PreemptionReason::BEAM_ALLOCATE_FAILED:
-      num_rescheduled_beam_allocate_failed_.fetch_add(1,
-                                                      std::memory_order_relaxed);
+      num_rescheduled_beam_allocate_failed_.fetch_add(
+          1, std::memory_order_relaxed);
       return;
     case PreemptionReason::UNKNOWN:
     case PreemptionReason::KV_LOST:

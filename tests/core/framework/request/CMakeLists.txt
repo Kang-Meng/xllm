@@ -49,6 +49,17 @@ cc_test(
 
 cc_test(
   NAME
+    request_speculative_metrics_test
+  CPU_ONLY
+  SRCS
+    request_speculative_metrics_test.cpp
+  DEPS
+    :request
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     vlm_request_factory_test
   CPU_ONLY
   SRCS

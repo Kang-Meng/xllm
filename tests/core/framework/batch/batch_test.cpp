@@ -1027,12 +1027,16 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   stopping_checker.set_max_generated_tokens(8);
   std::shared_ptr<SpeculativeTokenStats> request_stats =
       std::make_shared<SpeculativeTokenStats>();
+  std::shared_ptr<RequestSpeculativeMetrics> response_stats =
+      std::make_shared<RequestSpeculativeMetrics>(/*num_spec_tokens=*/5,
+                                                  /*detailed=*/true);
 
   SequenceParams seq_params;
   seq_params.seq_capacity = 16;
   seq_params.stopping_checker = &stopping_checker;
   seq_params.sampling_param = &sampling_param;
   seq_params.speculative_token_stats = request_stats;
+  seq_params.speculative_metrics = response_stats;
   seq_params.request_timing = std::make_shared<RequestTiming>();
   const RequestTiming::TimePoint scheduled_at = RequestTiming::Clock::now();
   seq_params.request_timing->record_scheduled(scheduled_at);
@@ -1057,9 +1061,11 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
 
   RawForwardOutput raw_output;
   raw_output.outputs.push_back(make_raw_sample_output(101, std::nullopt));
-  raw_output.outputs.back().speculative_token_stats = {2, 5};
+  raw_output.outputs.back().speculative_token_stats =
+      SpeculativeTokenStats{2, 5};
   raw_output.outputs.push_back(make_raw_sample_output(202, std::nullopt));
-  raw_output.outputs.back().speculative_token_stats = {1, 3};
+  raw_output.outputs.back().speculative_token_stats =
+      SpeculativeTokenStats{1, 3};
   const RequestTiming::TimePoint before = RequestTiming::Clock::now();
   batch.process_sample_output(raw_output, /*replace_fake_token=*/false);
   const RequestTiming::TimePoint after = RequestTiming::Clock::now();
@@ -1083,6 +1089,43 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   EXPECT_EQ(second_steps.front().speculative_proposed, 3);
   EXPECT_EQ(request_stats->accepted_tokens, 3);
   EXPECT_EQ(request_stats->proposed_tokens, 8);
+  const RequestSpeculativeMetricsSnapshot snapshot = response_stats->snapshot();
+  EXPECT_EQ(snapshot.acceptance_histogram,
+            (std::vector<int64_t>{0, 1, 1, 0, 0, 0}));
+  EXPECT_EQ(snapshot.per_step_accepted, (std::vector<int64_t>{2, 1}));
+  EXPECT_EQ(snapshot.per_step_drafted, (std::vector<int64_t>{5, 3}));
+  EXPECT_EQ(snapshot.per_step_verified, (std::vector<int64_t>{5, 3}));
+
+  Batch absent_stats_batch({&first, &second});
+  (void)absent_stats_batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, ModelArgs());
+  RawForwardOutput absent_stats;
+  absent_stats.outputs.push_back(make_raw_sample_output(103, std::nullopt));
+  absent_stats.outputs.push_back(make_raw_sample_output(204, std::nullopt));
+  absent_stats_batch.process_sample_output(absent_stats,
+                                           /*replace_fake_token=*/false);
+  const RequestSpeculativeMetricsSnapshot after_absent =
+      response_stats->snapshot();
+  EXPECT_EQ(after_absent.num_spec_steps, snapshot.num_spec_steps);
+  EXPECT_EQ(after_absent.acceptance_histogram, snapshot.acceptance_histogram);
+
+  Batch zero_verify_batch({&first, &second});
+  (void)zero_verify_batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, ModelArgs());
+  RawForwardOutput zero_verify;
+  zero_verify.outputs.push_back(make_raw_sample_output(105, std::nullopt));
+  zero_verify.outputs.back().speculative_token_stats =
+      SpeculativeTokenStats{0, 0};
+  zero_verify.outputs.push_back(make_raw_sample_output(206, std::nullopt));
+  zero_verify_batch.process_sample_output(zero_verify,
+                                          /*replace_fake_token=*/false);
+  const RequestSpeculativeMetricsSnapshot after_zero =
+      response_stats->snapshot();
+  EXPECT_EQ(after_zero.num_spec_steps, snapshot.num_spec_steps + 1);
+  EXPECT_EQ(after_zero.acceptance_histogram.front(),
+            snapshot.acceptance_histogram.front() + 1);
+  ASSERT_FALSE(after_zero.per_step_accepted.empty());
+  EXPECT_EQ(after_zero.per_step_accepted.back(), 0);
 }
 
 TEST(SequenceTest, JsonObjectCommitAdvancesGrammarOnce) {
@@ -2306,10 +2349,20 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   proto_to_forward_output(proto_output, round_trip);
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
-  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 2);
-  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.proposed_tokens, 5);
-  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.accepted_tokens, 5);
-  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.proposed_tokens, 5);
+  ASSERT_TRUE(round_trip.outputs[0].speculative_token_stats.has_value());
+  ASSERT_TRUE(round_trip.outputs[1].speculative_token_stats.has_value());
+  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats->accepted_tokens, 2);
+  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats->proposed_tokens, 5);
+  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats->accepted_tokens, 5);
+  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats->proposed_tokens, 5);
+
+  proto_output.mutable_outputs(0)->clear_speculative_token_stats();
+  RawForwardOutput absent_round_trip;
+  proto_to_forward_output(proto_output, absent_round_trip);
+  ASSERT_EQ(absent_round_trip.outputs.size(), 2u);
+  EXPECT_FALSE(
+      absent_round_trip.outputs[0].speculative_token_stats.has_value());
+  EXPECT_TRUE(absent_round_trip.outputs[1].speculative_token_stats.has_value());
 
   ASSERT_EQ(round_trip.json_object_errors.size(), 1u);
   EXPECT_EQ(round_trip.json_object_errors[0].sample_sequence_id, "req-error#0");
@@ -2431,10 +2484,15 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   EXPECT_TRUE(round_trip.outputs[2].encoder_result->shape.empty());
   EXPECT_EQ(round_trip.outputs[2].encoder_result->dtype,
             torch::ScalarType::Undefined);
-  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.accepted_tokens, 1);
-  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats.proposed_tokens, 3);
-  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.accepted_tokens, 4);
-  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats.proposed_tokens, 4);
+  ASSERT_TRUE(round_trip.outputs[0].speculative_token_stats.has_value());
+  ASSERT_TRUE(round_trip.outputs[1].speculative_token_stats.has_value());
+  ASSERT_TRUE(round_trip.outputs[2].speculative_token_stats.has_value());
+  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats->accepted_tokens, 1);
+  EXPECT_EQ(round_trip.outputs[0].speculative_token_stats->proposed_tokens, 3);
+  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats->accepted_tokens, 4);
+  EXPECT_EQ(round_trip.outputs[1].speculative_token_stats->proposed_tokens, 4);
+  EXPECT_EQ(round_trip.outputs[2].speculative_token_stats->accepted_tokens, 0);
+  EXPECT_EQ(round_trip.outputs[2].speculative_token_stats->proposed_tokens, 0);
 
   ASSERT_EQ(round_trip.json_object_errors.size(), 1u);
   EXPECT_EQ(round_trip.json_object_errors[0].sample_sequence_id, "req-error#0");
@@ -3494,8 +3552,8 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
         output.outputs.emplace_back(make_raw_sample_output(202, std::nullopt));
         output.outputs[0].tokens[0].embeddings = {1.0f, 2.0f};
         output.outputs[1].tokens[0].embeddings = {3.0f, 4.0f};
-        output.outputs[0].speculative_token_stats = {5, 7};
-        output.outputs[1].speculative_token_stats = {2, 3};
+        output.outputs[0].speculative_token_stats = SpeculativeTokenStats{5, 7};
+        output.outputs[1].speculative_token_stats = SpeculativeTokenStats{2, 3};
         batch.process_sample_output(output, true);
       }
       EXPECT_EQ(std::vector<int32_t>(cancelled.tokens()), cancelled_tokens);

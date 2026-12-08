@@ -35,6 +35,8 @@ limitations under the License.
 #include <thread>
 
 #include "core/common/etcd_schema.h"
+#include "core/framework/request/request_output.h"
+#include "core/framework/request/usage.h"
 #include "tests/core/common/etcd_registry_fixture.h"
 
 namespace xllm {
@@ -47,6 +49,26 @@ InstanceInfo instance() {
   info.name = "127.0.0.1:9";
   info.type = "PREFILL";
   return info;
+}
+
+TEST(DisaggStreamGenerationProtoTest, RoundTripsRequestMetrics) {
+  proto::DisaggStreamGeneration source;
+  source.set_publish_usage(true);
+  proto::PerRequestMetrics* metrics = source.mutable_metrics();
+  metrics->set_queue_time_ms(12.5);
+  metrics->set_time_to_first_token_ms(75.25);
+  metrics->set_time_to_first_content_token_ms(90.75);
+  metrics->set_generation_time_ms(200.5);
+
+  proto::DisaggStreamGeneration decoded;
+  ASSERT_TRUE(decoded.ParseFromString(source.SerializeAsString()));
+  ASSERT_TRUE(decoded.has_metrics());
+  EXPECT_TRUE(decoded.has_publish_usage());
+  EXPECT_TRUE(decoded.publish_usage());
+  EXPECT_DOUBLE_EQ(decoded.metrics().queue_time_ms(), 12.5);
+  EXPECT_DOUBLE_EQ(decoded.metrics().time_to_first_token_ms(), 75.25);
+  EXPECT_DOUBLE_EQ(decoded.metrics().time_to_first_content_token_ms(), 90.75);
+  EXPECT_DOUBLE_EQ(decoded.metrics().generation_time_ms(), 200.5);
 }
 
 std::string registered_incarnation(const FakeRegistry& registry) {

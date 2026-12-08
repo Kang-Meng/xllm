@@ -89,6 +89,59 @@ message Usage {
       [json_name="completion_tokens_details"];
 }
 
+// Request-level response metrics. Timing is returned only when the
+// enable_per_request_metrics option is enabled; speculative metrics are
+// controlled independently by per_request_spec_decode_metrics.
+message PerRequestMetrics {
+  optional double time_to_first_token_ms = 1
+      [json_name="time_to_first_token_ms"];
+
+  optional double generation_time_ms = 2 [json_name="generation_time_ms"];
+
+  optional double queue_time_ms = 3 [json_name="queue_time_ms"];
+
+  optional double mean_itl_ms = 4 [json_name="mean_itl_ms"];
+
+  optional double tokens_per_second = 5 [json_name="tokens_per_second"];
+
+  // Streaming-only span from scheduling to the first visible normal-text
+  // content. Reasoning-only and tool-call-only output omit this field.
+  optional double time_to_first_content_token_ms = 6
+      [json_name="time_to_first_content_token_ms"];
+
+  optional SpeculativeDecodingMetrics speculative_decoding = 7;
+}
+
+// vLLM-compatible per-request speculative-decoding metrics.
+message SpeculativeDecodingMetrics {
+  optional double mean_acceptance_length = 1
+      [json_name="mean_acceptance_length"];
+
+  optional double draft_acceptance_rate = 2
+      [json_name="draft_acceptance_rate"];
+
+  repeated int64 acceptance_histogram = 3
+      [json_name="acceptance_histogram"];
+
+  optional int64 num_spec_steps = 4 [json_name="num_spec_steps"];
+
+  optional int64 num_accepted_draft_tokens = 5
+      [json_name="num_accepted_draft_tokens"];
+
+  optional int64 num_draft_tokens = 6 [json_name="num_draft_tokens"];
+
+  optional int64 num_spec_tokens = 7 [json_name="num_spec_tokens"];
+
+  optional int64 num_verified_draft_tokens = 8
+      [json_name="num_verified_draft_tokens"];
+
+  repeated int64 per_step_accepted = 9 [json_name="per_step_accepted"];
+
+  repeated int64 per_step_drafted = 10 [json_name="per_step_drafted"];
+
+  repeated int64 per_step_verified = 11 [json_name="per_step_verified"];
+}
+
 // Options for streaming response.
 message StreamOptions{
   // if set, an additional chunk with usage will be streamed before the data: [DONE] message.

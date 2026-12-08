@@ -38,6 +38,8 @@ cc_library(
     incremental_decoder.h
     request_base.h
     request.h
+    request_metrics.h
+    request_speculative_metrics.h
     request_timing.h
     request_timing_proto.h
     llm_request_factory.h
@@ -64,6 +66,8 @@ cc_library(
     finish_reason.cpp
     incremental_decoder.cpp
     request.cpp
+    request_metrics.cpp
+    request_speculative_metrics.cpp
     request_base.cpp
     llm_request_factory.cpp
     structured_output_compiler.cpp

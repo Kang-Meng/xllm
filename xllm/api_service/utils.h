@@ -18,11 +18,11 @@ limitations under the License.
 #include <glog/logging.h>
 #include <google/protobuf/util/json_util.h>
 
-#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "api_service/stream_tool_args.h"
@@ -30,12 +30,23 @@ limitations under the License.
 #include "common.pb.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/thinking_mode_resolver.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/usage.h"
 #include "function_call/function_call.h"
 
 namespace xllm {
 namespace api_service {
+
+// Force-include mode mirrors vLLM: the server policy wins over the request
+// value, including an explicit false, while the default still requires the
+// client to request final usage explicitly.
+template <typename RequestType>
+inline bool should_include_usage(const RequestType& request) {
+  return ServiceConfig::get_instance().enable_force_include_usage() ||
+         (request.has_stream_options() &&
+          request.stream_options().include_usage());
+}
 
 inline void set_proto_usage(proto::Usage* proto_usage,
                             const xllm::Usage& usage) {

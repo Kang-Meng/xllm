@@ -83,6 +83,62 @@ curl http://127.0.0.1:9977/v1/completions \
   }'
 ```
 
+### Per-request timing metrics
+
+Start the service with `--enable_per_request_metrics=true` to include timing
+metrics in the response body. Streaming requests place them in the final usage
+chunk, so set `stream=true` and `stream_options.include_usage=true`. The
+`time_to_first_content_token_ms` field is streaming-only and measures from
+scheduling to the first visible normal-text content; reasoning-only and
+tool-call-only output omit it. Non-streaming requests omit this field.
+
+The final HTTP response parser decides whether content is visible. The Engine
+only supplies the duration candidate for the corresponding core-output batch.
+This keeps reasoning, tool calls, DeepSeek DSML, and Service-only token
+filtering from diverging between the metrics parser and the response parser.
+
+Set `--enable_force_include_usage=true` to emit the final usage chunk even when
+the client omits `stream_options.include_usage` or sets it to false. This is
+equivalent to vLLM's `--enable-force-include-usage`. It affects usage chunk
+delivery only; timing and speculative metric collection remain independently
+controlled.
+
+In a PD-disaggregated deployment, a response combines imported upstream
+Prefill timing with the local Decode span. `generation_time_ms` reports
+Decode-local generation time, `mean_itl_ms` uses only tokens newly committed
+after migration, and `tokens_per_second` uses Prefill plus that local Decode
+span. The handoff transfer interval is intentionally excluded; these fields
+are not interchangeable with role-local bvar series or client-observed latency.
+
+### Per-request speculative-decoding metrics
+
+Start a speculative-decoding service with
+`--per_request_spec_decode_metrics=summary` or
+`--per_request_spec_decode_metrics=detailed` to include
+`metrics.speculative_decoding` in successful single-output responses. `none`
+is the default and disables the response collector. These metrics are
+independent of `--enable_per_request_metrics`, which continues to control
+timing metrics only.
+
+`summary` reports `mean_acceptance_length`, `draft_acceptance_rate`,
+`acceptance_histogram`, `num_spec_steps`, `num_accepted_draft_tokens`,
+`num_draft_tokens`, `num_spec_tokens`, and `num_verified_draft_tokens`.
+`detailed` additionally reports `per_step_accepted`, `per_step_drafted`, and
+`per_step_verified` in verification order. The histogram has
+`num_spec_tokens + 1` entries and remains all-zero when a request has no
+verification rounds; in that case `mean_acceptance_length` is `1.0`.
+
+Streaming requests place speculative metrics in the final usage chunk, so set
+`stream=true` and `stream_options.include_usage=true`. Requests with multiple
+generated outputs, beam search, sample mode, embeddings, or graph warmup do not
+return these metrics. For current MTP verification, the number of verified draft
+tokens is conservatively reported as the proposed draft-token count.
+
+In a PD-disaggregated deployment, enable this mode on the Decode instance
+because speculative verification runs there; Prefill does not carry verify-round
+observations. Migrated beam-search requests remain unsupported because beam
+width is not part of the PD migration protocol.
+
 Sample mode:
 ```bash
 curl http://127.0.0.1:9977/v1/sample \

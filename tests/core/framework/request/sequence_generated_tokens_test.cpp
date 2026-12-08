@@ -99,7 +99,8 @@ Sequence make_decode_ready_sequence(bool enable_schedule_overlap,
   params.seq_capacity = 8;
   params.echo = false;
   params.skip_special_tokens = true;
-  params.streaming = false;
+  params.streaming = true;
+  params.collect_core_output_times = true;
   params.enable_schedule_overlap = enable_schedule_overlap;
   params.bos_token_id = 0;
   params.request_id = "generated_tokens_req";
@@ -154,6 +155,31 @@ class UsageTokenizer final : public Tokenizer {
     return std::string(ids.size(), 'A');
   }
 };
+
+TEST(SequenceCoreOutputTimeTest, DelayedDeltaUsesEarliestBatchBoundary) {
+  Sequence sequence =
+      make_decode_ready_sequence(/*enable_schedule_overlap=*/false);
+  const RequestTiming::TimePoint first_time(std::chrono::milliseconds(30));
+  const RequestTiming::TimePoint second_time(std::chrono::milliseconds(50));
+  sequence.append_token(Token(65));
+  sequence.record_core_output_time(first_time);
+  sequence.append_token(Token(66));
+  sequence.record_core_output_time(second_time);
+
+  UsageTokenizer tokenizer;
+  const auto first = sequence.generate_streaming_output(tokenizer);
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->token_ids.size(), 2u);
+  EXPECT_EQ(first->core_output_time, first_time);
+
+  const RequestTiming::TimePoint third_time(std::chrono::milliseconds(70));
+  sequence.append_token(Token(67));
+  sequence.record_core_output_time(third_time);
+  const auto second = sequence.generate_streaming_output(tokenizer);
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->token_ids.size(), 1u);
+  EXPECT_EQ(second->core_output_time, third_time);
+}
 
 std::unique_ptr<Request> make_usage_request(size_t max_tokens,
                                             bool overlap,

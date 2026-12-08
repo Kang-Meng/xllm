@@ -45,6 +45,9 @@ struct RequestTimingSample {
 };
 
 struct RequestTimingSnapshot {
+  // Internal scheduling boundary for request-scoped frontend spans. Raw
+  // timestamps are never serialized; only same-clock derived durations are.
+  std::optional<std::chrono::steady_clock::time_point> scheduled_time;
   RequestTimingSample server_ttft;
   // Match vLLM V1 FinishedRequestStats names; samples use milliseconds.
   RequestTimingSample queued_time;
@@ -63,6 +66,12 @@ struct RequestTimingSnapshot {
   std::optional<uint64_t> pd_decode_tokens_at_start;
   // Local only. The imported token is excluded from this timestamp.
   std::optional<std::chrono::steady_clock::time_point> pd_first_decode_commit;
+  // First ordinary-content timestamp is API/frontend-owned; raw timestamps
+  // stay internal and only same-clock spans are exported.
+  std::optional<std::chrono::steady_clock::time_point> first_content_time;
+  // PD handoff carries a complete duration only. If Prefill has not seen
+  // content, Decode computes its receipt-to-content span on its own clock.
+  RequestTimingSample first_content_time_ms;
 };
 
 // Supply the committed token count only for a single supported output. The
@@ -120,6 +129,7 @@ class RequestTiming final {
     return generated_.load(std::memory_order_acquire);
   }
   void record_first_token_observed(TimePoint now = Clock::now());
+  void record_first_content_token(TimePoint now = Clock::now());
   bool has_observed_token() const {
     return observed_.load(std::memory_order_acquire);
   }
@@ -137,6 +147,19 @@ class RequestTiming final {
   // handoff; Decode uses the upstream snapshot instead of a remote timestamp.
   std::optional<double> first_token_ready_ms() const;
   RequestTimingSnapshot snapshot(TimePoint now = Clock::now()) const;
+  // Most recent confirmed core-output batch boundary. Service routing may
+  // publish a delta before the sequence-level marker is visible to the API
+  // callback; this remains on the Engine clock and excludes response latency.
+  std::optional<TimePoint> last_output_time() const;
+  // Duration that would be published if ordinary visible content were emitted
+  // by the output batch at `content_time`. Service-owned parsers use this
+  // candidate so metric visibility follows the final HTTP parser without
+  // crossing host clocks in PD.
+  std::optional<double> first_content_candidate_ms(
+      TimePoint content_time) const;
+  // Return an owned snapshot so callers never read first_content_ts_ after the
+  // mutex has been released.
+  std::optional<TimePoint> first_content_time() const;
 
   // Preserve source-local Queue/Prefill only. Destination token events start
   // a new local span, not a cross-host Decode. Missing samples stay invalid.
@@ -147,6 +170,9 @@ class RequestTiming final {
   static void set_timestamp_locked(std::optional<TimePoint>& timestamp,
                                    std::atomic<bool>& mirror,
                                    std::optional<TimePoint> value);
+  RequestTimingSample first_content_sample_at_locked(
+      std::optional<TimePoint> content_time) const;
+  RequestTimingSample first_content_sample_locked(TimePoint now) const;
 
   mutable std::mutex mutex_;
   std::optional<TimePoint> arrival_ts_;
@@ -155,6 +181,8 @@ class RequestTiming final {
   std::optional<TimePoint> first_token_ts_;
   std::optional<TimePoint> last_token_ts_;
   std::optional<TimePoint> first_token_observed_ts_;
+  std::optional<TimePoint> first_content_ts_;
+  RequestTimingSample imported_first_content_time_ms_;
   std::optional<TimePoint> finished_ts_;
   std::optional<TimePoint> pd_queued_ts_;
   std::optional<TimePoint> pd_scheduled_ts_;
@@ -167,6 +195,7 @@ class RequestTiming final {
   std::atomic<bool> scheduled_{false};
   std::atomic<bool> generated_{false};
   std::atomic<bool> observed_{false};
+  std::atomic<bool> first_content_recorded_{false};
   std::atomic<bool> pending_output_{false};
   std::atomic<bool> pd_needs_scheduling_{false};
   bool generation_complete_ = false;

@@ -26,6 +26,8 @@ limitations under the License.
 #include "chat.pb.h"
 #include "completion.pb.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
+#include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "multimodal.pb.h"
 
@@ -61,6 +63,105 @@ class ScopedBackend final {
  private:
   std::string previous_;
 };
+
+class ScopedSpeculativeMetricsConfig final {
+ public:
+  ScopedSpeculativeMetricsConfig()
+      : previous_metrics_mode_(
+            ServiceConfig::get_instance().per_request_spec_decode_metrics()),
+        previous_draft_model_(SpeculativeConfig::get_instance().draft_model()),
+        previous_num_spec_tokens_(
+            SpeculativeConfig::get_instance().num_speculative_tokens()) {
+    ServiceConfig::get_instance().per_request_spec_decode_metrics("summary");
+    SpeculativeConfig::get_instance().draft_model("draft-model");
+    SpeculativeConfig::get_instance().num_speculative_tokens(2);
+  }
+
+  ~ScopedSpeculativeMetricsConfig() {
+    ServiceConfig::get_instance().per_request_spec_decode_metrics(
+        previous_metrics_mode_);
+    SpeculativeConfig::get_instance().draft_model(previous_draft_model_);
+    SpeculativeConfig::get_instance().num_speculative_tokens(
+        previous_num_spec_tokens_);
+  }
+
+ private:
+  std::string previous_metrics_mode_;
+  std::string previous_draft_model_;
+  int32_t previous_num_spec_tokens_;
+};
+
+TEST(RequestParamsTest, SpeculativeMetricsAdmitNonBeamSearchRequests) {
+  const ScopedSpeculativeMetricsConfig config;
+  for (const int32_t beam_width : {0, 1}) {
+    SCOPED_TRACE(beam_width);
+
+    proto::CompletionRequest completion_request;
+    completion_request.set_beam_width(beam_width);
+    const RequestParams completion_params(completion_request, "", "");
+
+    proto::ChatRequest chat_request;
+    chat_request.set_beam_width(beam_width);
+    const RequestParams chat_params(chat_request, "", "");
+
+    ASSERT_NE(completion_params.speculative_metrics, nullptr);
+    ASSERT_NE(chat_params.speculative_metrics, nullptr);
+    EXPECT_EQ(completion_params.speculative_metrics->snapshot().num_spec_tokens,
+              2);
+    EXPECT_EQ(chat_params.speculative_metrics->snapshot().num_spec_tokens, 2);
+  }
+}
+
+TEST(RequestParamsTest, SpeculativeMetricsSuppressBeamSearchRequests) {
+  const ScopedSpeculativeMetricsConfig config;
+
+  proto::CompletionRequest completion_request;
+  completion_request.set_beam_width(2);
+  const RequestParams completion_params(completion_request, "", "");
+
+  proto::ChatRequest chat_request;
+  chat_request.set_beam_width(2);
+  const RequestParams chat_params(chat_request, "", "");
+
+  EXPECT_EQ(completion_params.speculative_metrics, nullptr);
+  EXPECT_EQ(chat_params.speculative_metrics, nullptr);
+}
+
+TEST(RequestParamsTest, MakeSpeculativeMetricsUsesDetailedCollector) {
+  const ScopedSpeculativeMetricsConfig config;
+  ServiceConfig::get_instance().per_request_spec_decode_metrics("detailed");
+
+  const auto metrics = make_speculative_metrics(
+      /*n=*/1, /*best_of=*/1, /*beam_width=*/0);
+  ASSERT_NE(metrics, nullptr);
+  EXPECT_EQ(metrics->snapshot().num_spec_tokens, 2);
+
+  const SpeculativeTokenStats stats{/*accepted_tokens=*/1,
+                                    /*proposed_tokens=*/2};
+  metrics->record(stats);
+  const auto snapshot = metrics->snapshot();
+  EXPECT_EQ(snapshot.acceptance_histogram, std::vector<int64_t>({0, 1, 0}));
+  EXPECT_EQ(snapshot.per_step_accepted, std::vector<int64_t>({1}));
+  EXPECT_EQ(snapshot.per_step_drafted, std::vector<int64_t>({2}));
+  EXPECT_EQ(snapshot.per_step_verified, std::vector<int64_t>({2}));
+}
+
+TEST(RequestParamsTest, MakeSpeculativeMetricsSuppressesRequestCohorts) {
+  const ScopedSpeculativeMetricsConfig config;
+
+  EXPECT_EQ(make_speculative_metrics(/*n=*/2,
+                                     /*best_of=*/1,
+                                     /*beam_width=*/0),
+            nullptr);
+  EXPECT_EQ(make_speculative_metrics(/*n=*/1,
+                                     /*best_of=*/2,
+                                     /*beam_width=*/0),
+            nullptr);
+  EXPECT_EQ(make_speculative_metrics(/*n=*/1,
+                                     /*best_of=*/1,
+                                     /*beam_width=*/2),
+            nullptr);
+}
 
 TEST(RequestParamsTest, IncludeStopStringInOutputDefaultsToFalse) {
   RequestParams completion_params(proto::CompletionRequest(), "", "");

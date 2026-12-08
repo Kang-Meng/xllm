@@ -653,8 +653,11 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
         seq->update_encoder_result(
             *raw_output.outputs[output_idx].encoder_result);
       }
-      seq->record_speculative_token_stats(
-          batch_id(), raw_output.outputs[output_idx].speculative_token_stats);
+      if (raw_output.outputs[output_idx].speculative_token_stats.has_value()) {
+        seq->record_speculative_token_stats(
+            batch_id(),
+            *raw_output.outputs[output_idx].speculative_token_stats);
+      }
       const auto& seq_mm_embeddings =
           raw_output.outputs[output_idx].mm_embeddings;
       if (!seq_mm_embeddings.empty()) {
@@ -1052,15 +1055,18 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
 
 void Batch::record_core_output(RequestTiming::TimePoint now) {
   bool has_output = false;
-  const auto record = [&has_output, now](const Sequence* sequence) {
+  const auto record = [&has_output, now](Sequence* sequence) {
     const auto& timing = sequence->request_timing();
     if (timing && timing->record_core_output(now)) {
+      if (sequence->should_collect_core_output_times()) {
+        sequence->record_core_output_time(now);
+      }
       has_output = true;
     }
   };
   // Beam search can replace sequences; use the group's current members.
   if (sequence_groups_.empty()) {
-    for (const Sequence* sequence : sequences_) {
+    for (Sequence* sequence : sequences_) {
       record(sequence);
     }
   } else {

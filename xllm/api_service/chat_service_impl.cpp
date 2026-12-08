@@ -31,6 +31,7 @@ limitations under the License.
 #include <unordered_set>
 
 #include "api_service/mm_service_utils.h"
+#include "api_service/per_request_metrics.h"
 #include "api_service/request_admission.h"
 #include "api_service/serving_mode.h"
 #include "api_service/stream_output_parser.h"
@@ -40,9 +41,11 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/lora/lora_runtime.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/request_params.h"
+#include "core/framework/request/request_timing.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/binary_payload.h"
 #include "core/util/scope_guard.h"
@@ -173,6 +176,7 @@ bool process_tool_call_stream(std::shared_ptr<ChatCall> call,
                               std::shared_ptr<StreamOutputParser> stream_parser,
                               size_t index,
                               const std::string& delta,
+                              RequestTiming::TimePoint content_time,
                               const std::string& request_id,
                               int64_t created_time,
                               const std::string& model) {
@@ -184,6 +188,7 @@ bool process_tool_call_stream(std::shared_ptr<ChatCall> call,
   auto parse_result = parser->parse_streaming_increment(delta);
 
   if (!parse_result.normal_text.empty()) {
+    call->note_first_content_token(content_time);
     if (!send_normal_text_chunk(call,
                                 index,
                                 parse_result.normal_text,
@@ -292,12 +297,16 @@ bool send_delta_to_client_brpc(
                                       stream_parser,
                                       index,
                                       cur_text,
+                                      seq_output.core_output_time.value_or(
+                                          RequestTiming::Clock::now()),
                                       request_id,
                                       created_time,
                                       model)) {
           return false;
         }
       } else {
+        call->note_first_content_token(
+            seq_output.core_output_time.value_or(RequestTiming::Clock::now()));
         if (!send_normal_text_chunk(call,
                                     index,
                                     cur_text,
@@ -387,6 +396,8 @@ bool send_delta_to_client_brpc(
     if (write_trace) {
       api_service::set_response_trace(response.mutable_xllm_trace(), output);
     }
+    api_service::attach_per_request_metrics(
+        &response, output, call->first_content_token_time());
     if (!call->write(response, /*empty_array_field=*/"choices")) {
       return false;
     }
@@ -474,6 +485,7 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
     auto* proto_usage = response.mutable_usage();
     api_service::set_proto_usage(proto_usage, usage);
   }
+  api_service::attach_per_request_metrics(&response, req_output);
   for (const auto& output : req_output.outputs) {
     if (output.text_ctc.has_value() || output.confidence_ctc.has_value()) {
       auto* parameters = response.mutable_external_data()->mutable_parameters();
@@ -530,6 +542,43 @@ std::vector<Message> chat_messages_from_proto(const proto::ChatRequest& request,
   }
   return messages;
 }
+
+struct ChatRpcMetricsContext final {
+  bool timing_enabled = false;
+  std::shared_ptr<StreamOutputParser> stream_parser;
+};
+
+// Both LLM and multimodal RPC ingress must use the same response parser so
+// first-content visibility cannot drift between their metrics.
+ChatRpcMetricsContext prepare_chat_rpc_metrics(
+    const proto::ChatRequest& request,
+    RequestParams* request_params,
+    RequestTiming::TimePoint arrival_time,
+    const std::string& tool_call_parser_format,
+    const std::string& reasoning_parser_format) {
+  CHECK(request_params != nullptr);
+  request_params->observation = resolve_ingress_observation(
+      request_body_observation_context(&request), /*controller=*/nullptr);
+  request_params->timing = std::make_shared<RequestTiming>();
+  request_params->timing->record_arrival(arrival_time);
+  request_params->publish_usage = api_service::should_include_usage(request);
+
+  ChatRpcMetricsContext context;
+  context.timing_enabled =
+      ServiceConfig::get_instance().enable_per_request_metrics();
+  if (context.timing_enabled && request_params->streaming &&
+      (!tool_call_parser_format.empty() || !reasoning_parser_format.empty())) {
+    const bool is_force_reasoning =
+        api_service::get_enable_thinking_from_request(
+            request_params->chat_template_kwargs, reasoning_parser_format);
+    context.stream_parser =
+        std::make_shared<StreamOutputParser>(request_params->tools,
+                                             tool_call_parser_format,
+                                             reasoning_parser_format,
+                                             is_force_reasoning);
+  }
+  return context;
+}
 }  // namespace
 
 ChatServiceImpl::ChatServiceImpl(LLMMaster* master,
@@ -568,12 +617,25 @@ void ChatServiceImpl::process_async_rpc_impl(
   const auto& service_request_id = request->service_request_id();
   const auto& target_xservice_addr = request->source_xservice_addr();
   RequestParams request_params(*request, "", "");
-  // Native RPC bypasses Call::init(); resolve the Service context here.
-  request_params.observation = resolve_ingress_observation(
-      request_body_observation_context(request), /*controller=*/nullptr);
-  OutputCallback callback =
-      [master = master_](const RequestOutput& req_output) -> bool {
+  ChatRpcMetricsContext metrics_context =
+      prepare_chat_rpc_metrics(*request,
+                               &request_params,
+                               arrival_time,
+                               tool_call_parser_format_,
+                               reasoning_parser_format_);
+  OutputCallback callback = [master = master_,
+                             timing = request_params.timing,
+                             stream = request_params.streaming,
+                             timing_enabled = metrics_context.timing_enabled,
+                             stream_parser = metrics_context.stream_parser](
+                                const RequestOutput& req_output) -> bool {
     req_output.log_request_status();
+    if (stream && timing_enabled) {
+      RequestOutput routed_output = req_output;
+      api_service::prepare_stream_output_metrics(
+          req_output, timing, stream_parser.get(), &routed_output);
+      return master->handle_rpc_response(routed_output);
+    }
     return master->handle_rpc_response(req_output);
   };
   std::vector<Message> messages =
@@ -605,8 +667,6 @@ void ChatServiceImpl::process_async_rpc_impl(
     return;
   }
 
-  request_params.timing = std::make_shared<RequestTiming>();
-  request_params.timing->record_arrival(arrival_time);
   std::optional<std::vector<int>> prompt_tokens = std::nullopt;
   if (rpc_request.has_routing()) {
     prompt_tokens = std::vector<int>{};
@@ -708,10 +768,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     }
   }
 
-  bool include_usage = false;
-  if (rpc_request.has_stream_options()) {
-    include_usage = rpc_request.stream_options().include_usage();
-  }
+  const bool include_usage = api_service::should_include_usage(rpc_request);
+  request_params.publish_usage = include_usage;
   std::optional<std::vector<int>> prompt_tokens = std::nullopt;
   if (rpc_request.has_routing()) {
     prompt_tokens = std::vector<int>{};
@@ -820,8 +878,27 @@ void MMChatServiceImpl::process_async(std::shared_ptr<ChatCall> call) {
 void MMChatServiceImpl::process_async_rpc_impl(
     const proto::ChatRequest* request) {
   const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
-  auto callback = [](const RequestOutput& output) {
+  RequestParams request_params(*request, "", "");
+  ChatRpcMetricsContext metrics_context =
+      prepare_chat_rpc_metrics(*request,
+                               &request_params,
+                               arrival_time,
+                               tool_call_parser_format_,
+                               reasoning_parser_format_);
+  auto callback = [timing = request_params.timing,
+                   stream = request_params.streaming,
+                   timing_enabled = metrics_context.timing_enabled,
+                   stream_parser = metrics_context.stream_parser](
+                      const RequestOutput& output) {
     output.log_request_status();
+    if (stream && timing_enabled) {
+      RequestOutput routed_output = output;
+      api_service::prepare_stream_output_metrics(
+          output, timing, stream_parser.get(), &routed_output);
+      const auto accepted =
+          XServiceClient::get_instance()->generations({routed_output});
+      return accepted.size() == 1 && accepted.front();
+    }
     const auto accepted = XServiceClient::get_instance()->generations({output});
     return accepted.size() == 1 && accepted.front();
   };
@@ -829,9 +906,8 @@ void MMChatServiceImpl::process_async_rpc_impl(
   // has a Call and its collector before admission runs) so a rejection here
   // can still be tied to a request_uid; resolve() has no side effects, so
   // moving it ahead of the admission check is safe.
-  const std::shared_ptr<RequestObservationCollector> observation =
-      resolve_ingress_observation(request_body_observation_context(request),
-                                  /*controller=*/nullptr);
+  const std::shared_ptr<RequestObservationCollector>& observation =
+      request_params.observation;
   Status status = api_service_internal::admit_rpc_request(
       request->model(),
       models_,
@@ -847,10 +923,6 @@ void MMChatServiceImpl::process_async_rpc_impl(
   }
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
-  RequestParams request_params(*request, "", "");
-  request_params.observation = observation;
-  request_params.timing = std::make_shared<RequestTiming>();
-  request_params.timing->record_arrival(arrival_time);
   api_service::preserve_special_tokens_for_tool_parser(
       request_params, tool_call_parser_format_);
   if (request->has_multimodal_prompt()) {
@@ -939,10 +1011,8 @@ void MMChatServiceImpl::process_chat_request(
     }
   }
 
-  bool include_usage = false;
-  if (rpc_request.has_stream_options()) {
-    include_usage = rpc_request.stream_options().include_usage();
-  }
+  const bool include_usage = api_service::should_include_usage(rpc_request);
+  request_params.publish_usage = include_usage;
 
   api_service::preserve_special_tokens_for_tool_parser(
       request_params, tool_call_parser_format_);

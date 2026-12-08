@@ -110,6 +110,11 @@ message DisaggRequest {
   // Forward the originating request context to Decode when available.
   optional RequestObservationContext observation_context = 47;
 
+  // Engine-owned decision for publishing the terminal streaming usage chunk.
+  // Absence is reserved for older Prefill instances. Decode preserves that
+  // absence so Service can fall back to the original client stream_options.
+  optional bool publish_usage = 48;
+
   // Tensor-free media identity and prompt-relative spans. Absence means text.
   optional MMDataEntry mm_data = 51;
 }
@@ -253,6 +258,21 @@ message DisaggStreamGeneration {
   bool finished_on_prefill_instance = 7;
   // Request correlation for this output item.
   optional GenerationObservation generation_observation = 8;
+
+  // Terminal request metrics from the owning Engine. Phase outputs omit the
+  // field; the final Decode response carries the complete request sample.
+  optional PerRequestMetrics metrics = 9;
+
+  // Engine-owned streaming response policy. Service uses this decision instead
+  // of duplicating the Engine's force-include configuration. Absence keeps the
+  // legacy client stream_options fallback.
+  optional bool publish_usage = 10;
+
+  // Engine-clock duration if this output is the first ordinary content seen
+  // by Service. Service owns the final response parser and copies this value
+  // only when that parser emits visible content. The duration never crosses
+  // host clocks in PD.
+  optional double first_content_candidate_ms = 11;
 }
 
 message DisaggStreamGenerations {
@@ -291,6 +311,8 @@ message RequestPhaseTiming {
   RequestPhaseTimingSample queued_time = 2;
   RequestPhaseTimingSample prefill_time = 3;
   RequestPhaseTimingSample decode_time = 4;
+  // Same-clock scheduling-to-visible-content duration imported from Prefill.
+  RequestPhaseTimingSample first_content_time_ms = 5;
 }
 
 message DisaggGenerationsRequest {

@@ -28,8 +28,9 @@ limitations under the License.
 #include <vector>
 
 #include "common.pb.h"
-#include "core/framework/embedding_transfer/embedding_receive_state.h"
 #include "core/common/types.h"
+#include "core/framework/embedding_transfer/embedding_receive_state.h"
+#include "core/framework/request/request_speculative_metrics.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/request/request_token_accounting.h"
 #include "observability.pb.h"
@@ -54,8 +55,8 @@ class Request : public RequestBase {
           const std::string& service_request_id = "",
           const std::string& source_xservice_addr = "",
           RateLimiter* rate_limiter = nullptr,
-          std::shared_ptr<RequestObservationCollector>
-              observation_collector = nullptr);
+          std::shared_ptr<RequestObservationCollector> observation_collector =
+              nullptr);
 
   ~Request() override;
 
@@ -132,6 +133,10 @@ class Request : public RequestBase {
 
   RequestOutput generate_output(const Tokenizer& tokenizer,
                                 ThreadPool* thread_pool = nullptr);
+  // Attach a same-batch Engine-clock duration to a streaming output. PD
+  // Decode sends these outputs directly to Service, so the candidate must be
+  // present before wire encoding; the Service parser still decides visibility.
+  void prepare_stream_output_candidate(RequestOutput* output) const;
 
   void handle_last_token();
 
@@ -270,6 +275,14 @@ class Request : public RequestBase {
   // Multi-Sequence Request aggregates remain diagnostic, not vLLM child
   // samples.
   bool supports_single_output_timing() const;
+
+  // A stable snapshot for response serialization. Metrics only rely on data
+  // already frozen before the API callback receives the output.
+  RequestTimingSnapshot timing_snapshot() const;
+
+  // Request-level speculative snapshot; nullopt when no collector is active.
+  std::optional<RequestSpeculativeMetricsSnapshot>
+  speculative_metrics_snapshot() const;
 
   size_t best_of() const { return state_.best_of; }
   void update_connection_status();

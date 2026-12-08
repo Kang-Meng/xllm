@@ -15,9 +15,13 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <thread>
+#include <type_traits>
+#include <utility>
 
 #include "core/framework/request/request_timing_proto.h"
 
@@ -59,6 +63,7 @@ TEST(RequestTimingTest, LocalStagesUseDistinctAndFrozenBoundaries) {
   timing.update_from_finished_request(/*generation_complete=*/false,
                                       at_ms(300));
   const auto sample = timing.snapshot(at_ms(1000));
+  EXPECT_EQ(sample.scheduled_time, at_ms(20));
   EXPECT_EQ(sample.server_ttft.milliseconds, 55.0);
   EXPECT_EQ(timing.first_token_ready_ms(), 40.0);
   EXPECT_EQ(sample.queued_time.milliseconds, 10.0);
@@ -72,6 +77,105 @@ TEST(RequestTimingTest, LocalStagesUseDistinctAndFrozenBoundaries) {
     EXPECT_FALSE(stage.partial);
   }
   EXPECT_EQ(request_tpot_sample(sample, 8).milliseconds, 10.0);
+}
+
+TEST(RequestTimingTest, FirstContentSpanUsesLocalClockAndPdDuration) {
+  RequestTiming timing;
+  timing.record_arrival(at_ms(0));
+  timing.record_queued(at_ms(10));
+  timing.record_scheduled(at_ms(20));
+  timing.update_from_output(at_ms(50));
+  timing.record_first_content_token(at_ms(60));
+  timing.record_first_content_token(at_ms(70));
+  timing.update_from_finished_request(/*generation_complete=*/true, at_ms(80));
+  const RequestTimingSample local =
+      timing.snapshot(at_ms(1000)).first_content_time_ms;
+  EXPECT_TRUE(local.valid);
+  EXPECT_FALSE(local.partial);
+  EXPECT_EQ(local.milliseconds, 40.0);
+
+  RequestTimingSnapshot upstream;
+  upstream.prefill_time = {35.0, true, false, RequestTimingReason::COMPLETE};
+  upstream.first_content_time_ms = {
+      45.0, true, false, RequestTimingReason::COMPLETE};
+  RequestTiming decode;
+  decode.restore_pd(upstream);
+  decode.record_queued(at_ms(100));
+  decode.record_first_content_token(at_ms(130));
+  const RequestTimingSample pd =
+      decode.snapshot(at_ms(200)).first_content_time_ms;
+  EXPECT_TRUE(pd.valid);
+  EXPECT_FALSE(pd.partial);
+  EXPECT_EQ(pd.milliseconds, 45.0);
+}
+
+TEST(RequestTimingTest, FirstContentCandidateUsesSuppliedOutputBoundary) {
+  RequestTiming timing;
+  timing.record_arrival(at_ms(0));
+  timing.record_queued(at_ms(10));
+  timing.record_scheduled(at_ms(20));
+
+  EXPECT_EQ(timing.first_content_candidate_ms(at_ms(60)), 40.0);
+  EXPECT_FALSE(timing.first_content_candidate_ms(at_ms(10)).has_value());
+
+  RequestTimingSnapshot upstream;
+  upstream.first_content_time_ms = {
+      45.0, true, false, RequestTimingReason::COMPLETE};
+  RequestTiming decode;
+  decode.restore_pd(upstream);
+  decode.record_queued(at_ms(100));
+  EXPECT_EQ(decode.first_content_candidate_ms(at_ms(130)), 45.0);
+
+  RequestTimingSnapshot without_prefill_content;
+  RequestTiming decode_from_receipt;
+  decode_from_receipt.restore_pd(without_prefill_content);
+  decode_from_receipt.record_queued(at_ms(100));
+  EXPECT_EQ(decode_from_receipt.first_content_candidate_ms(at_ms(130)), 30.0);
+}
+
+TEST(RequestTimingTest, FirstContentGetterReturnsOwnedConcurrentSnapshot) {
+  RequestTiming timing;
+  timing.record_queued(at_ms(10));
+  timing.record_scheduled(at_ms(20));
+  static_assert(std::is_same_v<decltype(std::declval<const RequestTiming&>()
+                                            .first_content_time()),
+                               std::optional<RequestTiming::TimePoint>>);
+
+  std::atomic_bool recording{false};
+  std::atomic_bool recorded{false};
+  std::optional<RequestTiming::TimePoint> observed;
+  std::thread reader([&] {
+    while (!recording.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    while (!recorded.load(std::memory_order_acquire)) {
+      observed = timing.first_content_time();
+      static_cast<void>(timing.snapshot(at_ms(100)));
+    }
+    observed = timing.first_content_time();
+  });
+  recording.store(true, std::memory_order_release);
+  timing.record_first_content_token(at_ms(60));
+  recorded.store(true, std::memory_order_release);
+  reader.join();
+
+  ASSERT_TRUE(observed.has_value());
+  EXPECT_EQ(*observed, at_ms(60));
+}
+
+TEST(RequestTimingTest, PdFirstContentStartsAtDecodeReceipt) {
+  RequestTimingSnapshot upstream;
+  upstream.prefill_time = {35.0, true, false, RequestTimingReason::COMPLETE};
+  RequestTiming decode;
+  decode.record_first_content_token(at_ms(80));
+  decode.restore_pd(upstream);
+  decode.record_queued(at_ms(100));
+  decode.record_first_content_token(at_ms(130));
+  const RequestTimingSample pd =
+      decode.snapshot(at_ms(200)).first_content_time_ms;
+  EXPECT_TRUE(pd.valid);
+  EXPECT_FALSE(pd.partial);
+  EXPECT_EQ(pd.milliseconds, 30.0);
 }
 
 TEST(RequestTimingTest, MissingInterruptedAndSingleTokenAreDistinct) {
@@ -271,6 +375,8 @@ TEST(RequestTimingProtoTest, RoundTripPreservesStagesButNotIngressAck) {
   sample.queued_time = {15.0, true, false, RequestTimingReason::COMPLETE};
   sample.prefill_time.reason = RequestTimingReason::UNKNOWN_BOUNDARY;
   sample.decode_time = {7.0, false, true, RequestTimingReason::INTERRUPTED};
+  sample.first_content_time_ms = {
+      45.0, true, false, RequestTimingReason::COMPLETE};
   sample.pd_handoff_accepted = true;
   proto::RequestPhaseTiming wire;
   request_timing_to_proto(sample, &wire);
@@ -283,6 +389,8 @@ TEST(RequestTimingProtoTest, RoundTripPreservesStagesButNotIngressAck) {
   EXPECT_FALSE(restored.decode_time.valid);
   EXPECT_FALSE(restored.pd_handoff_accepted);
   EXPECT_FALSE(request_timing_from_proto(nullptr).queued_time.valid);
+  EXPECT_EQ(restored.first_content_time_ms.milliseconds, 45.0);
+  EXPECT_TRUE(restored.first_content_time_ms.valid);
 }
 
 TEST(RequestTimingProtoTest, MalformedWireCannotClaimCompleteDuration) {

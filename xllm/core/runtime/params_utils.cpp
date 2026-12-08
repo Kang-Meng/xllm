@@ -160,10 +160,11 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
     for (const auto& pb_tensor : pb_seq_out.mm_embeddings().tensors()) {
       s.mm_embeddings.emplace_back(util::proto_to_torch(pb_tensor));
     }
-    s.speculative_token_stats.accepted_tokens =
-        pb_seq_out.speculative_token_stats().accepted_tokens();
-    s.speculative_token_stats.proposed_tokens =
-        pb_seq_out.speculative_token_stats().proposed_tokens();
+    if (pb_seq_out.has_speculative_token_stats()) {
+      s.speculative_token_stats = SpeculativeTokenStats{
+          pb_seq_out.speculative_token_stats().accepted_tokens(),
+          pb_seq_out.speculative_token_stats().proposed_tokens()};
+    }
     if (pb_seq_out.has_encoder_result()) {
       s.encoder_result = proto_to_encoder_result(pb_seq_out.encoder_result());
     }
