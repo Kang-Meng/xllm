@@ -189,6 +189,59 @@ TEST(CacheLayoutBuilderTest,
   }
 }
 
+TEST(CacheLayoutBuilderTest, EmptyPrefillDpShardVotesWithoutOpeningKvBatch) {
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {4, 2, 1, 8};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(2);
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache cache(shape,
+                                options,
+                                /*num_buffers=*/1,
+                                /*host_memory_bytes=*/0,
+                                caches);
+  ModelInputParams empty;
+  empty.meta.batch_forward_type = BatchForwardType::PREFILL;
+  PreparationProcessGroup group(/*rank=*/1,
+                                /*world_size=*/2,
+                                /*peer_prepared=*/false);
+  EXPECT_FALSE(cache.begin(empty,
+                           /*block_size=*/2,
+                           /*compute_stream=*/nullptr,
+                           /*expect_push=*/false,
+                           &group,
+                           /*empty_shard=*/true));
+  group.peer_prepared(true);
+  ASSERT_TRUE(cache.begin(empty,
+                          /*block_size=*/2,
+                          /*compute_stream=*/nullptr,
+                          /*expect_push=*/false,
+                          &group,
+                          /*empty_shard=*/true));
+
+  // The next real batch must be able to enter immediately on this replica.
+  ModelInputParams active = empty;
+  active.meta.num_sequences = 1;
+  active.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
+  active.attention.host.kv_seq_lens = {2};
+  active.attention.host.q_seq_lens = {2};
+  ASSERT_TRUE(cache.begin(active,
+                          /*block_size=*/2,
+                          /*compute_stream=*/nullptr,
+                          /*expect_push=*/false,
+                          &group));
+  EXPECT_EQ(group.allgather_count(), 3);
+  for (int64_t layer = 0; layer < 2; ++layer) {
+    ASSERT_TRUE(cache.synchronize_layer(layer));
+    caches[layer].get_k_cache()[1].fill_(layer + 1);
+  }
+  ASSERT_TRUE(cache.finish());
+  EXPECT_TRUE(cache.host_caches()[1].get_k_cache()[1].eq(2).all().item<bool>());
+}
+
 TEST(CacheLayoutBuilderTest,
      PrefillLayerwiseBuffersPreservePrefixAndChunkHistory) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -815,6 +868,68 @@ TEST(CacheLayoutBuilderTest, PrefillHostPoolSharesHistoryAcrossBatches) {
   }
   EXPECT_TRUE(first.finish());
   EXPECT_TRUE(second.finish());
+}
+
+TEST(CacheLayoutBuilderTest, ActivePrefillDpReplicasKeepIndependentHostBlocks) {
+  constexpr int32_t kDpSize = 2;
+  constexpr int32_t kRanksPerReplica = 2;
+  constexpr int32_t kWorldSize = kDpSize * kRanksPerReplica;
+  const KVCacheShape shape(KVCacheShapeDimensions{
+      .key_cache_shape = {4, 2, 1, 8},
+  });
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(2);
+  std::array<HostPoolProcessGroup::Exchange, kDpSize> exchanges;
+  std::array<std::future<bool>, kWorldSize> steps;
+  std::barrier<> written(kWorldSize);
+  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    steps[rank] = std::async(std::launch::async, [&, rank] {
+      const int32_t dp_rank = rank / kRanksPerReplica;
+      HostPoolProcessGroup host_group(rank % kRanksPerReplica,
+                                      exchanges[dp_rank]);
+      PreparationProcessGroup preparation_group(
+          rank, kWorldSize, /*peer_prepared=*/true);
+      std::vector<KVCache> caches;
+      PrefillLayerwiseKVCache cache(shape,
+                                    options,
+                                    /*num_buffers=*/1,
+                                    /*host_memory_bytes=*/0,
+                                    caches,
+                                    &host_group);
+      ModelInputParams params;
+      params.meta.batch_id = 1;
+      params.meta.batch_forward_type = BatchForwardType::PREFILL;
+      params.meta.num_sequences = 1;
+      params.attention.host.block_tables = torch::tensor({{1}}, torch::kInt32);
+      params.attention.host.kv_seq_lens = {2};
+      params.attention.host.q_seq_lens = {2};
+      bool ready = cache.begin(params,
+                               /*block_size=*/2,
+                               /*compute_stream=*/nullptr,
+                               /*expect_push=*/false,
+                               &preparation_group);
+      for (int64_t layer = 0; ready && layer < 2; ++layer) {
+        ready = cache.synchronize_layer(layer);
+        if (ready) {
+          caches[layer].get_k_cache()[1].fill_(10 * dp_rank + layer);
+        }
+      }
+      const bool saved = ready && cache.finish();
+      written.arrive_and_wait();
+      return saved &&
+             cache.owns_host_pool_restore() == (rank % kRanksPerReplica == 0) &&
+             cache.host_caches()[1]
+                 .get_k_cache()[1]
+                 .eq(10 * dp_rank + 1)
+                 .all()
+                 .item<bool>();
+    });
+  }
+  for (auto& step : steps) {
+    EXPECT_TRUE(step.get());
+  }
 }
 
 namespace {

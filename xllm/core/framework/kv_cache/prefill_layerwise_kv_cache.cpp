@@ -999,13 +999,21 @@ bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
                                     int64_t block_size,
                                     const Stream* compute_stream,
                                     bool expect_push,
-                                    ProcessGroup* preparation_group) {
-  const bool prepared = begin(params, block_size, compute_stream, expect_push);
+                                    ProcessGroup* preparation_group,
+                                    bool empty_shard) {
+  const bool prepared =
+      empty_shard
+          ? params.meta.batch_forward_type.no_decode() && !expect_push &&
+                !params.meta.requires_host_restore &&
+                !params.parallel.host_restore_rejected &&
+                params.parallel.layer_wise_load_synchronizer == nullptr &&
+                params.block_copy.swap_blocks.empty()
+          : begin(params, block_size, compute_stream, expect_push);
   if (preparation_group == nullptr || preparation_group->world_size() <= 1) {
     return prepared;
   }
-  auto cancel = folly::makeGuard([this, prepared]() {
-    if (prepared) {
+  auto cancel = folly::makeGuard([this, prepared, empty_shard]() {
+    if (prepared && !empty_shard) {
       cancel_preparation();
     }
   });
@@ -1024,7 +1032,7 @@ bool PrefillLayerwiseKVCache::begin(const ModelInputParams& params,
   if (all_prepared) {
     cancel.dismiss();
   } else {
-    LOG(ERROR) << "Prefill KV preparation rejected across TP ranks, batch_id="
+    LOG(ERROR) << "Prefill KV preparation rejected across ranks, batch_id="
                << params.meta.batch_id << ", rank=" << preparation_group->rank()
                << ", local_prepared=" << prepared;
   }

@@ -796,6 +796,11 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
     ForwardInput draft_prepared;
     auto output = run_worker_no_sync_impl(
         *impl_, input, *prepare_stream_, *compute_stream_, target_prepared);
+    // An instance-wide Prefill KV rejection returns no target embeddings,
+    // even on idle replicas that have no request IDs to report as failed.
+    if (!output.has_value() || !output->sample_output.embeddings.defined()) {
+      return output;
+    }
     auto draft_output = run_worker_no_sync_impl(*draft_impl_,
                                                 input,
                                                 *prepare_stream_,

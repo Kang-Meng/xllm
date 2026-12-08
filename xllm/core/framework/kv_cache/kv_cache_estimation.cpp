@@ -727,9 +727,6 @@ void init_standard_counts(const ModelArgs& model_args,
       << "no memory left for full-attention kv cache after reserving linear "
          "state cache";
   if (options.prefill_layerwise_num_buffers > 0) {
-    CHECK_EQ(options.dp_size, 1)
-        << "Prefill layerwise offload requires DP=1; empty DP shards are not "
-           "supported.";
     CHECK_EQ(kv_cache_cap->num_linear_attention_layers(), 0);
     CHECK_EQ(kv_cache_cap->kpool_tail_slot_size(), 0);
     const int64_t layers = kv_cache_cap->n_layers();

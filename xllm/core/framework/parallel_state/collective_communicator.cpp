@@ -641,9 +641,8 @@ void CollectiveCommunicator::create_process_groups(
     port += dp_group_count;
   }
 
-  // Standalone block-diffusion drafts use all CP x TP ranks for tensor
-  // parallelism within each DP domain. Prepare this group only when requested,
-  // preserving communicator resources and port windows for other workers.
+  // Standalone block-diffusion drafts and layerwise Prefill use the full
+  // CP x TP group within each DP replica.
   if (needs_tp_cp_group_) {
     if (normalized_cp_size == 1) {
       parallel_args_->tp_cp_group_ = tp_group_.get();
@@ -651,14 +650,16 @@ void CollectiveCommunicator::create_process_groups(
       parallel_args_->tp_cp_group_ = process_group_.get();
     } else {
       const int32_t tp_cp_size = world_size / dp_size;
-      tp_cp_group_ = create_process_group(global_rank,
-                                          world_size,
-                                          tp_cp_size,
-                                          port + global_rank / tp_cp_size + 1,
-                                          false,
-                                          host,
-                                          "tp_cp_group",
-                                          device);
+      const int32_t group_index = global_rank / tp_cp_size;
+      tp_cp_group_ = create_process_group(
+          global_rank,
+          world_size,
+          tp_cp_size,
+          port + group_index + 1,
+          false,
+          get_context_parallel_group_host(group_index * tp_cp_size, host),
+          "tp_cp_group",
+          device);
       parallel_args_->tp_cp_group_ = tp_cp_group_.get();
       port += dp_size;
     }

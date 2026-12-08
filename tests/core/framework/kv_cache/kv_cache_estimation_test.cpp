@@ -135,7 +135,8 @@ TEST(KVCacheEstimationTest,
   options.world_size = 2;
   EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
   options.prefill_layerwise_num_buffers = 1;
-  EXPECT_DEATH(estimate_kv_cache_capacity(args, options), "requires DP=1");
+  options.prefill_layerwise_host_memory_bytes = 0;
+  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
   EXPECT_EQ(prefill_layerwise_buffer_index(/*layer=*/0, /*buffers=*/0), 0);
   EXPECT_DEATH(prefill_layerwise_buffer_index(/*layer=*/1, /*buffers=*/0),
                "layer=1, buffers=0");

@@ -366,31 +366,41 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   std::optional<ModelInputParams> prefill_params;
   std::unique_ptr<Stream> prefill_stream;
   if (prefill_layerwise_kv_cache_ != nullptr) {
-    // One batch-sized copy per prefill step lets the two fields below be
-    // overridden without mutating the caller's params for the duration of the
-    // forward; begin() itself takes the params by const reference.
-    prefill_params.emplace(input.input_params);
-    ModelInputParams& model_params = *prefill_params;
-    prefill_stream = device_.current_stream();
-    // Keep the Stream wrapper alive across model forward; the manager only
-    // borrows it while the current batch runs.
+    const ParallelArgs& parallel_args = context_.get_parallel_args();
+    const bool has_dp = parallel_args.dp_size() > 1;
+    const bool empty_shard =
+        has_dp && input.input_params.meta.num_sequences == 0;
+    // MoE collectives may span DP replicas, including dummy ranks. Agree on
+    // execution before starting forward or publishing a PUSH from any replica.
+    ProcessGroup* preparation_group =
+        has_dp ? parallel_args.process_group_ : parallel_args.tp_cp_group_;
+    CHECK(!has_dp || preparation_group != nullptr);
+    if (!empty_shard) {
+      // Use the layerwise load synchronizer without modifying the input.
+      prefill_params.emplace(input.input_params);
+      // The cache borrows the compute stream for the lifetime of this batch.
+      prefill_stream = device_.current_stream();
+    }
     if (!prefill_layerwise_kv_cache_->begin(
-            model_params,
+            input.input_params,
             options_.block_size(),
             prefill_stream.get(),
             /*expect_push=*/!input.transfer_kv_infos.empty(),
-            context_.get_parallel_args().tp_cp_group_)) {
+            preparation_group,
+            empty_shard)) {
       LOG(ERROR) << "Failed to prepare prefill layerwise KV, batch_id="
-                 << model_params.meta.batch_id;
-      return make_failed_output(model_params.embedding.request_ids, {});
+                 << input.input_params.meta.batch_id;
+      return make_failed_output(input.input_params.embedding.request_ids, {});
     }
-    model_params.parallel.layers_per_event = 1;
-    model_params.parallel.layer_wise_load_synchronizer =
-        prefill_layerwise_kv_cache_;
-    forward_params = &model_params;
+    if (prefill_params.has_value()) {
+      prefill_params->parallel.layers_per_event = 1;
+      prefill_params->parallel.layer_wise_load_synchronizer =
+          prefill_layerwise_kv_cache_;
+      forward_params = &*prefill_params;
+    }
   }
   auto abort_prefill = folly::makeGuard([&]() {
-    if (prefill_layerwise_kv_cache_ == nullptr) {
+    if (!prefill_params.has_value()) {
       return;
     }
 #if defined(USE_NPU) || defined(USE_MLU)
@@ -448,7 +458,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   }
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, *forward_params);
-  if (prefill_layerwise_kv_cache_ != nullptr) {
+  if (prefill_params.has_value()) {
 #if defined(USE_NPU) || defined(USE_MLU)
     if (!model_output.hidden_states.defined() &&
         !model_output.draft_token_ids.defined() &&

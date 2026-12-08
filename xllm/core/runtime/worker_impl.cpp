@@ -746,7 +746,7 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         << "Prefill layerwise KV preparation requires a TP x CP process group.";
     ProcessGroup* host_group = parallel_args_.tp_cp_group_;
     if (options_.enable_offline_inference() ||
-        parallel_args_.world_size() == 1) {
+        parallel_args_.world_size() == parallel_args_.dp_size()) {
       host_group = nullptr;
     }
     prefill_layerwise_kv_cache_ = std::make_shared<PrefillLayerwiseKVCache>(
@@ -759,6 +759,18 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         parallel_args_.kv_split_size_effective(),
         parallel_args_.kv_split_rank(),
         /*enable_host_restore=*/options_.host_cache_enabled());
+    if (parallel_args_.dp_size() > 1 &&
+        options_.max_host_memory_utilization() > 0.0) {
+      // The canonical Host arena is budgeted from current cgroup usage.
+      // Account for every DP replica's pinned layerwise pool first.
+      ProcessGroup* group = parallel_args_.process_group_;
+      CHECK(group != nullptr);
+      torch::Tensor allocated = torch::ones(
+          {1},
+          torch::TensorOptions().dtype(torch::kInt64).device(group->device()));
+      group->allreduce(allocated);
+      CHECK_EQ(allocated.item<int64_t>(), group->world_size());
+    }
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
     const auto state_specs = model_request_state_specs(

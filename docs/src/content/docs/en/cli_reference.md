@@ -79,7 +79,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `enable_prefix_cache` | `bool` | `true` | Whether to enable prefix cache in the block manager. See [Prefix Cache](/en/features/prefix_cache/). |
 | `enable_in_batch_prefix_cache` | `bool` | `false` | Whether to cache admitted prefill full blocks into the prefix cache so that later requests in the same batch can share them. |
 | `max_linear_state_cache_slots` | `int64` | `0` | Maximum number of active linear-attention state cache slots. `0` derives an automatic capacity from the available KV Cache budget. |
-| `prefill_layerwise_num_buffers` | `int32` | `0` | Number of shared device KV buffers for layers after the dedicated layer-0 buffer. A positive value enables layerwise offload for supported NPU TORCH `glm_moe_dsa` Prefill deployments with PD `PUSH` and `dp_size=1`. |
+| `prefill_layerwise_num_buffers` | `int32` | `0` | Number of shared device KV buffers for layers after the dedicated layer-0 buffer. A positive value enables layerwise offload for supported NPU TORCH `glm_moe_dsa` Prefill deployments with PD `PUSH`. Each DP replica maintains its own layerwise Host pools. |
 | `prefill_layerwise_host_memory_gb` | `double` | `0.0` | Cap in GiB on the layerwise Host KV data pool visible to each Prefill worker. `0` derives the block count from the device KV budget and applies no Host cap. A positive value reduces the block count when needed to fit the Host cap. |
 | `xxh3_128bits_seed` | `uint32` | `1024` | Default XXH3 128-bit hash seed. |
 | `phy_page_granularity_size` | `int64` | `2097152` | Granularity size of one physical page in bytes, default 2 MiB, for continuous KV Cache. |

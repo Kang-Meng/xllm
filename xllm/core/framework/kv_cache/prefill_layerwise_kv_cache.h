@@ -118,13 +118,15 @@ class PrefillLayerwiseKVCache final : public LayerSynchronizer {
              int64_t block_size,
              const Stream* compute_stream,
              bool expect_push = false);
-  // Every participating rank calls this before model/PUSH execution. A peer
-  // rejection cancels only scratch preparation and retains usable Host data.
+  // Every forward rank votes before model/PUSH execution. An empty DP shard
+  // participates in the vote without starting a local KV batch. A peer
+  // rejection cancels scratch preparation and retains usable Host data.
   bool begin(const ModelInputParams& params,
              int64_t block_size,
              const Stream* compute_stream,
              bool expect_push,
-             ProcessGroup* preparation_group);
+             ProcessGroup* preparation_group,
+             bool empty_shard = false);
   void register_host_restore(uint64_t batch_id,
                              const std::vector<BlockTransferInfo>& transfers);
   void publish_host_restore_layer(uint64_t batch_id, int64_t layer);
