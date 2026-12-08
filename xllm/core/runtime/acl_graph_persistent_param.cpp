@@ -880,12 +880,50 @@ void GraphPersistentParam::update_tokens(const torch::Tensor& tokens,
   CHECK(graph_tokens.defined()) << "graph tokens must be defined";
   CHECK_GE(graph_tokens.size(0), static_cast<int64_t>(actual_num_tokens))
       << "graph token override is shorter than actual decode tokens";
-  if (actual_num_tokens > 0) {
-    persistent_tokens_.slice(/*dim=*/0, /*start=*/0, /*end=*/actual_num_tokens)
-        .copy_(graph_tokens.slice(/*dim=*/0,
-                                  /*start=*/0,
-                                  /*end=*/actual_num_tokens),
-               /*non_blocking=*/true);
+  const auto& draft_tokens = params.graph.spec_verify_draft_token_sources;
+  int64_t spec_width = 0;
+  if (!draft_tokens.empty()) {
+    // The worker can defer token materialization until the graph input copy.
+    // This applies to both operator-owned and legacy attention plans.
+    CHECK(params.is_spec_verify)
+        << "deferred draft tokens require speculative verification, width="
+        << params.meta.q_max_seq_len;
+    CHECK(params.meta.batch_forward_type.is_chunked_prefill())
+        << "deferred draft tokens require chunked-prefill verification, width="
+        << params.meta.q_max_seq_len;
+    CHECK(params.graph.input_tokens_override.defined())
+        << "speculative verify graph update requires token inputs";
+    CHECK_EQ(params.graph.input_tokens_override.dim(), 1)
+        << "speculative verify token inputs must be flat";
+    spec_width = params.meta.q_max_seq_len;
+    CHECK_GT(spec_width, 0) << "speculative verify width must be positive";
+    CHECK_GT(params.meta.num_sequences, 0)
+        << "speculative verify batch size must be positive";
+    CHECK_EQ(params.graph.input_tokens_override.numel(),
+             static_cast<int64_t>(params.meta.num_sequences) * spec_width)
+        << "speculative verify tokens must use compact [batch, width] layout";
+    CHECK_EQ(graph_tokens.numel(), actual_num_tokens)
+        << "speculative verify token count mismatch for width " << spec_width;
+    CHECK_EQ(static_cast<int64_t>(draft_tokens.size()) + 1, spec_width)
+        << "speculative verify width must match one anchor plus the draft "
+           "columns";
+    for (size_t step = 0; step < draft_tokens.size(); ++step) {
+      const torch::Tensor& source = draft_tokens[step];
+      CHECK(source.defined()) << "missing draft token source for step " << step;
+      CHECK_EQ(source.numel(), params.meta.num_sequences)
+          << "draft token source must have one token per sequence, step "
+          << step;
+    }
+  }
+  if (kernel::npu::tilelang::has_spec_verify_token_update_specialization(
+          spec_width)) {
+    kernel::npu::tilelang::spec_verify_token_update(
+        graph_tokens, draft_tokens, persistent_tokens_, spec_width);
+  } else if (actual_num_tokens > 0) {
+    auto graph_input = persistent_tokens_.narrow(0, 0, actual_num_tokens);
+    graph_input.copy_(graph_tokens.narrow(0, 0, actual_num_tokens),
+                      /*non_blocking=*/true);
+    mtp_async::materialize_speculative_verify_tokens(graph_input, draft_tokens);
   }
   if (padded_num_tokens > actual_num_tokens) {
     zero_tensor_tail(persistent_tokens_,
@@ -912,25 +950,7 @@ void GraphPersistentParam::update_spec_verify_inputs(
   CHECK_EQ(total_tokens, batch_size * spec_width);
   CHECK_EQ(padded_num_tokens, total_tokens);
 
-  const bool fused_token_update =
-      params.graph.spec_verify_draft_token_sources.size() + 1 ==
-          static_cast<size_t>(spec_width) &&
-      std::all_of(params.graph.spec_verify_draft_token_sources.begin(),
-                  params.graph.spec_verify_draft_token_sources.end(),
-                  [batch_size](const torch::Tensor& source) {
-                    return source.defined() && source.numel() == batch_size;
-                  }) &&
-      kernel::npu::tilelang::has_spec_verify_token_update_specialization(
-          spec_width);
-  if (fused_token_update) {
-    kernel::npu::tilelang::spec_verify_token_update(
-        graph_tokens,
-        params.graph.spec_verify_draft_token_sources,
-        persistent_tokens_,
-        spec_width);
-  } else {
-    persistent_tokens_.narrow(0, 0, total_tokens).copy_(graph_tokens, true);
-  }
+  update_tokens(graph_tokens, params, padded_num_tokens, padded_num_tokens);
   if (scope == SpecVerifyInputUpdateScope::TOKENS_ONLY) {
     return;
   }

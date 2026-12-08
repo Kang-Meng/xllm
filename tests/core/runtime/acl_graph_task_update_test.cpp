@@ -43,6 +43,7 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/kernels/ops_api.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
@@ -52,6 +53,7 @@ limitations under the License.
 #include "core/platform/npu/acl_graph_task_update_context.h"
 #include "core/platform/stream.h"
 #include "core/runtime/acl_graph_executor_impl.h"
+#include "core/runtime/acl_graph_persistent_param.h"
 #include "core/runtime/base_executor_impl.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/options.h"
@@ -1510,6 +1512,62 @@ TEST_F(AclGraphTaskUpdateTest,
                               /*atol=*/1e-2));
 }
 
+TEST_F(AclGraphTaskUpdateTest, SpecVerifyTokenUpdateWritesEachSequence) {
+  constexpr int32_t kNumSequences = 2;
+  constexpr int32_t kFirstAnchor = 50;
+  constexpr int32_t kSecondAnchor = 60;
+  constexpr uint32_t kPaddingTokens = 2;
+  const auto token_options = torch::dtype(torch::kInt32).device(*device_);
+  const auto draft_options = torch::dtype(torch::kInt64).device(*device_);
+  npu::GraphPersistentParam persistent_param(model_args_, *device_, options_);
+
+  for (const int32_t spec_width : {3, 6}) {
+    SCOPED_TRACE(spec_width);
+    const bool has_specialization =
+        kernel::npu::tilelang::has_spec_verify_token_update_specialization(
+            spec_width);
+    ASSERT_EQ(has_specialization, spec_width == 6);
+    const uint32_t actual_num_tokens =
+        static_cast<uint32_t>(kNumSequences * spec_width);
+    const uint32_t padded_num_tokens = actual_num_tokens + kPaddingTokens;
+    std::vector<int32_t> skeleton_tokens(actual_num_tokens, 0);
+    skeleton_tokens[0] = kFirstAnchor;
+    skeleton_tokens[spec_width] = kSecondAnchor;
+
+    ModelInputParams params;
+    params.is_spec_verify = true;
+    params.meta.batch_forward_type =
+        BatchForwardType(BatchForwardType::CHUNKED_PREFILL);
+    params.meta.num_sequences = kNumSequences;
+    params.meta.q_max_seq_len = spec_width;
+    params.graph.input_tokens_override =
+        torch::tensor(skeleton_tokens, token_options);
+    auto& draft_tokens = params.graph.spec_verify_draft_token_sources;
+    draft_tokens.reserve(spec_width - 1);
+
+    std::vector<int32_t> expected_tokens = skeleton_tokens;
+    expected_tokens.resize(padded_num_tokens, 0);
+    for (int32_t column = 1; column < spec_width; ++column) {
+      const int32_t first_proposal = 100 + column;
+      const int32_t second_proposal = 200 + column;
+      draft_tokens.emplace_back(
+          torch::tensor({first_proposal, second_proposal}, draft_options));
+      expected_tokens[column] = first_proposal;
+      expected_tokens[spec_width + column] = second_proposal;
+    }
+
+    const auto graph_tokens =
+        persistent_param.persistent_tokens(padded_num_tokens);
+    graph_tokens.fill_(-1);
+    persistent_param.update_tokens(params.graph.input_tokens_override,
+                                   params,
+                                   actual_num_tokens,
+                                   padded_num_tokens);
+    EXPECT_TRUE(torch::equal(graph_tokens.cpu(),
+                             torch::tensor(expected_tokens, torch::kInt32)));
+  }
+}
+
 TEST_F(AclGraphTaskUpdateTest,
        PagedAttentionSpecVerifyUpdatesLengthsWithoutRecapturing) {
   ExecutionConfig::get_instance().enable_fia_decode(false);
@@ -1530,12 +1588,16 @@ TEST_F(AclGraphTaskUpdateTest,
     input.input_params.attention.device.block_tables =
         input.input_params.attention.host.block_tables.to(*device_);
     setup_spec_verify_input(input, /*num_sequences=*/1, spec_width);
+    constexpr int32_t kAnchorToken = 50;
+    input.token_ids.fill_(kAnchorToken);
     input.input_params.graph.input_tokens_override = input.token_ids;
     input.input_params.graph.spec_verify_source_addresses_stable = true;
     auto graph_cache = create_hybrid_kv_caches();
     auto executor = std::make_unique<npu::AclGraphExecutorImpl>(
         pa_model.get(), model_args_, *device_, options_);
     auto& params = input.input_params;
+    const auto draft_options = torch::dtype(torch::kInt64).device(*device_);
+    int32_t replay_index = 0;
     for (const int32_t context_length : {16, 127, 128, 129, 248, 16}) {
       SCOPED_TRACE("context_length=" + std::to_string(context_length));
       std::vector<int32_t> lengths;
@@ -1569,13 +1631,30 @@ TEST_F(AclGraphTaskUpdateTest,
       const int32_t accepted = context_length % 2 == 0 ? 1 : spec_width;
       params.num_accepted_tokens_host = {accepted};
       params.num_accepted_tokens.fill_(accepted);
+      // The worker can leave proposal columns to be materialized by replay.
+      // Keep the skeleton and source addresses stable but change the proposals.
+      auto& draft_tokens = params.graph.spec_verify_draft_token_sources;
+      draft_tokens.clear();
+      draft_tokens.reserve(spec_width - 1);
+      std::vector<int32_t> expected_tokens;
+      expected_tokens.reserve(spec_width);
+      expected_tokens.emplace_back(kAnchorToken);
+      for (int32_t column = 1; column < spec_width; ++column) {
+        const int32_t proposal = 100 + replay_index * spec_width + column;
+        draft_tokens.emplace_back(torch::full({1}, proposal, draft_options));
+        expected_tokens.emplace_back(proposal);
+      }
+      ++replay_index;
       // Both runs start with identical recurrent and KV states. Compare the
       // full attention output and accepted-token state transition together.
       auto eager_cache = clone_kv_caches(graph_cache);
       const auto actual =
           executor->run(input.token_ids, input.positions, graph_cache, params);
       const auto expected = pa_model->forward(
-          input.token_ids, input.positions, eager_cache, params);
+          torch::tensor(expected_tokens, input.token_ids.options()),
+          input.positions,
+          eager_cache,
+          params);
       ASSERT_TRUE(pa_model->saw_paged_attention_graph_task());
       ASSERT_EQ(pa_model->capture_forward_count(), 1)
           << "KV length changes must update the PA task, not capture a variant";
