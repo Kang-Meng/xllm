@@ -455,16 +455,20 @@ TEST(DFlashAsyncInputBuilderTest, ContextKvRejectsNonPositiveBlockSize) {
 TEST(DFlashAsyncInputBuilderTest,
      MultiTableContextAndDraftUseCircularSwaSlots) {
   constexpr int64_t kBlockSize = 4;
-  const std::vector<torch::Tensor> multi_block_tables = {
-      torch::tensor({{7, 3}, {7, 3}}, torch::kInt32),
-      torch::tensor({{11, 17, 23}, {11, 17, 23}}, torch::kInt32)};
+  TypedBlockTables typed_block_tables;
+  typed_block_tables.set(BlockType::SWA,
+                         torch::tensor({{7, 3}, {7, 3}}, torch::kInt32));
+  typed_block_tables.set(
+      BlockType::KV,
+      torch::tensor({{11, 17, 23}, {11, 17, 23}}, torch::kInt32));
   const DraftCacheBlockTable table =
       prepare_draft_cache_block_table(torch::Tensor(),
-                                      multi_block_tables,
+                                      typed_block_tables,
                                       /*num_sequences=*/2,
                                       torch::Device(torch::kCPU));
   ASSERT_TRUE(table.is_circular);
-  EXPECT_TRUE(torch::equal(table.blocks, multi_block_tables.front()));
+  EXPECT_TRUE(
+      torch::equal(table.blocks, typed_block_tables.at(BlockType::SWA)));
   const torch::Tensor bases = torch::tensor({6, 7}, torch::kLong);
   const torch::Tensor tokens =
       torch::tensor({{10, 11, -1, -1}, {20, 21, 22, -1}}, torch::kLong);
@@ -493,17 +497,19 @@ TEST(DFlashAsyncInputBuilderTest,
 }
 
 TEST(DFlashAsyncInputBuilderTest, MultiTableIgnoresPaddedBatchRows) {
-  std::vector<torch::Tensor> multi_block_tables = {
-      torch::tensor({{7, 3}, {-1, -1}}, torch::kInt32),
-      torch::tensor({{11}, {-1}}, torch::kInt32)};
+  TypedBlockTables typed_block_tables;
+  typed_block_tables.set(BlockType::SWA,
+                         torch::tensor({{7, 3}, {-1, -1}}, torch::kInt32));
+  typed_block_tables.set(BlockType::KV,
+                         torch::tensor({{11}, {-1}}, torch::kInt32));
   DraftCacheBlockTable table = prepare_draft_cache_block_table(
-      torch::Tensor(), multi_block_tables, 1, torch::Device(torch::kCPU));
+      torch::Tensor(), typed_block_tables, 1, torch::Device(torch::kCPU));
   EXPECT_EQ(table.blocks.size(0), 1);
   torch::Tensor tokens = torch::tensor({{0, -1, 42}}, torch::kLong);
   torch::Tensor bases = torch::tensor({7}, torch::kLong);
   ContextKvInputs context = prepare_context_kv(tokens, bases, table, 4);
   EXPECT_TRUE(torch::equal(context.slots, torch::tensor({15, -1, -1})));
-  EXPECT_EQ(multi_block_tables.front().size(0), 2);
+  EXPECT_EQ(typed_block_tables.at(BlockType::SWA).size(0), 2);
 }
 
 TEST(DFlashAsyncInputBuilderTest, SingleTableKeepsLinearAddressing) {

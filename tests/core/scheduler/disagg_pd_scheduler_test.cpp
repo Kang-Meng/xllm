@@ -132,17 +132,22 @@ class FakeEngine final : public Engine {
              int32_t embedding_blocks = 0,
              bool enable_linear_state = false) {
     BlockManagerPool::Options options;
-    options.num_blocks(num_blocks)
-        .block_size(block_size)
+    options.num_blocks(static_cast<uint32_t>(num_blocks))
+        .kv_block_size(block_size)
         .enable_prefix_cache(true)
         .enable_disagg_pd(true)
-        .num_speculative_tokens(num_speculative_tokens)
-        .num_embedding_blocks(embedding_blocks == 0 ? num_blocks
-                                                    : embedding_blocks);
+        .num_speculative_tokens(static_cast<uint32_t>(num_speculative_tokens));
+    options.kv_block_size(block_size);
+    options.block_pools()[BlockType::KV] = static_cast<uint32_t>(num_blocks);
+    if (num_speculative_tokens > 0) {
+      const uint32_t emb_blocks = static_cast<uint32_t>(
+          embedding_blocks == 0 ? num_blocks : embedding_blocks);
+      options.block_pools()[BlockType::EMBEDDING] = emb_blocks;
+    }
     if (enable_linear_state) {
-      options.enable_linear_state(true)
-          .linear_state_num_slots(num_blocks)
-          .instance_is_decode(true);
+      options.instance_is_decode(true);
+      options.block_pools()[BlockType::LINEAR] =
+          static_cast<uint32_t>(num_blocks);
       model_args_.model_type("qwen3_5")
           .num_speculative_tokens(num_speculative_tokens)
           .layer_types({"linear_attention"});
@@ -1271,7 +1276,7 @@ TEST(DisaggPDSchedulerTest, MtpFirstGenerationStoresBootstrapThenQueues) {
   Sequence* sequence = request->sequences()[0].get();
   ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
-  ASSERT_GE(sequence->get_embedding_block_id(), 0);
+  ASSERT_GE(sequence->last_block_id(BlockType::EMBEDDING), 0);
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
   torch::Tensor embedding = torch::tensor({1.0f, 2.0f});
@@ -1296,17 +1301,16 @@ TEST(DisaggPDSchedulerTest, V41DecodePrefixHitWaitsForSwaHandoff) {
     SCOPED_TRACE(pull_succeeds);
     BlockManagerPool::Options cache_options;
     cache_options.num_blocks(128)
-        .block_size(128)
-        .sliding_window_size(512)
-        .swa_blocks_per_seq(5)
-        .swa_num_blocks(64)
-        .max_tokens_per_batch(2048)
-        .max_seqs_per_batch(4)
-        .swa_block_size(128)
-        .manager_types({1, 0})
+        .kv_block_size(128)
         .enable_prefix_cache(true)
         .enable_disagg_pd(true)
         .instance_is_decode(true);
+    cache_options.kv_block_size(128);
+    cache_options.block_pools()[BlockType::KV] = 128;
+    cache_options.swa_block_size(128)
+        .sliding_window_size(512)
+        .swa_blocks_per_seq(5);
+    cache_options.block_pools()[BlockType::SWA] = 64;
     FakeEngine engine(cache_options);
     ModelArgs args;
     args.model_type("deepseek_v41").window_size(512);
@@ -1399,7 +1403,7 @@ TEST(DisaggPDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
 
   BlockManager::Options swa_options;
-  swa_options.num_blocks(8).block_size(2);
+  swa_options.num_blocks(8).kv_block_size(2);
   BlockManagerImpl swa_manager(swa_options);
   std::vector<Block> live_swa_blocks = swa_manager.allocate(2);
   const std::vector<uint64_t> live_swa_ids = {
@@ -1458,7 +1462,8 @@ TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
   Sequence* sequence = request->sequences()[0].get();
   ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
   sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
-  const int32_t local_linear_state_id = sequence->get_linear_state_slot_id();
+  const int32_t local_linear_state_id =
+      sequence->last_block_id(BlockType::LINEAR);
   ASSERT_GE(local_linear_state_id, 0);
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
@@ -2060,7 +2065,7 @@ TEST(DisaggPDSchedulerTest, LocalFailureReturnsDecodeReservation) {
   ASSERT_EQ(decode.try_admit(remote), DecodeAdmissionResult::ADMITTED);
   remote->state().pd_reservation_id = "reservation";
   ASSERT_TRUE(decode.decode_schedule(remote, "prefill"));
-  ASSERT_GE(remote->sequences()[0]->get_embedding_block_id(), 0);
+  ASSERT_GE(remote->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
 
   ReservationService service(&decode);
   brpc::Server server;
@@ -2088,7 +2093,7 @@ TEST(DisaggPDSchedulerTest, LocalFailureReturnsDecodeReservation) {
   EXPECT_EQ(service.calls, 1);
   EXPECT_EQ(pool->num_used_blocks()[0], 0u);
   EXPECT_EQ(pool->num_free_blocks(), free_before);
-  EXPECT_EQ(remote->sequences()[0]->get_embedding_block_id(), -1);
+  EXPECT_EQ(remote->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
   EXPECT_EQ(first_cache_size(*pool), 0u);
   server.Stop(0);
   server.Join();
@@ -2461,7 +2466,7 @@ TEST_F(ReservationTest, UnlinkedDecodeReleasesAcceptedQueuedReservation) {
   EXPECT_FALSE(prefill.has_channel(local->request_id()));
   EXPECT_TRUE(prefill.running_requests().empty());
   EXPECT_EQ(pool->num_used_blocks()[0], 0u);
-  EXPECT_EQ(remote->sequences()[0]->get_embedding_block_id(), -1);
+  EXPECT_EQ(remote->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
 }
 
 TEST_F(ReservationTest, LostConfirmationRetriesWithoutDoubleFree) {
@@ -2519,8 +2524,9 @@ TEST_F(ReservationTest, ReleaseNeverConsumesAnotherReservation) {
   EXPECT_DOUBLE_EQ(reservations->get_value(), 1.0);
   auto replacement = reserve("req", "replacement");
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
-  EXPECT_GE(replacement->sequences()[0]->get_embedding_block_id(), 0);
-  EXPECT_GE(other->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(replacement->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+            0);
+  EXPECT_GE(other->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_TRUE(decode_.release_reservation("other", "reservation"));
   EXPECT_TRUE(decode_.release_reservation("req", "replacement"));
   EXPECT_TRUE(decode_.reservations_empty());
@@ -2699,9 +2705,10 @@ TEST_F(ReservationTest, UnlinkClearsOnlyMatchingReservationMetrics) {
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
   // An unlinked waiting request must not block retries while still alive.
   auto replacement = reserve(/*id=*/"req", /*identity=*/"replacement");
-  EXPECT_GE(first->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(first->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
-  EXPECT_GE(replacement->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(replacement->sequences()[0]->last_block_id(BlockType::EMBEDDING),
+            0);
   EXPECT_TRUE(decode_.release_reservation("req", "replacement"));
   engine_.block_manager_pool()->deallocate(first.get());
   EXPECT_TRUE(decode_.release_reservation("other", "other_reservation"));
@@ -2738,7 +2745,7 @@ TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
   EXPECT_DOUBLE_EQ(reservations->get_value(), 0.0);
   EXPECT_DOUBLE_EQ(ingress->get_value(), 1.0);
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
-  EXPECT_GE(request->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(request->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   std::shared_ptr<Request> queued;
   ASSERT_TRUE(decode_.pop_decode_request_for_test(&queued));
   EXPECT_EQ(queued, request);
@@ -2769,7 +2776,7 @@ TEST(DisaggPDSchedulerTest, FullFirstGenerationQueueRollsBackOnlyTarget) {
   auto* pool = engine.block_manager_pool();
   const auto used_with_blocker = pool->num_used_blocks();
   const int32_t blocker_embedding =
-      blocker->sequences()[0]->get_embedding_block_id();
+      blocker->sequences()[0]->last_block_id(BlockType::EMBEDDING);
 
   auto request = make_request({1, 2, 3, 4});
   request->state().pd_reservation_id = "reservation";
@@ -2787,11 +2794,11 @@ TEST(DisaggPDSchedulerTest, FullFirstGenerationQueueRollsBackOnlyTarget) {
   EXPECT_TRUE(decode.reservations_empty());
   EXPECT_EQ(decode.cancel_request(cancellation),
             proto::CancelRequestResponse::NOT_FOUND);
-  EXPECT_EQ(request->sequences()[0]->get_embedding_block_id(), -1);
+  EXPECT_EQ(request->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
   EXPECT_EQ(request->sequences()[0]->kv_state().num_blocks(BlockType::KV), 0u);
   // Restored prompt KV may remain in the evictable prefix cache.
   EXPECT_EQ(pool->num_used_blocks(), used_with_blocker);
-  EXPECT_EQ(blocker->sequences()[0]->get_embedding_block_id(),
+  EXPECT_EQ(blocker->sequences()[0]->last_block_id(BlockType::EMBEDDING),
             blocker_embedding);
   std::shared_ptr<Request> queued;
   ASSERT_TRUE(decode.pop_decode_request_for_test(&queued));
@@ -2858,7 +2865,7 @@ TEST(DisaggPDSchedulerTest, CancelAfterHandoffUsesSchedulerAndOneTerminal) {
   EXPECT_EQ(queued_cancellations.front(), request);
   cancellation_queue->submit(std::move(queued_cancellations.front()));
   EXPECT_FALSE(request->cancelled());
-  EXPECT_GE(request->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(request->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   decode.step(absl::ZeroDuration());
   decode.wait_responses();
   EXPECT_TRUE(request->cancelled());
@@ -2925,7 +2932,7 @@ TEST_F(ReservationTest, RejectedAllocationRollsBackWithoutReservation) {
   EXPECT_NE(decode_.try_admit(rejected), DecodeAdmissionResult::ADMITTED);
   EXPECT_EQ(pool->num_free_blocks(), free_before);
   EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{0, 0}));
-  EXPECT_EQ(rejected->sequences()[0]->get_embedding_block_id(), -1);
+  EXPECT_EQ(rejected->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
   EXPECT_TRUE(decode_.reservations_empty());
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
 }
@@ -2973,7 +2980,7 @@ TEST_P(ChunkReservationTest,
   entered.get();
   EXPECT_EQ(service_.calls, 0);
   EXPECT_FALSE(decode_.reservations_empty());
-  EXPECT_GE(remote->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(remote->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   push.setValue(std::vector<KVTransferTaskResult>{});
   step.get();
   auto blocker = make_request(std::vector<int32_t>(12, 99), "blocker");
@@ -3011,8 +3018,8 @@ TEST_F(ReservationTest, BudgetFailureReleasesOnlyTarget) {
   EXPECT_TRUE(prefill.prepare()[0].empty());
   prefill.wait_notifications();
   EXPECT_EQ(service_.released, 1);
-  EXPECT_EQ(remote->sequences()[0]->get_embedding_block_id(), -1);
-  EXPECT_GE(other->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_EQ(remote->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
+  EXPECT_GE(other->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_TRUE(decode_.release_reservation("other", "reservation"));
   EXPECT_TRUE(decode_.reservations_empty());
 }
@@ -3033,11 +3040,11 @@ TEST_F(ReservationTest, DuplicateAdmissionRollsBackUncomputedResources) {
       MULTI_GAUGE_scheduler_queue_requests.get_stats({"pd_reservation", "0"});
   ASSERT_NE(reservations, nullptr);
   EXPECT_DOUBLE_EQ(reservations->get_value(), 1.0);
-  EXPECT_EQ(duplicate->sequences()[0]->get_embedding_block_id(), -1);
+  EXPECT_EQ(duplicate->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
   EXPECT_EQ(embedding->num_used_blocks(), embedding_used - 1);
   EXPECT_EQ(engine_.block_manager_pool()->num_blocks_in_prefix_cache(),
             (std::vector<size_t>{0, 0}));
-  EXPECT_GE(original->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(original->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_TRUE(decode_.release_reservation("req", "reservation"));
 
   // Handoff removes the waiting entry but must still reject the active ID.
@@ -3048,7 +3055,7 @@ TEST_F(ReservationTest, DuplicateAdmissionRollsBackUncomputedResources) {
   ASSERT_EQ(decode_.try_admit(handed_off_duplicate),
             DecodeAdmissionResult::ADMITTED);
   EXPECT_FALSE(decode_.decode_schedule(handed_off_duplicate, "prefill"));
-  EXPECT_GE(handed_off->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(handed_off->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_FALSE(decode_.release_reservation("req", "reservation"));
 
   // An expired cancellation entry must not reject a new request with that ID.
@@ -3059,7 +3066,7 @@ TEST_F(ReservationTest, DuplicateAdmissionRollsBackUncomputedResources) {
   queued.reset();
   handed_off.reset();
   auto retry = reserve(/*id=*/"req", /*identity=*/"retry");
-  EXPECT_GE(retry->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_GE(retry->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_TRUE(decode_.release_reservation("req", "retry"));
 }
 TEST(DisaggPDSchedulerTest, MtpExhaustionRollsBackKvReservation) {
@@ -3077,7 +3084,7 @@ TEST(DisaggPDSchedulerTest, MtpExhaustionRollsBackKvReservation) {
   const auto free_before = pool->num_free_blocks();
   auto rejected = make_request({11, 12, 13, 14}, "rejected");
   EXPECT_NE(decode.try_admit(rejected), DecodeAdmissionResult::ADMITTED);
-  EXPECT_EQ(rejected->sequences()[0]->get_embedding_block_id(), -1);
+  EXPECT_EQ(rejected->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
   EXPECT_EQ(pool->num_free_blocks(), free_before);
   EXPECT_EQ(pool->num_used_blocks()[0], 2u);
   EXPECT_EQ(first_cache_size(*pool), 0u);
@@ -3236,17 +3243,14 @@ TEST(DisaggPDSchedulerTest,
   FakeEngine engine(/*num_blocks=*/128, /*block_size=*/128);
   BlockManagerPool::Options options;
   options.num_blocks(128)
-      .block_size(128)
-      .manager_types({1, 0})
-      .swa_block_size(128)
-      .sliding_window_size(128)
-      .swa_blocks_per_seq(2)
-      .swa_num_blocks(128)
-      .max_tokens_per_batch(512)
-      .max_seqs_per_batch(8)
+      .kv_block_size(128)
       .num_speculative_tokens(5)
-      .num_embedding_blocks(16)
       .enable_prefix_cache(false);
+  options.kv_block_size(128);
+  options.block_pools()[BlockType::KV] = 128;
+  options.swa_block_size(128).sliding_window_size(128).swa_blocks_per_seq(2);
+  options.block_pools()[BlockType::SWA] = 128;
+  options.block_pools()[BlockType::EMBEDDING] = 16;
   block_test::TestBlockManagerPool pool(options);
   InstanceInfo info;
   info.name = "127.0.0.1:28104";
@@ -3275,7 +3279,7 @@ TEST(VlmPDMetadataTest, MissingDeltaConsumesReservationAndReleasesSlots) {
   ASSERT_FALSE(recv_first_generation(&decode, torch::ones({1, 4})));
   EXPECT_TRUE(decode.reservations_empty());
   EXPECT_EQ(engine.block_manager_pool()->num_used_blocks()[0], 0u);
-  EXPECT_LT(request->sequences()[0]->get_embedding_block_id(), 0);
+  EXPECT_LT(request->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
   EXPECT_FALSE(request->has_terminal_outcome());
   std::shared_ptr<Request> queued;
   EXPECT_FALSE(decode.pop_decode_request_for_test(&queued));

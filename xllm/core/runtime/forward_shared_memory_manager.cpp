@@ -150,7 +150,9 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v16: removes the per-entry transfer fields and retains the item index.
 // v17: adds the per-sequence request IDs used to attach received embeddings.
 // v18: dp_prefill_max_num_sequences follows the original DP token counts.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000012ULL;
+// v19: unifies block_tables, multi_block_tables, linear_state_ids, and
+// embedding_ids into TypedBlockTables.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000013ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -2480,30 +2482,7 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.dp_global_batch_generations);
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
-  read_vector(context, input_params.embedding.embedding_ids);
-  read_vector(context, input_params.embedding.linear_state_ids);
-  read_vector(context, input_params.embedding.linear_state_read_ids);
-  normalize_linear_state_ids(input_params.embedding.linear_state_ids,
-                             input_params.meta.num_sequences);
-  if (materialize_device_buffer &&
-      !input_params.embedding.linear_state_ids.empty()) {
-    const auto host_options = torch::TensorOptions()
-                                  .dtype(torch::kInt)
-                                  .device(torch::kCPU)
-                                  .pinned_memory(!device.is_cpu());
-    const auto upload_state_indices = [&](const std::vector<int32_t>& ids) {
-      torch::Tensor host_indices =
-          torch::empty({static_cast<int64_t>(ids.size())}, host_options);
-      std::copy(ids.begin(), ids.end(), host_indices.data_ptr<int32_t>());
-      return host_indices.to(device, /*non_blocking=*/true);
-    };
-    input_params.embedding.linear_state_indices =
-        upload_state_indices(input_params.embedding.linear_state_ids);
-    if (!input_params.embedding.linear_state_read_ids.empty()) {
-      input_params.embedding.linear_state_read_indices =
-          upload_state_indices(input_params.embedding.linear_state_read_ids);
-    }
-  }
+
   read_string_vector(context, input_params.embedding.request_ids);
   read_string_vector(context, input_params.embedding.sequence_attach_ids);
   read_vector(context, input_params.embedding.engram_lookback_token_ids);
@@ -2579,24 +2558,109 @@ inline void deserialize_forward_input_payload(
                          input_params.attention.device.new_cache_slots,
                          input_params.attention.host.new_cache_slots,
                          stream);
-  read_tensor_and_host(context,
-                       input_params.attention.device.block_tables,
-                       input_params.attention.host.block_tables,
-                       stream);
-  int32_t manager_num = 0;
-  read_data(context, manager_num);
-  CHECK_GE(manager_num, 0) << "multi_block_tables manager num is invalid.";
-  input_params.multi_block_tables.reserve(static_cast<size_t>(manager_num));
-  for (int32_t i = 0; i < manager_num; ++i) {
-    torch::Tensor manager_table;
-    read_tensor(context,
-                manager_table,
-                /*stream=*/nullptr,
-                /*force_host_materialize=*/true);
-    // Clone to decouple from shared memory buffer. With schedule_overlap the
-    // buffer may be overwritten by the next step while the worker is still
-    // reading multi_block_tables (which stay on CPU for DSA metadata).
-    input_params.multi_block_tables.emplace_back(manager_table.clone());
+  int32_t typed_table_count = 0;
+  read_data(context, typed_table_count);
+  CHECK_GE(typed_table_count, 0) << "typed_block_tables count is invalid.";
+  input_params.host_block_tables.clear();
+  input_params.device_block_tables.clear();
+  input_params.attention.device.block_tables = torch::Tensor();
+  input_params.attention.host.block_tables = torch::Tensor();
+  input_params.embedding.embedding_ids.clear();
+  input_params.embedding.linear_state_ids.clear();
+  input_params.embedding.linear_state_read_ids.clear();
+  input_params.embedding.linear_state_indices = torch::Tensor();
+  input_params.embedding.linear_state_read_indices = torch::Tensor();
+  for (int32_t i = 0; i < typed_table_count; ++i) {
+    int8_t raw_type = 0;
+    read_data(context, raw_type);
+    const BlockType block_type = static_cast<BlockType>(raw_type);
+    if (block_type == BlockType::KV || block_type == BlockType::SWA) {
+      torch::Tensor device_table;
+      torch::Tensor host_table;
+      read_tensor_and_host(context, device_table, host_table, stream);
+      // Clone SWA host table to decouple from SHM under schedule_overlap
+      // (DSA metadata reads SWA/KV host tables on CPU asynchronously).
+      if (block_type == BlockType::SWA && host_table.defined()) {
+        host_table = host_table.clone();
+      }
+      input_params.host_block_tables.set(block_type, host_table);
+      if (device_table.defined()) {
+        input_params.device_block_tables.set(block_type, device_table);
+      }
+    } else {
+      torch::Tensor host_table;
+      read_tensor(context,
+                  host_table,
+                  /*stream=*/nullptr,
+                  /*force_host_materialize=*/true);
+      if (host_table.defined()) {
+        host_table = host_table.clone();
+      }
+      input_params.host_block_tables.set(block_type, host_table);
+    }
+  }
+  const bool has_swa_table =
+      input_params.host_block_tables.contains(BlockType::SWA);
+  if (has_swa_table) {
+    if (auto* kv_host =
+            input_params.host_block_tables.find_mutable(BlockType::KV);
+        kv_host != nullptr && kv_host->defined()) {
+      *kv_host = kv_host->clone();
+    }
+  } else if (input_params.host_block_tables.contains(BlockType::KV)) {
+    input_params.attention.host.block_tables =
+        input_params.host_block_tables.at(BlockType::KV);
+    if (input_params.device_block_tables.contains(BlockType::KV)) {
+      input_params.attention.device.block_tables =
+          input_params.device_block_tables.at(BlockType::KV);
+    }
+  }
+  if (const torch::Tensor* emb_table =
+          input_params.host_block_tables.find(BlockType::EMBEDDING);
+      emb_table != nullptr && emb_table->defined() && emb_table->dim() == 2 &&
+      emb_table->size(1) >= 1) {
+    const torch::Tensor emb_cpu = emb_table->contiguous();
+    const int64_t rows = emb_cpu.size(0);
+    const int32_t* ptr = emb_cpu.data_ptr<int32_t>();
+    input_params.embedding.embedding_ids.assign(ptr, ptr + rows);
+  }
+  if (const torch::Tensor* lin_table =
+          input_params.host_block_tables.find(BlockType::LINEAR);
+      lin_table != nullptr && lin_table->defined() && lin_table->dim() == 2 &&
+      lin_table->size(1) >= 2) {
+    const torch::Tensor lin_cpu = lin_table->contiguous();
+    const int64_t rows = lin_cpu.size(0);
+    const int32_t* ptr = lin_cpu.data_ptr<int32_t>();
+    input_params.embedding.linear_state_ids.resize(static_cast<size_t>(rows));
+    input_params.embedding.linear_state_read_ids.resize(
+        static_cast<size_t>(rows));
+    for (int64_t r = 0; r < rows; ++r) {
+      input_params.embedding.linear_state_ids[static_cast<size_t>(r)] =
+          ptr[r * 2];
+      input_params.embedding.linear_state_read_ids[static_cast<size_t>(r)] =
+          ptr[r * 2 + 1];
+    }
+  }
+  normalize_linear_state_ids(input_params.embedding.linear_state_ids,
+                             input_params.meta.num_sequences);
+  if (materialize_device_buffer &&
+      !input_params.embedding.linear_state_ids.empty()) {
+    const auto host_options = torch::TensorOptions()
+                                  .dtype(torch::kInt)
+                                  .device(torch::kCPU)
+                                  .pinned_memory(!device.is_cpu());
+    const auto upload_state_indices = [&](const std::vector<int32_t>& ids) {
+      torch::Tensor host_indices =
+          torch::empty({static_cast<int64_t>(ids.size())}, host_options);
+      std::copy(ids.begin(), ids.end(), host_indices.data_ptr<int32_t>());
+      return host_indices.to(device, /*non_blocking=*/true);
+    };
+    input_params.embedding.linear_state_indices =
+        upload_state_indices(input_params.embedding.linear_state_ids);
+    if (!input_params.embedding.linear_state_read_ids.empty()) {
+      input_params.embedding.linear_state_read_indices =
+          upload_state_indices(input_params.embedding.linear_state_read_ids);
+    }
   }
 
   bool has_dit_forward_input = false;
@@ -2933,14 +2997,6 @@ void serialize_raw_forward_output(const RawForwardOutput& output,
   }
 }
 
-torch::Tensor choose_host_or_device_tensor(const torch::Tensor& host_tensor,
-                                           const torch::Tensor& device_tensor) {
-  if (host_tensor.defined()) {
-    return host_tensor;
-  }
-  return device_tensor;
-}
-
 #if defined(USE_MUSA)
 torch::Tensor choose_paged_kv_host_or_device_tensor(
     const torch::Tensor& host_tensor,
@@ -3058,10 +3114,7 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.parallel.dp_global_kv_max_seq_lens);
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
-  write_vector(context.descriptor, input_params.embedding.embedding_ids);
-  write_vector(context.descriptor, input_params.embedding.linear_state_ids);
-  write_vector(context.descriptor,
-               input_params.embedding.linear_state_read_ids);
+
   write_string_vector(context.descriptor, input_params.embedding.request_ids);
   write_string_vector(context.descriptor,
                       input_params.embedding.sequence_attach_ids);
@@ -3133,14 +3186,12 @@ inline void serialize_forward_input_sections(
   write_host_vector_or_tensor(context,
                               input_params.attention.host.new_cache_slots,
                               input_params.attention.device.new_cache_slots);
-  write_tensor(
-      context,
-      choose_host_or_device_tensor(input_params.attention.host.block_tables,
-                                   input_params.attention.device.block_tables));
-  write_data(context.descriptor,
-             static_cast<int32_t>(input_params.multi_block_tables.size()));
-  for (const auto& manager_table : input_params.multi_block_tables) {
-    write_tensor(context, manager_table);
+  const TypedBlockTables export_tables =
+      input_params.resolve_host_block_tables_for_export();
+  write_data(context.descriptor, static_cast<int32_t>(export_tables.size()));
+  for (const auto& entry : export_tables) {
+    write_data(context.descriptor, static_cast<int8_t>(entry.block_type));
+    write_tensor(context, entry.table);
   }
 
   const bool has_dit_forward_input = input_params.dit_forward_input.has_value();

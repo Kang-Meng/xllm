@@ -293,8 +293,12 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
   params_.expert.eplb_decode_token_mask = torch::Tensor();
   dynamic_multi_block_tables_ = dynamic_multi_block_tables;
   if (!dynamic_multi_block_tables_) {
-    for (auto& table : params_.multi_block_tables) {
-      table = allocate_rows(table, table.size(0) + extra_rows);
+    for (auto& entry : params_.host_block_tables) {
+      if (entry.block_type == BlockType::SWA ||
+          entry.block_type == BlockType::KV) {
+        entry.table =
+            allocate_rows(entry.table, entry.table.size(0) + extra_rows);
+      }
     }
   }
 }
@@ -370,14 +374,15 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
     // Model metadata preparation copies the live request rows into stable graph
     // storage.
     params_.execution_batch = params.execution_batch;
-    params_.multi_block_tables = params.multi_block_tables;
+    params_.host_block_tables = params.host_block_tables;
   } else {
-    CHECK_EQ(params_.multi_block_tables.size(),
-             params.multi_block_tables.size());
-    for (std::size_t i = 0; i < params.multi_block_tables.size(); ++i) {
-      check_graph_tensor(params_.multi_block_tables[i],
-                         params.multi_block_tables[i],
-                         "multi_block_tables");
+    for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
+      const torch::Tensor* dst = params_.host_block_tables.find(type);
+      const torch::Tensor* src = params.host_block_tables.find(type);
+      CHECK_EQ(dst != nullptr, src != nullptr);
+      if (dst != nullptr) {
+        check_graph_tensor(*dst, *src, "host_block_tables");
+      }
     }
   }
   const int64_t extra_requests = layout.padded_num_reqs - layout.num_reqs;
@@ -569,15 +574,17 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
         .copy_(mask);
   }
   if (!dynamic_multi_block_tables_) {
-    for (size_t i = 0; i < params.multi_block_tables.size(); ++i) {
+    for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
+      torch::Tensor* dst = params_.host_block_tables.find_mutable(type);
+      const torch::Tensor* src = params.host_block_tables.find(type);
+      if (dst == nullptr || src == nullptr) {
+        continue;
+      }
       if (padded_reqs) {
-        params_.multi_block_tables[i].zero_();
-        params_.multi_block_tables[i]
-            .narrow(0, 0, params.multi_block_tables[i].size(0))
-            .copy_(params.multi_block_tables[i]);
+        dst->zero_();
+        dst->narrow(0, 0, src->size(0)).copy_(*src);
       } else {
-        copy_rows(
-            params_.multi_block_tables[i], params.multi_block_tables[i], 0);
+        copy_rows(*dst, *src, 0);
       }
     }
   }
@@ -646,8 +653,11 @@ std::size_t GraphPersistentParam::get_persistent_tensor_bytes() const {
     total += buffer == nullptr ? 0 : buffer->tensor_bytes();
   }
   total += tensor_bytes(params_.graph.num_valid_token_rows);
-  for (const auto& table : params_.multi_block_tables) {
-    total += tensor_bytes(table);
+  for (const auto& entry : params_.host_block_tables) {
+    if (entry.block_type == BlockType::SWA ||
+        entry.block_type == BlockType::KV) {
+      total += tensor_bytes(entry.table);
+    }
   }
   return total;
 }

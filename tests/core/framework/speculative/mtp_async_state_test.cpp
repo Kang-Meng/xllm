@@ -249,21 +249,20 @@ TEST(MtpAsyncStateTest, ComputesSharedSpecVerifyBlockTableCapacity) {
 
 TEST(MtpAsyncStateTest, AcceptsPrimaryOrModelManagedBlockTableLayouts) {
   const torch::Tensor primary = torch::zeros({2, 4}, torch::kInt32);
-  const std::vector<torch::Tensor> model_managed = {
-      torch::zeros({2, 3}, torch::kInt32),
-      torch::zeros({2, 2}, torch::kInt32),
-  };
+  TypedBlockTables model_managed;
+  model_managed.set(BlockType::SWA, torch::zeros({2, 3}, torch::kInt32));
+  model_managed.set(BlockType::KV, torch::zeros({2, 2}, torch::kInt32));
+  TypedBlockTables bad_rows;
+  bad_rows.set(BlockType::SWA, torch::zeros({1, 3}, torch::kInt32));
 
   EXPECT_TRUE(has_speculative_verify_block_table_layout(
-      primary, /*multi_block_tables=*/{}, /*num_sequences=*/2));
+      primary, TypedBlockTables{}, /*num_sequences=*/2));
   EXPECT_TRUE(has_speculative_verify_block_table_layout(
       torch::Tensor(), model_managed, /*num_sequences=*/2));
   EXPECT_FALSE(has_speculative_verify_block_table_layout(
-      torch::Tensor(), /*multi_block_tables=*/{}, /*num_sequences=*/2));
+      torch::Tensor(), TypedBlockTables{}, /*num_sequences=*/2));
   EXPECT_FALSE(has_speculative_verify_block_table_layout(
-      torch::Tensor(),
-      {torch::zeros({1, 3}, torch::kInt32)},
-      /*num_sequences=*/2));
+      torch::Tensor(), bad_rows, /*num_sequences=*/2));
   EXPECT_FALSE(has_speculative_verify_block_table_layout(
       torch::zeros({2, 4}, torch::kInt64),
       model_managed,

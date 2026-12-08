@@ -239,38 +239,15 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
   }
 
   // --- Block tables / slots expansion ---
-  if (!params.multi_block_tables.empty() && !caches_info.empty()) {
-    std::vector<torch::Tensor> active_multi_block_tables =
-        params.multi_block_tables;
-    int32_t manager_num =
-        static_cast<int32_t>(active_multi_block_tables.size());
-    if (manager_num == 1 && batch_size == 1 &&
-        active_multi_block_tables[0].defined() &&
-        active_multi_block_tables[0].dim() == 2 &&
-        active_multi_block_tables[0].size(0) > 1 &&
-        static_cast<size_t>(active_multi_block_tables[0].size(0)) <=
-            static_cast<size_t>(dsa_block_table_count(group_infos))) {
-      const auto packed = active_multi_block_tables[0].contiguous();
-      std::vector<torch::Tensor> unpacked_tables;
-      unpacked_tables.reserve(packed.size(0));
-      for (int64_t m = 0; m < packed.size(0); ++m) {
-        unpacked_tables.push_back(packed[m].unsqueeze(0).contiguous());
-      }
-      active_multi_block_tables = std::move(unpacked_tables);
-      manager_num = static_cast<int32_t>(active_multi_block_tables.size());
-      LOG(WARNING)
-          << "DSAMetadataBuilderMlu detected packed multi_block_tables layout "
-          << "([manager, blocks]) while batch_size==1; auto-unpacked to "
-          << "[manager][batch, blocks]. manager_num=" << manager_num;
-    }
-
-    CHECK_EQ(active_multi_block_tables.size(),
-             static_cast<size_t>(dsa_block_table_count(group_infos)))
-        << "DSA logical block table count does not match model bindings";
-    for (const torch::Tensor& table : active_multi_block_tables) {
-      CHECK(table.defined() && table.dim() == 2)
-          << "DSA logical block tables must be two-dimensional";
-      CHECK_GE(table.size(0), batch_size)
+  if (params.host_block_tables.contains(BlockType::SWA) &&
+      !caches_info.empty()) {
+    for (const DSAGroupInfo& group_info : group_infos) {
+      const BlockType block_type = dsa_cache_block_type(group_info.type);
+      const torch::Tensor* table = params.host_block_tables.find(block_type);
+      CHECK(table != nullptr && table->defined() && table->dim() == 2)
+          << "DSA logical block table missing or not 2D for BlockType="
+          << static_cast<int32_t>(block_type);
+      CHECK_GE(table->size(0), batch_size)
           << "DSA logical block table has fewer rows than the request batch";
     }
     const int32_t group_count = static_cast<int32_t>(group_infos.size());
@@ -284,15 +261,15 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
     std::vector<torch::Tensor> proc_slots(group_count);
     std::vector<torch::Tensor> proc_bt(group_count);
     for (int32_t m = 0; m < group_count; ++m) {
-      process_group(
-          active_multi_block_tables[static_cast<int32_t>(group_infos[m].type)],
-          group_infos[m],
-          ctx_lens,
-          q_lens_vec,
-          batch_size,
-          total_tokens,
-          proc_bt[m],
-          proc_slots[m]);
+      process_group(params.host_block_tables.at(
+                        dsa_cache_block_type(group_infos[m].type)),
+                    group_infos[m],
+                    ctx_lens,
+                    q_lens_vec,
+                    batch_size,
+                    total_tokens,
+                    proc_bt[m],
+                    proc_slots[m]);
       if (group_infos[m].type == DSACacheType::SLIDING_WINDOW) {
         proc_bt[m] = sanitize_swa_table(proc_bt[m],
                                         group_infos[m].physical_dim,

@@ -1110,32 +1110,26 @@ void DisaggPDScheduler::prefill_send_first_generation() {
                             instance_info_.cluster_ids);
         ADD_VECTOR_TO_PROTO(gen->mutable_addrs(), instance_info_.addrs);
         Sequence* sequence = request->sequences()[0].get();
-        if (sequence->kv_state().has_multi_block_export()) {
-          const auto export_view =
-              sequence->kv_state().multi_block_export_view();
-          for (const auto& [block_type, blocks_ptr] : export_view) {
-            proto::KVTransferGroup* group = gen->add_source_groups();
-            group->set_group_id(cache_group_id(block_type));
-            group->mutable_ids()->Reserve(blocks_ptr->size());
-            for (const Block& block : *blocks_ptr) {
-              if (block.is_valid()) {
-                group->add_ids(static_cast<uint64_t>(block.id()));
-              }
-            }
+        for (const auto& [block_type, blocks] : sequence->kv_state().blocks()) {
+          if (blocks.empty() || !is_kv_split_cache_block_type(block_type)) {
+            continue;
           }
-        } else {
-          const Slice<Block> blocks =
-              sequence->kv_state().blocks(BlockType::KV);
           proto::KVTransferGroup* group = gen->add_source_groups();
-          group->set_group_id(cache_group_id(BlockType::KV));
+          group->set_group_id(cache_group_id(block_type));
           group->mutable_ids()->Reserve(blocks.size());
           for (const Block& block : blocks) {
-            CHECK(block.is_valid());
-            group->add_ids(static_cast<uint64_t>(block.id()));
+            if (block.is_valid()) {
+              group->add_ids(static_cast<uint64_t>(block.id()));
+            } else {
+              CHECK(block_type == BlockType::SWA)
+                  << "Prefill PULL source contains an invalid non-SWA block, "
+                  << "group_id=" << cache_group_id(block_type);
+            }
           }
         }
         if (has_linear_attention_layers(engine_->model_args())) {
-          const int32_t linear_state_id = sequence->get_linear_state_slot_id();
+          const int32_t linear_state_id =
+              sequence->last_block_id(BlockType::LINEAR);
           CHECK_GE(linear_state_id, 0)
               << "Prefill did not allocate a linear-state slot.";
           proto::KVTransferGroup* group = gen->add_source_groups();
@@ -1609,7 +1603,7 @@ bool DisaggPDScheduler::decode_recv_first_generation(
   }
   const bool speculative = options_.num_speculative_tokens() > 0;
   if (speculative) {
-    if (sequence->get_embedding_block_id() < 0) {
+    if (!sequence->has_block(BlockType::EMBEDDING)) {
       LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
       return false;
     }
@@ -1653,9 +1647,7 @@ bool DisaggPDScheduler::decode_recv_first_generation(
 
       if (block_type.value() == BlockType::LINEAR ||
           block_type.value() == BlockType::EMBEDDING) {
-        const int32_t local_id = block_type.value() == BlockType::LINEAR
-                                     ? sequence->get_linear_state_slot_id()
-                                     : sequence->get_embedding_block_id();
+        const int32_t local_id = sequence->last_block_id(block_type.value());
         if (local_id >= 0) {
           mapping.local_ids.emplace_back(static_cast<uint64_t>(local_id));
         }
@@ -1796,7 +1788,7 @@ bool DisaggPDScheduler::exceeds_decode_capacity(Sequence* sequence) const {
   const BlockManagerPool* block_manager = engine_->block_manager_pool();
   CHECK(block_manager != nullptr);
   const BlockManagerPool::Options& block_options = block_manager->options();
-  if (!block_options.manager_types().empty() ||
+  if (block_options.has_block_pool(BlockType::SWA) ||
       (block_options.enable_host_offload() &&
        options_.instance_role() != InstanceRole::DECODE)) {
     return false;

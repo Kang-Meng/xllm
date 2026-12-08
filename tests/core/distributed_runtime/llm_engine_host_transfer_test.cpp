@@ -491,9 +491,7 @@ TEST_P(EngineWarmupInputTest, MarksEmptyDpOnlyForStaticKernelWarmup) {
   options.world_size(2).dp_size(2).cp_size(1);
   ClientEngine engine(std::move(options), {active, empty});
   BlockManagerPool::Options pool_options;
-  pool_options.num_blocks_ = 32;
-  pool_options.block_size_ = 4;
-  pool_options.max_seqs_per_batch_ = 4;
+  pool_options.num_blocks(32).kv_block_size(4);
   BlockManagerPool pool(pool_options.dp_size(2));
   auto request = make_overlap_step_request(warmup);
   Sequence* sequence = request->sequences().front().get();
@@ -531,9 +529,7 @@ TEST(LLMEngineOverlapOwnershipTest, CpDispatchPreservesBatchPinsUntilRelease) {
   ClientEngine engine(std::move(options), std::move(clients));
 
   BlockManagerPool::Options pool_options;
-  pool_options.num_blocks_ = 32;
-  pool_options.block_size_ = 4;
-  pool_options.max_seqs_per_batch_ = 1024;
+  pool_options.num_blocks(32).kv_block_size(4);
   BlockManagerPool pool(pool_options);
   auto request = make_overlap_step_request();
   Sequence* sequence = request->sequences().front().get();

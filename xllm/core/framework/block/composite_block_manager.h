@@ -23,15 +23,18 @@ limitations under the License.
 #include <vector>
 
 #include "block_manager.h"
+#include "block_manager_options.h"
 
 namespace xllm {
 
 // Composition of BlockManager leaves keyed by BlockType. The map key decides
-// which KVCacheState slot a leaf's blocks land in; the leaf itself is
-// type-free. The composite is the only block-side class that touches
-// Sequence.
-class CompositeBlockManager : public BlockManager {
+// which KVCacheState slot a leaf's blocks land in. CompositeBlockManager owns
+// sequence-level multi-pool orchestration and does NOT inherit from
+// BlockManager (which represents a single-type physical block pool).
+class CompositeBlockManager final {
  public:
+  using Options = BlockManagerOptions;
+
   // The admission / prefix roles live on the composite, not on the leaf: the
   // same leaf implementation can be prefix-capable or private according to
   // its declared resource role.
@@ -51,31 +54,18 @@ class CompositeBlockManager : public BlockManager {
     size_t block_size = 0;
   };
 
-  // Which prefix-cache-supported leaf shape this composite carries. Classified
-  // once at construction and cached in `combination_`; the sequence-level
-  // orchestrators dispatch on it to pick the trim / mount strategy.
-  //   FLAT_KV        Plain KV. No cross-leaf trim.
-  //   FLAT_KV_LINEAR KV + LINEAR restore. Clamp KV to LINEAR's recoverable
-  //                  budget and select its deepest checkpoint.
-  //   SWA_KV         SWA + KV. Cross-leaf min,
-  //                  largest-block clamp, SWA tail-continuity, exact-repeat
-  //                  pop.
-  //   UNSUPPORTED    Prefix cache off (--enable_prefix_cache=false).
-  enum class LeafCombination : int8_t {
-    FLAT_KV,
-    FLAT_KV_LINEAR,
-    SWA_KV,
-    UNSUPPORTED,
-  };
+  bool has_leaf(BlockType type) const;
+  bool has_prefix_leaf(BlockType type) const;
+  bool prefix_cache_enabled() const;
+  size_t prefix_unit_size() const;
 
-  CompositeBlockManager(LeafMap leaves, const BlockManager::Options& options);
-  ~CompositeBlockManager() override = default;
+  CompositeBlockManager(LeafMap leaves, const Options& options);
+  ~CompositeBlockManager() = default;
 
-  bool is_composite() const override { return true; }
+  const Options& options() const { return options_; }
 
-  // Sequence-level orchestration (the only Sequence-aware surface). Drives
-  // each leaf's own primitives and writes results back into KVCacheState
-  // under the leaf's block_type().
+  // Sequence-level orchestration. Drives each leaf's own primitives and writes
+  // results back into KVCacheState under the leaf's block_type().
   bool allocate_sequence(Sequence* seq, size_t num_tokens);
   void deallocate_for_sequence(Sequence* seq);
   using PrefixHashCache =
@@ -89,10 +79,9 @@ class CompositeBlockManager : public BlockManager {
   void cache_for_sequence(Sequence* seq, size_t num_tokens);
   void cache_full_blocks_for_sequence(Sequence* seq);
   void cache_blocks(BlockType type, const std::vector<Block>& blocks);
-  void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
+  void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens);
 
   const LeafMap& leaf_entries() const { return leaves_; }
-  LeafCombination leaf_combination() const { return combination_; }
 
   // Typed block-level allocation routed to the leaf under `type`. Used for
   // beam copy-on-write.
@@ -100,61 +89,48 @@ class CompositeBlockManager : public BlockManager {
 
   // Admission headroom: physically free blocks plus prefix-cache residents
   // whose only reference is the cache, scaled like num_free_blocks().
-  size_t num_available_blocks() const override;
-
-  // Type-ambiguous block-level primitives are not meaningful on a composition.
-  std::vector<Block> allocate(size_t num_blocks) override;
-  std::optional<std::vector<Block>> allocate_for_sequence(
-      Sequence* seq,
-      size_t num_tokens) override;
-  std::vector<Block> allocate_shared(
-      const Slice<int32_t>& tokens_ids,
-      const Slice<Block>& existed_shared_blocks = {},
-      const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const std::vector<Block>& blocks) override;
+  size_t num_available_blocks() const;
 
   // RL sleep/wakeup: fan out to every leaf (non-prefix leaves are a no-op).
-  void reset_prefix_cache() override;
+  void reset_prefix_cache();
 
   // Stats are normalized to the composite's base scheduler block size.
-  size_t num_blocks_in_prefix_cache() const override;
-  size_t num_free_blocks() const override;
-  size_t num_used_blocks() const override;
-  double kv_cache_utilization() const override;
+  size_t num_blocks_in_prefix_cache() const;
+  size_t num_free_blocks() const;
+  size_t num_used_blocks() const;
+  double kv_cache_utilization() const;
   std::unordered_map<BlockType, double> block_utilization_by_type() const;
-  void free(Block* block) override;
-  size_t num_total_blocks() const override;
+  size_t num_total_blocks() const;
 
   size_t num_sub_managers() const { return leaves_.size(); }
 
  private:
+  // Trim outcome. `to_mount` feeds the mount step; dropped probe blocks
+  // release when trim_prefix_probes returns.
+  struct TrimOutcome {
+    std::vector<ProbeResult> to_mount;
+    size_t safe_hit_tokens = 0;
+  };
+
   static std::vector<ProbeResult> probe_prefix_cache(
       Sequence* seq,
       const LeafMap& leaves,
       const KVCacheState& existing_state);
 
+  TrimOutcome trim_prefix_probes(std::vector<ProbeResult> probes,
+                                 const Sequence& sequence) const;
+
   BlockManager* leaf_of(BlockType type) const;
 
-  static LeafCombination classify_leaf_combination(const LeafMap& leaves);
-
+  Options options_;
   LeafMap leaves_;
-  LeafCombination combination_;
 };
 
-// Build the leaf map for one DP rank. Base cache-bearing layouts are flat KV,
-// and SWA + KV.
-// A LINEAR leaf is added when enable_linear_state (GDN recurrent models).
-// Leaves are wrapped in ConcurrentBlockManagerImpl for disagg-PD / kvcache
-// store. The EMBEDDING leaf is appended by the pool caller only when spec
-// decode needs it.
+// Build the leaf map for one DP rank directly from `options.block_pools()`.
+// When `block_pools()` is empty, defaults to a single KV leaf sized by
+// `options.num_blocks()` and `options.kv_block_size()`. Leaves are wrapped in
+// ConcurrentBlockManagerImpl for disagg-PD / kvcache store / host offload.
 CompositeBlockManager::LeafMap build_composite_leaves(
-    const BlockManager::Options& options,
-    int32_t dp_rank = 0);
+    const CompositeBlockManager::Options& options);
 
 }  // namespace xllm

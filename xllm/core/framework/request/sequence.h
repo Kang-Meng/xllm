@@ -278,9 +278,8 @@ class Sequence final {
   }
 
   size_t kv_cache_tokens_num() const {
-    return std::max({kv_state_.kv_cache_tokens_num(),
-                     host_kv_state_.kv_cache_tokens_num(),
-                     effective_restore_tokens_.value_or(0)});
+    return std::max(kv_state_.kv_cache_tokens_num(),
+                    host_kv_state_.kv_cache_tokens_num());
   }
 
   size_t accepted_length() const { return accepted_length_; }
@@ -315,22 +314,11 @@ class Sequence final {
     mtp_bootstrap_embedding_ = torch::Tensor();
   }
 
-  int32_t get_embedding_block_id() const {
-    return kv_state_.get_embedding_block_id();
-  }
-
-  // Linear-state (Qwen3.5 GDN) live slot, stored in composite_blocks_ under
-  // BlockType::LINEAR. Drawn from the dedicated LinearStateBlockManager id
-  // space.
-  bool has_linear_state_slot() const {
-    return kv_state_.get_linear_block_id() >= 0;
-  }
-  int32_t get_linear_state_slot_id() const {
-    return kv_state_.get_linear_block_id();
-  }
-
-  int32_t get_recurrent_state_slot_id() const {
-    return get_linear_state_slot_id();
+  // Latest valid block id for `type` (e.g. BlockType::EMBEDDING row or
+  // BlockType::LINEAR live slot), or -1 when absent.
+  bool has_block(BlockType type) const { return kv_state_.has_block(type); }
+  int32_t last_block_id(BlockType type) const {
+    return kv_state_.last_block_id(type);
   }
 
   // The request id already lives in sequence_params_; don't keep a second
@@ -529,14 +517,6 @@ class Sequence final {
   KVCacheState& host_kv_state() { return host_kv_state_; }
   const KVCacheState& host_kv_state() const { return host_kv_state_; }
 
-  void set_host_cache_match(size_t restore_tokens, size_t copy_units);
-  void set_host_cache_restore(size_t restore_tokens, size_t copy_units);
-  void clear_host_cache_match();
-  bool has_host_cache_match() const {
-    return effective_restore_tokens_.has_value();
-  }
-  size_t host_cache_copy_units() const { return host_cache_copy_units_; }
-
   // for generated tokens
   float get_acc_logprob();
   // Returns the beam base score: accumulated logprob excluding last token.
@@ -638,9 +618,6 @@ class Sequence final {
   KVCacheState kv_state_;
 
   KVCacheState host_kv_state_;
-
-  std::optional<size_t> effective_restore_tokens_;
-  size_t host_cache_copy_units_ = 0;
 
   // Maximum accepted draft offset in the most recent sample. A regular decode
   // target occupies offset zero, so it records zero here.

@@ -169,8 +169,6 @@ Sequence::Sequence(const Sequence& other, size_t index)
       instance_id_(next_host_kv_sequence_id()),
       kv_state_(other.kv_state_),
       host_kv_state_(other.host_kv_state_),
-      effective_restore_tokens_(other.effective_restore_tokens_),
-      host_cache_copy_units_(other.host_cache_copy_units_),
       accepted_length_(other.accepted_length_),
       latest_generate_time_(other.latest_generate_time_),
       time_to_first_token_latency_seconds_(
@@ -890,36 +888,11 @@ std::vector<Block> Sequence::get_inflight_blocks() const {
 size_t Sequence::num_prefix_cache_tokens() const {
   const size_t cached_tokens = std::max(kv_state_.shared_tokens_num(),
                                         host_kv_state_.shared_tokens_num());
-  // A Host probe may exceed the scheduler-selected restore budget. Only the
-  // retained usable boundary is a hit; raw shared aliases are not sufficient.
-  // This is the scheduler's logical cursor, including the selected Host restore
+  // This is the scheduler's logical cursor, including the matched Host restore
   // before H2D completes, not merely the device's execution progress.
   // A preempted restore can also match generation, which is not prompt usage.
   const size_t usable_tokens = kv_cache_tokens_num();
   return std::min({cached_tokens, num_prompt_tokens_, usable_tokens});
-}
-
-void Sequence::set_host_cache_match(size_t restore_tokens, size_t copy_units) {
-  CHECK_GE(restore_tokens, kv_state_.kv_cache_tokens_num());
-  CHECK_GE(restore_tokens, host_kv_state_.kv_cache_tokens_num());
-  effective_restore_tokens_ = restore_tokens;
-  host_cache_copy_units_ = copy_units;
-}
-
-void Sequence::set_host_cache_restore(size_t restore_tokens,
-                                      size_t copy_units) {
-  const size_t matched_tokens = kv_cache_tokens_num();
-  CHECK_GE(restore_tokens, kv_state_.kv_cache_tokens_num());
-  CHECK_GE(restore_tokens, host_kv_state_.kv_cache_tokens_num());
-  CHECK_LE(restore_tokens, matched_tokens);
-  CHECK_LE(copy_units, host_cache_copy_units_);
-  effective_restore_tokens_ = restore_tokens;
-  host_cache_copy_units_ = copy_units;
-}
-
-void Sequence::clear_host_cache_match() {
-  effective_restore_tokens_.reset();
-  host_cache_copy_units_ = 0;
 }
 
 // release all cache blocks
@@ -927,7 +900,6 @@ void Sequence::reset() {
   is_engram_history_restored_ = false;
   kv_state_.reset();
   host_kv_state_.reset();
-  clear_host_cache_match();
   accepted_length_ = 0;
   volatile_num_prompt_tokens_ = num_tokens_;
 }

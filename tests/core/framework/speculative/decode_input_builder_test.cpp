@@ -85,7 +85,14 @@ ForwardInput make_multiblock_forward_input(
       static_cast<int32_t>(positions.numel());
   input.token_ids_host = token_ids;
   input.positions_host = positions;
-  input.input_params.multi_block_tables = multi_block_tables;
+  if (!multi_block_tables.empty()) {
+    input.input_params.host_block_tables.set(BlockType::SWA,
+                                             multi_block_tables[0]);
+  }
+  if (multi_block_tables.size() > 1) {
+    input.input_params.host_block_tables.set(BlockType::KV,
+                                             multi_block_tables[1]);
+  }
   input.input_params.attention.host.kv_seq_lens = kv_seq_lens;
   return input;
 }
@@ -681,9 +688,9 @@ TEST(DecodeInputBuilderTest, MultiBlockDraftSingleRowPerSeq) {
   DecodeBatchContext ctx = make_decode_batch_context(input);
 
   EXPECT_TRUE(ctx.model_managed_multiblock);
-  EXPECT_EQ(ctx.multi_block_tables.size(), 2);
-  EXPECT_EQ(ctx.multi_block_tables[0].size(), 2);
-  EXPECT_EQ(ctx.multi_block_tables[1].size(), 2);
+  EXPECT_EQ(ctx.typed_block_tables.size(), 2);
+  EXPECT_EQ(ctx.typed_block_tables.at(BlockType::SWA).size(), 2);
+  EXPECT_EQ(ctx.typed_block_tables.at(BlockType::KV).size(), 2);
 
   DecodeBuildBuffers buf;
   for (int32_t seq_id = 0; seq_id < input.input_params.meta.num_sequences;
@@ -701,14 +708,16 @@ TEST(DecodeInputBuilderTest, MultiBlockDraftSingleRowPerSeq) {
   EXPECT_EQ(buf.out_new_cache_slots, std::vector<int32_t>({5, 21}));
   EXPECT_TRUE(buf.out_block_tables.empty());
 
-  ASSERT_EQ(buf.out_multi_block_tables.size(), 2);
-  ASSERT_EQ(buf.out_multi_block_tables[0].size(), 2);
-  EXPECT_EQ(buf.out_multi_block_tables[0][0], std::vector<int32_t>({0, 1, 2}));
-  EXPECT_EQ(buf.out_multi_block_tables[0][1], std::vector<int32_t>({3, 4, 5}));
-  ASSERT_EQ(buf.out_multi_block_tables[1].size(), 2);
-  EXPECT_EQ(buf.out_multi_block_tables[1][0],
+  ASSERT_EQ(buf.out_typed_block_tables.size(), 2);
+  ASSERT_EQ(buf.out_typed_block_tables.at(BlockType::SWA).size(), 2);
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::SWA)[0],
+            std::vector<int32_t>({0, 1, 2}));
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::SWA)[1],
+            std::vector<int32_t>({3, 4, 5}));
+  ASSERT_EQ(buf.out_typed_block_tables.at(BlockType::KV).size(), 2);
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::KV)[0],
             std::vector<int32_t>({10, 11, 12}));
-  EXPECT_EQ(buf.out_multi_block_tables[1][1],
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::KV)[1],
             std::vector<int32_t>({13, 14, 15}));
 }
 
@@ -750,9 +759,9 @@ TEST(DecodeInputBuilderTest, ExportsRowPagingForWrappedMultiBlockQueries) {
                                    /*update_block_tables=*/true);
   const auto& params = input.input_params;
   EXPECT_FALSE(params.attention.host.block_tables.defined());
-  ASSERT_EQ(params.multi_block_tables.size(), 1);
-  EXPECT_EQ(params.multi_block_tables.front().size(0), kQueryWidth);
-  EXPECT_EQ(params.multi_block_tables.front().size(1), 2);
+  ASSERT_EQ(params.host_block_tables.size(), 1);
+  EXPECT_EQ(params.host_block_tables.at(BlockType::SWA).size(0), kQueryWidth);
+  EXPECT_EQ(params.host_block_tables.at(BlockType::SWA).size(1), 2);
   EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_indptr),
             std::vector<int32_t>({0, 8, 16, 24, 32}));
   EXPECT_EQ(tensor_to_vec_int32(params.attention.device.paged_kv_indices),
@@ -767,8 +776,8 @@ TEST(DecodeInputBuilderTest, GroupedPrefillBuildsSwaRingSlots) {
   input.positions_host = torch::tensor({2, 3, 4, 6, 7}, torch::kInt);
   input.input_params.attention.host.q_seq_lens = to_layout_seq_lens({3, 2});
   input.input_params.attention.host.kv_seq_lens = to_layout_seq_lens({5, 8});
-  input.input_params.multi_block_tables = {
-      torch::tensor({{10, 11}, {20, 21}}, torch::kInt)};
+  input.input_params.host_block_tables.set(
+      BlockType::SWA, torch::tensor({{10, 11}, {20, 21}}, torch::kInt));
 
   EXPECT_EQ(build_grouped_prefill_swa_slots(input, /*block_size=*/4),
             std::vector<int32_t>({42, 43, 44, 86, 87}));
@@ -780,8 +789,8 @@ TEST(DecodeInputBuilderTest, GroupedPrefillSwaSlotsWrapRing) {
   input.positions_host = torch::tensor({8, 9, 10}, torch::kInt);
   input.input_params.attention.host.q_seq_lens = to_layout_seq_lens({3});
   input.input_params.attention.host.kv_seq_lens = to_layout_seq_lens({11});
-  input.input_params.multi_block_tables = {
-      torch::tensor({{10, 11}}, torch::kInt)};
+  input.input_params.host_block_tables.set(
+      BlockType::SWA, torch::tensor({{10, 11}}, torch::kInt));
 
   EXPECT_EQ(build_grouped_prefill_swa_slots(input, /*block_size=*/4),
             std::vector<int32_t>({40, 41, 42}));
@@ -793,8 +802,8 @@ TEST(DecodeInputBuilderTest, GroupedPrefillKeepsSkippedSwaSlotsAligned) {
   input.positions_host = torch::tensor({3, 4, 5, 8}, torch::kInt);
   input.input_params.attention.host.q_seq_lens = to_layout_seq_lens({3, 1});
   input.input_params.attention.host.kv_seq_lens = to_layout_seq_lens({6, 9});
-  input.input_params.multi_block_tables = {
-      torch::tensor({{-1, 21, -1}, {31, 32, 33}}, torch::kInt)};
+  input.input_params.host_block_tables.set(
+      BlockType::SWA, torch::tensor({{-1, 21, -1}, {31, 32, 33}}, torch::kInt));
 
   EXPECT_EQ(build_grouped_prefill_swa_slots(input, /*block_size=*/4),
             std::vector<int32_t>({-1, 84, 85, 132}));
@@ -820,11 +829,11 @@ TEST(DecodeInputBuilderTest, MultiBlockKeepsSparseAbsoluteRows) {
     append_decode_token(ctx, row, /*block_size=*/4, buf);
   }
 
-  ASSERT_EQ(buf.out_multi_block_tables.size(), 1);
-  ASSERT_EQ(buf.out_multi_block_tables[0].size(), 2);
-  EXPECT_EQ(buf.out_multi_block_tables[0][0],
+  ASSERT_EQ(buf.out_typed_block_tables.size(), 1);
+  ASSERT_EQ(buf.out_typed_block_tables.at(BlockType::SWA).size(), 2);
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::SWA)[0],
             std::vector<int32_t>({-1, -1, -1, -1, -1, 50}));
-  EXPECT_EQ(buf.out_multi_block_tables[0][1],
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::SWA)[1],
             std::vector<int32_t>({-1, -1, -1, -1, 60, -1}));
 }
 
@@ -871,10 +880,12 @@ TEST(DecodeInputBuilderTest, MultiBlockParallelRowsShareFullKvLength) {
   EXPECT_EQ(buf.out_q_cu_seq_lens, std::vector<int32_t>({0, 1, 2, 3, 4, 5, 6}));
   EXPECT_TRUE(buf.out_block_tables.empty());
 
-  ASSERT_EQ(buf.out_multi_block_tables.size(), 1);
-  ASSERT_EQ(buf.out_multi_block_tables[0].size(), 6);
-  EXPECT_EQ(buf.out_multi_block_tables[0][0], std::vector<int32_t>({0, 1, 2}));
-  EXPECT_EQ(buf.out_multi_block_tables[0][3], std::vector<int32_t>({3, 4, 5}));
+  ASSERT_EQ(buf.out_typed_block_tables.size(), 1);
+  ASSERT_EQ(buf.out_typed_block_tables.at(BlockType::SWA).size(), 6);
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::SWA)[0],
+            std::vector<int32_t>({0, 1, 2}));
+  EXPECT_EQ(buf.out_typed_block_tables.at(BlockType::SWA)[3],
+            std::vector<int32_t>({3, 4, 5}));
 }
 
 TEST(DecodeInputBuilderTest, MakeDecodeBatchContextRejectsEmptyBlockTables) {

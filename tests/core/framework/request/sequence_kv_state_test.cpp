@@ -30,7 +30,7 @@ TEST(KVCacheStateTest, LinearBlocksKeepLogicalSlotsAsKvProgresses) {
   EXPECT_EQ(state.blocks(BlockType::LINEAR)[0].id(), 1);
   EXPECT_FALSE(state.blocks(BlockType::LINEAR)[1].is_valid());
   EXPECT_EQ(state.blocks(BlockType::LINEAR)[2].id(), 2);
-  EXPECT_EQ(state.get_linear_block_id(), 2);
+  EXPECT_EQ(state.last_block_id(BlockType::LINEAR), 2);
 }
 
 TEST(KVCacheStateTest, SparseNonLinearMountKeepsLogicalLength) {

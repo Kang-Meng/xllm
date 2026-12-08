@@ -47,9 +47,12 @@ int32_t insert_checkpoint(LinearStateBlockManager& cache, const XXH3Key& hash) {
   return slot;
 }
 
-BlockManager::Options linear_options(uint32_t num_slots, int32_t block_size) {
-  BlockManager::Options options;
-  options.num_blocks(num_slots).block_size(block_size);
+BlockManagerOptions linear_options(uint32_t num_slots,
+                                   int32_t checkpoint_stride) {
+  BlockManagerOptions options;
+  options.num_blocks(num_slots)
+      .linear_checkpoint_stride(checkpoint_stride)
+      .block_type(BlockType::LINEAR);
   return options;
 }
 
@@ -283,11 +286,10 @@ TEST(LinearStatePrefixCacheTest, ReleasedPinAllowsCheckpointReclaim) {
 // stride and batch n reuses batch n-2. A short tail that cannot fill one
 // stride stays invalid.
 TEST(LinearStatePrefixCacheTest, PrefetchCyclesTwoGroupsPastTheFirstPair) {
-  BlockManager::Options options =
+  BlockManagerOptions options =
       linear_options(/*num_slots=*/8, /*block_size=*/128);
-  options.enable_prefix_cache(true)
-      .prefetch_batch_size(8)
-      .prefetch_valid_blocks_per_batch(2);
+  options.enable_prefix_cache(true);
+  options.prefetch_batch_size(8).prefetch_valid_blocks_per_batch(2);
   LinearStateBlockManager cache(options);
   Sequence sequence = make_prefetch_sequence(/*num_tokens=*/20 * 128);
 
@@ -330,11 +332,10 @@ TEST(LinearStatePrefixCacheTest, PrefetchCyclesTwoGroupsPastTheFirstPair) {
 // A full host prefix cache is still reusable. Two groups must be allocated by
 // evicting published checkpoints instead of collapsing onto one page.
 TEST(LinearStatePrefixCacheTest, PrefetchReclaimsCachedSlotsForBothGroups) {
-  BlockManager::Options options =
+  BlockManagerOptions options =
       linear_options(/*num_slots=*/5, /*block_size=*/128);
-  options.enable_prefix_cache(true)
-      .prefetch_batch_size(8)
-      .prefetch_valid_blocks_per_batch(2);
+  options.enable_prefix_cache(true);
+  options.prefetch_batch_size(8).prefetch_valid_blocks_per_batch(2);
   LinearStateBlockManager cache(options);
   // Padding occupies slot 0. Publish the other four so the free list is empty.
   for (uint8_t tag = 1; tag <= 4; ++tag) {
@@ -361,11 +362,10 @@ TEST(LinearStatePrefixCacheTest, PrefetchReclaimsCachedSlotsForBothGroups) {
 // 15 KV blocks end inside a stride. Checkpoints stay on the stride grid, so
 // the last partial stride is left empty. With stride 4 that is 512 tokens.
 TEST(LinearStatePrefixCacheTest, IncompleteStrideStaysEmpty) {
-  BlockManager::Options options =
+  BlockManagerOptions options =
       linear_options(/*num_slots=*/8, /*block_size=*/128);
-  options.enable_prefix_cache(true)
-      .prefetch_batch_size(8)
-      .prefetch_valid_blocks_per_batch(2);
+  options.enable_prefix_cache(true);
+  options.prefetch_batch_size(8).prefetch_valid_blocks_per_batch(2);
   LinearStateBlockManager cache(options);
   Sequence sequence = make_prefetch_sequence(/*num_tokens=*/15 * 128);
 

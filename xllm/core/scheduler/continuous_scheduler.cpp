@@ -191,12 +191,12 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
   LinearPrefixAdmissionPolicy::Options admission_options{
       .chunk_size = chunk_size,
       .num_lookahead_tokens_ = cache_options.num_lookahead_tokens()};
+  const bool has_linear_pool = cache_options.has_block_pool(BlockType::LINEAR);
   const bool admission_enabled =
       enable_prefix_cache_ && cache_options.enable_prefix_cache() &&
       batch_mode_.enable_chunked_prefill &&
-      has_linear_attention_layers(engine_->model_args()) &&
-      cache_options.enable_linear_state() &&
-      cache_options.manager_types().empty() &&
+      has_linear_attention_layers(engine_->model_args()) && has_linear_pool &&
+      !cache_options.has_block_pool(BlockType::SWA) &&
       !cache_options.instance_is_decode() && block_size > 0 && chunk_size > 0 &&
       block_size % chunk_size != 0;
   if (admission_enabled) {
@@ -204,7 +204,7 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
         std::make_unique<LinearPrefixAdmissionPolicy>(
             static_cast<size_t>(block_size), admission_options);
   }
-  if (cache_options.enable_linear_state()) {
+  if (has_linear_pool) {
     LOG(INFO) << "LinearPrefixAdmission: "
               << (admission_enabled ? "enabled" : "disabled")
               << " dp_size=" << options_.dp_size() << " block=" << block_size

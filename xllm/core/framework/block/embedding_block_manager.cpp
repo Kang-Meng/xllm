@@ -29,9 +29,7 @@ namespace {
 BlockManager::Options make_embedding_block_options(uint32_t num_blocks) {
   BlockManager::Options options;
   options.num_blocks(num_blocks);
-  options.block_size(/*unused, one id == one block=*/1);
   options.enable_prefix_cache(false);
-  options.enable_disagg_pd(false);
   options.block_type(BlockType::EMBEDDING);
   return options;
 }

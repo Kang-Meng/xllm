@@ -97,18 +97,6 @@ inline bool deepseek_v4_uses_acl_graph(
 #endif
 }
 
-inline void deepseek_v4_clamp_multi_block_tables(
-    ModelInputParams& input_params,
-    const std::vector<DSAGroupInfo>& group_infos) {
-  // A SWA-only draft inherits the target input but consumes only its declared
-  // logical resources, independently of the target physical group count.
-  const size_t table_count =
-      static_cast<size_t>(dsa_block_table_count(group_infos));
-  if (input_params.multi_block_tables.size() > table_count) {
-    input_params.multi_block_tables.resize(table_count);
-  }
-}
-
 inline size_t deepseek_v4_align_up(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
 }
@@ -620,7 +608,6 @@ class DeepseekV4ModelImpl
     CHECK(deepseek_v4_state != nullptr)
         << "DeepSeek V4 received incompatible graph metadata state";
     auto modified_input_params = input_params;
-    deepseek_v4_clamp_multi_block_tables(modified_input_params, group_infos_);
     if (modified_input_params.meta.actual_num_sequences == 0) {
       // Graph metadata must keep the bucket-shaped sequence count used during
       // capture/replay. The normal empty-DP fallback intentionally shrinks the
@@ -1162,7 +1149,6 @@ class DeepseekV4ModelImpl
   build_attention_metadata_for_forward(const torch::Tensor& positions,
                                        const ModelInputParams& input_params) {
     auto modified_input_params = input_params;
-    deepseek_v4_clamp_multi_block_tables(modified_input_params, group_infos_);
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
@@ -1236,26 +1222,26 @@ class DeepseekV4ModelImpl
     params.attention.device.block_tables =
         torch::zeros({1, 1}, cpu_int_options);
 
-    if (!params.multi_block_tables.empty()) {
+    if (params.host_block_tables.contains(BlockType::SWA)) {
       return;
     }
 
-    const int32_t table_count = dsa_block_table_count(group_infos_);
-    std::vector<int64_t> table_columns(table_count, 1);
-    if (kv_caches != nullptr && !kv_caches->empty()) {
-      for (size_t group_id = 0; group_id < group_infos_.size(); ++group_id) {
-        const int32_t table_index =
-            static_cast<int32_t>(group_infos_[group_id].type);
-        table_columns[table_index] =
-            std::max(table_columns[table_index],
+    std::map<BlockType, int64_t> table_columns;
+    for (size_t group_id = 0; group_id < group_infos_.size(); ++group_id) {
+      const BlockType block_type =
+          dsa_cache_block_type(group_infos_[group_id].type);
+      int64_t& columns = table_columns[block_type];
+      columns = std::max<int64_t>(columns, 1);
+      if (kv_caches != nullptr && !kv_caches->empty()) {
+        columns =
+            std::max(columns,
                      empty_dp_rank_cache_blocks_for_group(
                          static_cast<int32_t>(group_id), kv_caches->front()));
       }
     }
-    params.multi_block_tables.reserve(table_count);
-    for (const int64_t columns : table_columns) {
-      params.multi_block_tables.emplace_back(
-          torch::zeros({1, columns}, cpu_int_options));
+    for (const auto& [block_type, columns] : table_columns) {
+      params.host_block_tables.set(block_type,
+                                   torch::zeros({1, columns}, cpu_int_options));
     }
   }
 
@@ -1285,19 +1271,18 @@ class DeepseekV4ModelImpl
     pad_lens_vec(params.attention.host.kv_seq_lens, dummy_kv_len);
     pad_lens_vec(params.attention.host.q_seq_lens, 1);
 
-    const int32_t manager_num = dsa_block_table_count(group_infos_);
-    bool has_full_multi_block_tables =
-        static_cast<int32_t>(params.multi_block_tables.size()) == manager_num;
-    if (has_full_multi_block_tables) {
-      for (const auto& block_table : params.multi_block_tables) {
-        if (!block_table.defined() || block_table.dim() != 2 ||
-            block_table.size(0) < metadata_batch_size) {
-          has_full_multi_block_tables = false;
-          break;
-        }
+    bool has_full_typed_tables = true;
+    for (const DSAGroupInfo& group_info : group_infos_) {
+      const torch::Tensor* block_table =
+          params.host_block_tables.find(dsa_cache_block_type(group_info.type));
+      if (block_table == nullptr || !block_table->defined() ||
+          block_table->dim() != 2 ||
+          block_table->size(0) < metadata_batch_size) {
+        has_full_typed_tables = false;
+        break;
       }
     }
-    if (has_full_multi_block_tables) {
+    if (has_full_typed_tables) {
       return;
     }
 
@@ -1305,10 +1290,9 @@ class DeepseekV4ModelImpl
                                .dtype(torch::kInt32)
                                .device(torch::kCPU)
                                .pinned_memory(true);
-    params.multi_block_tables.clear();
-    params.multi_block_tables.reserve(manager_num);
-    for (int32_t manager_id = 0; manager_id < manager_num; ++manager_id) {
-      params.multi_block_tables.emplace_back(
+    for (const DSAGroupInfo& group_info : group_infos_) {
+      params.host_block_tables.set(
+          dsa_cache_block_type(group_info.type),
           torch::zeros({metadata_batch_size, 1}, cpu_int_options));
     }
   }

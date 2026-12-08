@@ -41,7 +41,7 @@ torch::Tensor build_device_cache_slots(const ForwardInput& input,
                                        const torch::Tensor& positions,
                                        int32_t block_size) {
   CHECK_EQ(positions.dim(), 2);
-  if (!input.input_params.multi_block_tables.empty()) {
+  if (input.input_params.has_swa_block_table()) {
     return torch::zeros_like(positions, positions.options().dtype(torch::kInt))
         .flatten();
   }
@@ -149,7 +149,7 @@ void prepare_next_draft_from_accepted_state(
     bool rebuild_expanded_decode_metadata,
     int32_t block_size) {
 #if defined(USE_NPU)
-  if (block_table_source.input_params.multi_block_tables.empty()) {
+  if (!block_table_source.input_params.has_swa_block_table()) {
     const auto output = kernel::npu::try_mtp_prepare_next_draft(
         accepted_tokens,
         accepted_embeddings,
@@ -266,7 +266,7 @@ void prepare_target_verify_from_accepted_state(
       template_position_rows.to(torch::kLong) + position_delta.unsqueeze(1);
   validate_input.positions =
       position_rows.flatten().to(validate_input.positions.options());
-  if (validate_input.input_params.multi_block_tables.empty()) {
+  if (!validate_input.input_params.has_swa_block_table()) {
     const torch::Tensor& expanded_block_tables =
         validate_input.input_params.attention.device.block_tables;
     CHECK(expanded_block_tables.defined());
@@ -311,7 +311,7 @@ void prepare_expanded_target_verify_from_accepted_state(
   CHECK(validate_input.token_ids.defined());
   CHECK(validate_input.positions.defined());
   CHECK_EQ(accepted_tokens.dim(), 2);
-  CHECK(validate_input.input_params.multi_block_tables.empty());
+  CHECK(!validate_input.input_params.has_swa_block_table());
   const int64_t batch_size = accepted_tokens.size(0);
   const int64_t validate_width = accepted_tokens.size(1);
   const int64_t token_count = batch_size * validate_width;

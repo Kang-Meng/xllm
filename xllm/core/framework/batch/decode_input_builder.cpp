@@ -91,25 +91,28 @@ torch::Tensor create_flat_2d_tensor(const std::vector<int32_t>& values,
   return tensor;
 }
 
-void fill_multi_block_table_slices(DecodeBatchContext& ctx) {
-  ctx.model_managed_multiblock = !ctx.multi_block_tables_owner.empty();
-  ctx.multi_block_tables.resize(ctx.multi_block_tables_owner.size());
-  for (size_t m = 0; m < ctx.multi_block_tables_owner.size(); ++m) {
-    const torch::Tensor& manager_table = ctx.multi_block_tables_owner[m];
+void fill_typed_block_table_slices(DecodeBatchContext& ctx) {
+  ctx.model_managed_multiblock =
+      ctx.typed_block_tables_owner.count(BlockType::SWA) > 0;
+  ctx.typed_block_tables.clear();
+  for (const auto& [block_type, manager_table] : ctx.typed_block_tables_owner) {
     CHECK(manager_table.defined())
-        << "multi_block_tables[" << m << "] is undefined";
+        << "typed_block_tables[" << static_cast<int32_t>(block_type)
+        << "] is undefined";
     CHECK_EQ(manager_table.dim(), 2)
-        << "multi_block_tables[" << m << "] must be 2D, got "
-        << manager_table.sizes();
+        << "typed_block_tables[" << static_cast<int32_t>(block_type)
+        << "] must be 2D, got " << manager_table.sizes();
     CHECK_LE(ctx.num_requests, manager_table.size(/*dim=*/0))
-        << "num_sequences exceeds multi_block_tables[" << m
+        << "num_sequences exceeds typed_block_tables["
+        << static_cast<int32_t>(block_type)
         << "] rows, num_sequences=" << ctx.num_requests
         << ", rows=" << manager_table.size(/*dim=*/0);
-    ctx.multi_block_tables[m].reserve(static_cast<size_t>(ctx.num_requests));
+    auto& slices = ctx.typed_block_tables[block_type];
+    slices.reserve(static_cast<size_t>(ctx.num_requests));
     for (int32_t seq_id = 0; seq_id < ctx.num_requests; ++seq_id) {
       torch::Tensor row = manager_table[seq_id];
-      ctx.multi_block_tables[m].emplace_back(row.data_ptr<int32_t>(),
-                                             static_cast<size_t>(row.numel()));
+      slices.emplace_back(row.data_ptr<int32_t>(),
+                          static_cast<size_t>(row.numel()));
     }
   }
 }
@@ -275,12 +278,12 @@ std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
                                                      int32_t block_size) {
   DecodeBatchContext ctx = make_decode_batch_context(input);
   CHECK(ctx.model_managed_multiblock)
-      << "grouped prefill SWA slots require multi_block_tables";
-  CHECK(!ctx.multi_block_tables.empty())
-      << "grouped prefill SWA slots require manager 0";
-  CHECK_EQ(ctx.multi_block_tables.front().size(),
-           static_cast<size_t>(ctx.num_requests))
-      << "grouped prefill SWA manager row count mismatch";
+      << "grouped prefill SWA slots require SWA typed_block_tables";
+  const auto swa_it = ctx.typed_block_tables.find(BlockType::SWA);
+  CHECK(swa_it != ctx.typed_block_tables.end())
+      << "grouped prefill SWA slots require BlockType::SWA";
+  CHECK_EQ(swa_it->second.size(), static_cast<size_t>(ctx.num_requests))
+      << "grouped prefill SWA row count mismatch";
 
   std::vector<int32_t> slots;
   slots.reserve(ctx.positions.size());
@@ -291,7 +294,7 @@ std::vector<int32_t> build_grouped_prefill_swa_slots(const ForwardInput& input,
     CHECK_GE(kv_len, q_len) << "grouped prefill kv length must cover the query";
     const int32_t query_start = kv_len - q_len;
     const Slice<int32_t>& swa_block_table =
-        ctx.multi_block_tables.front()[static_cast<size_t>(seq_id)];
+        swa_it->second[static_cast<size_t>(seq_id)];
     for (int32_t query_idx = 0; query_idx < q_len; ++query_idx) {
       slots.emplace_back(lookup_ring_slot_id(
           query_start + query_idx, swa_block_table, block_size));
@@ -371,24 +374,33 @@ DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
       << ctx.positions.size() << ", num_sequences=" << ctx.num_requests;
 
   ctx.kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
-  if (!input.input_params.multi_block_tables.empty()) {
-    ctx.multi_block_tables_owner.reserve(
-        input.input_params.multi_block_tables.size());
-    for (const torch::Tensor& block_table :
-         input.input_params.multi_block_tables) {
-      torch::Tensor cpu_block_table = block_table.device().is_cpu()
-                                          ? block_table
-                                          : block_table.to(torch::kCPU);
-      ctx.multi_block_tables_owner.emplace_back(cpu_block_table.contiguous());
+  if (input.input_params.host_block_tables.contains(BlockType::SWA)) {
+    for (const BlockType block_type : {BlockType::SWA, BlockType::KV}) {
+      const torch::Tensor* block_table =
+          input.input_params.host_block_tables.find(block_type);
+      if (block_table == nullptr) {
+        continue;
+      }
+      CHECK(block_table->defined())
+          << "host_block_tables[" << static_cast<int32_t>(block_type)
+          << "] is undefined";
+      torch::Tensor cpu_block_table = block_table->device().is_cpu()
+                                          ? *block_table
+                                          : block_table->to(torch::kCPU);
+      ctx.typed_block_tables_owner.emplace(block_type,
+                                           cpu_block_table.contiguous());
     }
-    fill_multi_block_table_slices(ctx);
+    fill_typed_block_table_slices(ctx);
     return ctx;
   }
 
-  CHECK(input.input_params.attention.host.block_tables.defined())
+  const torch::Tensor kv_host_table =
+      input.input_params.attention.host.block_tables.defined()
+          ? input.input_params.attention.host.block_tables
+          : input.input_params.host_block_tables.get_or_empty(BlockType::KV);
+  CHECK(kv_host_table.defined())
       << "host block_tables must be defined for decode row build";
-  ctx.block_tables_owner =
-      input.input_params.attention.host.block_tables.contiguous();
+  ctx.block_tables_owner = kv_host_table.contiguous();
   CHECK_EQ(ctx.block_tables_owner.dim(), 2)
       << "block_tables must be 2D, got " << ctx.block_tables_owner.sizes();
   CHECK_LE(ctx.num_requests, ctx.block_tables_owner.size(/*dim=*/0))
@@ -433,32 +445,24 @@ void append_decode_token(const DecodeBatchContext& ctx,
   }
 
   if (ctx.model_managed_multiblock) {
-    CHECK(!ctx.multi_block_tables.empty())
-        << "model-managed multiblock input requires an SWA manager";
-    CHECK_LT(static_cast<size_t>(row.req_id),
-             ctx.multi_block_tables.front().size());
-    buf.out_new_cache_slots.emplace_back(calc_ring_slot_id(
-        cache_position,
-        ctx.multi_block_tables.front()[static_cast<size_t>(row.req_id)],
-        block_size));
+    const auto swa_it = ctx.typed_block_tables.find(BlockType::SWA);
+    CHECK(swa_it != ctx.typed_block_tables.end())
+        << "model-managed multiblock input requires BlockType::SWA";
+    CHECK_LT(static_cast<size_t>(row.req_id), swa_it->second.size());
+    buf.out_new_cache_slots.emplace_back(
+        calc_ring_slot_id(cache_position,
+                          swa_it->second[static_cast<size_t>(row.req_id)],
+                          block_size));
     if (row.append_block_table) {
-      if (buf.out_multi_block_tables.size() < ctx.multi_block_tables.size()) {
-        buf.out_multi_block_tables.resize(ctx.multi_block_tables.size());
-      }
-      for (size_t m = 0; m < ctx.multi_block_tables.size(); ++m) {
-        CHECK_LT(static_cast<size_t>(row.req_id),
-                 ctx.multi_block_tables[m].size());
-        const Slice<int32_t>& block_table_slice =
-            ctx.multi_block_tables[m][row.req_id];
-        buf.out_multi_block_tables[m].emplace_back(block_table_slice.begin(),
-                                                   block_table_slice.end());
+      for (const auto& [block_type, slices] : ctx.typed_block_tables) {
+        CHECK_LT(static_cast<size_t>(row.req_id), slices.size());
+        const Slice<int32_t>& block_table_slice = slices[row.req_id];
+        buf.out_typed_block_tables[block_type].emplace_back(
+            block_table_slice.begin(), block_table_slice.end());
       }
       if (row_kv_seq_len.has_value()) {
-        append_paged_kv_row(ctx.multi_block_tables.front()[row.req_id],
-                            *row_kv_seq_len,
-                            block_size,
-                            buf,
-                            true);
+        append_paged_kv_row(
+            swa_it->second[row.req_id], *row_kv_seq_len, block_size, buf, true);
       }
     }
   } else {
@@ -537,15 +541,15 @@ void update_decode_attention_metadata(ModelInputParams& input_params,
   input_params.attention.host.q_cu_seq_lens = std::move(buf.out_q_cu_seq_lens);
   update_decode_kv_metadata(input_params, buf);
   if (update_block_tables) {
-    if (!buf.out_multi_block_tables.empty()) {
-      input_params.multi_block_tables.clear();
-      input_params.multi_block_tables.reserve(
-          buf.out_multi_block_tables.size());
-      for (std::vector<std::vector<int32_t>>& manager_tables :
-           buf.out_multi_block_tables) {
+    if (!buf.out_typed_block_tables.empty()) {
+      input_params.host_block_tables.erase(BlockType::KV);
+      input_params.host_block_tables.erase(BlockType::SWA);
+      input_params.device_block_tables.erase(BlockType::KV);
+      input_params.device_block_tables.erase(BlockType::SWA);
+      for (auto& [block_type, manager_tables] : buf.out_typed_block_tables) {
         pad_2d_vector(manager_tables, /*pad_value=*/-1);
-        input_params.multi_block_tables.emplace_back(
-            create_2d_tensor(manager_tables));
+        input_params.host_block_tables.set(block_type,
+                                           create_2d_tensor(manager_tables));
       }
       input_params.attention.host.block_tables = torch::Tensor();
       input_params.attention.device.paged_kv_indptr =
@@ -555,11 +559,19 @@ void update_decode_attention_metadata(ModelInputParams& input_params,
       input_params.attention.device.paged_kv_last_page_len =
           make_pinned_cpu_tensor(buf.out_paged_kv_last_page_len);
     } else {
-      input_params.attention.host.block_tables =
+      torch::Tensor kv_table =
           create_flat_2d_tensor(buf.out_block_tables,
                                 buf.out_block_table_rows,
                                 buf.out_block_table_stride);
-      input_params.multi_block_tables.clear();
+      input_params.attention.host.block_tables = kv_table;
+      input_params.host_block_tables.erase(BlockType::SWA);
+      input_params.device_block_tables.erase(BlockType::KV);
+      input_params.device_block_tables.erase(BlockType::SWA);
+      if (kv_table.defined()) {
+        input_params.host_block_tables.set(BlockType::KV, kv_table);
+      } else {
+        input_params.host_block_tables.erase(BlockType::KV);
+      }
       if (!buf.out_paged_kv_indptr.empty()) {
         CHECK_EQ(buf.out_paged_kv_indptr.size(),
                  static_cast<size_t>(buf.out_block_table_rows + 1));

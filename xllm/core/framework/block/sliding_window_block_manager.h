@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+
 #include "block_manager_impl.h"
 
 namespace xllm {
@@ -31,13 +33,15 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   explicit SlidingWindowBlockManager(const Options& options);
   ~SlidingWindowBlockManager() override = default;
 
+  size_t block_size() const override {
+    return static_cast<size_t>(options_.swa_block_size());
+  }
+
   std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
       size_t num_tokens) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
-
-  uint32_t swa_blocks_per_seq() const { return options_.swa_blocks_per_seq(); }
 
  private:
   size_t num_out_of_window_blocks(const KVCacheState& kv_state,

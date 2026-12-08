@@ -494,19 +494,18 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     pad_lens_vec(params.attention.host.kv_seq_lens);
     pad_lens_vec(params.attention.host.q_seq_lens);
 
-    const int32_t manager_num = dsa_block_table_count(group_infos_);
-    bool has_full_multi_block_tables =
-        static_cast<int32_t>(params.multi_block_tables.size()) == manager_num;
-    if (has_full_multi_block_tables) {
-      for (const auto& block_table : params.multi_block_tables) {
-        if (!block_table.defined() || block_table.dim() != 2 ||
-            block_table.size(0) < metadata_batch_size) {
-          has_full_multi_block_tables = false;
-          break;
-        }
+    bool has_full_typed_tables = true;
+    for (const DSAGroupInfo& group_info : group_infos_) {
+      const torch::Tensor* block_table =
+          params.host_block_tables.find(dsa_cache_block_type(group_info.type));
+      if (block_table == nullptr || !block_table->defined() ||
+          block_table->dim() != 2 ||
+          block_table->size(0) < metadata_batch_size) {
+        has_full_typed_tables = false;
+        break;
       }
     }
-    if (has_full_multi_block_tables) {
+    if (has_full_typed_tables) {
       return;
     }
 
@@ -514,10 +513,9 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                                .dtype(torch::kInt32)
                                .device(torch::kCPU)
                                .pinned_memory(true);
-    params.multi_block_tables.clear();
-    params.multi_block_tables.reserve(manager_num);
-    for (int32_t manager_id = 0; manager_id < manager_num; ++manager_id) {
-      params.multi_block_tables.emplace_back(
+    for (const DSAGroupInfo& group_info : group_infos_) {
+      params.host_block_tables.set(
+          dsa_cache_block_type(group_info.type),
           torch::zeros({metadata_batch_size, 1}, cpu_int_options));
     }
   }
@@ -600,15 +598,13 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     params.attention.device.block_tables =
         torch::zeros({1, 1}, cpu_int_options);
 
-    if (!params.multi_block_tables.empty()) {
+    if (params.host_block_tables.contains(BlockType::SWA)) {
       return;
     }
 
-    const int32_t manager_num = dsa_block_table_count(group_infos_);
-    params.multi_block_tables.reserve(manager_num);
-    for (int32_t manager_id = 0; manager_id < manager_num; ++manager_id) {
-      params.multi_block_tables.emplace_back(
-          torch::zeros({1, 1}, cpu_int_options));
+    for (const DSAGroupInfo& group_info : group_infos_) {
+      params.host_block_tables.set(dsa_cache_block_type(group_info.type),
+                                   torch::zeros({1, 1}, cpu_int_options));
     }
   }
 

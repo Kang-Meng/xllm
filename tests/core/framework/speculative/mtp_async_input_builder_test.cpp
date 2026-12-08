@@ -59,7 +59,8 @@ ForwardInput make_block_table_source(const torch::Tensor& block_tables,
   input.input_params.attention.device.block_tables = block_tables;
   input.input_params.attention.host.block_tables = block_tables;
   input.input_params.attention.host.kv_seq_lens = std::move(kv_seq_lens);
-  input.input_params.multi_block_tables.emplace_back(torch::zeros({1}));
+  input.input_params.host_block_tables.set(BlockType::SWA,
+                                           torch::zeros({1, 1}, torch::kInt32));
   return input;
 }
 

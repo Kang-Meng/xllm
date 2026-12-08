@@ -98,16 +98,17 @@ class FakeEngine : public Engine {
              int32_t speculative_tokens = 0,
              int32_t dp_size = 1) {
     BlockManagerPool::Options opt;
-    opt.num_blocks_ = num_blocks;
-    opt.block_size_ = block_size;
-    opt.max_seqs_per_batch_ = 1024;
-    opt.enable_prefix_cache_ = enable_prefix_cache;
-    opt.enable_linear_state_ = enable_linear_attention;
-    opt.num_speculative_tokens_ = speculative_tokens;
-    opt.num_embedding_blocks_ =
-        speculative_tokens > 0 ? opt.max_seqs_per_batch_ : 0;
+    opt.num_blocks(static_cast<uint32_t>(num_blocks))
+        .kv_block_size(block_size)
+        .enable_prefix_cache(enable_prefix_cache)
+        .num_speculative_tokens(static_cast<uint32_t>(speculative_tokens));
+    opt.kv_block_size(block_size);
+    opt.block_pools()[BlockType::KV] = static_cast<uint32_t>(num_blocks);
+    if (speculative_tokens > 0) {
+      opt.block_pools()[BlockType::EMBEDDING] = 1024;
+    }
     if (enable_linear_attention) {
-      opt.linear_state_num_slots_ = 64;
+      opt.block_pools()[BlockType::LINEAR] = 64;
       model_args_.layer_types({"linear_attention"});
     }
     fake_tokenizer_ = std::make_unique<FakeTokenizer>();
@@ -139,7 +140,6 @@ class RetryRestoreBlockManagerPool final : public BlockManagerPool {
     allocate_targets_.emplace_back(num_tokens);
     if (allocate_targets_.size() == 1) {
       sequence->host_kv_state().reset();
-      sequence->clear_host_cache_match();
       return false;
     }
     return true;
@@ -148,8 +148,7 @@ class RetryRestoreBlockManagerPool final : public BlockManagerPool {
   void allocate_shared(Sequence* sequence) override {
     ++allocate_shared_calls_;
     sequence->host_kv_state().set_prefix_cache_matched();
-    sequence->set_host_cache_match(/*restore_tokens=*/32768,
-                                   /*copy_units=*/2);
+    sequence->host_kv_state().set_kv_cache_tokens_num(32768);
   }
 
   const std::vector<size_t>& allocate_targets() const {
@@ -167,9 +166,8 @@ class RetryRestoreBlockManagerPool final : public BlockManagerPool {
  private:
   static BlockManagerPool::Options make_options() {
     BlockManagerPool::Options options;
-    options.num_blocks_ = 512;
-    options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
+    options.num_blocks(512);
+    options.kv_block_size(128);
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -198,9 +196,8 @@ class PendingReleaseBlockManagerPool final : public BlockManagerPool {
  private:
   static BlockManagerPool::Options make_options() {
     BlockManagerPool::Options options;
-    options.num_blocks_ = 256;
-    options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
+    options.num_blocks(256);
+    options.kv_block_size(128);
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -237,9 +234,8 @@ class RestoreWaitingBlockManagerPool final : public BlockManagerPool {
  private:
   static BlockManagerPool::Options make_options() {
     BlockManagerPool::Options options;
-    options.num_blocks_ = 256;
-    options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
+    options.num_blocks(256);
+    options.kv_block_size(128);
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -273,9 +269,8 @@ class DecodeVictimBlockManagerPool final : public BlockManagerPool {
  private:
   static BlockManagerPool::Options make_options() {
     BlockManagerPool::Options options;
-    options.num_blocks_ = 256;
-    options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
+    options.num_blocks(256);
+    options.kv_block_size(128);
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -338,9 +333,8 @@ class RestorePriorityBlockManagerPool final : public BlockManagerPool {
  private:
   static BlockManagerPool::Options make_options() {
     BlockManagerPool::Options options;
-    options.num_blocks_ = 10;
-    options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
+    options.num_blocks(10);
+    options.kv_block_size(128);
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -569,7 +563,7 @@ class RoutingTestPool final : public BlockManagerPool {
  private:
   static Options make_options() {
     Options options;
-    options.dp_size(2).num_blocks(100).block_size(16).max_seqs_per_batch(16);
+    options.dp_size(2).num_blocks(100).kv_block_size(16);
     return options;
   }
 };
@@ -2646,9 +2640,8 @@ TEST(SchedulerPolicyTest,
   };
   RestoreWaitingBlockManagerPool block_manager_pool;
   BlockManagerPool::Options prefix_cache_options;
-  prefix_cache_options.num_blocks_ = 4;
-  prefix_cache_options.block_size_ = 128;
-  prefix_cache_options.max_seqs_per_batch_ = 16;
+  prefix_cache_options.num_blocks(4);
+  prefix_cache_options.kv_block_size(128);
   BlockManagerPool prefix_cache_pool(prefix_cache_options);
   PrefillFirstPolicy policy(mode, options);
 
@@ -2677,8 +2670,6 @@ TEST(SchedulerPolicyTest,
       BlockType::KV, cached_sequence->kv_state().take_blocks(BlockType::KV));
   sequence->host_kv_state().set_kv_cache_tokens_num(kHostRestoreTokens);
   sequence->host_kv_state().set_prefix_cache_matched();
-  sequence->set_host_cache_match(/*restore_tokens=*/kHostRestoreTokens,
-                                 /*copy_units=*/2);
   EXPECT_EQ(requests.front()->num_prefix_cache_tokens(), 0u);
   DequeQueue prefill_queue;
   DequeQueue chunk_queue;
@@ -3515,9 +3506,8 @@ class HostRestoreBlockPool final : public BlockManagerPool {
                                                 int32_t dp_size) {
     BlockManagerPool::Options options;
     options.dp_size(dp_size);
-    options.num_blocks_ = num_blocks;
-    options.block_size_ = 16;
-    options.max_seqs_per_batch_ = 16;
+    options.num_blocks(num_blocks);
+    options.kv_block_size(16);
     options.enable_prefix_cache_ = false;
     return options;
   }
@@ -4026,7 +4016,7 @@ TEST_P(QueuedCancelledDecodeTest,
     sequence->append_token(Token(1));
     ASSERT_FALSE(sequence->is_prefill_stage());
     ASSERT_GT(sequence->kv_state().num_blocks(BlockType::KV), 0u);
-    ASSERT_EQ(sequence->has_linear_state_slot(), linear_attention);
+    ASSERT_EQ(sequence->has_block(BlockType::LINEAR), linear_attention);
     ASSERT_FALSE(request->finished());
     // Ordered sets require distinct deadlines; equal keys would collapse
     // these requests into one entry under the deadline comparator.
@@ -4111,7 +4101,7 @@ TEST_P(QueuedCancelledDecodeTest,
     EXPECT_EQ(finished, (std::vector<std::shared_ptr<Request>>{cancelled}));
     EXPECT_EQ(release_calls, 1);
     EXPECT_FALSE(cancelled_sequence->has_any_blocks());
-    EXPECT_FALSE(cancelled_sequence->has_linear_state_slot());
+    EXPECT_FALSE(cancelled_sequence->has_block(BlockType::LINEAR));
     EXPECT_EQ(pool->num_free_blocks().front(),
               allocated_free_blocks.front() + cancelled_kv_blocks);
   };
@@ -4155,7 +4145,7 @@ TEST_P(QueuedCancelledDecodeTest,
   for (const auto& request : live_requests) {
     EXPECT_GT(request->sequences()[0]->kv_state().num_blocks(BlockType::KV),
               0u);
-    EXPECT_EQ(request->sequences()[0]->has_linear_state_slot(),
+    EXPECT_EQ(request->sequences()[0]->has_block(BlockType::LINEAR),
               linear_attention);
     pool->deallocate(request.get());
   }
@@ -4558,8 +4548,7 @@ void check_best_of_schedule(int32_t prompt_length,
   for (size_t num_lookahead_tokens : {0u, 1u}) {
     BlockManagerPool::Options pool_options;
     pool_options.num_blocks(32)
-        .block_size(4)
-        .max_seqs_per_batch(16)
+        .kv_block_size(4)
         .enable_prefix_cache(true)
         .num_lookahead_tokens(num_lookahead_tokens);
     const int32_t dp_size = metadata_only ? 2 : 1;

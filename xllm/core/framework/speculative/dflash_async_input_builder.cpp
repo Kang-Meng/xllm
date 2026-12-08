@@ -40,13 +40,14 @@ torch::Tensor map_cache_slots(const DraftCacheBlockTable& block_table,
 
 DraftCacheBlockTable prepare_draft_cache_block_table(
     const torch::Tensor& block_table,
-    const std::vector<torch::Tensor>& multi_block_tables,
+    const TypedBlockTables& typed_block_tables,
     int64_t num_sequences,
     const torch::Device& device) {
-  if (multi_block_tables.empty()) {
+  const torch::Tensor* swa_table = typed_block_tables.find(BlockType::SWA);
+  if (swa_table == nullptr || !swa_table->defined()) {
     return {block_table, false};
   }
-  const torch::Tensor& table = multi_block_tables.front();
+  const torch::Tensor& table = *swa_table;
   CHECK(table.defined());
   CHECK_EQ(table.dim(), 2);
   CHECK_GT(table.size(1), 0);

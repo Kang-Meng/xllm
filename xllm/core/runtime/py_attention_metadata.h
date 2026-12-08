@@ -22,6 +22,8 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "core/framework/model/model_input_params.h"
+
 namespace xllm::layer {
 struct AttentionMetadata;
 struct ExpandedDecodeMetadata;
@@ -91,6 +93,8 @@ class PyAttentionMetadataView final {
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
   const std::vector<int32_t>& new_cache_slots_host_values() const;
   pybind11::object q_seq_lens_host() const;
+  pybind11::dict typed_block_tables() const;
+  pybind11::object block_table_for(int32_t block_type) const;
   pybind11::list multi_block_tables() const;
   const std::vector<int32_t>& engram_history() const;
   pybind11::object block_table() const;
@@ -147,7 +151,7 @@ class PyAttentionMetadataView final {
 #if defined(USE_NPU)
   std::vector<int64_t> linear_state_validity_host_values_;
 #endif
-  std::vector<torch::Tensor> multi_block_tables_;
+  TypedBlockTables typed_block_tables_;
   std::vector<int32_t> engram_history_;
   torch::Tensor linear_state_indices_;
   torch::Tensor linear_state_read_indices_;

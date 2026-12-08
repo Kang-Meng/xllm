@@ -138,20 +138,10 @@ class KVCacheState {
 
   bool need_swap() const { return need_swap_; }
 
-  // Nonempty token-cache tables exported in fixed SWA/KV order. Empty for
-  // the flat KV path.
-  std::vector<std::pair<BlockType, const std::vector<Block>*>>
-  multi_block_export_view() const;
-  // True when the sequence holds SWA blocks and uses multi-table export.
-  bool has_multi_block_export() const;
-
-  // Per-sequence embedding-row block (BlockType::EMBEDDING): returns the
-  // EMBEDDING block id, or -1 when absent. Used for embedding_ids export
-  // (spec-decode EmbeddingCache). Other block types read via blocks(type).
-  int32_t get_embedding_block_id() const;
-
-  // Linear-state live slot id (BlockType::LINEAR), or -1 when absent.
-  int32_t get_linear_block_id() const;
+  // Latest valid block id for `type` (e.g. BlockType::LINEAR live slot or
+  // BlockType::EMBEDDING row), or -1 when absent.
+  int32_t last_block_id(BlockType type) const;
+  bool has_block(BlockType type) const { return last_block_id(type) >= 0; }
 
   void set_transfer_kv_info(TransferKVInfo&& info);
   std::optional<TransferKVInfo>& transfer_kv_info();

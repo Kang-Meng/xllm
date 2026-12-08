@@ -149,16 +149,18 @@ class FakeEngine : public Engine {
             KVCacheConfig::get_instance().enable_prefix_cache(),
             enable_prefix_cache) {
     BlockManagerPool::Options opt;
-    opt.num_blocks_ = num_blocks;
-    opt.block_size_ = block_size;
-    opt.max_seqs_per_batch_ = 1024;
-    opt.enable_linear_state_ = enable_linear_attention;
-    opt.instance_is_decode(instance_role == InstanceRole::DECODE);
+    opt.num_blocks(static_cast<uint32_t>(num_blocks))
+        .kv_block_size(block_size)
+        .instance_is_decode(instance_role == InstanceRole::DECODE);
     if (enable_linear_attention) {
       model_args_.layer_types({"linear_attention"});
       // Default to generous capacity unless a test exercises slot pressure.
-      opt.linear_state_num_slots_ =
+      const int32_t linear_slots =
           linear_state_num_slots.value_or(num_blocks + 2);
+      opt.kv_block_size(block_size);
+      opt.block_pools()[BlockType::KV] = static_cast<uint32_t>(num_blocks);
+      opt.block_pools()[BlockType::LINEAR] =
+          static_cast<uint32_t>(linear_slots);
     }
     runtime::Options options;
     options.enable_prefix_cache(enable_prefix_cache)
@@ -1084,7 +1086,7 @@ class CancelledOverlapEngine final : public FakeEngine {
       for (Sequence* sequence : batch.get_sequences()) {
         EXPECT_TRUE(sequence->cancelled());
         EXPECT_FALSE(sequence->has_any_blocks());
-        EXPECT_FALSE(sequence->has_linear_state_slot());
+        EXPECT_FALSE(sequence->has_block(BlockType::LINEAR));
         EXPECT_EQ(sequence->kv_cache_tokens_num(), 0u);
         RawSampleOutput sample;
         RawToken token;
@@ -1120,7 +1122,8 @@ TEST(EnginePrefixCacheTest, DecodeLinearKeepsKvPrefixesAndReceiving) {
   EXPECT_EQ(first_sequence->kv_cache_tokens_num(), prompt.size());
   ASSERT_GT(first_sequence->kv_state().num_blocks(BlockType::KV), 0u);
   ASSERT_EQ(first_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
-  const int32_t received_state = first_sequence->get_linear_state_slot_id();
+  const int32_t received_state =
+      first_sequence->last_block_id(BlockType::LINEAR);
   ASSERT_GE(received_state, 0);
   pool->cache(first_sequence, prompt.size());
   pool->cache(first_sequence);
@@ -1135,7 +1138,7 @@ TEST(EnginePrefixCacheTest, DecodeLinearKeepsKvPrefixesAndReceiving) {
   EXPECT_GT(second_sequence->kv_state().shared_tokens_num(), 0u);
   EXPECT_EQ(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
             first_sequence->kv_state().blocks(BlockType::KV).front().id());
-  EXPECT_NE(second_sequence->get_linear_state_slot_id(), received_state);
+  EXPECT_NE(second_sequence->last_block_id(BlockType::LINEAR), received_state);
 
   pool->deallocate(first_sequence);
   pool->deallocate(second_sequence);
@@ -1457,11 +1460,11 @@ TEST(ContinuousSchedulerTest, GroupedLayoutDisablesLinearAdmission) {
   FakeEngine engine(64, 4, true, true);
   BlockManagerPool::Options cache_options =
       engine.block_manager_pool()->options();
-  cache_options.manager_types({1})
-      .swa_num_blocks(16)
-      .swa_blocks_per_seq(2)
-      .swa_block_size(cache_options.block_size())
-      .sliding_window_size(4);
+  cache_options.block_pools().erase(BlockType::KV);
+  cache_options.swa_block_size(cache_options.kv_block_size())
+      .sliding_window_size(4)
+      .swa_blocks_per_seq(2);
+  cache_options.block_pools()[BlockType::SWA] = 16;
   engine.set_block_manager_options(cache_options);
   ContinuousScheduler::Options options =
       create_scheduler_options(32, 4, 0, 16, 1);
@@ -1991,7 +1994,7 @@ TEST(ContinuousSchedulerTest,
       EXPECT_EQ(engine.block_manager_pool()->num_free_blocks().front(),
                 free_blocks);
       EXPECT_FALSE(request->sequences().front()->has_any_blocks());
-      EXPECT_FALSE(request->sequences().front()->has_linear_state_slot());
+      EXPECT_FALSE(request->sequences().front()->has_block(BlockType::LINEAR));
     }
   }
 }
@@ -2631,7 +2634,7 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(batches.front()[0], scheduled_sequence);
   ASSERT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
   const int32_t scheduled_source =
-      scheduled_sequence->get_linear_state_slot_id();
+      scheduled_sequence->last_block_id(BlockType::LINEAR);
   set_chunk_kv(scheduled_request, /*kv_tokens=*/4);
 
   ASSERT_TRUE(scheduler.add_request(deferred_request));
@@ -2645,7 +2648,8 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(
       scheduled_sequence->kv_state().blocks(BlockType::LINEAR).front().id(),
       scheduled_source);
-  EXPECT_NE(scheduled_sequence->get_linear_state_slot_id(), scheduled_source);
+  EXPECT_NE(scheduled_sequence->last_block_id(BlockType::LINEAR),
+            scheduled_source);
   EXPECT_EQ(scheduled_sequence->kv_state().num_blocks(BlockType::KV), 2u);
   EXPECT_FALSE(deferred_sequence->has_any_blocks());
   EXPECT_EQ(deferred_sequence->kv_cache_tokens_num(), 0u);

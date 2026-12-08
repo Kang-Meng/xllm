@@ -289,8 +289,8 @@ void stabilize_decode_host_tensors(ForwardInput& input) {
   input.positions_host = clone_host_tensor(input.positions_host);
   input.input_params.attention.host.block_tables =
       clone_host_block_table(input.input_params.attention.host.block_tables);
-  for (torch::Tensor& block_table : input.input_params.multi_block_tables) {
-    block_table = clone_host_block_table(block_table);
+  for (auto& entry : input.input_params.host_block_tables) {
+    entry.table = clone_host_block_table(entry.table);
   }
 }
 
@@ -574,7 +574,7 @@ bool MTPWorkerImpl::should_use_explicit_spec_verify_replay_update(
       !supports_explicit_spec_verify_replay_update() || impl_ == nullptr ||
       options_.num_speculative_tokens() == 0 || options_.block_size() <= 0 ||
       !mtp_async::has_speculative_verify_block_table_layout(
-          block_tables, input.input_params.multi_block_tables, num_sequences)) {
+          block_tables, input.input_params.host_block_tables, num_sequences)) {
     return false;
   }
   const int64_t block_table_width =
@@ -656,7 +656,7 @@ void MTPWorkerImpl::ensure_spec_verify_control_block_table(
   if (block_tables.defined()) {
     return;
   }
-  CHECK(!input_params.multi_block_tables.empty())
+  CHECK(input_params.has_swa_block_table())
       << "missing model-managed block tables for spec verify";
   CHECK(impl_ != nullptr) << "target model must be initialized";
   const int64_t block_table_capacity =
@@ -1216,7 +1216,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   // GLM/ATB retains generic verify correction.
   const bool use_expanded_verify_metadata =
       use_continuous_drafts && supports_expanded_spec_verify() &&
-      input.input_params.multi_block_tables.empty();
+      !input.input_params.has_swa_block_table();
   std::vector<ForwardInput> later_draft_inputs;
   torch::Tensor accepted_base_positions;
   torch::Tensor accepted_base_kv_seq_lens;
@@ -1945,7 +1945,7 @@ bool MTPWorkerImpl::supports_torch_combined_first_draft(
           ModelConfig::is_python_model_impl(context_.get_model_impl()),
           ModelConfig::is_python_model_impl(
               draft_impl_->context_.get_model_impl()),
-          !input.input_params.multi_block_tables.empty(),
+          input.input_params.has_swa_block_table(),
           context_.get_model_args().index_topk(),
           draft_impl_->context_.get_model_args().index_topk());
   LOG_FIRST_N(INFO, 1)

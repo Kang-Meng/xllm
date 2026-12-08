@@ -54,8 +54,9 @@ TEST(DSAMetadataBuilderTest,
           torch::arange(128, torch::kInt32);
       const auto compressed =
           torch::tensor({7, 2, 9}, torch::kInt32).view({1, 3});
-      params.multi_block_tables = {
-          torch::arange(32, torch::kInt32).view({1, 32}), compressed};
+      params.host_block_tables.set(
+          BlockType::SWA, torch::arange(32, torch::kInt32).view({1, 32}));
+      params.host_block_tables.set(BlockType::KV, compressed);
       // Physical TOKEN groups precede SWA, while logical tables remain SWA/KV.
       std::vector<DSAGroupInfo> groups;
       groups.reserve(ratios.size() + 1);
@@ -111,8 +112,10 @@ TEST(DSAMetadataBuilderTest, GraphPaddingDoesNotRequireLogicalTableRows) {
       torch::tensor(params.attention.host.kv_seq_lens, torch::kInt32);
   params.attention.device.block_tables = torch::zeros({16, 1}, torch::kInt32);
   params.attention.device.new_cache_slots = torch::zeros({16}, torch::kInt32);
-  params.multi_block_tables = {torch::full({12, 1}, 3, torch::kInt32),
-                               torch::full({12, 1}, 7, torch::kInt32)};
+  params.host_block_tables.set(BlockType::SWA,
+                               torch::full({12, 1}, 3, torch::kInt32));
+  params.host_block_tables.set(BlockType::KV,
+                               torch::full({12, 1}, 7, torch::kInt32));
   const std::vector<DSAGroupInfo> groups = {
       {DSACacheType::SLIDING_WINDOW, 1, 128}, {DSACacheType::TOKEN, 4, 512}};
   const std::vector<std::vector<DSACacheInfo>> caches = {

@@ -22,6 +22,8 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/block/block.h"
+
 namespace xllm {
 
 // DSA cache type enum for DeepSeek V4 multi-cache management
@@ -45,6 +47,10 @@ struct DSAGroupInfo {
   int32_t ratio;
   int32_t physical_dim;
 };
+
+inline constexpr BlockType dsa_cache_block_type(DSACacheType type) {
+  return type == DSACacheType::SLIDING_WINDOW ? BlockType::SWA : BlockType::KV;
+}
 
 inline int32_t dsa_block_table_count(
     const std::vector<DSAGroupInfo>& group_infos) {

@@ -238,7 +238,7 @@ void ProfileManager::profile_step_time(bool if_dump_to_file) {
   // TODO: support length for decode request profile
   int32_t profile_max_prompt_length =
       std::min(max_context_len, options_.profile_max_prompt_length());
-  auto block_size = block_manager_pool_->options().block_size();
+  auto block_size = block_manager_pool_->block_size();
   bool enable_profile_kv_blocks = options_.enable_profile_kv_blocks();
 
   // warm up
@@ -472,67 +472,6 @@ int32_t ProfileManager::binary_search_max_tokens(int32_t tpot_slo_ms,
 }
 
 int32_t ProfileManager::get_token_budget() { return profile_token_budget_; }
-
-// ---------------------------------------------
-
-const std::vector<ProfileManager::CopyBlockProfile>&
-ProfileManager::get_copy_block_profile() {
-  // NOTE: Add more model profiles here
-  static const std::vector<CopyBlockProfile> profiles = {
-      // offline copy block profile
-      {"Qwen2-7B", 128, 0.48, 0.24, "Qwen2-7B, block_size=128"},
-      {"Qwen2-7B", 64, 0.20, 0.25, "Qwen2-7B, block_size=128"},
-  };
-
-  return profiles;
-}
-
-const ProfileManager::CopyBlockProfile* ProfileManager::find_profile(
-    const std::string& model_name,
-    int32_t block_size) const {
-  const auto& profiles = get_copy_block_profile();
-  for (const auto& profile : profiles) {
-    if ((profile.model_name == model_name ||
-         model_name.find(profile.model_name) != std::string::npos) &&
-        profile.block_size == block_size) {
-      return &profile;
-    }
-  }
-  LOG(ERROR) << "No profile found for " << model_name
-             << " with block_size=" << block_size << ", using default values";
-  return nullptr;
-}
-
-int32_t ProfileManager::get_max_copy_block_num(double latency_budget) {
-  auto block_size = block_manager_pool_->options().block_size();
-  const CopyBlockProfile* profile =
-      find_profile(::xllm::ModelConfig::get_instance().model_id(), block_size);
-
-  double a = 1, b = 0;  // default values
-  if (profile) {
-    a = profile->slope;
-    b = profile->intercept;
-  }
-
-  double max_blocks = std::max((latency_budget - b) / a, 0.0);
-  return static_cast<int32_t>(max_blocks);
-}
-
-double ProfileManager::predict_copy_blocks_time(
-    size_t num_copy_blocks,
-    bool if_need_add_constant_term) {
-  auto block_size = block_manager_pool_->options().block_size();
-  const CopyBlockProfile* profile =
-      find_profile(::xllm::ModelConfig::get_instance().model_id(), block_size);
-
-  double a = 1, b = 0;  // default values
-  if (profile) {
-    a = profile->slope;
-    b = profile->intercept;
-  }
-  return if_need_add_constant_term ? a * num_copy_blocks + b
-                                   : a * num_copy_blocks;
-}
 
 void ProfileManager::prefill_profile_prefix(
     const std::shared_ptr<Request>& request,

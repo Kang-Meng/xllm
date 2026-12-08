@@ -20,7 +20,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 
-#include "block_manager.h"
+#include "block_manager_impl.h"
 
 namespace xllm {
 
@@ -35,7 +35,7 @@ namespace xllm {
 // leaves that need it.
 class ConcurrentBlockManagerImpl : public BlockManager {
  public:
-  explicit ConcurrentBlockManagerImpl(std::unique_ptr<BlockManager> inner);
+  explicit ConcurrentBlockManagerImpl(std::unique_ptr<BlockManagerImpl> inner);
   ~ConcurrentBlockManagerImpl() override = default;
 
   // Block-level primitives.
@@ -69,18 +69,18 @@ class ConcurrentBlockManagerImpl : public BlockManager {
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
-  bool is_prefix_cache_resident(int32_t block_id) const override;
   void reset_prefix_cache() override;
 
   size_t num_blocks_in_prefix_cache() const override;
   size_t num_free_blocks() const override;
   size_t num_available_blocks() const override;
   size_t num_used_blocks() const override;
+  size_t block_size() const override { return inner_->block_size(); }
   size_t num_total_blocks() const override;
   double kv_cache_utilization() const override;
 
  private:
-  std::unique_ptr<BlockManager> inner_;  // always a leaf, never a composite
+  std::unique_ptr<BlockManagerImpl> inner_;
   mutable std::recursive_mutex mutex_;
 };
 

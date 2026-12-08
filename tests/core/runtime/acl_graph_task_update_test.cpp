@@ -507,7 +507,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     model_ = std::make_unique<HybridConv1dMockLM>(model_args_, *device_);
 
     BlockManager::Options block_options;
-    block_options.num_blocks(kNumBlocks).block_size(kBlockSize);
+    block_options.num_blocks(kNumBlocks).kv_block_size(kBlockSize);
     block_manager_ = std::make_unique<BlockManagerImpl>(block_options);
 
     sampling_param_.frequency_penalty = 0.0f;

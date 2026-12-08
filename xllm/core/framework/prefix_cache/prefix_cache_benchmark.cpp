@@ -114,7 +114,7 @@ static void BM_HashSearch(benchmark::State& state) {
 
   state.PauseTiming();
   BlockManager::Options options;
-  options.num_blocks(n_blocks + 1).block_size(block_size);
+  options.num_blocks(n_blocks + 1).kv_block_size(block_size);
   BlockManagerImpl block_manager(options);
 
   PrefixCache::Options prefix_options;

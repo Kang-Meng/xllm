@@ -83,7 +83,7 @@ int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
 
 bool has_speculative_verify_block_table_layout(
     const torch::Tensor& block_tables,
-    const std::vector<torch::Tensor>& multi_block_tables,
+    const TypedBlockTables& typed_block_tables,
     int64_t num_sequences) {
   if (num_sequences <= 0) {
     return false;
@@ -96,9 +96,16 @@ bool has_speculative_verify_block_table_layout(
   if (block_tables.defined()) {
     return is_compatible(block_tables);
   }
-  return !multi_block_tables.empty() && std::all_of(multi_block_tables.begin(),
-                                                    multi_block_tables.end(),
-                                                    is_compatible);
+  if (!typed_block_tables.contains(BlockType::SWA)) {
+    return false;
+  }
+  for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
+    const torch::Tensor* table = typed_block_tables.find(type);
+    if (table != nullptr && !is_compatible(*table)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 torch::Tensor make_speculative_verify_control_block_table(

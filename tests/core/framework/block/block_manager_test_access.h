@@ -51,7 +51,7 @@ inline BlockManager* leaf_of(BlockManagerPool& pool,
 
 inline LinearStateBlockManager* linear_leaf(BlockManagerPool& pool,
                                             int32_t dp_rank) {
-  if (!pool.options().enable_linear_state()) {
+  if (!pool.options().has_block_pool(BlockType::LINEAR)) {
     return nullptr;
   }
   return static_cast<LinearStateBlockManager*>(

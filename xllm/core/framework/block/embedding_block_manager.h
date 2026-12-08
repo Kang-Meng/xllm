@@ -36,12 +36,20 @@ class EmbeddingBlockManager final : public BlockManagerImpl {
                         std::string exhaustion_message = "");
   ~EmbeddingBlockManager() override = default;
 
+  size_t block_size() const override { return 0; }
+
   // One block per sequence: empty when already held, else a single block (or
   // std::nullopt when the pool is exhausted). Does not insert into the sequence
   // -- the composite commits the returned block under BlockType::EMBEDDING.
   std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
       size_t num_tokens) override;
+  bool allocate_for_prefetch(Sequence* /*seq*/,
+                             size_t /*num_tokens*/) override {
+    return false;
+  }
+  void trim_prefetch_blocks(Sequence* /*seq*/,
+                            size_t /*max_hit_tokens*/) override {}
 
   // EMBEDDING never serves prefix cache; these must not be reached.
   std::vector<Block> allocate_shared(

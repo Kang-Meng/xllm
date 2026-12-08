@@ -168,43 +168,19 @@ void DSAMetadataBuilder::build_dsa_fields(
   (void)dsa_c128_cos_sin;
 
   // --- Block tables / slots expansion ---
-  if (!params.multi_block_tables.empty() && !caches_info.empty()) {
-    std::vector<torch::Tensor> active_multi_block_tables =
-        params.multi_block_tables;
-    int32_t manager_num =
-        static_cast<int32_t>(active_multi_block_tables.size());
-    if (manager_num == 1 && batch_size == 1 &&
-        active_multi_block_tables[0].defined() &&
-        active_multi_block_tables[0].dim() == 2 &&
-        active_multi_block_tables[0].size(0) > 1 &&
-        static_cast<size_t>(active_multi_block_tables[0].size(0)) <=
-            static_cast<size_t>(dsa_block_table_count(group_infos))) {
-      const auto packed = active_multi_block_tables[0].contiguous();
-      std::vector<torch::Tensor> unpacked_tables;
-      unpacked_tables.reserve(packed.size(0));
-      for (int64_t m = 0; m < packed.size(0); ++m) {
-        unpacked_tables.push_back(packed[m].unsqueeze(0).contiguous());
-      }
-      active_multi_block_tables = std::move(unpacked_tables);
-      manager_num = static_cast<int32_t>(active_multi_block_tables.size());
-      LOG(WARNING)
-          << "DSAMetadataBuilder detected packed multi_block_tables layout "
-             "([manager, blocks]) while batch_size==1; auto-unpacked to "
-             "[manager][batch, blocks]. manager_num="
-          << manager_num;
-    }
-
-    CHECK_EQ(active_multi_block_tables.size(),
-             static_cast<size_t>(dsa_block_table_count(group_infos)))
-        << "DSA logical block table count does not match model bindings";
-    for (const torch::Tensor& table : active_multi_block_tables) {
-      CHECK(table.defined() && table.dim() == 2)
-          << "DSA logical block tables must be two-dimensional";
-      const int64_t required_rows =
-          is_acl_graph ? params.meta.actual_num_sequences : batch_size;
-      CHECK_GE(table.size(0), required_rows)
+  if (params.host_block_tables.contains(BlockType::SWA) &&
+      !caches_info.empty()) {
+    const int64_t required_rows =
+        is_acl_graph ? params.meta.actual_num_sequences : batch_size;
+    for (const DSAGroupInfo& group_info : group_infos) {
+      const BlockType block_type = dsa_cache_block_type(group_info.type);
+      const torch::Tensor* table = params.host_block_tables.find(block_type);
+      CHECK(table != nullptr && table->defined() && table->dim() == 2)
+          << "DSA logical block table missing or not 2D for BlockType="
+          << static_cast<int32_t>(block_type);
+      CHECK_GE(table->size(0), required_rows)
           << "DSA logical block table has fewer rows than the request batch";
-      for (int64_t row = table.size(0); row < batch_size; ++row) {
+      for (int64_t row = table->size(0); row < batch_size; ++row) {
         CHECK_EQ(params.attention.host.kv_seq_lens[row], 0)
             << "Missing DSA block table rows must be graph padding";
         CHECK_EQ(q_lens_vec[row], 0)
@@ -222,14 +198,14 @@ void DSAMetadataBuilder::build_dsa_fields(
           static_cast<int32_t>(params.attention.device.block_tables.size(1));
     }
     if (is_acl_graph && graph_block_table_capacity_cols > 0) {
-      for (size_t m = 0; m < active_multi_block_tables.size(); ++m) {
-        const auto& block_table = active_multi_block_tables[m];
-        CHECK(block_table.defined() && block_table.dim() == 2)
-            << "DSAMetadataBuilder: ACL graph multi_block_tables manager " << m
-            << " must be a 2-D tensor.";
+      for (const DSAGroupInfo& group_info : group_infos) {
+        const BlockType block_type = dsa_cache_block_type(group_info.type);
+        const torch::Tensor& block_table =
+            params.host_block_tables.at(block_type);
         CHECK_LE(block_table.size(1), graph_block_table_capacity_cols)
-            << "DSAMetadataBuilder: ACL graph multi_block_tables exceeds "
-            << "bucket column capacity: manager_id=" << m
+            << "DSAMetadataBuilder: ACL graph typed block table exceeds "
+            << "bucket column capacity: block_type="
+            << static_cast<int32_t>(block_type)
             << ", required_cols=" << block_table.size(1)
             << ", capacity_cols=" << graph_block_table_capacity_cols;
       }
@@ -246,18 +222,18 @@ void DSAMetadataBuilder::build_dsa_fields(
     std::vector<torch::Tensor> proc_slots(group_count);
     std::vector<torch::Tensor> proc_bt(group_count);
     for (int32_t m = 0; m < group_count; ++m) {
-      process_group(
-          active_multi_block_tables[static_cast<int32_t>(group_infos[m].type)],
-          group_infos[m],
-          ctx_lens,
-          q_lens_vec,
-          params.attention.host.new_cache_slots,
-          batch_size,
-          total_tokens,
-          graph_slot_capacity,
-          graph_block_table_capacity_cols,
-          proc_bt[m],
-          proc_slots[m]);
+      process_group(params.host_block_tables.at(
+                        dsa_cache_block_type(group_infos[m].type)),
+                    group_infos[m],
+                    ctx_lens,
+                    q_lens_vec,
+                    params.attention.host.new_cache_slots,
+                    batch_size,
+                    total_tokens,
+                    graph_slot_capacity,
+                    graph_block_table_capacity_cols,
+                    proc_bt[m],
+                    proc_slots[m]);
     }
 
     // Keep expanded metadata on host. DeepSeek V4 packs these small tensors
@@ -302,7 +278,7 @@ torch::Tensor DSAMetadataBuilder::expand_blocks_to_slots(
     int64_t slot_num = compute_slot_num(gi, token_len);
     if (seq >= block_table.size(0)) {
       // ACL graph capture pads sequence-len vectors to bucket size while the
-      // request-shaped CPU multi_block_tables only contains real batch rows.
+      // request-shaped CPU host_block_tables only contains real batch rows.
       // Treat missing padded rows as dummy rows filled with -1.
       start_idx += token_len;
       continue;

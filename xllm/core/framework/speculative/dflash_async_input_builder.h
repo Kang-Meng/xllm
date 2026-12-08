@@ -19,6 +19,8 @@ limitations under the License.
 
 #include <vector>
 
+#include "core/framework/model/typed_block_tables.h"
+
 namespace xllm::dflash_async {
 
 struct DraftCacheBlockTable {
@@ -28,7 +30,7 @@ struct DraftCacheBlockTable {
 
 DraftCacheBlockTable prepare_draft_cache_block_table(
     const torch::Tensor& block_table,
-    const std::vector<torch::Tensor>& multi_block_tables,
+    const TypedBlockTables& typed_block_tables,
     int64_t num_sequences,
     const torch::Device& device);
 

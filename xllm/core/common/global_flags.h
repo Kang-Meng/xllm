@@ -270,8 +270,6 @@ DECLARE_string(store_metadata_server);
 
 DECLARE_string(store_local_hostname);
 
-DECLARE_bool(enable_control_h2d_block_num);
-
 DECLARE_bool(enable_profile_step_time);
 
 DECLARE_bool(enable_profile_token_budget);

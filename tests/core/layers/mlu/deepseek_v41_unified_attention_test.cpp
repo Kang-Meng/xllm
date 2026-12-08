@@ -56,16 +56,19 @@ TEST(DeepseekV41MetadataTest,
   input.attention.host.q_seq_lens = {0, 1, 1, 4, 6};
   // Deliberately use unrelated KV lengths: model positions are authoritative.
   input.attention.host.kv_seq_lens = {0, 999, 999, 1998, 2997};
-  input.multi_block_tables = {
-      torch::tensor({2, 0, 1}, torch::kInt32).repeat({4, 1}),
-      torch::tensor({7, 3}, torch::kInt32).repeat({3, 1})};
+  input.host_block_tables.set(
+      BlockType::SWA, torch::tensor({2, 0, 1}, torch::kInt32).repeat({4, 1}));
+  input.host_block_tables.set(
+      BlockType::KV, torch::tensor({7, 3}, torch::kInt32).repeat({3, 1}));
   auto positions =
       torch::tensor({383, 1, 2, 3, 0, 0}, ints.dtype(torch::kInt64));
   Csa2Context eager;
   deepseek_v41::prepare_metadata(eager, input, positions, /*num_sequences=*/3);
   ASSERT_EQ(eager.block_tables.size(), 2u);
-  const auto expected_eager_kv = torch::cat(
-      {input.multi_block_tables[1], torch::zeros({1, 2}, torch::kInt32)}, 0);
+  const auto expected_eager_kv =
+      torch::cat({input.host_block_tables.at(BlockType::KV),
+                  torch::zeros({1, 2}, torch::kInt32)},
+                 0);
   EXPECT_TRUE(torch::equal(eager.block_tables[1].cpu(), expected_eager_kv));
   Csa2Context shared;
   deepseek_v41::prepare_metadata(shared,
@@ -88,21 +91,22 @@ TEST(DeepseekV41MetadataTest,
   // KV columns cover original tokens, independently of the layer's ratio.
   EXPECT_EQ(shared.block_tables[1].size(1), 4);
   auto expected_kv = torch::zeros({4, 4}, torch::kInt32);
-  expected_kv.slice(0, 0, 3).slice(1, 0, 2).copy_(input.multi_block_tables[1]);
+  expected_kv.slice(0, 0, 3).slice(1, 0, 2).copy_(
+      input.host_block_tables.at(BlockType::KV));
   EXPECT_TRUE(torch::equal(shared.block_tables[1].cpu(), expected_kv));
   EXPECT_EQ(shared.swa_block_table.size(1), 3);
-  EXPECT_TRUE(
-      torch::equal(shared.swa_block_table.cpu(), input.multi_block_tables[0]));
+  EXPECT_TRUE(torch::equal(shared.swa_block_table.cpu(),
+                           input.host_block_tables.at(BlockType::SWA)));
   const void* table = shared.block_tables[0].data_ptr();
   const void* kv_table = shared.block_tables[1].data_ptr();
   const void* latent = shared.compressed[1].outputs.latent.data_ptr();
   const void* prefix = shared.query_prefix.data_ptr();
   // Changing ring width updates the callback view, while captured compression
   // retains a complete absolute-page mapping at the original address.
-  input.multi_block_tables[0] =
-      torch::tensor({1, 2}, torch::kInt32).repeat({4, 1});
-  input.multi_block_tables[1] =
-      torch::tensor({5, 9, 4, 6}, torch::kInt32).repeat({3, 1});
+  input.host_block_tables.set(
+      BlockType::SWA, torch::tensor({1, 2}, torch::kInt32).repeat({4, 1}));
+  input.host_block_tables.set(
+      BlockType::KV, torch::tensor({5, 9, 4, 6}, torch::kInt32).repeat({3, 1}));
   input.enable_graph = true;
   deepseek_v41::prepare_metadata(shared,
                                  input,
@@ -116,7 +120,7 @@ TEST(DeepseekV41MetadataTest,
   EXPECT_EQ(shared.swa_block_table.size(1), 2);
   EXPECT_EQ(shared.block_tables[0].data_ptr(), table);
   EXPECT_EQ(shared.block_tables[1].data_ptr(), kv_table);
-  expected_kv.slice(0, 0, 3).copy_(input.multi_block_tables[1]);
+  expected_kv.slice(0, 0, 3).copy_(input.host_block_tables.at(BlockType::KV));
   EXPECT_TRUE(torch::equal(shared.block_tables[1].cpu(), expected_kv));
   EXPECT_EQ(shared.compressed[1].outputs.latent.data_ptr(), latent);
   EXPECT_EQ(shared.query_prefix.data_ptr(), prefix);
@@ -130,8 +134,9 @@ TEST(DeepseekV41MetadataTest, EagerPreparesStridedKvTableForScoreSelection) {
   ModelInputParams input;
   input.meta.num_sequences = 2;
   input.attention.host.q_seq_lens = {0, 1, 2};
-  input.multi_block_tables = {pages, pages.narrow(/*dim=*/1, 1, 2)};
-  ASSERT_FALSE(input.multi_block_tables[1].is_contiguous());
+  input.host_block_tables.set(BlockType::SWA, pages);
+  input.host_block_tables.set(BlockType::KV, pages.narrow(/*dim=*/1, 1, 2));
+  ASSERT_FALSE(input.host_block_tables.at(BlockType::KV).is_contiguous());
   Csa2Context shared;
   deepseek_v41::prepare_metadata(
       shared, input, torch::zeros({2}, ints), /*num_sequences=*/2);
@@ -161,7 +166,7 @@ TEST(DeepseekV41MetadataTest, CapturedDecodeTracksLiveSwaTableWidth) {
         auto table = torch::full({1, columns}, -1, torch::kInt32);
         table[0][columns - 2] = history_page;
         table[0][columns - 1] = write_page;
-        input.multi_block_tables = {table};
+        input.host_block_tables.set(BlockType::SWA, table);
         const int32_t position = (columns - 1) * 128;
         positions.fill_(position);
         input.attention.host.kv_seq_lens = {0, position + 1};
@@ -227,7 +232,7 @@ TEST(DeepseekV41MetadataTest, HostPositionsKeepQueuedUploadsIndependent) {
   input.meta.num_sequences = 2;
   input.attention.host.q_seq_lens = {0, 2, 4};
   input.attention.host.kv_seq_lens = {0, 999, 1998};
-  input.multi_block_tables = {torch::zeros({2, 2}, ints)};
+  input.host_block_tables.set(BlockType::SWA, torch::zeros({2, 2}, ints));
   // Only shape/device come from this tensor when the host positions exist.
   // Poisoned contents catch an accidental device readback, including padding.
   const auto positions = torch::full({4}, -1, ints);
@@ -378,9 +383,11 @@ TEST_P(DeepseekV41UnifiedAttentionTest,
   input.meta.q_max_seq_len = count;
   input.meta.kv_max_seq_len = begin + count;
   input.attention.host.q_seq_lens = {0, count, num_valid_input_rows, capacity};
-  input.multi_block_tables = {
-      torch::tensor({2, 0, 1, 5, 3, 4}, torch::kInt32).view({2, 3}),
-      torch::arange(16, torch::kInt32).view({2, 8})};
+  input.host_block_tables.set(
+      BlockType::SWA,
+      torch::tensor({2, 0, 1, 5, 3, 4}, torch::kInt32).view({2, 3}));
+  input.host_block_tables.set(BlockType::KV,
+                              torch::arange(16, torch::kInt32).view({2, 8}));
   Csa2Context graph_shared, eager_shared, prefill_shared;
   const auto prepare = [&](Csa2Context& shared,
                            const ModelInputParams& params,
@@ -452,7 +459,8 @@ TEST_P(DeepseekV41UnifiedAttentionTest,
   auto expected_cache = original_swa.clone();
   const auto main = original_main.cpu().view({-1, 512});
   const auto signs = hidden.cpu().select(1, 0).to(torch::kFloat32);
-  const auto table = input.multi_block_tables[0].accessor<int32_t, 2>();
+  const auto table =
+      input.host_block_tables.at(BlockType::SWA).accessor<int32_t, 2>();
   for (int32_t seq = 0; seq < 2; ++seq) {
     const int32_t offset = seq == 0 ? 0 : count;
     const int32_t start = seq == 0 ? begin : 1;

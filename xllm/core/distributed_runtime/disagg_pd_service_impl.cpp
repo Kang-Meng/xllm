@@ -342,58 +342,37 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
       auto dp_rank = sequence->dp_rank();
       resp->set_dp_rank(dp_rank);
 
-      std::vector<int32_t> block_ids;
-      if (sequence->kv_state().has_multi_block_export()) {
-        const auto export_view = sequence->kv_state().multi_block_export_view();
-        for (const auto& [block_type, blocks_ptr] : export_view) {
-          proto::KVTransferGroup* group = resp->add_groups();
-          group->set_group_id(cache_group_id(block_type));
-          const size_t shared_num =
-              block_type == BlockType::KV
-                  ? sequence->kv_state().shared_blocks_num(BlockType::KV)
-                  : 0;
-          CHECK_LE(shared_num, blocks_ptr->size());
-          group->set_remote_shared_num(static_cast<uint32_t>(shared_num));
-          group->mutable_ids()->Reserve(blocks_ptr->size());
-          for (const Block& block : *blocks_ptr) {
-            // Invalid placeholders are legitimate for SWA: the sliding
-            // window release loop leaves moved-from Blocks in place so
-            // positional indexing stays stable, and both P and D produce
-            // the same invalid pattern for the slid-out window. Ship them
-            // as max-uint64 sentinels; BatchInputBuilder skips
-            // positions where the local block id is negative, so the
-            // remote id at those positions is never dereferenced. The
-            // CHECK below only refuses invalid blocks under types where
-            // slide-out cannot produce them (history KV), preserving the
-            // guard for genuine allocation bugs.
-            const int64_t block_id = block.is_valid() ? block.id() : -1;
-            if (!block.is_valid()) {
-              CHECK(block_type == BlockType::SWA)
-                  << "Decode allocated an invalid grouped KV block under a "
-                  << "non-SWA leaf, group_id=" << cache_group_id(block_type);
-            }
-            group->mutable_ids()->Add(static_cast<uint64_t>(block_id));
-          }
+      const bool has_swa = !sequence->kv_state().blocks(BlockType::SWA).empty();
+      for (const auto& [block_type, blocks] : sequence->kv_state().blocks()) {
+        if (blocks.empty() || !is_kv_split_cache_block_type(block_type)) {
+          continue;
         }
-      } else {
-        const size_t shared_num =
-            sequence->kv_state().shared_blocks_num(BlockType::KV);
-        const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-
-        // Collect block IDs
-        block_ids.reserve(blocks.size() - shared_num);
         proto::KVTransferGroup* group = resp->add_groups();
-        group->set_group_id(cache_group_id(BlockType::KV));
+        group->set_group_id(cache_group_id(block_type));
+        const size_t shared_num =
+            block_type == BlockType::KV
+                ? sequence->kv_state().shared_blocks_num(BlockType::KV)
+                : 0;
+        CHECK_LE(shared_num, blocks.size());
         group->set_remote_shared_num(static_cast<uint32_t>(shared_num));
-        group->mutable_ids()->Reserve(blocks.size() - shared_num);
-        for (size_t i = shared_num; i < blocks.size(); i++) {
-          int32_t block_id = blocks[i].id();
-          group->mutable_ids()->Add(block_id);
-          block_ids.push_back(block_id);
+        // Flat KV omits shared IDs; grouped SWA+KV responses keep full tables.
+        const size_t start_idx =
+            (block_type == BlockType::KV && !has_swa) ? shared_num : 0;
+        group->mutable_ids()->Reserve(blocks.size() - start_idx);
+        for (size_t idx = start_idx; idx < blocks.size(); ++idx) {
+          const Block& block = blocks[idx];
+          const int64_t block_id = block.is_valid() ? block.id() : -1;
+          if (!block.is_valid()) {
+            CHECK(block_type == BlockType::SWA)
+                << "Decode allocated an invalid KV block under a non-SWA leaf, "
+                << "group_id=" << cache_group_id(block_type);
+          }
+          group->mutable_ids()->Add(static_cast<uint64_t>(block_id));
         }
       }
       if (has_linear_attention_layers(engine_->model_args())) {
-        const int32_t linear_state_id = sequence->get_linear_state_slot_id();
+        const int32_t linear_state_id =
+            sequence->last_block_id(BlockType::LINEAR);
         CHECK_GE(linear_state_id, 0)
             << "Decode did not allocate a linear-state slot.";
         proto::KVTransferGroup* group = resp->add_groups();

@@ -18,6 +18,7 @@ cc_library(
   HDRS
     block.h
     block_manager.h
+    block_manager_options.h
     embedding_block_manager.h
     block_manager_pool.h
     linear_state_block_manager.h
@@ -30,6 +31,7 @@ cc_library(
   SRCS
     block.cpp
     embedding_block_manager.cpp
+    block_manager_options.cpp
     block_manager_pool.cpp
     linear_state_block_manager.cpp
     concurrent_block_manager_impl.cpp

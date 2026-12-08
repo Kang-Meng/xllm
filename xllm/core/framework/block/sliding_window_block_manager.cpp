@@ -25,8 +25,16 @@ namespace xllm {
 
 SlidingWindowBlockManager::SlidingWindowBlockManager(const Options& options)
     : BlockManagerImpl(options) {
+  CHECK(options_.block_type() == BlockType::SWA)
+      << "SlidingWindowBlockManager requires BlockType::SWA";
+  block_size_ = static_cast<size_t>(std::max(options_.swa_block_size(), 0));
+  init_prefix_cache();
+  if (options_.kv_block_size() <= 0) {
+    options_.kv_block_size(options_.swa_block_size());
+  }
   CHECK_GT(options_.swa_blocks_per_seq(), 0u)
       << "swa_blocks_per_seq must be positive";
+  CHECK_GT(options_.kv_block_size(), 0) << "kv_block_size must be positive";
 }
 
 std::optional<std::vector<Block>>
@@ -101,8 +109,8 @@ bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
       seq->host_kv_state().num_cached_blocks(BlockType::SWA);
   CHECK_LT(cached_blocks, target_blocks);
 
-  CHECK_GT(options_.block_size(), 0);
-  const size_t kv_block_size = static_cast<size_t>(options_.block_size());
+  CHECK_GT(options_.kv_block_size(), 0);
+  const size_t kv_block_size = static_cast<size_t>(options_.kv_block_size());
   CHECK_EQ(kv_block_size % block_size, 0u);
   const size_t blocks_per_unit = kv_block_size / block_size;
   const size_t valid_per_unit =

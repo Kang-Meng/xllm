@@ -110,6 +110,9 @@ void register_attention_metadata_views(py::module_& module) {
           &PyAttentionMetadataView::new_cache_slots_host_values)
       .def_property_readonly("q_seq_lens_host",
                              &PyAttentionMetadataView::q_seq_lens_host)
+      .def_property_readonly("typed_block_tables",
+                             &PyAttentionMetadataView::typed_block_tables)
+      .def("block_table_for", &PyAttentionMetadataView::block_table_for)
       .def_property_readonly("multi_block_tables",
                              &PyAttentionMetadataView::multi_block_tables)
       .def_property_readonly("engram_history",
@@ -271,7 +274,12 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     linear_state_validity_host_values_ = params.linear_state_validity_mask;
   }
 #endif
-  multi_block_tables_ = params.multi_block_tables;
+  typed_block_tables_ = params.host_block_tables;
+  for (const auto& entry : params.device_block_tables) {
+    if (!typed_block_tables_.contains(entry.block_type)) {
+      typed_block_tables_.set(entry.block_type, entry.table);
+    }
+  }
   engram_history_ = params.embedding.engram_history;
   linear_state_indices_ = params.embedding.linear_state_indices;
   num_accepted_tokens_ = params.num_accepted_tokens;
@@ -514,10 +522,31 @@ py::object PyAttentionMetadataView::q_seq_lens_host() const {
   return optional_tensor(q_seq_lens_host_);
 }
 
+py::dict PyAttentionMetadataView::typed_block_tables() const {
+  py::dict tables;
+  for (const auto& entry : typed_block_tables_) {
+    tables[py::int_(static_cast<int32_t>(entry.block_type))] =
+        optional_tensor(entry.table);
+  }
+  return tables;
+}
+
+py::object PyAttentionMetadataView::block_table_for(int32_t block_type) const {
+  const torch::Tensor* table =
+      typed_block_tables_.find(static_cast<BlockType>(block_type));
+  return table == nullptr ? py::none() : optional_tensor(*table);
+}
+
 py::list PyAttentionMetadataView::multi_block_tables() const {
   py::list tables;
-  for (const torch::Tensor& table : multi_block_tables_) {
-    tables.append(optional_tensor(table));
+  if (!typed_block_tables_.contains(BlockType::SWA)) {
+    return tables;
+  }
+  for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
+    if (const torch::Tensor* table = typed_block_tables_.find(type);
+        table != nullptr) {
+      tables.append(optional_tensor(*table));
+    }
   }
   return tables;
 }

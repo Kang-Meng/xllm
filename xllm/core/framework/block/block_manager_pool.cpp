@@ -25,68 +25,23 @@ limitations under the License.
 #include "block_manager_impl.h"
 #include "common/global_flags.h"
 #include "composite_block_manager.h"
-#include "concurrent_block_manager_impl.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "framework/model/model_input_params.h"
 #include "framework/prefix_cache/prefix_cache_journal.h"
-#include "linear_state_block_manager.h"
 #include "util/utils.h"
 
 namespace xllm {
 
 BlockManagerPool::BlockManagerPool(Options options)
     : options_(std::move(options)) {
+  normalize_pool_options(&options_);
   const int32_t dp_size = options_.dp_size();
   CHECK(dp_size > 0) << "dp_size must be greater than 0";
   block_managers_.reserve(dp_size);
-  BlockManager::Options block_options;
-  block_options.num_blocks(options_.num_blocks())
-      .block_size(options_.block_size())
-      .swa_block_size(options_.swa_block_size())
-      .enable_prefix_cache(options_.enable_prefix_cache())
-      .enable_disagg_pd(options_.enable_disagg_pd())
-      .enable_kvcache_store(options_.enable_kvcache_store())
-      .enable_host_offload(options_.enable_host_offload())
-      .sliding_window_size(options_.sliding_window_size())
-      .swa_blocks_per_seq(options_.swa_blocks_per_seq())
-      .swa_num_blocks(options_.swa_num_blocks())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .manager_types(options_.manager_types())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .num_lookahead_tokens(options_.num_lookahead_tokens())
-      .num_layers(options_.num_layers())
-      .slot_size(options_.slot_size())
-      .model_id(options_.model_id())
-      .enable_linear_state(options_.enable_linear_state())
-      .linear_state_num_slots(options_.linear_state_num_slots())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
-      .num_speculative_tokens(options_.num_speculative_tokens())
-      .instance_is_decode(options_.instance_is_decode());
-
   for (int32_t i = 0; i < dp_size; ++i) {
-    auto leaves = build_composite_leaves(block_options, /*dp_rank=*/i);
-    if (options_.num_embedding_blocks() > 0 &&
-        options_.num_speculative_tokens() > 0) {
-      // EMBEDDING uses the same wrapper as the other leaves when sequence-level
-      // entry points run off the scheduler thread.
-      std::unique_ptr<BlockManager> embedding_leaf =
-          std::make_unique<EmbeddingBlockManager>(
-              /*num_blocks=*/options_.num_embedding_blocks(),
-              /*resource_name=*/"embedding block",
-              /*exhaustion_message=*/"No more embedding-block ids available");
-      if (options_.enable_disagg_pd() || options_.enable_kvcache_store() ||
-          options_.enable_host_offload()) {
-        embedding_leaf = std::make_unique<ConcurrentBlockManagerImpl>(
-            std::move(embedding_leaf));
-      }
-      leaves.emplace(
-          BlockType::EMBEDDING,
-          CompositeBlockManager::LeafEntry{std::move(embedding_leaf),
-                                           /*participates_in_admission=*/false,
-                                           /*supports_prefix_cache=*/false});
-    }
-    auto manager = std::make_unique<CompositeBlockManager>(std::move(leaves),
-                                                           block_options);
+    auto leaves = build_composite_leaves(options_);
+    auto manager =
+        std::make_unique<CompositeBlockManager>(std::move(leaves), options_);
     log_block_counts(*manager, i, /*dp_count=*/1, "hbm");
     add_pool_metrics(*manager, i, "device");
     block_managers_.emplace_back(std::move(manager));
@@ -226,7 +181,7 @@ bool BlockManagerPool::allocate(Sequence* sequence, size_t num_tokens) {
 std::vector<Block> BlockManagerPool::allocate(size_t num_tokens,
                                               int32_t& dp_rank) {
   dp_rank = get_manager_with_max_available_blocks();
-  const size_t block_size = options_.block_size();
+  const size_t block_size = options_.kv_block_size();
   const size_t num_blocks_needed = (num_tokens + block_size - 1) / block_size;
   // This flat-KV-only helper seeds or evicts the prefix cache via the KV leaf.
   return block_managers_[dp_rank]->allocate_blocks(BlockType::KV,
@@ -319,15 +274,7 @@ void BlockManagerPool::allocate_shared(Sequence* sequence) {
     return;
   }
   int32_t dp_rank = get_dp_rank(sequence);
-  auto* composite = block_managers_[dp_rank].get();
-  if ((composite->leaf_combination() ==
-           CompositeBlockManager::LeafCombination::SWA_KV ||
-       composite->leaf_combination() ==
-           CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) &&
-      sequence->kv_state().prefix_cache_matched()) {
-    return;
-  }
-  composite->allocate_shared_for_sequence(sequence);
+  block_managers_[dp_rank]->allocate_shared_for_sequence(sequence);
 }
 
 void BlockManagerPool::cache(Sequence* sequence) {
@@ -358,7 +305,9 @@ float BlockManagerPool::get_gpu_cache_usage_perc() const {
 
 uint32_t BlockManagerPool::num_blocks() const { return options_.num_blocks(); }
 
-int32_t BlockManagerPool::block_size() const { return options_.block_size(); }
+int32_t BlockManagerPool::block_size() const {
+  return options_.kv_block_size();
+}
 
 void BlockManagerPool::reset_prefix_cache() {
   if (!options_.enable_prefix_cache()) {

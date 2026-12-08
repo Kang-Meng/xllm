@@ -129,26 +129,22 @@ class GraphConfigRestore final {
 
 }  // namespace
 
-TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
+TEST(DeepseekV4MetadataInputTest, TypedBlockTablesSelectsByBlockType) {
   ModelInputParams target_input_params;
-  target_input_params.multi_block_tables = {
-      torch::tensor({{10}}, torch::kInt32),
-      torch::tensor({{20}}, torch::kInt32)};
+  target_input_params.host_block_tables.set(
+      BlockType::SWA, torch::tensor({{10}}, torch::kInt32));
+  target_input_params.host_block_tables.set(
+      BlockType::KV, torch::tensor({{20}}, torch::kInt32));
 
-  ModelInputParams draft_input_params = target_input_params;
-  deepseek_v4_clamp_multi_block_tables(
-      draft_input_params, {{DSACacheType::SLIDING_WINDOW, 1, 128}});
-
-  ASSERT_EQ(target_input_params.multi_block_tables.size(), 2);
-  ASSERT_EQ(draft_input_params.multi_block_tables.size(), 1);
-  EXPECT_TRUE(torch::equal(draft_input_params.multi_block_tables.front(),
-                           target_input_params.multi_block_tables.front()));
-  deepseek_v4_clamp_multi_block_tables(target_input_params,
-                                       {{DSACacheType::SLIDING_WINDOW, 1, 128},
-                                        {DSACacheType::TOKEN, 4, 512},
-                                        {DSACacheType::TOKEN, 128, 16}});
-  EXPECT_EQ(target_input_params.multi_block_tables[0].item<int32_t>(), 10);
-  EXPECT_EQ(target_input_params.multi_block_tables[1].item<int32_t>(), 20);
+  ASSERT_EQ(target_input_params.host_block_tables.size(), 2u);
+  EXPECT_EQ(target_input_params.host_block_tables
+                .at(dsa_cache_block_type(DSACacheType::SLIDING_WINDOW))
+                .item<int32_t>(),
+            10);
+  EXPECT_EQ(target_input_params.host_block_tables
+                .at(dsa_cache_block_type(DSACacheType::TOKEN))
+                .item<int32_t>(),
+            20);
 }
 
 TEST(QwenDcpAttentionMergeTest, IgnoresNonFiniteLseBeforeMax) {
@@ -431,7 +427,7 @@ class AclGraphExecutorTest : public ::testing::Test {
     const uint32_t n_blocks = 1000;
     const uint32_t block_size = 4;
     BlockManager::Options block_options;
-    block_options.num_blocks(n_blocks).block_size(block_size);
+    block_options.num_blocks(n_blocks).kv_block_size(block_size);
     block_manager_ = std::make_unique<BlockManagerImpl>(block_options);
 
     // Initialize sampling and stopping parameters

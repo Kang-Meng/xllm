@@ -91,30 +91,20 @@ void record_store_prefetch_master_metrics(size_t prompt_tokens,
 
 // Wrap a leaf in the concurrency adapter when the D2H offload callback frees
 // blocks off-thread. Host-offload leaves always need this wrap.
-std::unique_ptr<BlockManager> wrap_for_offload(std::unique_ptr<BlockManager> l,
-                                               const BlockManager::Options& o) {
-  if (o.enable_disagg_pd() || o.enable_kvcache_store() ||
-      o.enable_host_offload()) {
+std::unique_ptr<BlockManager> wrap_for_offload(
+    std::unique_ptr<BlockManagerImpl> l,
+    bool need_concurrent) {
+  if (need_concurrent) {
     return std::make_unique<ConcurrentBlockManagerImpl>(std::move(l));
   }
   return l;
 }
 
-bool has_valid_swa_window(size_t tokens,
-                          size_t block_size,
-                          size_t blocks_per_window,
-                          const Slice<Block>& blocks) {
-  size_t index = tokens / block_size;
-  if (index < blocks_per_window) {
-    return false;
-  }
-  for (size_t i = 0; i < blocks_per_window; ++i) {
-    --index;
-    if (index >= blocks.size() || !blocks[index].is_valid()) {
-      return false;
-    }
-  }
-  return true;
+bool has_prefix_leaf(const CompositeBlockManager::LeafMap& leaves,
+                     BlockType type) {
+  const auto it = leaves.find(type);
+  return it != leaves.end() && it->second.supports_prefix_cache &&
+         it->second.leaf != nullptr;
 }
 
 size_t prefetch_unit_size(const CompositeBlockManager::LeafMap& leaves) {
@@ -221,15 +211,15 @@ StoragePrefetchRequest build_flat_kv_linear_prefetch_request(
 
 StoragePrefetchRequest build_swa_kv_prefetch_request(
     const Sequence* sequence,
-    const CompositeBlockManager::LeafMap& leaves) {
+    const BlockManagerOptions& options) {
   CHECK(sequence != nullptr);
   const KVCacheState& host_state = sequence->host_kv_state();
   const BlockType checkpoint_type = BlockType::KV;
   const Slice<Block> checkpoint_blocks = host_state.blocks(checkpoint_type);
-  const auto& swa_leaf = *leaves.at(BlockType::SWA).leaf;
-  const size_t swa_block_size = swa_leaf.block_size();
-  const size_t swa_blocks_per_window = swa_leaf.options().swa_blocks_per_seq();
-  const size_t unit_size = leaves.at(checkpoint_type).leaf->block_size();
+  const size_t swa_block_size = static_cast<size_t>(options.swa_block_size());
+  const size_t unit_size = static_cast<size_t>(options.kv_block_size());
+  const size_t swa_blocks_per_seq =
+      static_cast<size_t>(options.swa_blocks_per_seq());
   CHECK_GT(swa_block_size, 0u);
   CHECK_GT(unit_size, 0u);
   CHECK_EQ(unit_size % swa_block_size, 0u);
@@ -245,7 +235,7 @@ StoragePrefetchRequest build_swa_kv_prefetch_request(
     prefetch_unit.has_non_gated = true;
     const size_t swa_end = (unit + 1) * unit_size / swa_block_size;
     const size_t swa_begin =
-        swa_end - swa_tail_blocks(swa_end, swa_blocks_per_window);
+        swa_end - swa_tail_blocks(swa_end, swa_blocks_per_seq);
     bool complete_window = true;
     for (size_t block_index = swa_begin; block_index < swa_end; ++block_index) {
       complete_window =
@@ -269,19 +259,22 @@ StoragePrefetchRequest build_swa_kv_prefetch_request(
 
 StoragePrefetchRequest build_prefetch_request(
     const Sequence* sequence,
-    CompositeBlockManager::LeafCombination combination,
-    const CompositeBlockManager::LeafMap& leaves) {
-  switch (combination) {
-    case CompositeBlockManager::LeafCombination::FLAT_KV:
-      return build_flat_kv_prefetch_request(sequence);
-    case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
-      return build_flat_kv_linear_prefetch_request(sequence);
-    case CompositeBlockManager::LeafCombination::SWA_KV:
-      return build_swa_kv_prefetch_request(sequence, leaves);
-    case CompositeBlockManager::LeafCombination::UNSUPPORTED:
-      return {};
+    const CompositeBlockManager::LeafMap& leaves,
+    const BlockManagerOptions& options) {
+  if (!has_prefix_leaf(leaves, BlockType::KV)) {
+    return {};
   }
-  return {};
+  const bool has_linear = has_prefix_leaf(leaves, BlockType::LINEAR);
+  const bool has_swa = leaves.contains(BlockType::SWA);
+  CHECK(!(has_linear && has_swa))
+      << "Store prefetch for KV+LINEAR+SWA is not supported yet";
+  if (has_linear) {
+    return build_flat_kv_linear_prefetch_request(sequence);
+  }
+  if (has_swa) {
+    return build_swa_kv_prefetch_request(sequence, options);
+  }
+  return build_flat_kv_prefetch_request(sequence);
 }
 
 void finalize_prefetch(Sequence* sequence,
@@ -304,12 +297,14 @@ void finalize_prefetch(Sequence* sequence,
   host_state.set_prefix_cache_matched();
 }
 
-size_t finalize_prefetch_tokens(
-    CompositeBlockManager::LeafCombination combination,
-    const CompositeBlockManager::LeafMap& leaves,
-    size_t base_tokens,
-    const PrefetchSummary& summary,
-    const Slice<Block>& linear_blocks) {
+size_t finalize_prefetch_tokens(const CompositeBlockManager::LeafMap& leaves,
+                                size_t base_tokens,
+                                const PrefetchSummary& summary,
+                                const Slice<Block>& linear_blocks) {
+  const bool has_linear = has_prefix_leaf(leaves, BlockType::LINEAR);
+  const bool has_swa = leaves.contains(BlockType::SWA);
+  CHECK(!(has_linear && has_swa))
+      << "Store prefetch for KV+LINEAR+SWA is not supported yet";
   const size_t unit_size = prefetch_unit_size(leaves);
   const uint8_t rank_count = summary.rank_count;
   size_t gated_units = 0;
@@ -317,10 +312,10 @@ size_t finalize_prefetch_tokens(
          summary.gated_hits[gated_units] == rank_count) {
     ++gated_units;
   }
-  if (combination == CompositeBlockManager::LeafCombination::FLAT_KV) {
+  if (!has_linear && !has_swa) {
     return base_tokens + gated_units * unit_size;
   }
-  if (combination == CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR) {
+  if (has_linear) {
     if (unit_size == 0) {
       return base_tokens;
     }
@@ -441,6 +436,7 @@ std::vector<OffloadSource> kv_offload_sources(Sequence& sequence,
 
 std::vector<OffloadSource> swa_offload_sources(Sequence& sequence,
                                                const BlockManager& leaf,
+                                               size_t swa_blocks_per_seq,
                                                Slice<Block> blocks,
                                                size_t checkpoint_tokens) {
   const uint32_t stride = static_cast<uint32_t>(leaf.block_size());
@@ -449,7 +445,7 @@ std::vector<OffloadSource> swa_offload_sources(Sequence& sequence,
   const Slice<XXH3Key> hashes =
       sequence.block_hashes(stride, leaf.options().num_lookahead_tokens());
   const size_t end = checkpoint_tokens / stride;
-  const size_t tail = swa_tail_blocks(end, leaf.options().swa_blocks_per_seq());
+  const size_t tail = swa_tail_blocks(end, swa_blocks_per_seq);
   if (end > std::min(blocks.size(), hashes.size())) {
     return {};
   }
@@ -584,29 +580,15 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
     }
     CompositeBlockManager::LeafMap per_type;
     const auto* composite = block_managers_[i].get();
-    const CompositeBlockManager::LeafCombination combination =
-        composite->leaf_combination();
-    switch (combination) {
-      case CompositeBlockManager::LeafCombination::FLAT_KV:
-      case CompositeBlockManager::LeafCombination::FLAT_KV_LINEAR:
-      case CompositeBlockManager::LeafCombination::SWA_KV:
-        break;
-      case CompositeBlockManager::LeafCombination::UNSUPPORTED: {
-        std::ostringstream leaf_summary;
-        for (const auto& [type, entry] : composite->leaf_entries()) {
-          leaf_summary << static_cast<int32_t>(type)
-                       << ":prefix=" << entry.supports_prefix_cache << ",";
-        }
-        CHECK(!options_.enable_prefix_cache())
-            << "Unsupported prefix-cache leaf combination: instance_is_decode="
-            << options_.instance_is_decode() << ", leaves=["
-            << leaf_summary.str() << "]";
-        break;
+    if (options_.enable_prefix_cache() && !composite->prefix_cache_enabled()) {
+      std::ostringstream leaf_summary;
+      for (const auto& [type, entry] : composite->leaf_entries()) {
+        leaf_summary << static_cast<int32_t>(type)
+                     << ":prefix=" << entry.supports_prefix_cache << ",";
       }
-      default:
-        LOG(FATAL) << "HierarchyBlockManagerPool supports only FLAT_KV, "
-                      "FLAT_KV_LINEAR and SWA_KV cache layouts; got "
-                   << static_cast<int32_t>(combination);
+      LOG(FATAL) << "Unsupported prefix-cache leaf layout: instance_is_decode="
+                 << options_.instance_is_decode() << ", leaves=["
+                 << leaf_summary.str() << "]";
     }
     const CompositeBlockManager::LeafMap& device_leaves =
         composite->leaf_entries();
@@ -630,44 +612,24 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
       if (device_leaf_it == device_leaves.end() || num_blocks == 0) {
         continue;
       }
-      BlockManager::Options host_options =
-          device_leaf_it->second.leaf->options();
-      host_options.num_blocks(num_blocks)
-          .enable_disagg_pd(options_.enable_disagg_pd())
-          .enable_kvcache_store(options_.enable_kvcache_store())
-          .enable_host_offload(options_.enable_host_offload());
-      if (!has_state_checkpoint) {
-        // A KV-only prefix cannot restore a stateful model's recurrent state.
-        host_options.enable_prefix_cache(false);
-      }
-      if (type == BlockType::LINEAR && host_options.instance_is_decode() &&
-          options_.enable_host_offload()) {
-        // Decode HBM deliberately does not probe LINEAR prefix cache, so its
-        // block size is max(KV block, chunk). The Host copy is the restore
-        // source and must publish on the KV block grid.
-        host_options.enable_prefix_cache(true);
-      }
-      if (type == BlockType::SWA && host_options.instance_is_decode() &&
-          options_.enable_host_offload()) {
-        host_options.enable_prefix_cache(true);
-      }
-
-      std::unique_ptr<BlockManager> leaf;
+      const BlockManagerOptions host_options =
+          make_host_leaf_options(device_leaf_it->second.leaf->options(),
+                                 composite->options(),
+                                 type,
+                                 num_blocks,
+                                 has_state_checkpoint,
+                                 kLinearStorePrefetchBatchSize);
+      const bool need_concurrent = options_.needs_concurrent_leaves();
+      std::unique_ptr<BlockManagerImpl> leaf_impl;
       if (type == BlockType::SWA) {
-        leaf = std::make_unique<SlidingWindowBlockManager>(host_options);
+        leaf_impl = std::make_unique<SlidingWindowBlockManager>(host_options);
       } else if (type == BlockType::LINEAR) {
-        host_options.block_size(options_.block_size());
-        host_options.block_type(BlockType::LINEAR);
-        // Try the LINEAR key at every KV block, including a partial final
-        // chunk. The flat KV + LINEAR Store request uses this same width.
-        host_options.prefetch_batch_size(kLinearStorePrefetchBatchSize);
-        host_options.prefetch_valid_blocks_per_batch(
-            kLinearStorePrefetchBatchSize);
-        leaf = std::make_unique<LinearStateBlockManager>(host_options);
+        leaf_impl = std::make_unique<LinearStateBlockManager>(host_options);
       } else {
-        leaf = std::make_unique<BlockManagerImpl>(host_options);
+        leaf_impl = std::make_unique<BlockManagerImpl>(host_options);
       }
-      leaf = wrap_for_offload(std::move(leaf), host_options);
+      std::unique_ptr<BlockManager> leaf =
+          wrap_for_offload(std::move(leaf_impl), need_concurrent);
       per_type.emplace(
           type,
           CompositeBlockManager::LeafEntry{
@@ -777,8 +739,11 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const Slice<Block> swa_blocks = hbm_state.blocks(BlockType::SWA);
   if (const auto swa = leaves.find(BlockType::SWA);
       swa != leaves.end() && !swa_blocks.empty()) {
-    const auto swa_sources = swa_offload_sources(
-        *sequence, *swa->second.leaf, swa_blocks, checkpoint_tokens);
+    const auto swa_sources = swa_offload_sources(*sequence,
+                                                 *swa->second.leaf,
+                                                 options_.swa_blocks_per_seq(),
+                                                 swa_blocks,
+                                                 checkpoint_tokens);
     enqueue_offload_pairs(*host_manager, queue, BlockType::SWA, swa_sources);
   }
 
@@ -802,59 +767,6 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
 HierarchyBlockManagerPool::~HierarchyBlockManagerPool() {
   CHECK_EQ(prefetching_requests_.load(std::memory_order_acquire), 0u)
       << "HierarchyBlockManagerPool destroyed with pending prefetch callbacks";
-}
-
-void HierarchyBlockManagerPool::trim_host_cache(
-    Sequence* sequence,
-    const HostCacheRestorePoint& selected_restore) {
-  CHECK(sequence != nullptr);
-  const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
-  const size_t restore_tokens = selected_restore.restore_target_tokens;
-  KVCacheState& hbm_state = sequence->kv_state();
-  KVCacheState& host_state = sequence->host_kv_state();
-  const size_t matched_tokens = sequence->kv_cache_tokens_num();
-  const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
-  CHECK_LE(hbm_cached_tokens, restore_tokens);
-  CHECK_LE(restore_tokens, matched_tokens);
-  if (restore_tokens == matched_tokens) {
-    return;
-  }
-
-  const auto* composite = block_managers_[dp_rank].get();
-  for (const auto& [type, entry] : composite->leaf_entries()) {
-    if (type == BlockType::EMBEDDING || type == BlockType::LINEAR) {
-      continue;
-    }
-    const size_t block_size = entry.leaf->block_size();
-    CHECK_GT(block_size, 0u);
-    const size_t restored_blocks = restore_tokens / block_size;
-    host_state.set_num_cached_blocks(
-        type, std::min(host_state.num_cached_blocks(type), restored_blocks));
-    // Only full blocks can be restored. A partial HBM block can still hold
-    // live KV, including the prompt block handed off by PD Prefill.
-    const size_t hbm_blocks =
-        hbm_cached_tokens / block_size + (hbm_cached_tokens % block_size != 0);
-    const size_t keep = std::max(restored_blocks, hbm_blocks);
-    const Slice<Block> current = hbm_state.blocks(type);
-    if (current.size() <= keep) {
-      continue;
-    }
-
-    const size_t shared = std::min(hbm_state.shared_blocks_num(type), keep);
-    const size_t cached = std::min(hbm_state.num_cached_blocks(type), keep);
-    std::vector<Block> blocks = std::move(*hbm_state.mutable_blocks(type));
-    blocks.resize(keep);
-    if (blocks.empty()) {
-      hbm_state.erase_blocks(type);
-    } else {
-      hbm_state.replace_composite_blocks(
-          type, std::move(blocks), shared, cached);
-    }
-  }
-
-  host_state.set_kv_cache_tokens_num(
-      std::min(host_state.kv_cache_tokens_num(), restore_tokens));
-  sequence->set_host_cache_restore(restore_tokens, selected_restore.copy_units);
 }
 
 bool HierarchyBlockManagerPool::try_allocate(Sequence* sequence) {
@@ -910,7 +822,6 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
   }
 
   CHECK_GE(hbm_state.current_max_tokens_capacity(), restore_tokens);
-  sequence->clear_host_cache_match();
   return true;
 }
 
@@ -972,8 +883,7 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
     const size_t required_begin =
         type == BlockType::SWA
             ? end_block -
-                  swa_tail_blocks(end_block,
-                                  entry.leaf->options().swa_blocks_per_seq())
+                  swa_tail_blocks(end_block, options_.swa_blocks_per_seq())
             : begin_block;
     const Slice<XXH3Key> hashes = sequence->block_hashes(
         static_cast<uint32_t>(block_size), num_lookahead_tokens);
@@ -1043,74 +953,6 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
     host_manager->allocate_shared_for_sequence(sequence, host_state);
     host_state.set_prefix_cache_matched();
   }
-
-  const size_t hbm_tokens = hbm_state.kv_cache_tokens_num();
-  const size_t host_tokens = host_state.kv_cache_tokens_num();
-
-  sequence->clear_host_cache_match();
-  if (host_tokens > hbm_tokens) {
-    const size_t unit_size = prefetch_unit_size(composite->leaf_entries());
-    sequence->set_host_cache_match(host_tokens,
-                                   (host_tokens - hbm_tokens) / unit_size);
-  }
-}
-
-HostCacheRestorePoint HierarchyBlockManagerPool::select_host_cache_restore(
-    Sequence* sequence,
-    size_t max_copy_units) {
-  CHECK(sequence != nullptr);
-  const size_t restore_tokens = sequence->kv_cache_tokens_num();
-
-  const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
-  const auto* composite = block_managers_[dp_rank].get();
-  const bool is_swa_kv = composite->leaf_combination() ==
-                         CompositeBlockManager::LeafCombination::SWA_KV;
-  constexpr BlockType unit_type = BlockType::KV;
-  const auto unit_leaf = composite->leaf_entries().find(unit_type);
-  CHECK(unit_leaf != composite->leaf_entries().end());
-  const size_t copy_unit_tokens = unit_leaf->second.leaf->block_size();
-  CHECK_GT(copy_unit_tokens, 0u);
-  const size_t restore_units = restore_tokens / copy_unit_tokens;
-  const size_t hbm_cached_units = std::min(
-      sequence->kv_state().num_cached_blocks(unit_type), restore_units);
-  const size_t full_copy_units = restore_units - hbm_cached_units;
-  if (full_copy_units == 0) {
-    return HostCacheRestorePoint{/*restore_target_tokens=*/restore_tokens,
-                                 /*copy_units=*/0};
-  }
-
-  size_t selected_copy_units = std::min(max_copy_units, full_copy_units);
-  size_t selected_tokens =
-      (hbm_cached_units + selected_copy_units) * copy_unit_tokens;
-
-  if (!is_swa_kv) {
-    return HostCacheRestorePoint{/*restore_target_tokens=*/selected_tokens,
-                                 /*copy_units=*/selected_copy_units};
-  }
-
-  const auto swa_leaf = composite->leaf_entries().find(BlockType::SWA);
-  CHECK(swa_leaf != composite->leaf_entries().end());
-  const size_t swa_block_size = swa_leaf->second.leaf->block_size();
-  const size_t blocks_per_window = static_cast<size_t>(
-      swa_leaf->second.leaf->options().swa_blocks_per_seq());
-  CHECK_GT(swa_block_size, 0u);
-  CHECK_GT(blocks_per_window, 0u);
-
-  const Slice<Block> host_swa =
-      sequence->host_kv_state().blocks(BlockType::SWA);
-  // Validate the window within the selected prefix, including short prefixes.
-  while (selected_copy_units > 0 &&
-         !has_valid_swa_window(selected_tokens,
-                               swa_block_size,
-                               swa_tail_blocks(selected_tokens / swa_block_size,
-                                               blocks_per_window),
-                               host_swa)) {
-    --selected_copy_units;
-    selected_tokens -= copy_unit_tokens;
-  }
-
-  return HostCacheRestorePoint{/*restore_target_tokens=*/selected_tokens,
-                               /*copy_units=*/selected_copy_units};
 }
 
 bool HierarchyBlockManagerPool::should_probe_prefix_cache(
@@ -1168,9 +1010,7 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
   const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
   auto* host_manager = host_block_managers_[dp_rank].get();
   CHECK(host_manager);
-  const CompositeBlockManager::LeafCombination combination =
-      host_manager->leaf_combination();
-  if (combination == CompositeBlockManager::LeafCombination::UNSUPPORTED) {
+  if (!host_manager->prefix_cache_enabled()) {
     done(std::move(request));
     return;
   }
@@ -1210,7 +1050,7 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
   }
 
   StoragePrefetchRequest storage_request =
-      build_prefetch_request(sequence, combination, host_leaves);
+      build_prefetch_request(sequence, host_leaves, options_);
   storage_request.request_id = request->request_id();
   auto storage_request_ptr = std::make_shared<const StoragePrefetchRequest>(
       std::move(storage_request));
@@ -1221,7 +1061,6 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
                    dp_rank,
                    base_tokens,
                    target_tokens,
-                   combination,
                    storage_request_ptr,
                    done = std::move(done)](PrefetchSummary summary) mutable {
     CHECK(!summary.unconfirmed_writes)
@@ -1233,7 +1072,6 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
     const bool publish =
         transfer_ok && !request->finished() && !request->cancelled();
     const size_t final_tokens = finalize_prefetch_tokens(
-        combination,
         host_block_managers_[dp_rank]->leaf_entries(),
         base_tokens,
         summary,

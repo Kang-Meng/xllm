@@ -77,10 +77,6 @@ DEFINE_string(store_local_hostname,
               "",
               "The local host name of the kv cache store client.");
 
-DEFINE_bool(enable_control_h2d_block_num,
-            false,
-            "Whether to control h2d copy block num.");
-
 namespace xllm {
 namespace {
 
@@ -145,7 +141,6 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_master_server_address);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_metadata_server);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_local_hostname);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_control_h2d_block_num);
 }
 
 void KVCacheStoreConfig::from_json(const JsonReader& json) {
@@ -161,7 +156,6 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_master_server_address);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_metadata_server);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_local_hostname);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_control_h2d_block_num);
 }
 
 void KVCacheStoreConfig::append_config_json(
@@ -191,8 +185,6 @@ void KVCacheStoreConfig::append_config_json(
       config_json, default_config, store_metadata_server);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, store_local_hostname);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, enable_control_h2d_block_num);
 }
 
 KVCacheStoreConfig& KVCacheStoreConfig::get_instance() {

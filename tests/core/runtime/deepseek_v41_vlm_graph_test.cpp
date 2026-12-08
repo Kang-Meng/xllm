@@ -208,7 +208,7 @@ TEST(DeepseekV41VlmGraphTest, EncodesImagesAndReplaysDecodeWithFreshMetadata) {
   merged.attention.host.kv_seq_lens = {0, 5};
   merged.attention.device.q_seq_lens = torch::tensor({0, 5}, ints);
   merged.attention.device.kv_seq_lens = torch::tensor({0, 5}, ints);
-  merged.multi_block_tables = {torch::tensor({{0, 1}}, ints)};
+  merged.host_block_tables.set(BlockType::SWA, torch::tensor({{0, 1}}, ints));
   const torch::Tensor prompt_positions = torch::arange(5, ints);
   const auto text_output =
       model->forward(image_tokens, prompt_positions, caches, merged);
@@ -255,9 +255,10 @@ TEST(DeepseekV41VlmGraphTest, EncodesImagesAndReplaysDecodeWithFreshMetadata) {
     input.attention.device.kv_seq_lens =
         torch::tensor(input.attention.host.kv_seq_lens, ints);
     // Remap every request onto a different physical ring on each replay.
-    input.multi_block_tables = {(torch::arange(requests * 2, ints) + step * 2)
+    input.host_block_tables.set(BlockType::SWA,
+                                (torch::arange(requests * 2, ints) + step * 2)
                                     .remainder(8)
-                                    .view({requests, 2})};
+                                    .view({requests, 2}));
     torch::Tensor tokens = torch::arange(requests, ints) + step;
     tokens[0].fill_(step % 2 == 0 ? 5 : 126);
     tokens[requests - 1].fill_(127);

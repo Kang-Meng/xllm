@@ -364,7 +364,8 @@ TEST(DeepseekV41GraphTest, FusedIndexerMatchesIndependentRequests) {
         input.meta.num_sequences = 3;
         input.attention.host.q_seq_lens = {
             0, counts[0], counts[0], counts[0] + counts[2]};
-        input.multi_block_tables = {table, table};
+        input.host_block_tables.set(BlockType::SWA, table);
+        input.host_block_tables.set(BlockType::KV, table);
         Csa2Context shared;
         const torch::Tensor positions =
             torch::cat({torch::arange(begins[0],
@@ -388,8 +389,10 @@ TEST(DeepseekV41GraphTest, FusedIndexerMatchesIndependentRequests) {
           single.meta.num_sequences = 1;
           single.meta.batch_forward_type = input.meta.batch_forward_type;
           single.attention.host.q_seq_lens = {0, counts[seq]};
-          single.multi_block_tables = {table.slice(0, seq, seq + 1),
-                                       table.slice(0, seq, seq + 1)};
+          single.host_block_tables.set(BlockType::SWA,
+                                       table.slice(0, seq, seq + 1));
+          single.host_block_tables.set(BlockType::KV,
+                                       table.slice(0, seq, seq + 1));
           Csa2Context reference_shared;
           deepseek_v41::prepare_metadata(
               reference_shared,
@@ -518,7 +521,8 @@ TEST(DeepseekV41GraphTest, VerifyRejectionRetainsInteriorCompressorRows) {
     input.attention.host.q_seq_lens = {0, static_cast<int32_t>(count)};
     auto table =
         torch::tensor({0, 1}, options.dtype(torch::kInt32)).view({1, 2});
-    input.multi_block_tables = {table, table};
+    input.host_block_tables.set(BlockType::SWA, table);
+    input.host_block_tables.set(BlockType::KV, table);
     Csa2Context shared;
     shared.packed_topk = torch::empty({count, 0}, options.dtype(torch::kInt32));
     deepseek_v41::prepare_metadata(
@@ -567,7 +571,8 @@ TEST(DeepseekV41GraphTest, VerifyRejectionRetainsInteriorCompressorRows) {
   input.is_spec_verify = true;
   shared.packed_topk = torch::empty({6, 0}, options.dtype(torch::kInt32));
   auto table = torch::tensor({0, 1}, options.dtype(torch::kInt32)).view({1, 2});
-  input.multi_block_tables = {table, table};
+  input.host_block_tables.set(BlockType::SWA, table);
+  input.host_block_tables.set(BlockType::KV, table);
   auto graph_hidden = hidden.slice(0, 1, 7).clone();
   auto positions = torch::arange(1, 7, options.dtype(torch::kInt64));
   deepseek_v41::prepare_metadata(

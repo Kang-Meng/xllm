@@ -254,12 +254,15 @@ ForwardOutput DSparkWorkerImpl::run_decode_draft_from_pending(
     c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
     // A block-parallel proposal exports one metadata row per query token.
     // Device preparation consumes one ring table per logical sequence.
-    std::vector<torch::Tensor> tables =
-        prepared.input_params.multi_block_tables;
+    TypedBlockTables tables = prepared.input_params.host_block_tables;
     if (block_parallel_rows) {
       const int32_t width = options_.num_speculative_tokens();
-      for (torch::Tensor& table : tables) {
-        table = table.slice(/*dim=*/0, /*start=*/0, table.size(0), width);
+      for (auto& entry : tables) {
+        if (entry.block_type == BlockType::SWA ||
+            entry.block_type == BlockType::KV) {
+          entry.table = entry.table.slice(
+              /*dim=*/0, /*start=*/0, entry.table.size(0), width);
+        }
       }
     }
     block_table = dflash_async::prepare_draft_cache_block_table(
@@ -268,14 +271,16 @@ ForwardOutput DSparkWorkerImpl::run_decode_draft_from_pending(
         input.input_params.meta.num_sequences,
         device_);
     if (block_parallel_rows) {
-      // Reuse the staged SWA table for Python graph refresh. A CPU table
-      // would introduce a blocking H2D copy on the compute stream while
+      // Reuse the staged device SWA table for Python graph refresh. A CPU
+      // table would introduce a blocking H2D copy on the compute stream while
       // submitting the proposal, serializing it behind the target verify.
-      CHECK(!prepared.input_params.multi_block_tables.empty());
-      prepared.input_params.multi_block_tables.front() =
+      CHECK(prepared.input_params.host_block_tables.contains(BlockType::SWA));
+      prepared.input_params.host_block_tables.erase(BlockType::SWA);
+      prepared.input_params.device_block_tables.set(
+          BlockType::SWA,
           block_table.blocks.repeat_interleave(
               options_.num_speculative_tokens(),
-              /*dim=*/0);
+              /*dim=*/0));
     }
     host_row_indices = torch::empty(
         {static_cast<int64_t>(rows.size())},

@@ -415,16 +415,23 @@ class DeepseekV41ModelImpl : public torch::nn::Module {
                             host.kv_seq_lens.back());
     host.q_cu_seq_lens = host.q_seq_lens;
     if (uniform_width) {
-      for (auto& table : grouped.multi_block_tables) {
-        table = table.slice(/*dim=*/0, /*start=*/0, prefix.back(), first_width);
+      for (auto& entry : grouped.host_block_tables) {
+        if (entry.block_type == BlockType::SWA ||
+            entry.block_type == BlockType::KV) {
+          entry.table = entry.table.slice(
+              /*dim=*/0, /*start=*/0, prefix.back(), first_width);
+        }
       }
       return grouped;
     }
     const std::vector<int64_t> first_rows(prefix.begin(), prefix.end() - 1);
     auto indices = torch::tensor(first_rows, torch::kInt64);
-    for (auto& table : grouped.multi_block_tables) {
-      indices = indices.to(table.device());
-      table = table.index_select(/*dim=*/0, indices);
+    for (auto& entry : grouped.host_block_tables) {
+      if (entry.block_type == BlockType::SWA ||
+          entry.block_type == BlockType::KV) {
+        indices = indices.to(entry.table.device());
+        entry.table = entry.table.index_select(/*dim=*/0, indices);
+      }
     }
     return grouped;
   }

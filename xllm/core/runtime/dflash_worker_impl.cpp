@@ -697,7 +697,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         << "DFlash prefill hidden/position count mismatch.";
     torch::Tensor context_cache_slots =
         processed_target_input.input_params.attention.device.new_cache_slots;
-    if (!processed_target_input.input_params.multi_block_tables.empty()) {
+    if (processed_target_input.input_params.has_swa_block_table()) {
       const std::vector<int32_t> grouped_swa_slots =
           build_grouped_prefill_swa_slots(processed_target_input,
                                           options_.block_size());
@@ -893,7 +893,7 @@ void DFlashWorkerImpl::prepare_validate_output_async(
                                        : input.input_params;
   prepared_context_block_table_ = dflash_async::prepare_draft_cache_block_table(
       params.attention.device.block_tables,
-      params.multi_block_tables,
+      params.host_block_tables,
       params.meta.num_sequences,
       device_);
   prepared_context_ready_ = prepare_stream_->record_event();
@@ -1060,7 +1060,7 @@ bool DFlashWorkerImpl::can_prepare_device_draft_inputs(
   if (!proposal_xfia_enabled_ || input.input_params.meta.is_graph_warmup ||
       !input.input_params.meta.batch_forward_type.is_decode() ||
       input.input_params.meta.num_sequences <= 0 ||
-      !input.input_params.multi_block_tables.empty() ||
+      input.input_params.has_swa_block_table() ||
       input.input_params.meta.requires_host_restore ||
       !input.input_params.block_copy.swap_blocks.empty() ||
       (input.input_params.block_copy.src_block_indices.defined() &&

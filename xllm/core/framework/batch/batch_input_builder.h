@@ -154,18 +154,16 @@ class BatchInputBuilder {
 
     // Cache and block data
     std::vector<int32_t> new_token_slot_ids;
-    std::vector<std::vector<int32_t>> block_tables_vec;
-    // Grouped cache block tables.
-    // [manager_num][batch_size][block_ids]
-    std::vector<std::vector<std::vector<int32_t>>> multi_block_tables;
+    // Unified per-BlockType 2D block tables:
+    //   KV / SWA: [batch_size][block_ids]
+    //   LINEAR: [batch_size][2] ({write_id, read_id})
+    //   EMBEDDING: [last_chunk_or_decode_seqs][1] ({embedding_id})
+    std::map<BlockType, std::vector<std::vector<int32_t>>> typed_block_tables;
 
     // beam search kernel input
     std::vector<float> acc_logprob_vec;
 
     // Additional data
-    std::vector<int32_t> embedding_ids;
-    std::vector<int32_t> linear_state_ids;
-    std::vector<int32_t> linear_state_read_ids;
     std::vector<std::string> request_ids;
     std::vector<std::string> sequence_attach_ids;
     std::vector<int32_t> extra_token_ids;

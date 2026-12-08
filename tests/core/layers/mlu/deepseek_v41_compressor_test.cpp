@@ -143,14 +143,15 @@ TEST(DeepseekV41CompressorTest, RoundsBeforeNormAndPreservesFp32State) {
       input.attention.host.q_seq_lens = {0, count, 2 * count};
       auto swa_table = torch::tensor({1, 0}, torch::kInt32).view({2, 1});
       auto main_table = torch::tensor({3, 1, 2, 0}, torch::kInt32).view({2, 2});
-      input.multi_block_tables = {swa_table, main_table};
+      input.host_block_tables.set(BlockType::SWA, swa_table);
+      input.host_block_tables.set(BlockType::KV, main_table);
       Csa2Context shared;
       shared.packed_topk =
           torch::empty({2 * count, 0}, options.dtype(torch::kInt32));
       auto positions =
           torch::arange(begin, end, options.dtype(torch::kInt64)).repeat({2});
       input = input.to(device);
-      ASSERT_TRUE(input.multi_block_tables[0].is_cpu());
+      ASSERT_TRUE(input.host_block_tables.at(BlockType::SWA).is_cpu());
       deepseek_v41::prepare_metadata(
           shared, input, positions, input.meta.num_sequences);
       attention->forward(

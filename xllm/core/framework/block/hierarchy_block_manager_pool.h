@@ -61,11 +61,6 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   }
   bool supports_host_cache_restore() const override { return true; }
   bool has_pending_async_block_release() const override;
-  HostCacheRestorePoint select_host_cache_restore(
-      Sequence* sequence,
-      size_t max_copy_units) override;
-  void trim_host_cache(Sequence* sequence,
-                       const HostCacheRestorePoint& selected_restore) override;
 
   void deallocate(Sequence* sequence) override;
 

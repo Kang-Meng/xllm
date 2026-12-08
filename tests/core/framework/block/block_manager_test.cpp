@@ -159,15 +159,14 @@ class BlockManagerPoolTest : public ::testing::Test {
 BlockManagerPool::Options make_linear_state_pool_options(
     int32_t linear_state_num_slots) {
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(4).enable_prefix_cache(
       true);
-  // The EMBEDDING pool is sized directly by num_embedding_blocks and is only
-  // built under spec decode, so opt in here.
-  options.max_seqs_per_batch(0)
-      .num_embedding_blocks(4)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(linear_state_num_slots);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] = 4;
+  options.block_pools()[BlockType::LINEAR] =
+      static_cast<uint32_t>(linear_state_num_slots);
   return options;
 }
 
@@ -204,7 +203,7 @@ TEST(BlockManagerTest, Basic) {
   const uint32_t n_blocks = 10;
   const uint32_t block_size = 2;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   EXPECT_EQ(manager.num_free_blocks(), n_blocks - 1);
@@ -313,7 +312,7 @@ TEST(BlockManagerTest, Basic) {
 
 TEST(BlockManagerTest, CopiesShareReferenceCount) {
   BlockManager::Options options;
-  options.num_blocks(2).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(2).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
 
   std::vector<Block> allocated = manager.allocate(/*num_blocks=*/1);
@@ -355,7 +354,7 @@ TEST(BlockManagerTest, CopiesShareReferenceCount) {
 
 TEST(BlockManagerTest, CopiesAndMovesPreserveReferenceCount) {
   BlockManager::Options options;
-  options.num_blocks(2).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(2).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
 
   std::vector<Block> allocated = manager.allocate(/*num_blocks=*/1);
@@ -392,7 +391,7 @@ TEST(BlockManagerTest, CopiesAndMovesPreserveReferenceCount) {
 
 TEST(BlockManagerTest, AssignmentsTransferReferencesAndReleasePreviousBlock) {
   BlockManager::Options options;
-  options.num_blocks(3).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(3).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
 
   std::vector<Block> allocated = manager.allocate(/*num_blocks=*/2);
@@ -438,7 +437,7 @@ TEST(BlockManagerTest, AssignmentsTransferReferencesAndReleasePreviousBlock) {
 
 TEST(BlockManagerTest, LastReferenceReleaseReclaimsBlock) {
   BlockManager::Options options;
-  options.num_blocks(2).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(2).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
 
   std::vector<Block> allocated = manager.allocate(/*num_blocks=*/1);
@@ -501,7 +500,7 @@ TEST(BlockManagerTest, ManagerlessAliasesHaveNoCounters) {
 
 TEST(BlockManagerTest, PaddingCopiesAndMovesReleaseCounterWithoutFreeingSlot) {
   BlockManager::Options options;
-  options.num_blocks(2).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(2).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   Block copied;
   {
@@ -565,27 +564,29 @@ TEST_F(BlockManagerPoolTest, AllocateAssignsSingleBlockWhenEnabled) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
 
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(1).enable_prefix_cache(
       false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] =
+      static_cast<uint32_t>(FLAGS_max_seqs_per_batch + 2);
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   BlockManagerPool pool(options);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2, 3});
   EXPECT_TRUE(pool.allocate(&seq));
-  EXPECT_TRUE(seq.get_embedding_block_id() >= 0);
+  EXPECT_TRUE(seq.last_block_id(BlockType::EMBEDDING) >= 0);
   // id 0 is the reserved padding slot, so a real assignment is strictly
   // positive.
-  EXPECT_GT(seq.get_embedding_block_id(), 0);
+  EXPECT_GT(seq.last_block_id(BlockType::EMBEDDING), 0);
 }
 
 TEST_F(BlockManagerPoolTest, EqualAvailableCapacityRotatesAcrossDpRanks) {
   BlockManagerPool::Options options;
-  options.num_blocks(1).block_size(1).enable_prefix_cache(false);
+  options.num_blocks(1).kv_block_size(1).enable_prefix_cache(false);
   block_test::TestBlockManagerPool pool(options.dp_size(3));
 
   EXPECT_EQ(pool.select_dp_rank(), 0);
@@ -598,12 +599,11 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   BlockManagerPool::Options options;
-  options.num_blocks(8)
-      .host_num_blocks(0)
-      .block_size(4)
-      .enable_prefix_cache(true)
-      .enable_linear_state(true)
-      .linear_state_num_slots(4);
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(4).enable_prefix_cache(
+      true);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::LINEAR] = 4;
   block_test::TestBlockManagerPool pool(options.dp_size(2));
 
   Sequence first = make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4});
@@ -617,9 +617,9 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
   EXPECT_EQ(second.dp_rank(), 1);
   // Slot 0 is reserved independently in each DP-local slot namespace, so both
   // replicas may validly assign the same positive slot id.
-  const int32_t second_output_id = second.get_linear_state_slot_id();
+  const int32_t second_output_id = second.last_block_id(BlockType::LINEAR);
   EXPECT_GT(second_output_id, 0);
-  EXPECT_EQ(first.get_linear_state_slot_id(), second_output_id);
+  EXPECT_EQ(first.last_block_id(BlockType::LINEAR), second_output_id);
 
   LinearStateBlockManager* first_linear =
       block_test::linear_leaf(pool, /*dp_rank=*/0);
@@ -638,13 +638,13 @@ TEST_F(BlockManagerPoolTest, DpLinearStateAndPrefixCachesAreIsolated) {
 
   first.reset();
   EXPECT_EQ(second.dp_rank(), 1);
-  EXPECT_EQ(second.get_linear_state_slot_id(), second_output_id);
+  EXPECT_EQ(second.last_block_id(BlockType::LINEAR), second_output_id);
   second.reset();
 }
 
 TEST_F(BlockManagerPoolTest, DpSelectionCountsEvictablePrefixBlocks) {
   BlockManagerPool::Options options;
-  options.num_blocks(4).block_size(1).enable_prefix_cache(true);
+  options.num_blocks(4).kv_block_size(1).enable_prefix_cache(true);
   block_test::TestBlockManagerPool pool(options.dp_size(2));
 
   Sequence active = make_sequence(0, /*prompt_tokens=*/{1});
@@ -679,7 +679,7 @@ TEST_F(BlockManagerPoolTest, DpSelectionCountsEvictablePrefixBlocks) {
 
 TEST_F(BlockManagerPoolTest, MonitoringPressurePreservesHotRankAndAdmission) {
   BlockManagerPool::Options options;
-  options.num_blocks(5).block_size(1).enable_prefix_cache(false);
+  options.num_blocks(5).kv_block_size(1).enable_prefix_cache(false);
   block_test::TestBlockManagerPool pool(options.dp_size(2));
 
   for (int32_t hot_rank : {0, 1}) {
@@ -706,12 +706,13 @@ TEST_F(BlockManagerPoolTest, MonitoringPressurePreservesHotRankAndAdmission) {
 TEST_F(BlockManagerPoolTest, ReportsEachBlockTypeAndDpIndependently) {
   BlockManagerPool::Options options;
   options.num_blocks(5)
-      .block_size(1)
+      .kv_block_size(1)
       .enable_prefix_cache(false)
-      .enable_linear_state(true)
-      .linear_state_num_slots(9)
-      .num_speculative_tokens(1)
-      .num_embedding_blocks(3);
+      .num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 5;
+  options.block_pools()[BlockType::LINEAR] = 9;
+  options.block_pools()[BlockType::EMBEDDING] = 3;
   block_test::TestBlockManagerPool pool(options.dp_size(2));
 
   Sequence active = make_sequence(0, /*prompt_tokens=*/{1, 2});
@@ -741,25 +742,27 @@ TEST_F(BlockManagerPoolTest, DeallocateReleasesSingleBlockId) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 0);
 
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(1).enable_prefix_cache(
       false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] =
+      static_cast<uint32_t>(FLAGS_max_seqs_per_batch + 2);
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
 
   Sequence seq1 = make_sequence(0, /*prompt_tokens=*/{1, 2, 3});
   ASSERT_TRUE(pool.allocate(&seq1));
-  const int32_t id1 = seq1.get_embedding_block_id();
+  const int32_t id1 = seq1.last_block_id(BlockType::EMBEDDING);
   pool.deallocate(&seq1);
-  EXPECT_FALSE(seq1.get_embedding_block_id() >= 0);
+  EXPECT_FALSE(seq1.last_block_id(BlockType::EMBEDDING) >= 0);
 
   Sequence seq2 = make_sequence(1, /*prompt_tokens=*/{4, 5, 6});
   ASSERT_TRUE(pool.allocate(&seq2));
-  EXPECT_EQ(seq2.get_embedding_block_id(), id1);
+  EXPECT_EQ(seq2.last_block_id(BlockType::EMBEDDING), id1);
 }
 
 TEST_F(BlockManagerPoolTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
@@ -771,13 +774,13 @@ TEST_F(BlockManagerPoolTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
   // reserved for padding, so 5 exposes 4 usable ids for the 4 sequences).
   options.num_blocks(16)
       .host_num_blocks(0)
-      .block_size(1)
-      .enable_prefix_cache(false)
-      .max_seqs_per_batch(4);
-  options.num_embedding_blocks(5)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+      .kv_block_size(1)
+      .enable_prefix_cache(false);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 16;
+  options.block_pools()[BlockType::EMBEDDING] = 5;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -787,23 +790,23 @@ TEST_F(BlockManagerPoolTest, EmbeddingBlockCapacityUsesNumEmbeddingBlocks) {
   for (size_t i = 0; i < 4; ++i) {
     sequences.emplace_back(make_sequence(i, /*prompt_tokens=*/{1}));
     EXPECT_TRUE(pool.allocate(&sequences.back()));
-    EXPECT_TRUE(sequences.back().get_embedding_block_id() >= 0);
+    EXPECT_TRUE(sequences.back().last_block_id(BlockType::EMBEDDING) >= 0);
   }
 }
 
 TEST_F(BlockManagerPoolTest, TryAllocateKvFailureRollsBackSingleBlock) {
   BlockManagerPool::Options options;
-  options.num_blocks(3).host_num_blocks(0).block_size(1).enable_prefix_cache(
+  options.num_blocks(3).host_num_blocks(0).kv_block_size(1).enable_prefix_cache(
       false);
   // id 0 is reserved for padding, so capacity 3 exposes 2 usable single-block
   // ids, enough for the two sequences allocated after the rollback. Zero out
   // max_seqs_per_batch so num_embedding_blocks alone drives the EMBEDDING pool
   // size.
-  options.max_seqs_per_batch(0)
-      .num_embedding_blocks(3)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 3;
+  options.block_pools()[BlockType::EMBEDDING] = 3;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -811,7 +814,7 @@ TEST_F(BlockManagerPoolTest, TryAllocateKvFailureRollsBackSingleBlock) {
   std::vector<int32_t> huge_prompt(4, 1);
   Sequence fail_seq = make_sequence(0, huge_prompt);
   EXPECT_FALSE(pool.try_allocate(&fail_seq));
-  EXPECT_FALSE(fail_seq.get_embedding_block_id() >= 0);
+  EXPECT_FALSE(fail_seq.last_block_id(BlockType::EMBEDDING) >= 0);
 
   // The unified slot must have been rolled back, leaving enough capacity for
   // two new sequences to allocate.
@@ -819,8 +822,8 @@ TEST_F(BlockManagerPoolTest, TryAllocateKvFailureRollsBackSingleBlock) {
   Sequence seq2 = make_sequence(2, /*prompt_tokens=*/{2});
   EXPECT_TRUE(pool.try_allocate(&seq1));
   EXPECT_TRUE(pool.try_allocate(&seq2));
-  EXPECT_TRUE(seq1.get_embedding_block_id() >= 0);
-  EXPECT_TRUE(seq2.get_embedding_block_id() >= 0);
+  EXPECT_TRUE(seq1.last_block_id(BlockType::EMBEDDING) >= 0);
+  EXPECT_TRUE(seq2.last_block_id(BlockType::EMBEDDING) >= 0);
 }
 
 TEST_F(BlockManagerPoolTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
@@ -830,13 +833,13 @@ TEST_F(BlockManagerPoolTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
   // ids -- a deliberately smaller pool than the scheduler's max_seqs view.
   options.num_blocks(16)
       .host_num_blocks(0)
-      .block_size(1)
-      .max_seqs_per_batch(0)
-      .num_embedding_blocks(4)
+      .kv_block_size(1)
       .enable_prefix_cache(false);
-  options.num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 16;
+  options.block_pools()[BlockType::EMBEDDING] = 4;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -851,10 +854,10 @@ TEST_F(BlockManagerPoolTest, SingleBlockCapacityCanBeLowerThanMaxSeqs) {
   EXPECT_TRUE(pool.try_allocate(&seq2));
   EXPECT_FALSE(pool.try_allocate(&seq3));
 
-  EXPECT_TRUE(seq0.get_embedding_block_id() >= 0);
-  EXPECT_TRUE(seq1.get_embedding_block_id() >= 0);
-  EXPECT_TRUE(seq2.get_embedding_block_id() >= 0);
-  EXPECT_FALSE(seq3.get_embedding_block_id() >= 0);
+  EXPECT_TRUE(seq0.last_block_id(BlockType::EMBEDDING) >= 0);
+  EXPECT_TRUE(seq1.last_block_id(BlockType::EMBEDDING) >= 0);
+  EXPECT_TRUE(seq2.last_block_id(BlockType::EMBEDDING) >= 0);
+  EXPECT_FALSE(seq3.last_block_id(BlockType::EMBEDDING) >= 0);
 }
 
 TEST_F(BlockManagerPoolTest, SingleBlockExhaustionMatchesKvBlock) {
@@ -864,13 +867,13 @@ TEST_F(BlockManagerPoolTest, SingleBlockExhaustionMatchesKvBlock) {
   // EMBEDDING pool size.
   options.num_blocks(16)
       .host_num_blocks(0)
-      .block_size(1)
-      .max_seqs_per_batch(0)
-      .num_embedding_blocks(2)
+      .kv_block_size(1)
       .enable_prefix_cache(false);
-  options.num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 16;
+  options.block_pools()[BlockType::EMBEDDING] = 2;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options.dp_size(2));
@@ -899,14 +902,17 @@ TEST_F(BlockManagerPoolTest, AllocateSingleBlockWithLinearStateDisabled) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(1).enable_prefix_cache(
       false);
-  options.num_speculative_tokens(1).num_embedding_blocks(4);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] = 4;
   block_test::TestBlockManagerPool pool(options);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2});
   EXPECT_TRUE(pool.allocate(&seq));
-  EXPECT_TRUE(seq.get_embedding_block_id() >= 0);
+  EXPECT_TRUE(seq.last_block_id(BlockType::EMBEDDING) >= 0);
 }
 
 TEST_F(BlockManagerPoolTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
@@ -924,11 +930,12 @@ TEST_F(BlockManagerPoolTest, CapacityReportsKvPoolWhenLinearStateEnabled) {
   BlockManagerPool::Options options;
   options.num_blocks(kKvBlocks)
       .host_num_blocks(0)
-      .block_size(8)
+      .kv_block_size(8)
       .enable_prefix_cache(false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(kLinearStateSlots);
+  options.kv_block_size(8);
+  options.block_pools()[BlockType::KV] = kKvBlocks;
+  options.block_pools()[BlockType::LINEAR] =
+      static_cast<uint32_t>(kLinearStateSlots);
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 8);
   block_test::TestBlockManagerPool pool(options);
@@ -947,42 +954,46 @@ TEST_F(BlockManagerPoolTest, SequenceCopyDoesNotReuseSingleBlockSlot) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(1).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(1).enable_prefix_cache(
       false);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(1);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] =
+      static_cast<uint32_t>(FLAGS_max_seqs_per_batch + 2);
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
 
   Sequence src = make_sequence(0, /*prompt_tokens=*/{1, 2, 3});
   ASSERT_TRUE(pool.allocate(&src));
-  ASSERT_TRUE(src.get_embedding_block_id() >= 0);
-  ASSERT_TRUE(src.has_linear_state_slot());
-  const int32_t src_single_block_id = src.get_embedding_block_id();
-  const int32_t src_linear_state_slot_id = src.get_linear_state_slot_id();
+  ASSERT_TRUE(src.last_block_id(BlockType::EMBEDDING) >= 0);
+  ASSERT_TRUE(src.has_block(BlockType::LINEAR));
+  const int32_t src_single_block_id = src.last_block_id(BlockType::EMBEDDING);
+  const int32_t src_linear_state_slot_id = src.last_block_id(BlockType::LINEAR);
 
   Sequence clone(src);
-  EXPECT_FALSE(clone.get_embedding_block_id() >= 0);
-  EXPECT_EQ(clone.get_embedding_block_id(), -1);
-  EXPECT_FALSE(clone.has_linear_state_slot());
-  EXPECT_EQ(clone.get_linear_state_slot_id(), -1);
+  EXPECT_FALSE(clone.last_block_id(BlockType::EMBEDDING) >= 0);
+  EXPECT_EQ(clone.last_block_id(BlockType::EMBEDDING), -1);
+  EXPECT_FALSE(clone.has_block(BlockType::LINEAR));
+  EXPECT_EQ(clone.last_block_id(BlockType::LINEAR), -1);
 
   ASSERT_TRUE(pool.allocate(&clone));
-  EXPECT_TRUE(clone.get_embedding_block_id() >= 0);
-  EXPECT_NE(clone.get_embedding_block_id(), src_single_block_id);
-  EXPECT_TRUE(clone.has_linear_state_slot());
-  EXPECT_NE(clone.get_linear_state_slot_id(), src_linear_state_slot_id);
+  EXPECT_TRUE(clone.last_block_id(BlockType::EMBEDDING) >= 0);
+  EXPECT_NE(clone.last_block_id(BlockType::EMBEDDING), src_single_block_id);
+  EXPECT_TRUE(clone.has_block(BlockType::LINEAR));
+  EXPECT_NE(clone.last_block_id(BlockType::LINEAR), src_linear_state_slot_id);
 }
 
 TEST_F(BlockManagerPoolTest, AllocateAfterPrefixCacheHitAllocatesSuffixBlocks) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
   block_test::TestBlockManagerPool pool(options);
 
   Sequence cached_seq =
@@ -1004,14 +1015,10 @@ TEST_F(BlockManagerPoolTest, WindowOnlyAdmissionUsesLogicalCapacity) {
   BlockManagerPool::Options options;
   options.num_blocks(1)
       .host_num_blocks(0)
-      .block_size(2048)
-      .swa_block_size(4)
-      .sliding_window_size(4)
-      .swa_blocks_per_seq(1)
-      .swa_num_blocks(8)
-      .max_seqs_per_batch(1)
-      .enable_prefix_cache(false)
-      .manager_types({1});
+      .kv_block_size(2048)
+      .enable_prefix_cache(false);
+  options.swa_block_size(4).sliding_window_size(4).swa_blocks_per_seq(1);
+  options.block_pools()[BlockType::SWA] = 8;
   block_test::TestBlockManagerPool pool(options);
   Sequence sequence = make_sequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
   ASSERT_TRUE(pool.try_allocate(&sequence));
@@ -1033,11 +1040,11 @@ TEST_F(BlockManagerPoolTest, LinearStateMatchesOnlyCheckpointHashes) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(4).enable_prefix_cache(
       true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -1049,7 +1056,7 @@ TEST_F(BlockManagerPoolTest, LinearStateMatchesOnlyCheckpointHashes) {
   pool.cache(&cached_seq);
   const LinearStatePrefixHash checkpoint_hash =
       compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+          cached_seq.tokens(), options.kv_block_size(), /*boundary_tokens=*/8);
   cached_seq.reset();
 
   // Without a linear-state checkpoint for the prefix boundary, prefix reuse is
@@ -1113,11 +1120,11 @@ TEST_F(BlockManagerPoolTest,
   BlockManagerPool::Options options;
   options.num_blocks(80)
       .host_num_blocks(0)
-      .block_size(128)
-      .enable_prefix_cache(true)
-      .num_embedding_blocks(4)
-      .enable_linear_state(true)
-      .linear_state_num_slots(80);
+      .kv_block_size(128)
+      .enable_prefix_cache(true);
+  options.kv_block_size(128);
+  options.block_pools()[BlockType::KV] = 80;
+  options.block_pools()[BlockType::LINEAR] = 80;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
       8192);
@@ -1129,8 +1136,9 @@ TEST_F(BlockManagerPoolTest,
   cached_seq.kv_state().set_kv_cache_tokens_num(cached_seq.num_tokens());
   pool.cache(&cached_seq);
   const LinearStatePrefixHash tail_hash =
-      compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8064);
+      compute_linear_state_prefix_hash_for_test(cached_seq.tokens(),
+                                                options.kv_block_size(),
+                                                /*boundary_tokens=*/8064);
   cached_seq.reset();
 
   LinearStateBlockManager* prefix_cache =
@@ -1153,11 +1161,11 @@ TEST_F(BlockManagerPoolTest,
   BlockManagerPool::Options options;
   options.num_blocks(80)
       .host_num_blocks(0)
-      .block_size(128)
-      .enable_prefix_cache(true)
-      .num_embedding_blocks(4)
-      .enable_linear_state(true)
-      .linear_state_num_slots(80);
+      .kv_block_size(128)
+      .enable_prefix_cache(true);
+  options.kv_block_size(128);
+  options.block_pools()[BlockType::KV] = 80;
+  options.block_pools()[BlockType::LINEAR] = 80;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
       8192);
@@ -1184,8 +1192,9 @@ TEST_F(BlockManagerPoolTest,
       block_test::linear_leaf(pool, /*dp_rank=*/0);
   ASSERT_NE(prefix_cache, nullptr);
   const LinearStatePrefixHash checkpoint_hash =
-      compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8192);
+      compute_linear_state_prefix_hash_for_test(cached_seq.tokens(),
+                                                options.kv_block_size(),
+                                                /*boundary_tokens=*/8192);
   ASSERT_GE(insert_linear_state_checkpoint(prefix_cache, checkpoint_hash), 1);
 
   Sequence checkpoint_seq = make_sequence(2, prompt_tokens);
@@ -1204,11 +1213,11 @@ TEST_F(BlockManagerPoolTest,
   BlockManagerPool::Options options;
   options.num_blocks(160)
       .host_num_blocks(0)
-      .block_size(128)
-      .enable_prefix_cache(true)
-      .num_embedding_blocks(4)
-      .enable_linear_state(true)
-      .linear_state_num_slots(160);
+      .kv_block_size(128)
+      .enable_prefix_cache(true);
+  options.kv_block_size(128);
+  options.block_pools()[BlockType::KV] = 160;
+  options.block_pools()[BlockType::LINEAR] = 160;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
       8192);
@@ -1251,11 +1260,11 @@ TEST_F(BlockManagerPoolTest,
   BlockManagerPool::Options options;
   options.num_blocks(80)
       .host_num_blocks(0)
-      .block_size(128)
-      .enable_prefix_cache(true)
-      .num_embedding_blocks(4)
-      .enable_linear_state(true)
-      .linear_state_num_slots(80);
+      .kv_block_size(128)
+      .enable_prefix_cache(true);
+  options.kv_block_size(128);
+  options.block_pools()[BlockType::KV] = 80;
+  options.block_pools()[BlockType::LINEAR] = 80;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
       8192);
@@ -1326,11 +1335,13 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   BlockManagerPool::Options options;
-  options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_blocks(32)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 32;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -1342,7 +1353,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptCannotReuseUncheckpointedTailBoundary) {
   pool.cache(&cached_seq);
   const LinearStatePrefixHash tail_hash =
       compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+          cached_seq.tokens(), options.kv_block_size(), /*boundary_tokens=*/8);
   cached_seq.reset();
 
   LinearStateBlockManager* prefix_cache =
@@ -1365,11 +1376,13 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   BlockManagerPool::Options options;
-  options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_blocks(32)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 32;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -1381,7 +1394,7 @@ TEST_F(BlockManagerPoolTest, PromptPastCheckpointReusesCheckpointBoundary) {
   pool.cache(&cached_seq);
   const LinearStatePrefixHash tail_hash =
       compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+          cached_seq.tokens(), options.kv_block_size(), /*boundary_tokens=*/8);
   cached_seq.reset();
 
   LinearStateBlockManager* prefix_cache =
@@ -1410,7 +1423,7 @@ TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
   ASSERT_TRUE(pool.allocate(&sequence, 4));
   Batch batch(&sequence);
   sequence.kv_state().set_kv_cache_tokens_num(4);
-  const int32_t source_id = sequence.get_linear_state_slot_id();
+  const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
   const Block retained_old_read =
       sequence.kv_state().blocks(BlockType::LINEAR)[0];
   const LinearStatePrefixHash evictable_hash = make_prefix_hash(2);
@@ -1421,7 +1434,7 @@ TEST_F(BlockManagerPoolTest, LinearAllocationEvictsOnlyUnpinnedCheckpoint) {
   // The pinned entry is older than the victim, so eviction must skip it.
   ASSERT_GE(insert_linear_state_checkpoint(leaf, evictable_hash), 1);
   ASSERT_TRUE(pool.allocate(&sequence, 8));
-  EXPECT_NE(sequence.get_linear_state_slot_id(), source_id);
+  EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), source_id);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR)[0].id(), source_id);
   EXPECT_TRUE(block_test::contains(leaf, XXH3Key(pinned_hash.data())));
@@ -1457,14 +1470,14 @@ TEST_F(BlockManagerPoolTest, PrefixMountSurvivesAllocationFailureAndRetry) {
   EXPECT_EQ(consumer.kv_state().num_blocks(BlockType::KV), 2u);
   ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(consumer.kv_state().blocks(BlockType::LINEAR)[0].id(), source_id);
-  EXPECT_EQ(consumer.get_linear_state_slot_id(), source_id);
+  EXPECT_EQ(consumer.last_block_id(BlockType::LINEAR), source_id);
   pool.allocate_shared(&consumer);
-  EXPECT_EQ(consumer.get_linear_state_slot_id(), source_id);
+  EXPECT_EQ(consumer.last_block_id(BlockType::LINEAR), source_id);
   occupied.clear();
   ASSERT_TRUE(pool.allocate(&consumer, 9));
   ASSERT_EQ(consumer.kv_state().num_blocks(BlockType::LINEAR), 2u);
   EXPECT_EQ(consumer.kv_state().blocks(BlockType::LINEAR)[0].id(), source_id);
-  EXPECT_NE(consumer.get_linear_state_slot_id(), source_id);
+  EXPECT_NE(consumer.last_block_id(BlockType::LINEAR), source_id);
   consumer.reset();
 }
 
@@ -1482,11 +1495,11 @@ TEST_F(BlockManagerPoolTest, PrefixUsesDeepestSparseLinearStateCheckpoint) {
     BlockManagerPool::Options options;
     options.num_blocks(8)
         .host_num_blocks(0)
-        .block_size(kCanonicalBlockSize)
+        .kv_block_size(kCanonicalBlockSize)
         .enable_prefix_cache(true);
-    options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-        .enable_linear_state(true)
-        .linear_state_num_slots(16);
+    options.kv_block_size(kCanonicalBlockSize);
+    options.block_pools()[BlockType::KV] = 8;
+    options.block_pools()[BlockType::LINEAR] = 16;
     block_test::TestBlockManagerPool pool(options);
 
     const std::vector<int32_t> prompt_tokens(513, 1);
@@ -1537,11 +1550,13 @@ TEST_F(BlockManagerPoolTest, LinearStateCheckpointCannotExceedKVMatch) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   BlockManagerPool::Options options;
-  options.num_blocks(48).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_blocks(48)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 48;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 8);
   block_test::TestBlockManagerPool pool(options);
@@ -1587,11 +1602,13 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
   ScopedValue<int32_t> max_seqs_guard(&FLAGS_max_seqs_per_batch, 4);
 
   BlockManagerPool::Options options;
-  options.num_blocks(32).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.num_embedding_blocks(FLAGS_max_seqs_per_batch + 2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(64);
+  options.num_blocks(32)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 32;
+  options.block_pools()[BlockType::LINEAR] = 64;
   ScopedValue<int32_t> chunk_guard(
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 4);
   block_test::TestBlockManagerPool pool(options);
@@ -1605,10 +1622,10 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
   pool.cache(&cached_seq);
   const LinearStatePrefixHash inner_hash =
       compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/8);
+          cached_seq.tokens(), options.kv_block_size(), /*boundary_tokens=*/8);
   const LinearStatePrefixHash tail_hash =
       compute_linear_state_prefix_hash_for_test(
-          cached_seq.tokens(), options.block_size(), /*boundary_tokens=*/16);
+          cached_seq.tokens(), options.kv_block_size(), /*boundary_tokens=*/16);
   cached_seq.reset();
 
   LinearStateBlockManager* prefix_cache =
@@ -1635,7 +1652,7 @@ TEST_F(BlockManagerPoolTest, ExactPromptStopsAtEarlierCheckpoint) {
 TEST_F(BlockManagerPoolTest, SharedTailForkCopiesOnlyTheInCapacityTail) {
   constexpr int32_t kBlockSize = 4;
   BlockManagerPool::Options options;
-  options.num_blocks(8).block_size(kBlockSize).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(kBlockSize).enable_prefix_cache(false);
   BlockManagerPool pool(options);
 
   sampling_param_.beam_width = 2;
@@ -1687,8 +1704,10 @@ TEST_F(BlockManagerPoolTest, CachePrefixClampsOverestimatedTokenBudget) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
   BlockManagerPool pool(options);
 
   Sequence seq = make_sequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7});
@@ -1702,7 +1721,7 @@ TEST_F(BlockManagerPoolTest, CachePrefixClampsOverestimatedTokenBudget) {
 
 TEST(BlockManagerImplTest, RefcountZeroEntersFreeListAndCacheOnlyIsEvictable) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(true);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(true);
   BlockManagerImpl manager(options);
 
   const size_t total = manager.num_total_blocks();
@@ -1762,7 +1781,7 @@ TEST(BlockManagerImplTest, RefcountZeroEntersFreeListAndCacheOnlyIsEvictable) {
 TEST(ConcurrentBlockManagerImplTest,
      ForeignBlockIsNotInsertedIntoAnotherCache) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(true);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(true);
   auto owner = std::make_unique<ConcurrentBlockManagerImpl>(
       std::make_unique<BlockManagerImpl>(options));
   auto other = std::make_unique<ConcurrentBlockManagerImpl>(
@@ -1808,8 +1827,8 @@ TEST(ConcurrentBlockManagerImplTest,
 
 TEST_F(BlockManagerPoolTest, LinearStatePoolRejectsZeroBlockSize) {
   BlockManagerPool::Options options = make_linear_state_pool_options(32);
-  options.block_size(0);
-  EXPECT_DEATH(BlockManagerPool{options}, "KV block_size must be positive");
+  options.kv_block_size(0);
+  EXPECT_DEATH(BlockManagerPool{options}, "kv_block_size must be positive");
 }
 
 }  // namespace xllm

@@ -42,7 +42,7 @@ void release_prefix_cache(ConcurrentBlockManagerImpl* manager) {
 TEST(ConcurrentBlockManagerTest,
      SharedPrefixStaysUsedUntilLastSequenceRelease) {
   BlockManager::Options options;
-  options.num_blocks(3).block_size(2).enable_prefix_cache(true);
+  options.num_blocks(3).kv_block_size(2).enable_prefix_cache(true);
   ConcurrentBlockManagerImpl manager(
       std::make_unique<BlockManagerImpl>(options));
   const std::vector<int32_t> token_ids = {11, 12};
@@ -74,7 +74,7 @@ TEST(ConcurrentBlockManagerTest,
 TEST(ConcurrentBlockManagerTest, ContinuesPrefixCacheFromExistingBlocks) {
   const uint32_t block_size = 2;
   BlockManager::Options options;
-  options.num_blocks(5).block_size(block_size).enable_prefix_cache(true);
+  options.num_blocks(5).kv_block_size(block_size).enable_prefix_cache(true);
   ConcurrentBlockManagerImpl manager(
       std::make_unique<BlockManagerImpl>(options));
 
@@ -121,7 +121,7 @@ TEST(ConcurrentBlockManagerTest, ContinuesPrefixCacheFromExistingBlocks) {
 
 TEST(ConcurrentBlockManagerTest, ReadOnlyProbeDoesNotPinEvictableBlocks) {
   BlockManager::Options options;
-  options.num_blocks(5).block_size(2).enable_prefix_cache(true);
+  options.num_blocks(5).kv_block_size(2).enable_prefix_cache(true);
   ConcurrentBlockManagerImpl manager(
       std::make_unique<BlockManagerImpl>(options));
   const std::vector<int32_t> tokens{11, 12, 13, 14};
@@ -139,9 +139,9 @@ TEST(ConcurrentBlockManagerTest, ReadOnlyProbeDoesNotPinEvictableBlocks) {
 
 TEST(ConcurrentBlockManagerTest, AvailableCapacityDuringPrefixChurn) {
   constexpr int32_t kIterations = 1000;
-  BlockManager::Options options;
+  CompositeBlockManager::Options options;
   options.num_blocks(3)
-      .block_size(2)
+      .kv_block_size(2)
       .enable_prefix_cache(true)
       .enable_disagg_pd(true);
   CompositeBlockManager manager(build_composite_leaves(options), options);
@@ -175,16 +175,17 @@ TEST_P(LinearConcurrentAllocationTest, KeepsLiveSlotsUniqueUntilFinalRelease) {
   constexpr int32_t kNumSlots = 64;
   constexpr int32_t kNumThreads = 8;
   constexpr int32_t kNumIterations = 10000;
-  BlockManager::Options options;
+  CompositeBlockManager::Options options;
   options.num_blocks(128)
-      .block_size(128)
-      .enable_linear_state(true)
-      .linear_state_num_slots(kNumSlots)
+      .kv_block_size(128)
       .enable_prefix_cache(false)
       .instance_is_decode(true)
       .enable_disagg_pd(GetParam() == 0)
       .enable_kvcache_store(GetParam() == 1)
       .enable_host_offload(GetParam() == 2);
+  options.kv_block_size(128);
+  options.block_pools()[BlockType::KV] = 128;
+  options.block_pools()[BlockType::LINEAR] = static_cast<uint32_t>(kNumSlots);
   auto leaves = build_composite_leaves(options);
   BlockManager* manager = leaves.at(BlockType::LINEAR).leaf.get();
   std::vector<std::atomic<int32_t>> live_ids(kNumSlots + 1);
@@ -232,7 +233,7 @@ INSTANTIATE_TEST_SUITE_P(ConcurrentModes,
 TEST(ConcurrentBlockManagerTest, PrefixCacheSharedBlockLifecycleLeak) {
   const uint32_t block_size = 2;
   BlockManager::Options options;
-  options.num_blocks(64).block_size(block_size).enable_prefix_cache(true);
+  options.num_blocks(64).kv_block_size(block_size).enable_prefix_cache(true);
   ConcurrentBlockManagerImpl manager(
       std::make_unique<BlockManagerImpl>(options));
 

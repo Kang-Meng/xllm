@@ -10,6 +10,7 @@ cc_library(
     aux_hidden_capture.h
     model_args.h
     model_input_params.h
+    typed_block_tables.h
     mtp_topk_state.h
     mtp_utils.h
   SRCS

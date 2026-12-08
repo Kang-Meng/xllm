@@ -702,9 +702,25 @@ std::string kv_layout_contract(const ModelArgs& args,
   append_numeric_contract_value(args.enable_mla(), &contract);
   append_numeric_contract_value(args.kv_lora_rank(), &contract);
   append_numeric_contract_value(args.window_size(), &contract);
-  append_numeric_contract_value(options.block_size(), &contract);
-  for (uint32_t manager_type : options.manager_types()) {
-    append_numeric_contract_value(manager_type, &contract);
+  append_numeric_contract_value(options.kv_block_size(), &contract);
+  if (options.block_pools().empty()) {
+    append_numeric_contract_value(static_cast<int32_t>(BlockType::KV),
+                                  &contract);
+  } else {
+    for (const auto& [block_type, num_blocks] : options.block_pools()) {
+      (void)num_blocks;
+      append_numeric_contract_value(static_cast<int32_t>(block_type),
+                                    &contract);
+      if (block_type == BlockType::KV) {
+        append_numeric_contract_value(options.kv_block_size(), &contract);
+      } else if (block_type == BlockType::SWA) {
+        append_numeric_contract_value(options.swa_block_size(), &contract);
+        append_numeric_contract_value(options.sliding_window_size(), &contract);
+      } else if (block_type == BlockType::LINEAR) {
+        append_numeric_contract_value(options.linear_checkpoint_stride(),
+                                      &contract);
+      }
+    }
   }
   // Hash the loaded model ratios, not the block-manager copy. The same cache
   // groups with different compression must not share a layout digest.

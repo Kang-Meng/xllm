@@ -40,6 +40,10 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   explicit LinearStateBlockManager(const Options& options);
   ~LinearStateBlockManager() override = default;
 
+  size_t block_size() const override {
+    return static_cast<size_t>(options_.linear_checkpoint_stride());
+  }
+
   std::optional<std::vector<Block>> allocate_for_sequence(
       Sequence* seq,
       size_t num_tokens) override;

@@ -27,11 +27,6 @@ limitations under the License.
 
 namespace xllm {
 
-struct HostCacheRestorePoint {
-  size_t restore_target_tokens = 0;
-  size_t copy_units = 0;
-};
-
 class KVCacheManager {
  public:
   using PrefetchDoneCallback = std::function<void(std::shared_ptr<Request>)>;
@@ -76,18 +71,6 @@ class KVCacheManager {
   }
   virtual bool supports_host_cache_restore() const { return false; }
   virtual bool has_pending_async_block_release() const { return false; }
-  virtual HostCacheRestorePoint select_host_cache_restore(
-      Sequence* sequence,
-      size_t /*max_copy_units*/) {
-    return HostCacheRestorePoint{
-        /*restore_target_tokens=*/sequence->kv_state().kv_cache_tokens_num(),
-        /*copy_units=*/0};
-  }
-  virtual void trim_host_cache(Sequence* sequence,
-                               const HostCacheRestorePoint& selected_restore) {
-    sequence->set_host_cache_restore(selected_restore.restore_target_tokens,
-                                     selected_restore.copy_units);
-  }
   virtual void cache(Sequence* sequence) = 0;
   // Cache only the full blocks covered by the first `num_tokens` tokens. Used
   // by in-batch prefix cache to publish admitted prefill blocks before they are

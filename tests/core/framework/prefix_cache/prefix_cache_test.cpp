@@ -31,7 +31,7 @@ BlockManager::Options cache_options(uint32_t physical_blocks,
                                     size_t num_lookahead_tokens = 0) {
   BlockManager::Options options;
   options.num_blocks(physical_blocks)
-      .block_size(block_size)
+      .kv_block_size(block_size)
       .enable_prefix_cache(true)
       .num_lookahead_tokens(num_lookahead_tokens);
   return options;
@@ -193,7 +193,7 @@ TEST(PrefixCacheTest, PrecomputedHashMatchesComputedMatch) {
   const uint32_t n_blocks = 4;
   BlockManager::Options options;
   options.num_blocks(n_blocks + 1)
-      .block_size(block_size)
+      .kv_block_size(block_size)
       .enable_prefix_cache(true);
   BlockManagerImpl prefix_cache(options);
 
@@ -240,7 +240,7 @@ TEST(PrefixCacheTest, PrecomputedHashInsertMatchesComputedInsert) {
   const uint32_t n_blocks = 3;
   BlockManager::Options options;
   options.num_blocks(n_blocks + 1)
-      .block_size(block_size)
+      .kv_block_size(block_size)
       .enable_prefix_cache(true);
 
   std::vector<int32_t> token_ids = make_tokens(n_blocks * block_size);

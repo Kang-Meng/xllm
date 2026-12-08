@@ -129,12 +129,17 @@ class FakeEngine final : public Engine {
              int32_t speculative_tokens,
              int32_t dp_size) {
     BlockManagerPool::Options options;
-    options.num_blocks(num_blocks)
-        .block_size(block_size)
+    options.num_blocks(static_cast<uint32_t>(num_blocks))
+        .kv_block_size(block_size)
         .enable_prefix_cache(true)
         .enable_disagg_pd(true)
-        .num_speculative_tokens(speculative_tokens)
-        .num_embedding_blocks(num_blocks);
+        .num_speculative_tokens(static_cast<uint32_t>(speculative_tokens));
+    options.kv_block_size(block_size);
+    options.block_pools()[BlockType::KV] = static_cast<uint32_t>(num_blocks);
+    if (speculative_tokens > 0) {
+      options.block_pools()[BlockType::EMBEDDING] =
+          static_cast<uint32_t>(num_blocks);
+    }
     block_manager_ =
         std::make_unique<RestoreBlockManager>(options.dp_size(dp_size));
     model_args_.num_speculative_tokens(speculative_tokens);
@@ -231,7 +236,7 @@ class DecodeAdmissionConcurrencyTest : public ::testing::Test {
  protected:
   void SetUp() override {
     BlockManagerPool::Options options;
-    options.num_blocks(7).block_size(2).enable_prefix_cache(false);
+    options.num_blocks(7).kv_block_size(2).enable_prefix_cache(false);
     pool_ = std::make_unique<GatedAdmissionPool>(options);
     admission_ = std::make_unique<DecodeAdmission>(
         pool_.get(),

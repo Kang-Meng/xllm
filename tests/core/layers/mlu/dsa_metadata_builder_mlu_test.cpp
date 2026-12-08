@@ -89,9 +89,10 @@ TEST(DSAMetadataBuilderMluTest, LogicalCompressedTablePopulatesAllGroups) {
     const int32_t span = 128;
     ModelInputParams params =
         make_params(BatchForwardType::CHUNKED_PREFILL, {0, 128}, {0, 256});
-    params.multi_block_tables = {
-        torch::arange(32, torch::kInt32).view({1, 32}),
-        torch::tensor({7, 2, 9}, torch::kInt32).view({1, 3})};
+    params.host_block_tables.set(
+        BlockType::SWA, torch::arange(32, torch::kInt32).view({1, 32}));
+    params.host_block_tables.set(
+        BlockType::KV, torch::tensor({7, 2, 9}, torch::kInt32).view({1, 3}));
     std::vector<DSAGroupInfo> groups = {{DSACacheType::SLIDING_WINDOW, 1, 128}};
     std::vector<std::vector<DSACacheInfo>> caches;
     caches.reserve(ratios.size());
@@ -136,11 +137,8 @@ TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
   ASSERT_TRUE(params.attention.device.new_cache_slots.defined());
   ASSERT_TRUE(params.attention.device.q_seq_lens.defined());
   ASSERT_TRUE(params.attention.device.kv_seq_lens.defined());
-  ASSERT_EQ(params.multi_block_tables.size(), 2u);
-  EXPECT_EQ(
-      params.multi_block_tables[static_cast<int32_t>(DSACacheType::TOKEN)].size(
-          1),
-      32);
+  ASSERT_EQ(params.host_block_tables.size(), 2u);
+  EXPECT_EQ(params.host_block_tables.at(BlockType::KV).size(1), 32);
 
   std::vector<std::vector<DSACacheInfo>> caches_info = {
       {{0, DSACacheType::SLIDING_WINDOW, 1, 1},
@@ -229,9 +227,12 @@ TEST(DSAMetadataBuilderMluTest, BuildsCompressedPositionMetadata) {
 TEST(DSAMetadataBuilderMluTest, ExpandsBlockTablesAndSlotMappings) {
   ModelInputParams params =
       make_params(BatchForwardType::CHUNKED_PREFILL, {0, 2, 3}, {0, 5, 9});
-  params.multi_block_tables = {
-      torch::tensor({30, 31, 40, 41, 42, 43}, torch::kInt32).view({2, 3}),
-      torch::tensor({10, 11, 20, 21}, torch::kInt32).view({2, 2})};
+  params.host_block_tables.set(
+      BlockType::SWA,
+      torch::tensor({30, 31, 40, 41, 42, 43}, torch::kInt32).view({2, 3}));
+  params.host_block_tables.set(
+      BlockType::KV,
+      torch::tensor({10, 11, 20, 21}, torch::kInt32).view({2, 2}));
   std::vector<DSAGroupInfo> group_infos = {
       {DSACacheType::TOKEN, 4, 16}, {DSACacheType::SLIDING_WINDOW, 1, 4}};
   std::vector<std::vector<DSACacheInfo>> caches_info = {
@@ -259,8 +260,9 @@ TEST(DSAMetadataBuilderMluTest, ExpandsBlockTablesAndSlotMappings) {
 TEST(DSAMetadataBuilderMluTest, SwaSlotsUseAbsoluteBlockColumns) {
   ModelInputParams params =
       make_params(BatchForwardType::CHUNKED_PREFILL, {0, 1}, {0, 24});
-  params.multi_block_tables = {
-      torch::tensor({-1, -1, -1, -1, -1, 11}, torch::kInt32).view({1, 6})};
+  params.host_block_tables.set(
+      BlockType::SWA,
+      torch::tensor({-1, -1, -1, -1, -1, 11}, torch::kInt32).view({1, 6}));
   std::vector<DSAGroupInfo> group_infos = {
       {DSACacheType::SLIDING_WINDOW, 1, 4}};
   std::vector<std::vector<DSACacheInfo>> caches_info = {
@@ -291,7 +293,7 @@ TEST(DSAMetadataBuilderMluTest, SwaKeepsSparseAbsoluteReadTable) {
   swa_table_acc[0][5] = 50;
   swa_table_acc[1][3] = 59;
   swa_table_acc[1][4] = 60;
-  params.multi_block_tables = {swa_table};
+  params.host_block_tables.set(BlockType::SWA, swa_table);
   std::vector<DSAGroupInfo> group_infos = {
       {DSACacheType::SLIDING_WINDOW, 1, 4}};
   std::vector<std::vector<DSACacheInfo>> caches_info = {
@@ -322,8 +324,9 @@ TEST(DSAMetadataBuilderMluTest, SwaKeepsSparseAbsoluteReadTable) {
 TEST(DSAMetadataBuilderMluTest, RejectsMissingSwaLiveBlock) {
   ModelInputParams params =
       make_params(BatchForwardType::CHUNKED_PREFILL, {0, 1}, {0, 24});
-  params.multi_block_tables = {
-      torch::tensor({-1, -1, -1, -1, -1, -1}, torch::kInt32).view({1, 6})};
+  params.host_block_tables.set(
+      BlockType::SWA,
+      torch::tensor({-1, -1, -1, -1, -1, -1}, torch::kInt32).view({1, 6}));
   std::vector<DSAGroupInfo> group_infos = {
       {DSACacheType::SLIDING_WINDOW, 1, 4}};
   std::vector<std::vector<DSACacheInfo>> caches_info = {
@@ -340,10 +343,12 @@ TEST(DSAMetadataBuilderMluTest, RejectsMissingSwaLiveBlock) {
 TEST(DSAMetadataBuilderMluTest, BuildsC128AttentionMetadata) {
   ModelInputParams params =
       make_params(BatchForwardType::DECODE, {0, 1}, {0, 128});
-  params.multi_block_tables = {
-      torch::empty({1, 0}, torch::kInt32),
+  params.host_block_tables.set(BlockType::SWA,
+                               torch::empty({1, 0}, torch::kInt32));
+  params.host_block_tables.set(
+      BlockType::KV,
       torch::tensor({7}, torch::TensorOptions().dtype(torch::kInt32))
-          .view({1, 1})};
+          .view({1, 1}));
   std::vector<DSAGroupInfo> group_infos = {{DSACacheType::TOKEN, 128, 16}};
   std::vector<std::vector<DSACacheInfo>> caches_info = {
       {{0, DSACacheType::TOKEN, 128, 16}}};
@@ -367,9 +372,10 @@ TEST(DSAMetadataBuilderMluTest, BuildsC128AttentionMetadata) {
 TEST(DSAMetadataBuilderMluTest, BuildsDecodeCompressedSlotMapping) {
   ModelInputParams params =
       make_params(BatchForwardType::DECODE, {0, 1}, {0, 129});
-  params.multi_block_tables = {
-      torch::empty({1, 0}, torch::kInt32),
-      torch::tensor({10, 11, 12}, torch::kInt32).view({1, 3})};
+  params.host_block_tables.set(BlockType::SWA,
+                               torch::empty({1, 0}, torch::kInt32));
+  params.host_block_tables.set(
+      BlockType::KV, torch::tensor({10, 11, 12}, torch::kInt32).view({1, 3}));
   std::vector<DSAGroupInfo> group_infos = {{DSACacheType::TOKEN, 4, 16}};
   std::vector<std::vector<DSACacheInfo>> caches_info = {
       {{0, DSACacheType::TOKEN, 4, 16}}};

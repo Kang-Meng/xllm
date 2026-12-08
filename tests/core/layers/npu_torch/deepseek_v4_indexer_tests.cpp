@@ -31,10 +31,10 @@ TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
   params.attention.host.q_seq_lens = {1, 1};
   params.attention.device.new_cache_slots =
       torch::tensor({10, 20}, torch::kInt32);
-  params.multi_block_tables = {
-      torch::tensor({{0}, {1}}, torch::kInt32),
-      torch::tensor({{0}, {1}}, torch::kInt32),
-  };
+  params.host_block_tables.set(BlockType::SWA,
+                               torch::tensor({{0}, {1}}, torch::kInt32));
+  params.host_block_tables.set(BlockType::KV,
+                               torch::tensor({{0}, {1}}, torch::kInt32));
 
   const auto positions = torch::tensor({4, 7}, torch::kInt64);
   const std::vector<DSAGroupInfo> group_infos = {
@@ -71,10 +71,10 @@ TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
   params.meta.kv_max_seq_len = 1537;
   params.attention.device.new_cache_slots =
       torch::tensor({10 * 128}, torch::kInt32);
-  params.multi_block_tables = {
+  params.host_block_tables.set(
+      BlockType::SWA,
       torch::tensor({{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}},
-                    torch::kInt32),
-  };
+                    torch::kInt32));
 
   const auto positions = torch::tensor({1536}, torch::kInt64);
   const std::vector<DSAGroupInfo> group_infos = {
@@ -111,8 +111,9 @@ TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
   params.attention.host.kv_seq_lens = {8, 8, 8};
   params.attention.host.q_seq_lens = {1, 1, 1};
   params.attention.host.new_cache_slots = {5, 6, 7};
-  params.multi_block_tables = {
-      torch::tensor({{0, 1, 2}, {0, 1, 2}, {0, 1, 2}}, torch::kInt32)};
+  params.host_block_tables.set(
+      BlockType::SWA,
+      torch::tensor({{0, 1, 2}, {0, 1, 2}, {0, 1, 2}}, torch::kInt32));
 
   const torch::Tensor positions = torch::tensor({5, 6, 7}, torch::kInt64);
   const std::vector<DSAGroupInfo> group_infos = {

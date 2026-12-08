@@ -187,7 +187,7 @@ bool VLMEngine::init(MasterStatus master_status) {
     BlockManagerPool::Options block_options;
     block_options.num_blocks(static_cast<uint32_t>(num_blocks))
         .dp_size(dp_size_)
-        .block_size(options_.block_size())
+        .kv_block_size(options_.block_size())
         .enable_prefix_cache(false);
     kv_cache_manager_ =
         std::make_unique<BlockManagerPool>(std::move(block_options));
@@ -293,7 +293,7 @@ bool VLMEngine::initialize_kv_cache() {
       ParallelConfig::get_instance().kv_split_size_effective();
   BlockManagerPool::Options block_options;
   block_options
-      .block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
+      .kv_block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
       .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
           options_.num_speculative_tokens(),
           options_.speculative_algorithm(),
@@ -301,12 +301,8 @@ bool VLMEngine::initialize_kv_cache() {
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.cache_store_enabled())
-      .prefetch_batch_size(options_.prefetch_batch_size())
-      .prefetch_valid_blocks_per_batch(
-          options_.prefetch_valid_blocks_per_batch())
       .model_id(options_.model_id())
       .server_idx(options_.server_idx())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
       .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)
       .enable_schedule_overlap(options_.enable_schedule_overlap());
   configure_device_block_manager(block_options, options_, args_, hbm);
@@ -315,7 +311,7 @@ bool VLMEngine::initialize_kv_cache() {
     CHECK(scheduler.enable_chunked_prefill())
         << "State-cache prefix caching requires chunked prefill.";
     CHECK_EQ(scheduler.max_tokens_per_chunk_for_prefill() %
-                 block_options.block_size(),
+                 block_options.kv_block_size(),
              0)
         << "State-cache prefix caching requires KV-block-aligned chunks.";
   }

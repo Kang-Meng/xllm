@@ -143,14 +143,18 @@ class RecordingProfileEngine final : public Engine {
         num_speculative_tokens_(num_speculative_tokens) {
     BlockManagerPool::Options options;
     options.num_blocks(/*num_blocks=*/64)
-        .block_size(/*block_size=*/4)
+        .kv_block_size(/*block_size=*/4)
         .enable_prefix_cache(enable_prefix_cache)
-        .max_seqs_per_batch(/*max_seqs_per_batch=*/8)
-        .enable_linear_state(linear_attention)
-        .linear_state_num_slots(16)
-        .num_embedding_blocks(16)
-        .num_speculative_tokens(num_speculative_tokens)
+        .num_speculative_tokens(static_cast<uint32_t>(num_speculative_tokens))
         .instance_is_decode(role == InstanceRole::DECODE);
+    options.kv_block_size(4);
+    options.block_pools()[BlockType::KV] = 64;
+    if (linear_attention) {
+      options.block_pools()[BlockType::LINEAR] = 16;
+    }
+    if (num_speculative_tokens > 0) {
+      options.block_pools()[BlockType::EMBEDDING] = 16;
+    }
     block_manager_ = std::make_unique<BlockManagerPool>(options);
     model_args_.vocab_size(128)
         .eos_token_id(2)
@@ -178,7 +182,7 @@ class RecordingProfileEngine final : public Engine {
         all_requests_marked_ =
             all_requests_marked_ && sequence->is_graph_warmup();
         if (linear_attention_) {
-          EXPECT_GE(sequence->get_linear_state_slot_id(), 0);
+          EXPECT_GE(sequence->last_block_id(BlockType::LINEAR), 0);
         }
         if (sequence->is_prefill_stage()) {
           prefill_lengths.emplace_back(
@@ -242,7 +246,7 @@ class RecordingProfileEngine final : public Engine {
     const auto& budgets = batch.get_allowed_max_tokens();
     for (size_t i = 0; i < sequences.size(); ++i) {
       Sequence* sequence = sequences[i];
-      const int32_t slot = sequence->get_linear_state_slot_id();
+      const int32_t slot = sequence->last_block_id(BlockType::LINEAR);
       auto& history =
           histories_.try_emplace(sequence->request_id(), slot, 0).first->second;
       EXPECT_EQ(history.first, slot);
@@ -853,9 +857,8 @@ TEST(GraphWarmupTest, ProducesUniqueWarmupRequestIds) {
 TEST(GraphWarmupTest, PresetDpRankControlsBlockAllocation) {
   BlockManagerPool::Options options;
   options.num_blocks(/*num_blocks=*/8)
-      .block_size(/*block_size=*/2)
-      .enable_prefix_cache(/*enable_prefix_cache=*/false)
-      .max_seqs_per_batch(/*max_seqs_per_batch=*/4);
+      .kv_block_size(/*block_size=*/2)
+      .enable_prefix_cache(/*enable_prefix_cache=*/false);
   BlockManagerPool pool(options.dp_size(2));
   Sequence sequence = make_sequence(/*index=*/0, /*tokens=*/{1, 2, 3});
   sequence.set_dp_rank(/*dp_rank=*/1);

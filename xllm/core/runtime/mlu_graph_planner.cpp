@@ -208,12 +208,12 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
     return false;
   }
   return (params.attention.device.block_tables.defined() ||
-          !params.multi_block_tables.empty()) &&
+          params.has_swa_block_table()) &&
          params.attention.device.q_seq_lens.defined() &&
          params.attention.device.kv_seq_lens.defined() &&
          (cache_slots_required
               ? params.attention.device.new_cache_slots.defined()
-              : !params.multi_block_tables.empty());
+              : params.has_swa_block_table());
 }
 
 std::optional<GraphLayout> get_input_layout(
@@ -271,16 +271,20 @@ std::optional<GraphLayout> get_input_layout(
   }
   const auto& attention = params.attention.device;
   const int64_t attention_rows = tokens / layout.attention_row_query_len;
-  const bool paging_rows_match =
-      params.multi_block_tables.empty()
-          ? attention.block_tables.defined() &&
-                attention.block_tables.size(0) == attention_rows
-          : std::all_of(params.multi_block_tables.begin(),
-                        params.multi_block_tables.end(),
-                        [attention_rows](const torch::Tensor& table) {
-                          return table.defined() && table.dim() == 2 &&
-                                 table.size(0) == attention_rows;
-                        });
+  bool paging_rows_match = true;
+  if (!params.has_swa_block_table()) {
+    paging_rows_match = attention.block_tables.defined() &&
+                        attention.block_tables.size(0) == attention_rows;
+  } else {
+    for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
+      const torch::Tensor* table = params.host_block_tables.find(type);
+      if (table != nullptr && (!table->defined() || table->dim() != 2 ||
+                               table->size(0) != attention_rows)) {
+        paging_rows_match = false;
+        break;
+      }
+    }
+  }
   if (attention.q_seq_lens.numel() != static_cast<int64_t>(offsets.size()) ||
       attention.kv_seq_lens.numel() != static_cast<int64_t>(offsets.size()) ||
       !paging_rows_match ||
@@ -444,12 +448,18 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   key.attention_row_query_len = layout->attention_row_query_len;
   key.has_input_embedding = params.embedding.input_embedding.defined();
   key.mtp_topk_schema = std::move(*topk_schema);
-  key.multi_block_table_column_counts.reserve(params.multi_block_tables.size());
-  for (const torch::Tensor& table : params.multi_block_tables) {
-    CHECK_EQ(table.dim(), 2);
-    key.multi_block_table_column_counts.push_back(
-        config_.capabilities.graph_dynamic_multi_block_tables ? 0
-                                                              : table.size(1));
+  if (params.has_swa_block_table()) {
+    for (const BlockType type : {BlockType::SWA, BlockType::KV}) {
+      const torch::Tensor* table = params.host_block_tables.find(type);
+      if (table == nullptr) {
+        continue;
+      }
+      CHECK_EQ(table->dim(), 2);
+      key.multi_block_table_column_counts.push_back(
+          config_.capabilities.graph_dynamic_multi_block_tables
+              ? 0
+              : table->size(1));
+    }
   }
   if (get_key_size(key) > kMaxGraphKeyFields) {
     return EagerReason::UNSUPPORTED_INPUT;

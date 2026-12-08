@@ -332,7 +332,7 @@ bool LLMEngine::initialize_kv_cache() {
       ParallelConfig::get_instance().kv_split_size_effective();
   BlockManagerPool::Options block_options;
   block_options
-      .block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
+      .kv_block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
       .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
           options_.num_speculative_tokens(),
           options_.speculative_algorithm(),
@@ -340,12 +340,8 @@ bool LLMEngine::initialize_kv_cache() {
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.cache_store_enabled())
-      .prefetch_batch_size(options_.prefetch_batch_size())
-      .prefetch_valid_blocks_per_batch(
-          options_.prefetch_valid_blocks_per_batch())
       .model_id(options_.model_id())
       .server_idx(options_.server_idx())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
       .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)
       .enable_schedule_overlap(options_.enable_schedule_overlap());
   configure_device_block_manager(block_options, options_, args_, hbm);

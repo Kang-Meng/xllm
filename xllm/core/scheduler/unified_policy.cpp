@@ -21,7 +21,6 @@ limitations under the License.
 
 #include "async_response_processor.h"
 #include "common/metrics.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "framework/request/priority_comparator.h"
 #include "scheduler/scheduler_policy.h"
@@ -108,13 +107,6 @@ void UnifiedPolicy::schedule_from_unified_queue(
     return;
   }
 
-  size_t remaining_copy_units_budget =
-      (options_.enable_latency_aware_schedule() &&
-       ::xllm::KVCacheStoreConfig::get_instance()
-           .enable_control_h2d_block_num())
-          ? get_max_copy_block_num(unified, budget, state)
-          : std::numeric_limits<int32_t>::max();
-
   std::vector<std::shared_ptr<Request>> preempted_request_vec;
   bool is_preempt_iterator_valid = true;
   auto preempt_iterator = std::prev(unified.end());
@@ -157,7 +149,6 @@ void UnifiedPolicy::schedule_from_unified_queue(
     size_t allocated_tokens = 0;
     size_t allocated_seqs = 0;
     double allocated_estimate_latency = 0;
-    size_t allocated_copy_units = 0;
 
     for (auto& sequence : request->sequences()) {
       if (sequence->finished()) {
@@ -171,23 +162,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
       // allocate().
       allocate_shared_blocks_for(sequence.get(), state);
 
-      const size_t unallocated_copy_units =
-          remaining_copy_units_budget > allocated_copy_units
-              ? remaining_copy_units_budget - allocated_copy_units
-              : 0;
-      const bool host_cache_enabled =
-          state.kv_cache_manager->supports_host_cache_restore();
-      const size_t full_copy_units = sequence->host_cache_copy_units();
-      HostCacheRestorePoint selected_restore{
-          /*restore_target_tokens=*/sequence->kv_cache_tokens_num(),
-          /*copy_units=*/full_copy_units};
-      if (unallocated_copy_units < full_copy_units) {
-        selected_restore = state.kv_cache_manager->select_host_cache_restore(
-            sequence.get(), unallocated_copy_units);
-      }
-
-      const size_t current_step_copy_units = selected_restore.copy_units;
-      const size_t kv_cache_tokens_num = selected_restore.restore_target_tokens;
+      const size_t kv_cache_tokens_num = sequence->kv_cache_tokens_num();
 
       size_t num_tokens = sequence->num_tokens();
       size_t assume_max_tokens =
@@ -255,8 +230,6 @@ void UnifiedPolicy::schedule_from_unified_queue(
         }
       }
 
-      // Allocate blocks after committing the scheduler-selected Host restore
-      // boundary. The allocator only executes the resulting restore plan.
       size_t max_handle_num_tokens =
           std::min(kv_cache_tokens_num + assume_max_tokens, num_tokens);
       if (sequence->is_prefill_stage()) {
@@ -283,24 +256,14 @@ void UnifiedPolicy::schedule_from_unified_queue(
       size_t current_step_handle_tokens =
           max_handle_num_tokens - kv_cache_tokens_num;
 
-      bool alloc_success = false;
-      if (host_cache_enabled) {
-        state.kv_cache_manager->trim_host_cache(sequence.get(),
-                                                selected_restore);
-        alloc_success = state.kv_cache_manager->allocate(sequence.get(),
-                                                         max_handle_num_tokens);
-      } else {
-        alloc_success = state.kv_cache_manager->allocate(sequence.get(),
-                                                         max_handle_num_tokens);
-      }
-      if (!alloc_success) {
+      if (!state.kv_cache_manager->allocate(sequence.get(),
+                                            max_handle_num_tokens)) {
         blocks_exhausted = true;
         break;
       }
 
       allocated_tokens += current_step_handle_tokens;
       allocated_seqs += 1;
-      allocated_copy_units += current_step_copy_units;
       candidate_sequences.emplace_back(sequence.get());
       candidate_token_budgets.emplace_back(current_step_handle_tokens);
     }
@@ -333,7 +296,6 @@ void UnifiedPolicy::schedule_from_unified_queue(
           candidate_sequences, candidate_token_budgets, state);
       budget.remaining_token_budget -= allocated_tokens;
       budget.remaining_seq_budget -= allocated_seqs;
-      remaining_copy_units_budget -= allocated_copy_units;
       budget.estimate_latency += allocated_estimate_latency;
       continue;
     }
@@ -436,15 +398,10 @@ void UnifiedPolicy::get_latency_budget_and_request_order(
   // Update request metrics.
   for (auto& request : queue) {
     auto& sequence = request->sequences()[0];
-    const HostCacheRestorePoint full_restore =
-        state.kv_cache_manager->select_host_cache_restore(
-            sequence.get(), std::numeric_limits<size_t>::max());
-    const size_t candidate_prefix = std::max(
-        sequence->kv_cache_tokens_num(), full_restore.restore_target_tokens);
-    const size_t usable_prefix =
-        sequence->num_tokens() == 0
-            ? 0
-            : std::min(candidate_prefix, sequence->num_tokens() - 1);
+    const size_t usable_prefix = sequence->num_tokens() == 0
+                                     ? 0
+                                     : std::min(sequence->kv_cache_tokens_num(),
+                                                sequence->num_tokens() - 1);
     sequence->set_estimated_latency(state.profile_manager->predict_step_time(
         sequence->num_tokens(),
         usable_prefix,
@@ -511,159 +468,6 @@ void UnifiedPolicy::get_latency_budget_and_request_order(
     priority_strategy = "multi_slo_and_prio";
   }
   queue.sort(create_comparator(priority_strategy, true));
-}
-
-// =============================================================================
-// UnifiedPolicy::get_max_copy_block_num
-// =============================================================================
-
-size_t UnifiedPolicy::get_max_copy_block_num(
-    std::list<std::shared_ptr<Request>>& queue,
-    ScheduleBudget& budget,
-    const SchedulerState& state) {
-  double min_total_exec_time = state.profile_manager->get_constant_overhead();
-  size_t full_copy_units = 0;
-  std::vector<size_t> per_request_copy_units;
-  std::vector<std::shared_ptr<Request>> requests_with_host_restore;
-
-  for (auto& request : queue) {
-    auto& sequence = request->sequences()[0];
-    const HostCacheRestorePoint full_restore =
-        state.kv_cache_manager->select_host_cache_restore(
-            sequence.get(), std::numeric_limits<size_t>::max());
-    const size_t candidate_prefix = std::max(
-        sequence->kv_cache_tokens_num(), full_restore.restore_target_tokens);
-    const size_t usable_prefix =
-        sequence->num_tokens() == 0
-            ? 0
-            : std::min(candidate_prefix, sequence->num_tokens() - 1);
-    min_total_exec_time += state.profile_manager->predict_step_time(
-        sequence->num_tokens(),
-        usable_prefix,
-        /*if_need_add_constant_term=*/false);
-
-    full_copy_units += full_restore.copy_units;
-    if (full_restore.copy_units > 0) {
-      per_request_copy_units.push_back(full_restore.copy_units);
-      requests_with_host_restore.push_back(request);
-    }
-  }
-
-  size_t max_copy_units = std::numeric_limits<int32_t>::max();
-  if (min_total_exec_time >= budget.latency_budget) {
-    max_copy_units =
-        state.profile_manager->get_max_copy_block_num(budget.latency_budget);
-  } else if (full_copy_units > 0) {
-    const double full_h2d_transfer_time =
-        state.profile_manager->predict_copy_blocks_time(full_copy_units);
-    if (full_h2d_transfer_time > min_total_exec_time) {
-      max_copy_units = get_needed_copy_block_num(requests_with_host_restore,
-                                                 per_request_copy_units,
-                                                 full_h2d_transfer_time,
-                                                 min_total_exec_time,
-                                                 full_copy_units,
-                                                 state);
-    }
-  }
-  return max_copy_units;
-}
-
-// =============================================================================
-// UnifiedPolicy::get_needed_copy_block_num
-// =============================================================================
-
-size_t UnifiedPolicy::get_needed_copy_block_num(
-    const std::vector<std::shared_ptr<Request>>& requests,
-    const std::vector<size_t>& per_request_copy_units,
-    double full_h2d_transfer_time,
-    double full_restore_exec_time,
-    size_t full_copy_units,
-    const SchedulerState& state) {
-  if (requests.empty()) {
-    CHECK(per_request_copy_units.empty());
-    return 0;
-  }
-  CHECK_EQ(requests.size(), per_request_copy_units.size());
-
-  size_t needed_copy_units = full_copy_units;
-  double total_exec_time = full_restore_exec_time;
-  double h2d_transfer_time = full_h2d_transfer_time;
-  CHECK_GT(h2d_transfer_time, total_exec_time);
-
-  size_t index = requests.size() - 1;
-  for (auto it = requests.rbegin(); it != requests.rend(); ++it, --index) {
-    Sequence* sequence = (*it)->sequences()[0].get();
-    const HostCacheRestorePoint full_restore =
-        state.kv_cache_manager->select_host_cache_restore(
-            sequence, std::numeric_limits<size_t>::max());
-    CHECK_EQ(full_restore.copy_units, per_request_copy_units[index]);
-
-    const size_t full_prefix =
-        sequence->num_tokens() == 0
-            ? 0
-            : std::min(full_restore.restore_target_tokens,
-                       sequence->num_tokens() - 1);
-    const double full_exec_time = state.profile_manager->predict_step_time(
-        sequence->num_tokens(),
-        full_prefix,
-        /*if_need_add_constant_term=*/false);
-    needed_copy_units -= full_restore.copy_units;
-    total_exec_time -= full_exec_time;
-    h2d_transfer_time -= state.profile_manager->predict_copy_blocks_time(
-        full_restore.copy_units, /*if_need_add_constant_term=*/false);
-
-    HostCacheRestorePoint selected_restore =
-        state.kv_cache_manager->select_host_cache_restore(sequence,
-                                                          /*max_copy_units=*/0);
-    double selected_exec_time = 0;
-    double selected_total_exec_time = 0;
-    double selected_total_h2d_time = 0;
-    double selected_latency = std::numeric_limits<double>::max();
-    auto evaluate_restore = [&](const HostCacheRestorePoint& restore) {
-      if (restore.copy_units > full_restore.copy_units ||
-          sequence->num_tokens() == 0) {
-        return;
-      }
-      const size_t prefix =
-          std::min(restore.restore_target_tokens, sequence->num_tokens() - 1);
-      const double exec_time = state.profile_manager->predict_step_time(
-          sequence->num_tokens(),
-          prefix,
-          /*if_need_add_constant_term=*/false);
-      const double candidate_h2d_time =
-          h2d_transfer_time + state.profile_manager->predict_copy_blocks_time(
-                                  restore.copy_units,
-                                  /*if_need_add_constant_term=*/false);
-      const double candidate_exec_time = total_exec_time + exec_time;
-      const double latency = std::max(candidate_h2d_time, candidate_exec_time);
-      if (latency < selected_latency ||
-          (latency == selected_latency &&
-           restore.restore_target_tokens >
-               selected_restore.restore_target_tokens)) {
-        selected_restore = restore;
-        selected_exec_time = exec_time;
-        selected_total_exec_time = candidate_exec_time;
-        selected_total_h2d_time = candidate_h2d_time;
-        selected_latency = latency;
-      }
-    };
-
-    evaluate_restore(selected_restore);
-    for (size_t copy_units = 1; copy_units <= full_restore.copy_units;
-         ++copy_units) {
-      evaluate_restore(state.kv_cache_manager->select_host_cache_restore(
-          sequence, copy_units));
-    }
-
-    needed_copy_units += selected_restore.copy_units;
-    if (selected_restore.copy_units > 0 ||
-        selected_total_h2d_time <= selected_total_exec_time) {
-      return needed_copy_units;
-    }
-
-    total_exec_time += selected_exec_time;
-  }
-  return needed_copy_units;
 }
 
 // =============================================================================

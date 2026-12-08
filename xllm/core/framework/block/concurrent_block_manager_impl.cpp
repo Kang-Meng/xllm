@@ -20,7 +20,7 @@ limitations under the License.
 namespace xllm {
 
 ConcurrentBlockManagerImpl::ConcurrentBlockManagerImpl(
-    std::unique_ptr<BlockManager> inner)
+    std::unique_ptr<BlockManagerImpl> inner)
     : BlockManager(inner->options()), inner_(std::move(inner)) {
   CHECK(inner_ != nullptr) << "ConcurrentBlockManagerImpl needs an inner leaf";
   // Leaf allocate calls go through this wrapper, which stamps its own
@@ -58,12 +58,6 @@ void ConcurrentBlockManagerImpl::free(Block* block) {
 size_t ConcurrentBlockManagerImpl::num_evictable_blocks() const {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   return inner_->num_evictable_blocks();
-}
-
-bool ConcurrentBlockManagerImpl::is_prefix_cache_resident(
-    int32_t block_id) const {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  return inner_->is_prefix_cache_resident(block_id);
 }
 
 std::vector<uint8_t> ConcurrentBlockManagerImpl::probe_prefix_hits(

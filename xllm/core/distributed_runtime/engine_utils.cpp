@@ -120,48 +120,62 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
                                     const runtime::Options& runtime_options,
                                     const ModelArgs& args,
                                     const CacheBlockCounts& hbm) {
-  const auto kv = hbm.find(BlockType::KV);
-  const auto swa = hbm.find(BlockType::SWA);
-  const auto linear = hbm.find(BlockType::LINEAR);
-  const auto embedding = hbm.find(BlockType::EMBEDDING);
-  block_options.dp_size(runtime_options.dp_size())
-      .num_blocks(kv == hbm.end() ? 0 : kv->second)
-      .enable_linear_state(linear != hbm.end())
-      .linear_state_num_slots(linear == hbm.end() ? 0 : linear->second)
-      .num_embedding_blocks(embedding == hbm.end() ? 0 : embedding->second)
-      .num_speculative_tokens(runtime_options.num_speculative_tokens());
-  if (swa != hbm.end()) {
+  const bool has_swa = hbm.contains(BlockType::SWA);
+  const bool has_kv = hbm.contains(BlockType::KV);
+
+  if (has_swa) {
     // The scheduler uses the model's token spans for request admission.
     const bool npu_v4 =
         Platform::is_npu() &&
         !util::is_deepseek_v41_family_model_type(args.model_type());
-    const int64_t swa_block_size = dsv4_swa_block_size();
+    const int64_t swa_block_size_i64 = dsv4_swa_block_size();
     const int64_t window = std::max(args.window_size(), 1);
     const int64_t max_model_len = args.max_seq_len();
-    const int64_t effective_window =
+    const int64_t window_i64 =
         max_model_len > 0 ? std::min(window, max_model_len) : window;
-    CHECK_LE(effective_window, std::numeric_limits<uint32_t>::max());
+    CHECK_LE(window_i64, std::numeric_limits<uint32_t>::max());
     CHECK_GE(runtime_options.max_tokens_per_batch(), 0);
-    // Preserve the leaf combination for SWA-only and SWA+KV schedulers.
-    constexpr uint32_t kKVManager = 0;
-    constexpr uint32_t kSWAManager = 1;
-    std::vector<uint32_t> managers{kSWAManager};
-    if (kv != hbm.end()) {
-      managers.push_back(kKVManager);
-    } else {
+    const int64_t blocks_per_seq_i64 =
+        get_swa_blocks_per_seq(window_i64, swa_block_size_i64);
+    CHECK_LE(blocks_per_seq_i64, std::numeric_limits<uint32_t>::max());
+    if (!has_kv) {
       block_options.enable_prefix_cache(false);
     }
-    const int64_t swa_blocks_per_seq =
-        get_swa_blocks_per_seq(effective_window, swa_block_size);
-    CHECK_LE(swa_blocks_per_seq, std::numeric_limits<uint32_t>::max());
-    block_options.swa_block_size(swa_block_size)
-        .sliding_window_size(effective_window)
-        .block_size(dsv4_kv_block_size(npu_v4))
-        .swa_blocks_per_seq(swa_blocks_per_seq)
-        .swa_num_blocks(swa->second)
-        .max_tokens_per_batch(runtime_options.max_tokens_per_batch())
-        .manager_types(std::move(managers));
+    block_options
+        .kv_block_size(static_cast<int32_t>(dsv4_kv_block_size(npu_v4)))
+        .swa_block_size(static_cast<int32_t>(swa_block_size_i64))
+        .sliding_window_size(static_cast<uint32_t>(window_i64))
+        .swa_blocks_per_seq(static_cast<uint32_t>(blocks_per_seq_i64));
   }
+
+  BlockCounts pools;
+  for (const auto& [type, count] : hbm) {
+    CHECK_GT(count, 0) << "HBM block count must be positive for BlockType "
+                       << static_cast<int32_t>(type);
+    CHECK_LE(count, std::numeric_limits<uint32_t>::max());
+    const uint32_t count_u32 = static_cast<uint32_t>(count);
+    switch (type) {
+      case BlockType::KV:
+      case BlockType::SWA:
+      case BlockType::LINEAR:
+        pools.emplace(type, count_u32);
+        break;
+      case BlockType::EMBEDDING:
+        if (runtime_options.num_speculative_tokens() > 0) {
+          pools.emplace(BlockType::EMBEDDING, count_u32);
+        }
+        break;
+      default:
+        LOG(FATAL) << "Unsupported HBM BlockType "
+                   << static_cast<int32_t>(type);
+    }
+  }
+
+  const auto kv = hbm.find(BlockType::KV);
+  block_options.dp_size(runtime_options.dp_size())
+      .num_blocks(kv == hbm.end() ? 0U : static_cast<uint32_t>(kv->second))
+      .num_speculative_tokens(runtime_options.num_speculative_tokens())
+      .block_pools(std::move(pools));
 }
 
 std::vector<uint32_t> host_cache_store_workers(
@@ -231,7 +245,7 @@ std::unique_ptr<KVCacheManager> make_cache_manager(
   CHECK_GT(block_options.dp_size(), 0);
   const uint32_t dp_size = static_cast<uint32_t>(block_options.dp_size());
   std::vector<int32_t> owners(dp_size);
-  std::vector<BlockManagerPool::HostBlockCounts> capacities(dp_size);
+  std::vector<BlockCounts> capacities(dp_size);
   const auto install = [&](uint32_t owner, const CacheBlockCounts& counts) {
     CHECK(!counts.empty()) << "Missing Host cache capacity for DP " << owner;
     for (const auto& [type, count] : counts) {

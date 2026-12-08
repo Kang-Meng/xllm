@@ -54,10 +54,12 @@ std::optional<size_t> last_decode_step_checkpoint_row(
 }
 
 LinearStateBlockManager::LinearStateBlockManager(const Options& options)
-    : BlockManagerImpl(([](Options linear_options) {
-        linear_options.block_type(BlockType::LINEAR);
-        return linear_options;
-      })(options)) {
+    : BlockManagerImpl(options) {
+  CHECK(options_.block_type() == BlockType::LINEAR)
+      << "LinearStateBlockManager requires BlockType::LINEAR";
+  block_size_ =
+      static_cast<size_t>(std::max(options_.linear_checkpoint_stride(), 0));
+  init_prefix_cache();
   CHECK_GT(options_.num_blocks(), 1u)
       << "linear-state leaf needs at least one usable slot (plus padding)";
 }

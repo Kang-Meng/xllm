@@ -105,17 +105,13 @@ TEST(ProviderContractTest, RegistersActualCacheGroupsForFlatAndGroupedPools) {
     SCOPED_TRACE(index);
     const DescriptorEngine engine(model_types[index]);
     BlockManagerPool::Options options;
-    options.num_blocks(4)
-        .swa_block_size(128)
-        .enable_prefix_cache(false)
-        .sliding_window_size(128)
-        .swa_blocks_per_seq(2)
-        .swa_num_blocks(8)
-        .block_size(128)
-        .max_seqs_per_batch(1)
-        .max_tokens_per_batch(128);
+    options.num_blocks(4).enable_prefix_cache(false).kv_block_size(128);
     if (!model_types[index].empty()) {
-      options.manager_types({1, 0});
+      options.kv_block_size(128);
+      options.block_pools()[BlockType::KV] = 4;
+      options.swa_block_size(128).sliding_window_size(128).swa_blocks_per_seq(
+          2);
+      options.block_pools()[BlockType::SWA] = 8;
     }
     const BlockManagerPool pool(options);
     std::string error;
@@ -162,11 +158,8 @@ TEST(ProviderContractTest, PublishesHashVersionFromActualBlockLookahead) {
   for (const size_t num_lookahead_tokens : {size_t{0}, size_t{1}}) {
     SCOPED_TRACE(num_lookahead_tokens);
     BlockManagerPool::Options options;
-    options.num_blocks(4)
-        .block_size(128)
-        .max_seqs_per_batch(1)
-        .max_tokens_per_batch(128)
-        .num_lookahead_tokens(num_lookahead_tokens);
+    options.num_blocks(4).kv_block_size(128).num_lookahead_tokens(
+        num_lookahead_tokens);
     const BlockManagerPool pool(options);
     std::string error;
     const auto config = collect_native_provider_descriptor_config(
@@ -187,11 +180,7 @@ TEST(ProviderContractTest, RejectsUnpublishedBlockHashLookahead) {
   instance.dp_size = 1;
 
   BlockManagerPool::Options options;
-  options.num_blocks(4)
-      .block_size(128)
-      .max_seqs_per_batch(1)
-      .max_tokens_per_batch(128)
-      .num_lookahead_tokens(2);
+  options.num_blocks(4).kv_block_size(128).num_lookahead_tokens(2);
   const BlockManagerPool pool(options);
   const DescriptorEngine engine(/*model_type=*/"");
   std::string error;
@@ -281,11 +270,7 @@ TEST(ProviderContractTest, AggregatedReceiverPublishesEmbeddingReceive) {
   instance.incarnation_id = "test-incarnation";
   instance.type = "DEFAULT";
   BlockManagerPool::Options options;
-  options.num_blocks(128)
-      .block_size(128)
-      .enable_prefix_cache(false)
-      .max_seqs_per_batch(1)
-      .max_tokens_per_batch(128);
+  options.num_blocks(128).kv_block_size(128).enable_prefix_cache(false);
   const BlockManagerPool pool(options);
   const auto publishes_receive = [&](int64_t pool_size) {
     multimodal.embedding_receive_pool_size(pool_size);

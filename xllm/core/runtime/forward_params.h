@@ -232,6 +232,7 @@ inline bool has_contiguous_input_buffer_exclusions(
 
 inline void clear_contiguous_input_buffer_tensor_targets(
     ModelInputParams& params) {
+  params.device_block_tables.clear();
   params.embedding.input_embedding = torch::Tensor();
   params.embedding.linear_state_indices = torch::Tensor();
   params.embedding.mtp_bootstrap_embeddings = torch::Tensor();
@@ -273,9 +274,39 @@ inline bool add_attention_to_plan(const AttentionInput& source,
                   &target.device.ring_cache_seqlen);
 }
 
+inline bool shares_kv_device_block_table(const ModelInputParams& source) {
+  const TypedBlockTables& src_tables = source.device_block_tables.empty()
+                                           ? source.host_block_tables
+                                           : source.device_block_tables;
+  return !src_tables.contains(BlockType::SWA) &&
+         src_tables.contains(BlockType::KV) &&
+         source.attention.device.block_tables.defined() &&
+         source.attention.device.block_tables.is_same(
+             src_tables.at(BlockType::KV));
+}
+
 inline bool add_model_tensors_to_plan(const ModelInputParams& source,
                                       ModelInputParams& target,
-                                      ForwardInputBufferPlan& plan) {
+                                      ForwardInputBufferPlan& plan,
+                                      bool skip_shared_kv) {
+  const TypedBlockTables& src_tables = source.device_block_tables.empty()
+                                           ? source.host_block_tables
+                                           : source.device_block_tables;
+  target.device_block_tables.clear();
+  target.device_block_tables.reserve(src_tables.size());
+  for (const auto& entry : src_tables) {
+    target.device_block_tables.set(entry.block_type, torch::Tensor());
+  }
+  for (const auto& entry : src_tables) {
+    if (skip_shared_kv && entry.block_type == BlockType::KV) {
+      continue;
+    }
+    torch::Tensor* dst =
+        target.device_block_tables.find_mutable(entry.block_type);
+    if (!plan.add(entry.table, dst)) {
+      return false;
+    }
+  }
   return plan.add(source.embedding.input_embedding,
                   &target.embedding.input_embedding) &&
          plan.add(source.embedding.linear_state_indices,
@@ -502,10 +533,12 @@ struct ForwardInput {
       return false;
     }
 
+    const bool share_kv_device_table =
+        detail::shares_kv_device_block_table(source_params);
     if (!detail::add_attention_to_plan(
             source_params.attention, inputs.input_params.attention, plan) ||
         !detail::add_model_tensors_to_plan(
-            source_params, inputs.input_params, plan)) {
+            source_params, inputs.input_params, plan, share_kv_device_table)) {
       return false;
     }
 
@@ -532,6 +565,11 @@ struct ForwardInput {
             entry.host_tensor.sizes(),
             entry.host_tensor.options().device(device).pinned_memory(false));
       }
+    }
+
+    if (share_kv_device_table) {
+      inputs.input_params.device_block_tables.set(
+          BlockType::KV, inputs.input_params.attention.device.block_tables);
     }
 
     inputs.device_tensors_ready = true;

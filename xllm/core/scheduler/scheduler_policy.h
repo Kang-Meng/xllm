@@ -433,16 +433,6 @@ class UnifiedPolicy : public SchedulerPolicy {
       std::list<std::shared_ptr<Request>>& queue,
       double& latency_budget,
       const SchedulerState& state);
-  size_t get_max_copy_block_num(std::list<std::shared_ptr<Request>>& queue,
-                                ScheduleBudget& budget,
-                                const SchedulerState& state);
-  size_t get_needed_copy_block_num(
-      const std::vector<std::shared_ptr<Request>>& requests,
-      const std::vector<size_t>& per_request_copy_units,
-      double full_h2d_transfer_time,
-      double full_restore_exec_time,
-      size_t full_copy_units,
-      const SchedulerState& state);
   int32_t get_max_chunk(Sequence* sequence,
                         size_t num_tokens,
                         size_t kv_cache_tokens_num,

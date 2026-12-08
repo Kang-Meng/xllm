@@ -1764,8 +1764,7 @@ bool SchedulerPolicy::requires_multimodal_recompute(Request& request) const {
         sequence->kv_state().kv_cache_tokens_num() == 0 ||
         sequence->kv_cache_tokens_num() !=
             sequence->kv_state().kv_cache_tokens_num() ||
-        !media.valid() || !media.hold<MMItemVec>() || media.empty() ||
-        sequence->host_cache_copy_units() != 0) {
+        !media.valid() || !media.hold<MMItemVec>() || media.empty()) {
       return true;
     }
     const size_t cached_tokens = sequence->kv_state().kv_cache_tokens_num();

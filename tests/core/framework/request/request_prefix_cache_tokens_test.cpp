@@ -106,7 +106,7 @@ std::shared_ptr<Request> MakeRequest(
 void EvictPrefixCache(BlockManagerPool& pool,
                       const BlockManagerPool::Options& options) {
   int32_t dp_rank = 0;
-  pool.allocate((options.num_blocks() - 1) * options.block_size(), dp_rank);
+  pool.allocate((options.num_blocks() - 1) * options.kv_block_size(), dp_rank);
 }
 
 TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
@@ -114,9 +114,10 @@ TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.max_seqs_per_batch(1024);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
   BlockManagerPool pool(options);
 
   {
@@ -175,9 +176,10 @@ TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.max_seqs_per_batch(1024);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
   BlockManagerPool pool(options);
 
   std::shared_ptr<Request> request;
@@ -211,9 +213,10 @@ TEST(RequestCachedTokensTest, RestoredSequenceReportsAtMostPromptTokens) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.max_seqs_per_batch(1024);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
   BlockManagerPool pool(options);
 
   {
@@ -249,8 +252,10 @@ TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      false);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(false);
   BlockManagerPool pool(options);
 
   auto request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 9});
@@ -266,9 +271,10 @@ TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
   BlockManagerPool::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.max_seqs_per_batch(1024);
+  options.num_blocks(16)
+      .host_num_blocks(0)
+      .kv_block_size(4)
+      .enable_prefix_cache(true);
   BlockManagerPool pool(options);
 
   std::shared_ptr<Request> request;

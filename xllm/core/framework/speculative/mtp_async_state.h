@@ -21,6 +21,8 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
+#include "core/framework/model/model_input_params.h"
+
 namespace xllm {
 struct GraphInput;
 }
@@ -54,7 +56,7 @@ int64_t speculative_verify_block_table_capacity(int64_t max_position_embeddings,
 // in multi_block_tables, so the primary table may be intentionally absent.
 bool has_speculative_verify_block_table_layout(
     const torch::Tensor& block_tables,
-    const std::vector<torch::Tensor>& multi_block_tables,
+    const TypedBlockTables& typed_block_tables,
     int64_t num_sequences);
 
 // Build the zero-filled primary control table used only by generic expanded

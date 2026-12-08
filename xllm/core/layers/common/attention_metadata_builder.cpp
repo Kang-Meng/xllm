@@ -240,8 +240,9 @@ void materialize_linear_state_validity(
   // entry to keep row alignment for downstream consumers, but every slot is
   // the invalid sentinel (-1); see BatchInputBuilder::append_linear_state_row.
   // A canonical validity mask is only required when at least one row carries a
-  // real (non-negative) linear-state slot, so mirror has_linear_state_slot()
-  // rather than treating a placeholder-only container as linear state.
+  // real (non-negative) linear-state slot, so mirror
+  // has_block(BlockType::LINEAR) rather than treating a placeholder-only
+  // container as linear state.
   const bool has_linear_state_rows =
       std::any_of(params.embedding.linear_state_ids.begin(),
                   params.embedding.linear_state_ids.end(),

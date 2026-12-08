@@ -187,9 +187,14 @@ int64_t infer_actual_batch_size(const ModelInputParams& params) {
       params.attention.device.block_tables.dim() >= 2) {
     return params.attention.device.block_tables.size(0);
   }
-  for (const auto& block_table : params.multi_block_tables) {
-    if (block_table.defined() && block_table.dim() >= 2) {
-      return block_table.size(0);
+  for (const auto* tables :
+       {&params.host_block_tables, &params.device_block_tables}) {
+    for (const auto& entry : *tables) {
+      if ((entry.block_type == BlockType::KV ||
+           entry.block_type == BlockType::SWA) &&
+          entry.table.defined() && entry.table.dim() >= 2) {
+        return entry.table.size(0);
+      }
     }
   }
   return 0;

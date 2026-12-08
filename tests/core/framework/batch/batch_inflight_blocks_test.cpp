@@ -79,7 +79,7 @@ TEST_F(BatchInflightBlocksTest, CopiesAndMovesKeepBlocksUntilLastBatchRetires) {
   for (const bool prefix_cache : {false, true}) {
     SCOPED_TRACE(prefix_cache);
     BlockManager::Options options;
-    options.num_blocks(8).block_size(4).enable_prefix_cache(prefix_cache);
+    options.num_blocks(8).kv_block_size(4).enable_prefix_cache(prefix_cache);
     BlockManagerImpl manager(options);
     Sequence sequence = make_sequence(8);
     sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(3));
@@ -124,7 +124,7 @@ TEST_F(BatchInflightBlocksTest, CopiesAndMovesKeepBlocksUntilLastBatchRetires) {
 
 TEST_F(BatchInflightBlocksTest, LinearKeepaliveParticipatesInSharing) {
   BlockManager::Options options;
-  options.num_blocks(6).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(6).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(5);
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(2));
@@ -155,7 +155,7 @@ TEST_F(BatchInflightBlocksTest, LinearKeepaliveParticipatesInSharing) {
 
 TEST_F(BatchInflightBlocksTest, KeepsBlocksForSequenceGroups) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(4).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   const std::string prompt = "prompt";
   const std::vector<int32_t> prompt_tokens(4, 1);
@@ -184,8 +184,7 @@ TEST_F(BatchInflightBlocksTest, KeepsBlocksForSequenceGroups) {
 TEST_F(BatchInflightBlocksTest, HoldsSwaTailForEachSequence) {
   BlockManager::Options options;
   options.num_blocks(12)
-      .block_size(4)
-      .swa_block_size(4)
+      .kv_block_size(4)
       .block_type(BlockType::SWA)
       .enable_prefix_cache(false);
   BlockManagerImpl manager(options);
@@ -214,7 +213,7 @@ TEST_F(BatchInflightBlocksTest, HoldsSwaTailForEachSequence) {
 
 TEST_F(BatchInflightBlocksTest, FactoryConstructsEachRankWithItsOwnBlocks) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   Sequence first = make_sequence(4);
   Sequence second = make_sequence(4);

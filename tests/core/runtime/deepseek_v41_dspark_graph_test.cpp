@@ -135,9 +135,10 @@ TEST(DeepseekV41DSparkGraphTest,
     input.attention.device.new_cache_slots =
         torch::full({requests * 5}, -1, ints);
     // Remap every request onto a different physical ring on each replay.
-    input.multi_block_tables = {(torch::arange(requests * 2, ints) + step * 2)
+    input.host_block_tables.set(BlockType::SWA,
+                                (torch::arange(requests * 2, ints) + step * 2)
                                     .remainder(32)
-                                    .view({requests, 2})};
+                                    .view({requests, 2}));
     const torch::Tensor tokens = torch::randint(128, {requests * 5}, ints);
     input.attention.host.positions =
         torch::arange(begin, begin + 5, torch::kInt64).repeat({requests});

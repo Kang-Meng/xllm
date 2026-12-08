@@ -75,7 +75,7 @@ TEST(EngineUtilsTest, UsesPerTypeMinimumAndChecksActualAllocation) {
 
 TEST(EngineUtilsTest, RejectsDifferentReportedHostCapacitiesOnOneMachine) {
   BlockManagerPool::Options options;
-  options.num_blocks(16).block_size(128).enable_prefix_cache(true);
+  options.num_blocks(16).kv_block_size(128).enable_prefix_cache(true);
   const std::vector<uint32_t> store_worker_by_dp{0};
   const CacheBlockCounts host{{BlockType::KV, 64}};
   auto pool =
@@ -108,12 +108,17 @@ TEST(EngineUtilsTest, KeepsWindowAndLinearSchedulingFromCountTypes) {
       args,
       {{BlockType::KV, 8}, {BlockType::SWA, 4}, {BlockType::LINEAR, 2}});
   EXPECT_EQ(block_options.num_blocks(), 8U);
-  EXPECT_EQ(block_options.swa_num_blocks(), 4U);
+  ASSERT_TRUE(block_options.has_block_pool(BlockType::KV));
+  EXPECT_EQ(block_options.block_pools().at(BlockType::KV), 8U);
+  ASSERT_TRUE(block_options.has_block_pool(BlockType::SWA));
+  EXPECT_EQ(block_options.block_pools().at(BlockType::SWA), 4U);
   EXPECT_EQ(block_options.swa_blocks_per_seq(), 4U);
-  EXPECT_EQ(block_options.block_size(), dsv4_kv_block_size(Platform::is_npu()));
-  EXPECT_EQ(block_options.linear_state_num_slots(), 2);
+  EXPECT_EQ(block_options.kv_block_size(),
+            dsv4_kv_block_size(Platform::is_npu()));
+  ASSERT_TRUE(block_options.has_block_pool(BlockType::LINEAR));
+  EXPECT_EQ(block_options.block_pools().at(BlockType::LINEAR), 2U);
   EXPECT_EQ(block_options.num_speculative_tokens(), 3U);
-  EXPECT_EQ(block_options.num_embedding_blocks(), 0U);
+  EXPECT_FALSE(block_options.has_block_pool(BlockType::EMBEDDING));
 }
 
 class RejectPrematurePrefetchWorker final : public WorkerClient {

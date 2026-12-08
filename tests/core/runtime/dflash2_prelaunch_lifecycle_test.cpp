@@ -313,7 +313,7 @@ TEST(DFlash2PrelaunchLifecycleTest,
       .speculative_algorithm("DFlash2")
       .num_speculative_tokens(2);
   BlockManager::Options block_options;
-  block_options.num_blocks(2).block_size(1).enable_prefix_cache(false);
+  block_options.num_blocks(2).kv_block_size(1).enable_prefix_cache(false);
   BlockManagerImpl manager(block_options);
   auto blocks = manager.allocate(1);
   ASSERT_EQ(blocks.size(), 1u);

@@ -484,7 +484,8 @@ class DeepseekV41CaptureTest : public DeepseekV41MluModelTest {
     input.attention.host.q_seq_lens = {0, 2};
     input.attention.host.kv_seq_lens = {0, 2};
     input.embedding.engram_lookback_token_ids = {0};
-    input.multi_block_tables = {torch::zeros({1, 1}, torch::kInt32)};
+    input.host_block_tables.set(BlockType::SWA,
+                                torch::zeros({1, 1}, torch::kInt32));
     DeepSeekV4KVCacheTensors tensors;
     tensors.swa_cache = torch::zeros({1, 1, 128, 512}, options_);
     std::vector<KVCache> caches;
@@ -600,7 +601,8 @@ TEST_F(DeepseekV41CaptureTest,
   input.meta.kv_max_seq_len = 2;
   input.attention.host.q_seq_lens = {0, 2};
   input.attention.host.kv_seq_lens = {0, 2};
-  input.multi_block_tables = {torch::zeros({1, 1}, torch::kInt32)};
+  input.host_block_tables.set(BlockType::SWA,
+                              torch::zeros({1, 1}, torch::kInt32));
   const auto positions = torch::arange(2, options_.dtype(torch::kInt64));
   for (int32_t round = 0; round < 3; ++round) {
     auto host_tokens = torch::tensor({round, (round + 2) % 4}, torch::kInt32);
@@ -633,7 +635,8 @@ TEST_F(DeepseekV41CaptureTest,
   idle.meta.batch_forward_type = BatchForwardType::DECODE;
   idle.attention.host.q_seq_lens = {0};
   idle.attention.host.kv_seq_lens = {0};
-  idle.multi_block_tables = {torch::zeros({0, 1}, torch::kInt32)};
+  idle.host_block_tables.set(BlockType::SWA,
+                             torch::zeros({0, 1}, torch::kInt32));
   for (auto* model : {&device, &host}) {
     auto idle_cache = make_cache();
     const auto output =
@@ -656,7 +659,8 @@ TEST_F(DeepseekV41CaptureTest,
   graph_input.attention.host.q_seq_lens = {0, 1, 2, 3};
   graph_input.attention.host.kv_seq_lens = {0, 1, 2, 3};
   graph_input.embedding.engram_lookback_token_ids = {1, 2, 2, 3, 3, 1};
-  graph_input.multi_block_tables = {torch::zeros({3, 1}, torch::kInt32)};
+  graph_input.host_block_tables.set(BlockType::SWA,
+                                    torch::zeros({3, 1}, torch::kInt32));
   const auto ints = options_.dtype(torch::kInt32);
   graph_input.attention.device.q_seq_lens = torch::arange(4, ints);
   graph_input.attention.device.kv_seq_lens = torch::arange(4, ints);
@@ -766,7 +770,8 @@ TEST_F(DeepseekV41MluModelTest, QueryProjectionUsesCheckpointQuantization) {
   input.meta.batch_forward_type = BatchForwardType::PREFILL;
   input.meta.num_sequences = 1;
   input.attention.host.q_seq_lens = {0, 1};
-  input.multi_block_tables = {torch::zeros({1, 1}, torch::kInt32)};
+  input.host_block_tables.set(BlockType::SWA,
+                              torch::zeros({1, 1}, torch::kInt32));
   layer::Csa2Context shared;
   layer::deepseek_v41::prepare_metadata(
       shared, input, positions, /*num_sequences=*/1);
@@ -977,7 +982,8 @@ TEST_P(DeepseekV41HashPlacementTest,
     input.attention.host.q_cu_seq_lens = input.attention.host.q_seq_lens;
     input.embedding.engram_lookback_token_ids = std::move(history);
     auto table = torch::tensor(blocks, torch::kInt32).view({count, 1});
-    input.multi_block_tables = {table, table.clone()};
+    input.host_block_tables.set(BlockType::SWA, table);
+    input.host_block_tables.set(BlockType::KV, table.clone());
     return input;
   };
   const auto make_positions = [&](const std::vector<int32_t>& begins,
@@ -1027,10 +1033,11 @@ TEST_P(DeepseekV41HashPlacementTest,
         torch::tensor(flat.attention.host.q_seq_lens, ints);
     flat.attention.device.kv_seq_lens =
         torch::tensor(flat.attention.host.kv_seq_lens, ints);
-    for (auto& table : flat.multi_block_tables) {
-      table = table.repeat_interleave(kWidth, 0);
+    for (auto& entry : flat.host_block_tables) {
+      entry.table = entry.table.repeat_interleave(kWidth, 0);
     }
-    const auto device_table = flat.multi_block_tables[0].to(options_.device());
+    const auto device_table =
+        flat.host_block_tables.at(BlockType::SWA).to(options_.device());
     flat.attention.device.block_tables = device_table;
     flat.attention.device.new_cache_slots =
         device_table.select(1, 0) * 128 +
@@ -1080,8 +1087,9 @@ TEST_P(DeepseekV41HashPlacementTest,
     auto grouped = make_input(
         std::vector<int32_t>(requests, kWidth), begins, blocks, history);
     if (round == 1) {
-      for (auto& table : grouped.multi_block_tables) {
-        table = torch::cat({table, (table + 1).remainder(kCacheBlocks)}, 1);
+      for (auto& entry : grouped.host_block_tables) {
+        entry.table = torch::cat(
+            {entry.table, (entry.table + 1).remainder(kCacheBlocks)}, 1);
       }
     }
     auto flat = flatten_verify(grouped, begins);
@@ -1182,7 +1190,8 @@ TEST_P(DeepseekV41HashPlacementTest,
   idle.attention.host.q_seq_lens = {0};
   idle.attention.host.kv_seq_lens = {0};
   auto empty_table = torch::empty({0, 1}, ints);
-  idle.multi_block_tables = {empty_table, empty_table};
+  idle.host_block_tables.set(BlockType::SWA, empty_table);
+  idle.host_block_tables.set(BlockType::KV, empty_table);
   eager_model.forward(
       torch::empty({0}, longs), torch::empty({0}, longs), eager_cache, idle);
   int32_t tensor_index = 0;
@@ -1205,24 +1214,25 @@ TEST_F(DeepseekV41MluModelTest, VerifyGroupsBlockTablesByActualRequestWidth) {
   const auto positions = torch::arange(8, options_.dtype(torch::kInt64));
   const auto pages =
       torch::arange(8, options_.dtype(torch::kInt32)).view({8, 1});
-  input.multi_block_tables = {pages, pages + 8};
+  input.host_block_tables.set(BlockType::SWA, pages);
+  input.host_block_tables.set(BlockType::KV, pages + 8);
 
   const auto check_rows = [&](const std::vector<int32_t>& prefix,
                               const std::vector<int32_t>& expected) {
     input.execution_batch.query_start_loc = prefix;
     model->prepare_graph_forward_metadata(&graph, positions, input);
     ASSERT_TRUE(graph.verify_input_.has_value());
-    const auto& tables = graph.verify_input_->multi_block_tables;
+    const auto& tables = graph.verify_input_->host_block_tables;
     const auto rows = torch::tensor(expected, torch::kInt32).view({3, 1});
     ASSERT_EQ(tables.size(), 2u);
-    EXPECT_TRUE(torch::equal(tables[0].cpu(), rows));
-    EXPECT_TRUE(torch::equal(tables[1].cpu(), rows + 8));
+    EXPECT_TRUE(torch::equal(tables.at(BlockType::SWA).cpu(), rows));
+    EXPECT_TRUE(torch::equal(tables.at(BlockType::KV).cpu(), rows + 8));
   };
   check_rows({0, 2, 4, 6}, {0, 2, 4});
   ASSERT_TRUE(graph.verify_input_.has_value());
-  for (size_t group = 0; group < input.multi_block_tables.size(); ++group) {
-    EXPECT_EQ(graph.verify_input_->multi_block_tables.at(group).data_ptr(),
-              input.multi_block_tables[group].data_ptr());
+  for (const BlockType bt : {BlockType::SWA, BlockType::KV}) {
+    EXPECT_EQ(graph.verify_input_->host_block_tables.at(bt).data_ptr(),
+              input.host_block_tables.at(bt).data_ptr());
   }
   check_rows({0, 2, 3, 6}, {0, 2, 3});
 }
@@ -1275,16 +1285,17 @@ TEST_F(DeepseekV41MluModelTest, CpuBlockTablesSupportEagerPrefillAndDecode) {
       host_input.attention.host.kv_seq_lens =
           prefill ? std::vector<int32_t>{0, 3, 4}
                   : std::vector<int32_t>{0, 4, 6};
-      host_input.multi_block_tables = {
-          torch::tensor({1, 0}, torch::kInt32).view({2, 1}),
-          torch::tensor({3, 2}, torch::kInt32).view({2, 1})};
+      host_input.host_block_tables.set(
+          BlockType::SWA, torch::tensor({1, 0}, torch::kInt32).view({2, 1}));
+      host_input.host_block_tables.set(
+          BlockType::KV, torch::tensor({3, 2}, torch::kInt32).view({2, 1}));
       const auto input = host_input.to(options_.device());
-      for (const auto& table : input.multi_block_tables) {
-        ASSERT_TRUE(table.is_cpu());
+      for (const auto& entry : input.host_block_tables) {
+        ASSERT_TRUE(entry.table.is_cpu());
       }
       ModelInputParams device_input = input;
-      for (auto& table : device_input.multi_block_tables) {
-        table = table.to(options_.device());
+      for (auto& entry : device_input.host_block_tables) {
+        entry.table = entry.table.to(options_.device());
       }
       const auto longs = options_.dtype(torch::kInt64);
       const auto positions =

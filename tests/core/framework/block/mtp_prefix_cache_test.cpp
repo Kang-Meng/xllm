@@ -52,10 +52,10 @@ Sequence make_mtp_sequence(const std::vector<int32_t>& tokens,
                   params);
 }
 
-BlockManager::Options mtp_options() {
-  BlockManager::Options options;
+CompositeBlockManager::Options mtp_options() {
+  CompositeBlockManager::Options options;
   options.num_blocks(/*value=*/32)
-      .block_size(/*value=*/16)
+      .kv_block_size(/*value=*/16)
       .enable_prefix_cache(/*value=*/true)
       .num_lookahead_tokens(/*value=*/1);
   return options;
@@ -143,7 +143,7 @@ BlockManagerPool::Options hierarchy_mtp_options() {
   BlockManagerPool::Options options;
   options.num_blocks(32)
       .host_num_blocks(64)
-      .block_size(16)
+      .kv_block_size(16)
       .enable_prefix_cache(true)
       .enable_host_offload(true)
       .enable_kvcache_store(true)
@@ -154,15 +154,12 @@ BlockManagerPool::Options hierarchy_mtp_options() {
 BlockManagerPool::Options typed_hierarchy_options() {
   BlockManagerPool::Options options = hierarchy_mtp_options();
   options.num_blocks(256)
-      .manager_types({1u, 0u})
-      .swa_num_blocks(256)
-      .swa_block_size(16)
-      .block_size(kDsv4FixedBlockSize)
-      .swa_blocks_per_seq(2)
-      .sliding_window_size(16)
-      .max_tokens_per_batch(4096)
-      .max_seqs_per_batch(1)
+      .kv_block_size(kDsv4FixedBlockSize)
       .host_num_blocks_by_type({{BlockType::SWA, 512}, {BlockType::KV, 512}});
+  options.kv_block_size(kDsv4FixedBlockSize);
+  options.block_pools()[BlockType::KV] = 256;
+  options.swa_block_size(16).sliding_window_size(16).swa_blocks_per_seq(2);
+  options.block_pools()[BlockType::SWA] = 256;
   return options;
 }
 
@@ -196,11 +193,10 @@ std::shared_ptr<Request> make_mtp_request(const std::vector<int32_t>& tokens) {
 
 TEST(BlockManagerPoolTest, RejectsPrefillWithoutStateAndAllowsRetry) {
   BlockManagerPool::Options options;
-  options.num_blocks(16)
-      .block_size(16)
-      .enable_prefix_cache(false)
-      .enable_linear_state(true)
-      .linear_state_num_slots(2);
+  options.num_blocks(16).kv_block_size(16).enable_prefix_cache(false);
+  options.kv_block_size(16);
+  options.block_pools()[BlockType::KV] = 16;
+  options.block_pools()[BlockType::LINEAR] = 2;
   BlockManagerPool pool(options);
   Sequence first = make_mtp_sequence(std::vector<int32_t>(16, 7));
   Sequence second = make_mtp_sequence(std::vector<int32_t>(16, 8));
@@ -421,9 +417,9 @@ TEST(CompositeMtpPrefixCacheTest, NeverPublishesOverlapPlaceholderIdentity) {
 // not enter a published block. After the real id is committed, a fresh
 // sequence of the same ids matches past the prompt boundary.
 TEST(CompositeMtpPrefixCacheTest, TextOverlapHashStopsBeforePlaceholder) {
-  BlockManager::Options options;
+  CompositeBlockManager::Options options;
   options.num_blocks(/*value=*/32)
-      .block_size(/*value=*/4)
+      .kv_block_size(/*value=*/4)
       .enable_prefix_cache(/*value=*/true);
   CompositeBlockManager manager(build_composite_leaves(options), options);
 
@@ -513,17 +509,16 @@ TEST(HierarchyMtpPrefixCacheTest, StoreDoesNotQueryWithoutNextToken) {
 
 TEST(TypedMtpPrefixCacheTest, CompressedCheckpointRequiresNextToken) {
   const size_t unit_tokens = kDsv4FixedBlockSize;
-  BlockManager::Options options = mtp_options();
+  CompositeBlockManager::Options options = mtp_options();
   options.num_blocks(256)
-      .manager_types({1u, 0u})
-      .swa_num_blocks(256)
-      .swa_block_size(kDsv4FixedBlockSize)
-      .block_size(kDsv4FixedBlockSize)
-      .swa_blocks_per_seq(1)
-      .sliding_window_size(kDsv4FixedBlockSize)
-      .max_tokens_per_batch(4096)
-      .max_seqs_per_batch(1)
+      .kv_block_size(kDsv4FixedBlockSize)
       .num_speculative_tokens(1);
+  options.kv_block_size(kDsv4FixedBlockSize);
+  options.block_pools()[BlockType::KV] = 256;
+  options.swa_block_size(kDsv4FixedBlockSize)
+      .sliding_window_size(static_cast<uint32_t>(kDsv4FixedBlockSize))
+      .swa_blocks_per_seq(1);
+  options.block_pools()[BlockType::SWA] = 256;
   CompositeBlockManager manager(build_composite_leaves(options), options);
   // One completed unit is not hashable until the MTP lookahead token arrives.
   const std::vector<int32_t> tokens(unit_tokens, 7);

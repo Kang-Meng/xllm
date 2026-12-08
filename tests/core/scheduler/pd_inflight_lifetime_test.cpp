@@ -75,7 +75,7 @@ class DeferredWriteEngine final : public Engine {
       : memory_(static_cast<size_t>(num_blocks), 0) {
     BlockManagerPool::Options options;
     options.num_blocks(num_blocks)
-        .block_size(128)
+        .kv_block_size(128)
         .enable_disagg_pd(true)
         .instance_is_decode(true)
         .enable_prefix_cache(prefix_cache);

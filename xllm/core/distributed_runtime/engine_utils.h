@@ -83,7 +83,7 @@ runtime::DecodeGraphWarmupConfig build_decode_graph_warmup_config(
 // KV manager) plus the sliding-window pool sizing
 // derived from `kv_cache_cap`. Without this, a plain single-KV pool is built,
 // the sequence never owns composite (SWA/KV) blocks,
-// `multi_block_tables` stays empty, and the DSA attention loses its block
+// `host_block_tables` stays empty, and the DSA attention loses its block
 // tables -> garbage output even for pure-text requests.
 //
 // Extracted from LLMEngine's inline KV-block-manager configuration and shared

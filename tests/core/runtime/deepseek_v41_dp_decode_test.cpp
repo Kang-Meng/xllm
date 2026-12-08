@@ -243,8 +243,9 @@ int32_t run_rank(int32_t rank, const std::array<int32_t, 15>& ports) {
         torch::tensor(input.attention.host.kv_seq_lens, ints);
     input.attention.device.new_cache_slots =
         torch::full({idle ? 0 : 5}, -1, ints);
-    input.multi_block_tables = {
-        torch::zeros({idle ? 0 : 1, 2}, ints.device(torch::kCPU))};
+    input.host_block_tables.set(
+        BlockType::SWA,
+        torch::zeros({idle ? 0 : 1, 2}, ints.device(torch::kCPU)));
     const torch::Tensor tokens = empty_input
                                      ? torch::empty({0}, ints)
                                      : (idle ? torch::ones({idle_rows}, ints)

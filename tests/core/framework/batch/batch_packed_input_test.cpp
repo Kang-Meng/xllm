@@ -168,7 +168,7 @@ class PackedDecodeInput final {
  private:
   static BlockManager::Options make_options() {
     BlockManager::Options options;
-    options.num_blocks(8).block_size(4);
+    options.num_blocks(8).kv_block_size(4);
     return options;
   }
 
@@ -521,6 +521,126 @@ TEST(BatchPackedInputTest, PackedProtoRejectsIncompatibleLayoutHeader) {
                    corrupt_unpacked,
                    /*materialize_device_buffer=*/false),
                "raw input layout overflow");
+}
+
+TEST(BatchPackedInputTest, TypedBlockTablesRoundTripsAllFourBlockTypes) {
+  PackedDecodeInput fixture;
+  ForwardInput input = fixture.make_decode_input(2);
+  ASSERT_EQ(input.input_params.meta.num_sequences, 2);
+
+  const torch::Tensor kv = torch::tensor({{1, 2}, {3, -1}}, torch::kInt32);
+  const torch::Tensor swa = torch::tensor({{-1, 10}, {11, 12}}, torch::kInt32);
+  const torch::Tensor lin = torch::tensor({{7, 3}, {8, 4}}, torch::kInt32);
+  const torch::Tensor emb = torch::tensor({{21}, {22}}, torch::kInt32);
+  input.input_params.host_block_tables.set(BlockType::KV, kv);
+  input.input_params.host_block_tables.set(BlockType::SWA, swa);
+  input.input_params.host_block_tables.set(BlockType::LINEAR, lin);
+  input.input_params.host_block_tables.set(BlockType::EMBEDDING, emb);
+  input.input_params.attention.host.block_tables = torch::Tensor();
+  input.input_params.attention.device.block_tables = torch::Tensor();
+  input.input_params.embedding.embedding_ids = {21, 22};
+  input.input_params.embedding.linear_state_ids = {7, 8};
+  input.input_params.embedding.linear_state_read_ids = {3, 4};
+
+  proto::PackedForwardInput packed_input;
+  ASSERT_TRUE(forward_input_to_packed_proto(input, &packed_input));
+
+  ForwardInput lazy_input;
+  packed_proto_to_forward_input(
+      packed_input, lazy_input, torch::Device(torch::kCPU), nullptr);
+  ForwardInput unpacked_input;
+  ASSERT_TRUE(detail::unpack_from_input_host_buffer(
+      lazy_input,
+      torch::Device(torch::kCPU),
+      torch::kFloat32,
+      unpacked_input,
+      /*materialize_device_buffer=*/false));
+
+  const auto& tables = unpacked_input.input_params.host_block_tables;
+  ASSERT_TRUE(tables.contains(BlockType::KV));
+  ASSERT_TRUE(tables.contains(BlockType::SWA));
+  ASSERT_TRUE(tables.contains(BlockType::LINEAR));
+  ASSERT_TRUE(tables.contains(BlockType::EMBEDDING));
+  EXPECT_TRUE(torch::equal(tables.at(BlockType::KV), kv));
+  EXPECT_TRUE(torch::equal(tables.at(BlockType::SWA), swa));
+  EXPECT_TRUE(torch::equal(tables.at(BlockType::LINEAR), lin));
+  EXPECT_TRUE(torch::equal(tables.at(BlockType::EMBEDDING), emb));
+  EXPECT_FALSE(
+      unpacked_input.input_params.attention.host.block_tables.defined());
+  EXPECT_EQ(unpacked_input.input_params.embedding.embedding_ids,
+            std::vector<int32_t>({21, 22}));
+  EXPECT_EQ(unpacked_input.input_params.embedding.linear_state_ids,
+            std::vector<int32_t>({7, 8}));
+  EXPECT_EQ(unpacked_input.input_params.embedding.linear_state_read_ids,
+            std::vector<int32_t>({3, 4}));
+
+  ModelInputParams device_params =
+      unpacked_input.input_params.to(torch::Device(torch::kCPU));
+  ASSERT_TRUE(device_params.device_block_tables.contains(BlockType::KV));
+  ASSERT_TRUE(device_params.device_block_tables.contains(BlockType::SWA));
+  EXPECT_TRUE(
+      torch::equal(device_params.device_block_tables.at(BlockType::KV), kv));
+  EXPECT_TRUE(
+      torch::equal(device_params.device_block_tables.at(BlockType::SWA), swa));
+  EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_indices,
+                           torch::tensor({7, 8}, torch::kInt32)));
+  EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
+                           torch::tensor({3, 4}, torch::kInt32)));
+}
+
+TEST(BatchPackedInputTest, TypedBlockTablesEnforcesSSOTAndOwnershipInvariants) {
+  ModelInputParams params;
+  torch::Tensor kv = torch::tensor({{1, 2}, {3, 4}}, torch::kInt32);
+  torch::Tensor lin = torch::tensor({{10, 9}, {12, 11}}, torch::kInt32);
+  torch::Tensor emb = torch::tensor({{31}, {32}}, torch::kInt32);
+
+  params.host_block_tables.set(BlockType::LINEAR, lin);
+  params.host_block_tables.set(BlockType::KV, kv);
+  params.host_block_tables.set(BlockType::EMBEDDING, emb);
+  params.attention.host.block_tables = kv;
+  params.attention.device.block_tables = kv;
+
+  // Entries remain sorted by BlockType regardless of insertion order.
+  ASSERT_EQ(params.host_block_tables.entries().size(), 3u);
+  EXPECT_EQ(params.host_block_tables.entries()[0].block_type, BlockType::KV);
+  EXPECT_EQ(params.host_block_tables.entries()[1].block_type,
+            BlockType::EMBEDDING);
+  EXPECT_EQ(params.host_block_tables.entries()[2].block_type,
+            BlockType::LINEAR);
+
+  // Stale legacy vectors must NOT overwrite authoritative host_block_tables.
+  params.embedding.embedding_ids = {99, 100};
+  params.embedding.linear_state_ids = {77, 78};
+  params.embedding.linear_state_read_ids = {66, 67};
+  TypedBlockTables exported = params.resolve_host_block_tables_for_export();
+  EXPECT_TRUE(torch::equal(exported.at(BlockType::EMBEDDING), emb));
+  EXPECT_TRUE(torch::equal(exported.at(BlockType::LINEAR), lin));
+
+  // Missing BlockTypes in host_block_tables still backfill from legacy mirrors.
+  ModelInputParams legacy_only;
+  legacy_only.embedding.embedding_ids = {41, 42};
+  legacy_only.embedding.linear_state_ids = {5, 6};
+  legacy_only.embedding.linear_state_read_ids = {1, 2};
+  TypedBlockTables backfilled =
+      legacy_only.resolve_host_block_tables_for_export();
+  EXPECT_TRUE(torch::equal(backfilled.at(BlockType::EMBEDDING),
+                           torch::tensor({{41}, {42}}, torch::kInt32)));
+  EXPECT_TRUE(torch::equal(backfilled.at(BlockType::LINEAR),
+                           torch::tensor({{5, 1}, {6, 2}}, torch::kInt32)));
+
+  // to(device) shares attention.device.block_tables with
+  // device_block_tables[KV] and keeps host_block_tables zero-copy on CPU.
+  ModelInputParams moved = params.to(torch::Device(torch::kCPU));
+  EXPECT_TRUE(moved.host_block_tables.at(BlockType::KV).is_same(kv));
+  EXPECT_TRUE(moved.attention.device.block_tables.is_same(
+      moved.device_block_tables.at(BlockType::KV)));
+
+  // Non-2D or non-int32 tensors are rejected by TypedBlockTables::set().
+  TypedBlockTables checked;
+  EXPECT_DEATH(checked.set(BlockType::KV, torch::zeros({2}, torch::kInt32)),
+               "must be 2D");
+  EXPECT_DEATH(checked.set(BlockType::KV, torch::zeros({2, 2}, torch::kFloat)),
+               "must be int32");
 }
 
 }  // namespace xllm

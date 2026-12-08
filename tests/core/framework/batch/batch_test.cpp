@@ -359,7 +359,7 @@ class ScopedJsonObjectOutput final {
 
 TEST(BatchInputBuilderTest, FirstChunkUsesRemotePrefix) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16);
+  options.num_blocks(8).kv_block_size(16);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(2);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -379,7 +379,7 @@ TEST(BatchInputBuilderTest, FirstChunkUsesRemotePrefix) {
 
 TEST(BatchInputBuilderTest, FlatRemoteSharedPrefixUsesTrimmedRemoteMapping) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16);
+  options.num_blocks(8).kv_block_size(16);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(5);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -404,7 +404,7 @@ TEST(BatchInputBuilderTest, FlatRemoteSharedPrefixUsesTrimmedRemoteMapping) {
 
 TEST(BatchInputBuilderTest, GroupedKvRemoteSharedPrefixUsesFullMapping) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16).block_type(BlockType::KV);
+  options.num_blocks(8).kv_block_size(16).block_type(BlockType::KV);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(5);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -430,13 +430,12 @@ TEST(BatchInputBuilderTest, GroupedKvRemoteSharedPrefixUsesFullMapping) {
 
 TEST(BatchInputBuilderTest, RemoteSWASentinelsAreNotTransferred) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16).swa_block_size(16).block_type(
-      BlockType::SWA);
+  options.num_blocks(8).kv_block_size(16).block_type(BlockType::SWA);
   BlockManagerImpl manager(options);
   // SWA does not define token capacity. Keep an incremental group's owner
   // alive until after the Sequence is destroyed.
   BlockManager::Options incremental_options;
-  incremental_options.num_blocks(8).block_size(16).block_type(BlockType::KV);
+  incremental_options.num_blocks(8).kv_block_size(16).block_type(BlockType::KV);
   BlockManagerImpl incremental_manager(incremental_options);
   std::vector<Block> blocks = manager.allocate(4);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -462,7 +461,7 @@ TEST(BatchInputBuilderTest, RemoteSWASentinelsAreNotTransferred) {
 
 TEST(BatchInputBuilderTest, RemoteCoverageShortageDies) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16);
+  options.num_blocks(8).kv_block_size(16);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(3);
   Sequence sequence = make_basic_sequence(std::vector<int32_t>(48, 1),
@@ -483,8 +482,7 @@ TEST(BatchInputBuilderTest, RemoteCoverageShortageDies) {
 
 TEST(BatchInputBuilderTest, DSV4FirstChunkSlicesFullRemoteAllocation) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16).swa_block_size(16).block_type(
-      BlockType::SWA);
+  options.num_blocks(8).kv_block_size(16).block_type(BlockType::SWA);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(2);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -506,8 +504,7 @@ TEST(BatchInputBuilderTest, DSV4FirstChunkSlicesFullRemoteAllocation) {
 
 TEST(BatchInputBuilderTest, DSV4KvSplitMapsOneSourceBlockToTwoDecodeBlocks) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(32).swa_block_size(32).block_type(
-      BlockType::SWA);
+  options.num_blocks(8).kv_block_size(32).block_type(BlockType::SWA);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(2);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -529,15 +526,14 @@ TEST(BatchInputBuilderTest, DSV4KvSplitMapsOneSourceBlockToTwoDecodeBlocks) {
 
 TEST(BatchInputBuilderTest, DSV4LaterChunkSkipsExpiredSWABlocks) {
   BlockManager::Options incremental_options;
-  incremental_options.num_blocks(8).block_size(16).block_type(BlockType::KV);
+  incremental_options.num_blocks(8).kv_block_size(16).block_type(BlockType::KV);
   BlockManagerImpl incremental_manager(incremental_options);
-  BlockManager::Options swa_options;
+  BlockManagerOptions swa_options;
   swa_options.num_blocks(8)
-      .block_size(16)
+      .swa_block_size(16)
       .block_type(BlockType::SWA)
-      .enable_prefix_cache(false)
-      .sliding_window_size(16)
-      .swa_blocks_per_seq(2);
+      .enable_prefix_cache(false);
+  swa_options.kv_block_size(16).sliding_window_size(16).swa_blocks_per_seq(2);
   SlidingWindowBlockManager swa_manager(swa_options);
   Sequence sequence = make_basic_sequence(std::vector<int32_t>(64, 1),
                                           /*index=*/0,
@@ -575,8 +571,7 @@ TEST(BatchInputBuilderTest, DSV4LaterChunkSkipsExpiredSWABlocks) {
 
 TEST(BatchInputBuilderTest, DSV4PartialBlockIsRepeatedOnNextChunk) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16).swa_block_size(16).block_type(
-      BlockType::SWA);
+  options.num_blocks(8).kv_block_size(16).block_type(BlockType::SWA);
   BlockManagerImpl manager(options);
   std::vector<Block> blocks = manager.allocate(3);
   const std::vector<uint64_t> ids = block_ids(blocks);
@@ -602,7 +597,7 @@ TEST(BatchInputBuilderTest, DSV4PartialBlockIsRepeatedOnNextChunk) {
 
 TEST(BatchInputBuilderTest, DFlash2BlockTablePaddingDoesNotAliasBlockZero) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(128);
+  options.num_blocks(8).kv_block_size(128);
   BlockManagerImpl manager(options);
   Sequence first = make_basic_sequence({1});
   Sequence second =
@@ -637,7 +632,7 @@ TEST(BatchInputBuilderTest, DFlash2BlockTablePaddingDoesNotAliasBlockZero) {
 
 TEST(BatchInputBuilderTest, RecordsPrefillStageBeforeAdvancingKvCount) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   Sequence full_prefill = make_basic_sequence({1, 2, 3, 4});
@@ -678,7 +673,7 @@ TEST(BatchInputBuilderTest, RecordsPrefillStageBeforeAdvancingKvCount) {
 
 TEST(BatchInputBuilderTest, V41EngramRejectsHistoryBeyondRequestTokens) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({11, 12, 13, 14});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(2));
@@ -705,7 +700,7 @@ TEST(BatchInputBuilderTest, V41EngramRejectsHistoryBeyondRequestTokens) {
 TEST(BatchInputBuilderTest, V41EngramHistoryComesFromRequestBeforeKvAdvance) {
   for (const bool engram_enabled : {false, true}) {
     BlockManager::Options options;
-    options.num_blocks(4).block_size(4);
+    options.num_blocks(4).kv_block_size(4);
     BlockManagerImpl manager(options);
     Sequence cold = make_basic_sequence({11, 12, 13, 14});
     cold.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
@@ -750,7 +745,7 @@ TEST(BatchInputBuilderTest, MultithreadedBuildMatchesSingleThreaded) {
   auto build_input = [&](ThreadPool* thread_pool) {
     BlockManager::Options options;
     options.num_blocks(kNumSequences * kNumTokens / kBlockSize + 1)
-        .block_size(kBlockSize);
+        .kv_block_size(kBlockSize);
     BlockManagerImpl manager(options);
 
     std::vector<Sequence> sequences;
@@ -858,7 +853,7 @@ TEST_P(HostRestoreInputTest,
   BlockManagerPool::Options options;
   options.num_blocks(8)
       .host_num_blocks(16)
-      .block_size(4)
+      .kv_block_size(4)
       .enable_prefix_cache(true)
       .enable_host_offload(true);
   HierarchyBlockManagerPool pool(options, &engine);
@@ -872,7 +867,7 @@ TEST_P(HostRestoreInputTest,
 
   Sequence restored = make_basic_sequence(tokens);
   pool.allocate_shared(&restored);
-  ASSERT_TRUE(restored.has_host_cache_match());
+  ASSERT_EQ(restored.host_kv_state().kv_cache_tokens_num(), 4u);
   ASSERT_TRUE(pool.allocate(&restored, /*num_tokens=*/5));
   std::vector<Batch> batches(1);
   batches.front().add(&restored);
@@ -942,7 +937,7 @@ INSTANTIATE_TEST_SUITE_P(Builders, HostRestoreInputTest, ::testing::Bool());
 
 TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   auto timing = std::make_shared<RequestTiming>();
@@ -971,7 +966,7 @@ TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
 
 TEST(BatchTest, ProcessRawOutputStoresMtpBootstrapEmbedding) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   Sequence sequence = make_basic_sequence({1, 2, 3});
@@ -994,7 +989,7 @@ TEST(BatchTest, ProcessRawOutputStoresMtpBootstrapEmbedding) {
 
 TEST(BatchTest, FailsDecodeSequenceWithMissingSample) {
   BlockManager::Options options;
-  options.num_blocks(/*value=*/8).block_size(/*value=*/4);
+  options.num_blocks(/*value=*/8).kv_block_size(/*value=*/4);
   BlockManagerImpl manager(options);
   Sequence failed = make_basic_sequence(/*prompt_token_ids=*/{1, 2});
   Sequence healthy = make_basic_sequence(/*prompt_token_ids=*/{3, 4});
@@ -1024,7 +1019,7 @@ TEST(BatchTest, FailsDecodeSequenceWithMissingSample) {
 
 TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -1081,7 +1076,7 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
 
 TEST(SequenceTest, JsonObjectCommitAdvancesGrammarOnce) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -1120,7 +1115,7 @@ TEST(SequenceTest, JsonObjectCommitAdvancesGrammarOnce) {
 
 TEST(SequenceTest, JsonObjectOverlapCommitAdvancesGrammarOnce) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -1166,7 +1161,7 @@ TEST(SequenceTest, JsonObjectOverlapCommitAdvancesGrammarOnce) {
 
 TEST(SequenceTest, RestoresJsonObjectStateForBeamCandidate) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -1203,7 +1198,7 @@ TEST(SequenceTest, RestoresJsonObjectStateForBeamCandidate) {
 
 TEST(SequenceTest, JsonObjectCommitMismatchFailsBeforeTokenMutation) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -1243,7 +1238,7 @@ TEST(SequenceTest, JsonObjectCommitMismatchFailsBeforeTokenMutation) {
 
 TEST(SequenceTest, JsonObjectOverlapMismatchKeepsPlaceholderToken) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -1289,7 +1284,7 @@ TEST(SequenceTest, JsonObjectOverlapMismatchKeepsPlaceholderToken) {
 
 TEST(BatchTest, JsonObjectCommitMismatchSkipsRemainingSampleSlotsAndEmbedding) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   sampling_param.logprobs = true;
@@ -1347,7 +1342,7 @@ TEST(BatchTest, JsonObjectCommitMismatchSkipsRemainingSampleSlotsAndEmbedding) {
 
 TEST(BatchTest, KvPushFailureDiscardsFailedMmEmbeddingWithoutRowShift) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   sampling_param.is_embeddings = true;
@@ -1409,7 +1404,7 @@ TEST(BatchTest, KvPushFailureDiscardsFailedMmEmbeddingWithoutRowShift) {
 
 TEST(BatchTest, KvPushUnsafeMarksCancelledSequence) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -1445,15 +1440,16 @@ TEST(BatchTest, KvPushUnsafeMarksCancelledSequence) {
 
 TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
   BlockManagerPool::Options options;
-  options.num_blocks(8).block_size(4).enable_disagg_pd(true);
-  options.max_seqs_per_batch(1024);
+  options.num_blocks(8).kv_block_size(4).enable_disagg_pd(true);
   options.num_speculative_tokens(1);
-  options.num_embedding_blocks(8);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] = 8;
   BlockManagerPool manager(options);
 
   Sequence sequence = make_basic_sequence({1, 2, 3});
   ASSERT_TRUE(manager.allocate(&sequence));
-  ASSERT_GE(sequence.get_embedding_block_id(), 0);
+  ASSERT_GE(sequence.last_block_id(BlockType::EMBEDDING), 0);
   sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
   sequence.append_token(Token(42));
 
@@ -1474,10 +1470,11 @@ TEST(BatchTest, DecodeForwardInputConsumesMtpBootstrap) {
 
 TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
   BlockManagerPool::Options options;
-  options.num_blocks(8).block_size(4).enable_disagg_pd(true);
-  options.max_seqs_per_batch(1024);
+  options.num_blocks(8).kv_block_size(4).enable_disagg_pd(true);
   options.num_speculative_tokens(1);
-  options.num_embedding_blocks(8);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] = 8;
   BlockManagerPool manager(options);
 
   Sequence first = make_basic_sequence({1, 2, 3});
@@ -1512,7 +1509,7 @@ TEST(BatchTest, Basic) {
   const uint32_t n_blocks = 20;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -1649,7 +1646,7 @@ TEST(BatchTest, SampleRequestInjectsAllMatchedSlots) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -1707,7 +1704,7 @@ TEST(BatchTest, SampleRequestInjectsAllMatchedSlots) {
 TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
   ScopedJsonObjectOutput enabled(/*enabled=*/true);
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -1780,7 +1777,7 @@ TEST(BatchTest, JsonObjectSampleSequenceIdsFollowSamplingRows) {
 TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
   ScopedJsonObjectOutput enabled(/*enabled=*/true);
   BlockManager::Options options;
-  options.num_blocks(8).block_size(16);
+  options.num_blocks(8).kv_block_size(16);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -1947,7 +1944,7 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
 TEST(BatchTest, JsonObjectMetadataIsSkippedWhenDisabled) {
   ScopedJsonObjectOutput disabled(/*enabled=*/false);
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -1990,7 +1987,7 @@ TEST(BatchTest, JsonObjectMetadataIsSkippedWhenDisabled) {
 TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(8).block_size(block_size);
+  options.num_blocks(8).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2051,7 +2048,7 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
 TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
   const uint64_t batch_id = 42;
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2130,7 +2127,7 @@ TEST(BatchTest, ForwardInputConversionKeepsJsonObjectErrors) {
 TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   const uint64_t batch_id = 43;
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2445,7 +2442,7 @@ TEST(BatchTest, ForwardInputBlockCopyKernelFieldsMatchExpectedLayout) {
   ::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel(true);
 
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2531,7 +2528,7 @@ TEST(BatchTest, SampleRequestKeepsThreadedForwardBuilderOffsetsStable) {
   constexpr uint32_t kQueryTokens = 32768;
   const uint32_t block_size = kQueryTokens;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2643,7 +2640,7 @@ TEST(BatchTest, DecodeMinBatchSizeDoesNotPadTransportState) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2707,13 +2704,15 @@ TEST(BatchTest, DecodeMinBatchSizeDoesNotPadTransportState) {
 TEST(BatchTest, DecodeEngramHistoryPreservesSparseSwaColumns) {
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(16).block_size(block_size).enable_prefix_cache(false);
+  options.num_blocks(16).kv_block_size(block_size).enable_prefix_cache(false);
   BlockManagerImpl kv_manager(options);
-  options.block_type(BlockType::SWA)
-      .instance_is_decode(true)
+  options.block_type(BlockType::SWA).instance_is_decode(true);
+  BlockManagerOptions swa_options(options);
+  swa_options.swa_block_size(static_cast<int32_t>(block_size))
+      .kv_block_size(static_cast<int32_t>(block_size))
       .sliding_window_size(4)
       .swa_blocks_per_seq(2);
-  SlidingWindowBlockManager swa_manager(options);
+  SlidingWindowBlockManager swa_manager(swa_options);
 
   struct HistoryCase {
     uint32_t prompt_size;
@@ -2815,7 +2814,7 @@ TEST(BatchTest, DecodeEngramHistoryPreservesSparseSwaColumns) {
 TEST(BatchTest, DecodeEngramHistoryRestoresMigratedGeneratedPrefix) {
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(8).block_size(block_size).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(block_size).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -2888,13 +2887,15 @@ TEST(BatchTest, DecodeEngramHistoryRestoresMigratedGeneratedPrefix) {
 TEST(BatchTest, DecodeEngramHistorySkipsInvalidSwaPlaceholder) {
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(8).block_size(block_size).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(block_size).enable_prefix_cache(false);
   BlockManagerImpl kv_manager(options);
-  options.block_type(BlockType::SWA)
-      .instance_is_decode(true)
+  options.block_type(BlockType::SWA).instance_is_decode(true);
+  BlockManagerOptions swa_options(options);
+  swa_options.swa_block_size(static_cast<int32_t>(block_size))
+      .kv_block_size(static_cast<int32_t>(block_size))
       .sliding_window_size(4)
       .swa_blocks_per_seq(2);
-  SlidingWindowBlockManager swa_manager(options);
+  SlidingWindowBlockManager swa_manager(swa_options);
 
   Sequence seq = make_basic_sequence({1});
   seq.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
@@ -2929,7 +2930,7 @@ TEST(BatchTest, DecodeEmbeddingAndLinearStateIdsAreIndependentSlots) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -3000,7 +3001,7 @@ TEST_P(LinearBatchLifetimeTest, BatchRetainsReadAndWriteSlotsUntilRetirement) {
   ScopedPrefillChunkStride chunk_stride(4);
   ScopedModelImpl model_impl("native");
   BlockManager::Options options;
-  options.num_blocks(6).block_size(4);
+  options.num_blocks(6).kv_block_size(4);
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8, 9});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(3));
@@ -3009,7 +3010,7 @@ TEST_P(LinearBatchLifetimeTest, BatchRetainsReadAndWriteSlotsUntilRetirement) {
   ASSERT_EQ(source.size(), 1u);
   const int32_t source_id = source.front().id();
   mount_linear_source_for_test(sequence, std::move(source.front()), manager);
-  const int32_t output_id = sequence.get_linear_state_slot_id();
+  const int32_t output_id = sequence.last_block_id(BlockType::LINEAR);
   std::optional<Batch> batch;
   batch.emplace();
   batch->add(&sequence, 4);
@@ -3056,7 +3057,7 @@ TEST(BatchTest, MixedLinearBatchPreservesPrefillReadIds) {
   ScopedModelImpl model_impl("python");
 
   BlockManager::Options options;
-  options.num_blocks(/*num_blocks=*/10).block_size(/*block_size=*/4);
+  options.num_blocks(/*num_blocks=*/10).kv_block_size(/*block_size=*/4);
   BlockManagerImpl manager(options);
 
   Sequence prefill = make_basic_sequence({1, 2, 3, 4, 5, 6, 7, 8});
@@ -3098,12 +3099,12 @@ TEST(BatchTest, MixedLinearBatchPreservesPrefillReadIds) {
 TEST(BatchTest, ColdPrefillResetsButShortPromptDecodeDoesNotReset) {
   ScopedPrefillChunkStride chunk_stride(4);
   BlockManager::Options options;
-  options.num_blocks(3).block_size(4);
+  options.num_blocks(3).kv_block_size(4);
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({1, 2, 3});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
   sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(1));
-  const int32_t output_id = sequence.get_linear_state_slot_id();
+  const int32_t output_id = sequence.last_block_id(BlockType::LINEAR);
   ModelArgs args;
   args.model_type("qwen3_5").layer_types({"linear_attention"});
   Batch prefill;
@@ -3133,12 +3134,12 @@ TEST(BatchTest, ColdPrefillResetsButShortPromptDecodeDoesNotReset) {
 TEST(BatchTest, DecodeDestinationIsHeldBySequenceAndBatch) {
   ScopedPrefillChunkStride chunk_stride(4);
   BlockManager::Options options;
-  options.num_blocks(3).block_size(4);
+  options.num_blocks(3).kv_block_size(4);
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({1, 2, 3});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
   sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(1));
-  const int32_t output_id = sequence.get_linear_state_slot_id();
+  const int32_t output_id = sequence.last_block_id(BlockType::LINEAR);
   sequence.kv_state().set_kv_cache_tokens_num(3);
   sequence.append_token(4);
   std::optional<Batch> batch;
@@ -3164,13 +3165,14 @@ TEST(BatchTest, DecodeDestinationIsHeldBySequenceAndBatch) {
 TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   ScopedPrefillChunkStride chunk_stride(2048);
   ScopedScheduleOverlap schedule_overlap(true);
-  BlockManager::Options options;
+  CompositeBlockManager::Options options;
   options.num_blocks(2048)
-      .block_size(2)
-      .enable_linear_state(true)
-      .linear_state_num_slots(4)
+      .kv_block_size(2)
       .num_speculative_tokens(3)
       .enable_prefix_cache(false);
+  options.kv_block_size(2);
+  options.block_pools()[BlockType::KV] = 2048;
+  options.block_pools()[BlockType::LINEAR] = 4;
   CompositeBlockManager manager(build_composite_leaves(options), options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -3206,7 +3208,7 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   Batch first;
   first.add(&sequence, 1);
   first.prepare_forward_input(1, 0, args);
-  const int32_t first_output_id = sequence.get_linear_state_slot_id();
+  const int32_t first_output_id = sequence.last_block_id(BlockType::LINEAR);
   first.process_sample_output(fake, false);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2047u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
@@ -3235,7 +3237,7 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   // from the placeholder cursor of 2047.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2051u);
   EXPECT_EQ(sequence.accepted_length(), 3u);
-  const int32_t source_id = sequence.get_linear_state_slot_id();
+  const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
   EXPECT_NE(source_id, first_output_id);
   ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
@@ -3270,7 +3272,7 @@ TEST(BatchTest, IntermediatePrefillAdvancesCacheProgress) {
       SCOPED_TRACE(::testing::Message()
                    << "overlap=" << overlap << ", tensor=" << tensor_output);
       BlockManager::Options options;
-      options.num_blocks(4).block_size(16);
+      options.num_blocks(4).kv_block_size(16);
       BlockManagerImpl manager(options);
       RequestSamplingParam sampling;
       StoppingChecker stopping;
@@ -3319,7 +3321,7 @@ TEST(BatchTest, IntermediatePrefillAdvancesCacheProgress) {
 
 TEST(BatchTest, ResultConfirmsForwardCacheProgress) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(16);
+  options.num_blocks(4).kv_block_size(16);
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({1, 2, 3});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
@@ -3354,13 +3356,14 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
       SCOPED_TRACE(::testing::Message()
                    << "prefix_cache=" << prefix_cache
                    << ", intermediate_chunks=" << intermediate_chunks);
-      BlockManager::Options options;
+      CompositeBlockManager::Options options;
       options.num_blocks(4096)
-          .block_size(2)
-          .enable_linear_state(true)
-          .linear_state_num_slots(8)
+          .kv_block_size(2)
           .num_speculative_tokens(3)
           .enable_prefix_cache(prefix_cache);
+      options.kv_block_size(2);
+      options.block_pools()[BlockType::KV] = 4096;
+      options.block_pools()[BlockType::LINEAR] = 8;
       CompositeBlockManager manager(build_composite_leaves(options), options);
       const size_t prompt_tokens = intermediate_chunks * 2048 + 2046;
       Sequence sequence = make_overlap_sequence(
@@ -3383,7 +3386,7 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
         }
       }
       EXPECT_EQ(sequence.kv_cache_tokens_num(), prompt_tokens);
-      const int32_t source_id = sequence.get_linear_state_slot_id();
+      const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
 
       ASSERT_TRUE(
           manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
@@ -3394,8 +3397,8 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
       ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
       EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
                 source_id);
-      EXPECT_NE(sequence.get_linear_state_slot_id(), source_id);
-      const int32_t decode_slot_id = sequence.get_linear_state_slot_id();
+      EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), source_id);
+      const int32_t decode_slot_id = sequence.last_block_id(BlockType::LINEAR);
       Batch first_decode;
       first_decode.add(&sequence, 1);
       first_decode.prepare_forward_input(1, 0, args);
@@ -3411,8 +3414,8 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
       // output and write a separate slot instead of reusing the prefill tail.
       EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
                 decode_slot_id);
-      EXPECT_NE(sequence.get_linear_state_slot_id(), source_id);
-      EXPECT_NE(sequence.get_linear_state_slot_id(), decode_slot_id);
+      EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), source_id);
+      EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), decode_slot_id);
       manager.deallocate_for_sequence(&sequence);
     }
   }
@@ -3426,11 +3429,12 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       SCOPED_TRACE(::testing::Message() << "linear_state=" << linear_state
                                         << ", tensor_output=" << tensor_output);
       BlockManagerPool::Options options;
-      options.num_blocks(16)
-          .block_size(2)
-          .enable_prefix_cache(false)
-          .enable_linear_state(linear_state)
-          .linear_state_num_slots(5);
+      options.num_blocks(16).kv_block_size(2).enable_prefix_cache(false);
+      options.kv_block_size(2);
+      options.block_pools()[BlockType::KV] = 16;
+      if (linear_state) {
+        options.block_pools()[BlockType::LINEAR] = 5;
+      }
       BlockManagerPool pool(options);
       const size_t initial_free_blocks = pool.num_free_blocks().front();
       RequestSamplingParam sampling;
@@ -3466,7 +3470,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
       cancelled.set_cancel();
       cancelled.reset();
       EXPECT_FALSE(cancelled.has_any_blocks());
-      EXPECT_FALSE(cancelled.has_linear_state_slot());
+      EXPECT_FALSE(cancelled.has_block(BlockType::LINEAR));
       if (tensor_output) {
         SampleOutput output;
         output.next_tokens = torch::tensor({{101}, {202}}, torch::kInt64);
@@ -3502,7 +3506,7 @@ TEST(BatchTest, CancelledOverlapOutputDoesNotUpdateReleasedSequence) {
 TEST(BatchTest, OverlapTensorAcceptanceUpdatesCacheProgress) {
   ScopedModelImpl model_impl("native");
   BlockManager::Options options;
-  options.num_blocks(4).block_size(16);
+  options.num_blocks(4).kv_block_size(16);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -3541,7 +3545,7 @@ TEST(BatchTest, ThreadedInputBuildPreservesLinearBlockRefs) {
       kQueryTokensPerSequence + kCachedTokensPerSequence;
   BlockManager::Options options;
   options.num_blocks(/*num_blocks=*/9)
-      .block_size(static_cast<uint32_t>(kCachedTokensPerSequence));
+      .kv_block_size(static_cast<uint32_t>(kCachedTokensPerSequence));
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -3749,7 +3753,7 @@ TEST(BatchTest, SampleRequestProcessesAllMatchedRawOutputs) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -3825,7 +3829,7 @@ TEST(BatchTest, SampleRequestDistributesRawOutputsAcrossSequences) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -3906,7 +3910,7 @@ TEST(BatchTest, SampleRequestFallsBackToEmptyPlaceholderOnPartialRawOutputs) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -3970,7 +3974,7 @@ TEST(BatchTest, KeepTargetsForOverlapReplacement) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -4022,7 +4026,7 @@ TEST(BatchTest, JsonObjectErrorFailsOnlyOwningRequestWithoutTokenCommit) {
   ScopedScheduleOverlap schedule_overlap(true);
 
   BlockManager::Options options;
-  options.num_blocks(16).block_size(4);
+  options.num_blocks(16).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -4091,7 +4095,7 @@ TEST(BatchTest, JsonObjectErrorFailsOnlyOwningRequestWithoutTokenCommit) {
 
 TEST(BatchTest, JsonObjectErrorForUnknownSequenceDies) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   Sequence sequence = make_basic_sequence({1, 2, 3});
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
@@ -4109,7 +4113,7 @@ TEST(BatchTest, JsonObjectErrorForUnknownSequenceDies) {
 
 TEST(BatchTest, JsonObjectErrorFailsUnscheduledSiblingSequence) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling_param;
   StoppingChecker stopping_checker;
@@ -4166,7 +4170,7 @@ TEST(BatchTest, OverlapMTPReplacementSkipsPreemptedSequenceWithoutKVBlocks) {
   const uint32_t n_blocks = 8;
   const uint32_t block_size = 4;
   BlockManager::Options options;
-  options.num_blocks(n_blocks).block_size(block_size);
+  options.num_blocks(n_blocks).kv_block_size(block_size);
   BlockManagerImpl manager(options);
 
   RequestSamplingParam sampling_param;
@@ -4232,19 +4236,16 @@ TEST(BatchTest, OverlapMTPReplacementKeepsCompositeKvBlocks) {
   const uint32_t base_block_size = 128;
   const uint32_t base_num_blocks = 4096;
   const uint32_t window_size = 128;
-  const uint32_t max_seqs_per_batch = 4;
-
-  BlockManager::Options options;
-  options.num_blocks(base_num_blocks)
-      .block_size(base_block_size)
+  CompositeBlockManager::Options options;
+  const uint32_t swa_blocks_per_seq = static_cast<uint32_t>(
+      get_swa_blocks_per_seq(window_size, base_block_size));
+  options.num_blocks(base_num_blocks).kv_block_size(base_block_size);
+  options.kv_block_size(base_block_size);
+  options.block_pools()[BlockType::KV] = base_num_blocks;
+  options.swa_block_size(base_block_size)
       .sliding_window_size(window_size)
-      .swa_blocks_per_seq(static_cast<uint32_t>(
-          get_swa_blocks_per_seq(window_size, base_block_size)))
-      .swa_num_blocks(20)
-      .max_tokens_per_batch(1280)
-      .max_seqs_per_batch(max_seqs_per_batch)
-      .manager_types({1, 0})
-      .swa_block_size(base_block_size);
+      .swa_blocks_per_seq(swa_blocks_per_seq);
+  options.block_pools()[BlockType::SWA] = 20;
   CompositeBlockManager manager(build_composite_leaves(options), options);
 
   RequestSamplingParam sampling_param;
@@ -4307,7 +4308,7 @@ TEST(BatchTest, DPBalanceShufflePreservesSequenceAndBudgetAlignment) {
     ParallelConfig parallel_;
   } config;
   BlockManager::Options options;
-  options.num_blocks(64).block_size(128);
+  options.num_blocks(64).kv_block_size(128);
   BlockManagerImpl manager(options);
   std::vector<std::unique_ptr<Sequence>> sequences;
   sequences.reserve(49);
@@ -4339,6 +4340,126 @@ TEST(BatchTest, DPBalanceShufflePreservesSequenceAndBudgetAlignment) {
 #else
   GTEST_SKIP() << "DP-balance shuffle is an NPU-only serving path";
 #endif
+}
+
+TEST(BatchTest, TypedBlockTablesExportsAllFourTypesSingleAndParallelAndPad) {
+  BlockManager::Options kv_opts;
+  kv_opts.num_blocks(64).kv_block_size(4);
+  BlockManagerImpl kv_manager(kv_opts);
+  BlockManagerImpl swa_manager(kv_opts);
+  BlockManagerImpl linear_manager(kv_opts);
+  BlockManagerImpl emb_manager(kv_opts);
+
+  ModelArgs args;
+  args.layer_types({"linear_attention", "full_attention"});
+
+  std::vector<std::unique_ptr<Sequence>> sequences;
+  std::vector<Sequence*> seq_ptrs;
+  std::vector<uint32_t> allowed_tokens;
+  std::vector<Block> seq0_kv = kv_manager.allocate(2);
+  std::vector<Block> seq0_swa = swa_manager.allocate(2);
+  std::vector<Block> seq0_lin = linear_manager.allocate(2);
+  std::vector<Block> seq0_emb = emb_manager.allocate(1);
+  const int32_t s0_kv0 = seq0_kv[0].id();
+  const int32_t s0_kv1 = seq0_kv[1].id();
+  const int32_t s0_swa0 = seq0_swa[0].id();
+  const int32_t s0_swa1 = seq0_swa[1].id();
+  const int32_t s0_lin_read = seq0_lin[0].id();
+  const int32_t s0_lin_write = seq0_lin[1].id();
+  const int32_t s0_emb = seq0_emb[0].id();
+
+  std::vector<Block> seq1_kv = kv_manager.allocate(1);
+  std::vector<Block> seq1_swa = swa_manager.allocate(1);
+  std::vector<Block> seq1_lin = linear_manager.allocate(1);
+  std::vector<Block> seq1_emb = emb_manager.allocate(1);
+  const int32_t s1_kv0 = seq1_kv[0].id();
+  const int32_t s1_swa0 = seq1_swa[0].id();
+  const int32_t s1_lin_slot = seq1_lin[0].id();
+  const int32_t s1_emb = seq1_emb[0].id();
+
+  sequences.emplace_back(std::make_unique<Sequence>(
+      make_basic_sequence({1, 2, 3, 4, 5}, /*seq_id=*/0)));
+  sequences[0]->kv_state().add_blocks(BlockType::KV, std::move(seq0_kv));
+  sequences[0]->kv_state().add_blocks(BlockType::SWA, std::move(seq0_swa));
+  sequences[0]->kv_state().add_blocks(BlockType::LINEAR, std::move(seq0_lin));
+  sequences[0]->kv_state().add_blocks(BlockType::EMBEDDING,
+                                      std::move(seq0_emb));
+  sequences[0]->kv_state().set_kv_cache_tokens_num(4);
+
+  sequences.emplace_back(
+      std::make_unique<Sequence>(make_basic_sequence({6, 7, 8}, /*seq_id=*/1)));
+  sequences[1]->kv_state().add_blocks(BlockType::KV, std::move(seq1_kv));
+  sequences[1]->kv_state().add_blocks(BlockType::SWA, std::move(seq1_swa));
+  sequences[1]->kv_state().add_blocks(BlockType::LINEAR, std::move(seq1_lin));
+  sequences[1]->kv_state().add_blocks(BlockType::EMBEDDING,
+                                      std::move(seq1_emb));
+  sequences[1]->kv_state().set_kv_cache_tokens_num(2);
+
+  for (auto& seq : sequences) {
+    seq_ptrs.push_back(seq.get());
+    allowed_tokens.push_back(1);
+  }
+
+  // Single-threaded build with padding to min_decoding_batch_size=3.
+  BatchInputBuilder single_builder(seq_ptrs,
+                                   allowed_tokens,
+                                   /*input_embeddings_vec=*/{},
+                                   /*mm_data_vec=*/{},
+                                   /*swap_blocks=*/nullptr,
+                                   /*batch_id=*/1,
+                                   &args,
+                                   BatchForwardType::DECODE,
+                                   /*cp_size=*/1,
+                                   /*thread_pool=*/nullptr,
+                                   /*commit_sequence_state=*/false);
+  const ForwardInput single_input = single_builder.build_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/3);
+  const auto& host_tables = single_input.input_params.host_block_tables;
+  ASSERT_TRUE(host_tables.contains(BlockType::KV));
+  ASSERT_TRUE(host_tables.contains(BlockType::SWA));
+  ASSERT_TRUE(host_tables.contains(BlockType::LINEAR));
+  ASSERT_TRUE(host_tables.contains(BlockType::EMBEDDING));
+  EXPECT_FALSE(single_input.input_params.attention.host.block_tables.defined());
+
+  EXPECT_TRUE(
+      torch::equal(host_tables.at(BlockType::KV),
+                   torch::tensor({{s0_kv0, s0_kv1}, {s1_kv0, -1}, {-1, -1}},
+                                 torch::kInt32)));
+  EXPECT_TRUE(
+      torch::equal(host_tables.at(BlockType::SWA),
+                   torch::tensor({{s0_swa0, s0_swa1}, {s1_swa0, -1}, {-1, -1}},
+                                 torch::kInt32)));
+  EXPECT_TRUE(torch::equal(
+      host_tables.at(BlockType::LINEAR),
+      torch::tensor({{s0_lin_write, s0_lin_read}, {s1_lin_slot, s1_lin_slot}},
+                    torch::kInt32)));
+  EXPECT_TRUE(torch::equal(host_tables.at(BlockType::EMBEDDING),
+                           torch::tensor({{s0_emb}, {s1_emb}}, torch::kInt32)));
+
+  // Multi-threaded merge must match single-threaded TypedBlockTables exactly.
+  ThreadPool pool(2);
+  BatchInputBuilder parallel_builder(seq_ptrs,
+                                     allowed_tokens,
+                                     /*input_embeddings_vec=*/{},
+                                     /*mm_data_vec=*/{},
+                                     /*swap_blocks=*/nullptr,
+                                     /*batch_id=*/2,
+                                     &args,
+                                     BatchForwardType::DECODE,
+                                     /*cp_size=*/1,
+                                     &pool,
+                                     /*commit_sequence_state=*/false);
+  const ForwardInput parallel_input = parallel_builder.build_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/3);
+  const auto& par_tables = parallel_input.input_params.host_block_tables;
+  ASSERT_EQ(par_tables.size(), host_tables.size());
+  for (const BlockType bt : {BlockType::KV,
+                             BlockType::SWA,
+                             BlockType::EMBEDDING,
+                             BlockType::LINEAR}) {
+    ASSERT_TRUE(par_tables.contains(bt));
+    EXPECT_TRUE(torch::equal(par_tables.at(bt), host_tables.at(bt)));
+  }
 }
 
 }  // namespace xllm

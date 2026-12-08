@@ -195,7 +195,7 @@ std::vector<uint64_t> source_rank_destination_blocks(int32_t kv_split_rank,
                                                      bool rank_local_mapping,
                                                      uint32_t dst_block_count) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(kSourceBlockSize);
+  options.num_blocks(8).kv_block_size(kSourceBlockSize);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(manager.allocate(kSourceLogicalBlockCount));
 
@@ -362,7 +362,7 @@ TEST(KvSplitWidthMismatchTest, EqualWidthPairKeepsRankLocalMapping) {
 // that write onto the one remote id.
 TEST(KvSplitWidthMismatchTest, LinearSingleLocalMapsOntoRemoteWrite) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(128);
+  options.num_blocks(4).kv_block_size(128);
   BlockManagerImpl manager(options);
   Sequence sequence =
       make_sequence(manager.allocate(1), /*prompt_token_count=*/8);
@@ -1129,7 +1129,7 @@ TEST(KvSplitWidthMismatchTest,
     const std::vector<uint64_t> remote_ids =
         destination_block_ids(kDestinationBlockCount - shared);
     BlockManager::Options options;
-    options.num_blocks(8).block_size(kSourceBlockSize);
+    options.num_blocks(8).kv_block_size(kSourceBlockSize);
     BlockManagerImpl manager(options);
     Sequence sequence =
         make_sequence(manager.allocate(kSourceLogicalBlockCount));
@@ -1218,7 +1218,7 @@ TEST(KvSplitWidthMismatchTest,
         destination_block_ids(kDestinationBlockCount);
     remote_ids.erase(remote_ids.begin(), remote_ids.begin() + shared);
     BlockManager::Options options;
-    options.num_blocks(8).block_size(kSourceBlockSize);
+    options.num_blocks(8).kv_block_size(kSourceBlockSize);
     BlockManagerImpl manager(options);
     Sequence sequence =
         make_sequence(manager.allocate(kSourceLogicalBlockCount));
@@ -1283,7 +1283,7 @@ TEST(KvSplitWidthMismatchTest,
   const uint32_t shared = 3;  // 3 % stride == 1: ends inside source block 1
 
   BlockManager::Options options;
-  options.num_blocks(8).block_size(kSourceBlockSize);
+  options.num_blocks(8).kv_block_size(kSourceBlockSize);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(manager.allocate(kSourceLogicalBlockCount));
   sequence.kv_state().advance_transfer_block_idx(
@@ -1358,7 +1358,7 @@ TEST(KvSplitWidthMismatchTest, PartialTailBlockDeliversOnlyTheExistingStripe) {
       (kPromptTokens + kSourceBlockTokens - 1) / kSourceBlockTokens;  // 204
 
   BlockManager::Options options;
-  options.num_blocks(256).block_size(kSourceBlockTokens);
+  options.num_blocks(256).kv_block_size(kSourceBlockTokens);
   BlockManagerImpl manager(options);
   Sequence sequence =
       make_sequence(manager.allocate(kSourceBlocks), kPromptTokens);
@@ -1422,7 +1422,7 @@ TEST(KvSplitWidthMismatchTest, PartialTailBlockTwoBlocksReportsItsOwnRange) {
       (kPromptTokens + kSourceBlockTokens - 1) / kSourceBlockTokens;
 
   BlockManager::Options options;
-  options.num_blocks(256).block_size(kSourceBlockTokens);
+  options.num_blocks(256).kv_block_size(kSourceBlockTokens);
   BlockManagerImpl manager(options);
   Sequence sequence =
       make_sequence(manager.allocate(kSourceBlocks), kPromptTokens);

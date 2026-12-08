@@ -77,7 +77,8 @@ TEST(MluGraphPlannerTest, ModelManagedCacheGraphDoesNotRequireSlots) {
   config.capabilities.graph_requires_cache_slots = false;
   config.state_required = true;
   ModelInputParams params = grouped_input();
-  params.multi_block_tables = {params.attention.device.block_tables};
+  params.host_block_tables.set(BlockType::SWA,
+                               params.attention.device.block_tables);
   params.attention.device.block_tables = torch::Tensor();
   params.attention.device.new_cache_slots = torch::Tensor();
   const MluGraphPlanner planner(config);
@@ -93,7 +94,9 @@ TEST(MluGraphPlannerTest, ModelManagedCacheGraphDoesNotRequireSlots) {
   EXPECT_EQ(std::get<EagerReason>(decision), EagerReason::INVALID_LAYOUT);
   EXPECT_TRUE(std::holds_alternative<GraphPlan>(planner.plan({3, params})));
 
-  params.multi_block_tables[0] = params.multi_block_tables[0].slice(0, 0, 2);
+  params.host_block_tables.set(
+      BlockType::SWA,
+      params.host_block_tables.at(BlockType::SWA).slice(0, 0, 2));
   decision = planner.plan({3, params});
   ASSERT_TRUE(std::holds_alternative<EagerReason>(decision));
   EXPECT_EQ(std::get<EagerReason>(decision), EagerReason::INVALID_LAYOUT);
@@ -218,11 +221,13 @@ TEST(MluGraphPlannerTest, KeyLayoutBeyondAgreementPacketStaysEager) {
 TEST(MluGraphPlannerTest, MixedKeyFieldsKeepAgreementBudget) {
   const MluGraphPlanner planner(topk_reuse_config());
   ModelInputParams params = grouped_input();
-  params.multi_block_tables = {torch::zeros({3, 2}, torch::kInt32)};
+  params.host_block_tables.set(BlockType::SWA,
+                               torch::zeros({3, 2}, torch::kInt32));
   params.mtp_topk_state = std::make_shared<PlannerGraphTopkState>(
       std::vector<int64_t>(kMaxGraphKeyLayoutFields - 1, /*value=*/8));
   EXPECT_TRUE(std::holds_alternative<GraphPlan>(planner.plan({3, params})));
-  params.multi_block_tables.emplace_back(torch::zeros({3, 4}, torch::kInt32));
+  params.host_block_tables.set(BlockType::KV,
+                               torch::zeros({3, 4}, torch::kInt32));
   expect_eager(planner, 3, params, EagerReason::UNSUPPORTED_INPUT);
 }
 
@@ -471,7 +476,8 @@ TEST(MluGraphPlannerTest, FlatVerifyBucketsPreserveWholeRequests) {
   config.capabilities.graph_dynamic_multi_block_tables = true;
   const auto model_managed_input = [](int64_t rows) {
     auto params = grouped_input(rows);
-    params.multi_block_tables = {params.attention.device.block_tables};
+    params.host_block_tables.set(BlockType::SWA,
+                                 params.attention.device.block_tables);
     params.attention.device.block_tables = torch::Tensor();
     return params;
   };
@@ -499,7 +505,9 @@ TEST(MluGraphPlannerTest, FlatVerifyBucketsPreserveWholeRequests) {
   const MluGraphPlanner planner(config);
   ModelInputParams partial = model_managed_input(6);
   partial.meta.num_speculative_tokens = 5;
-  partial.multi_block_tables[0] = partial.multi_block_tables[0].slice(0, 0, 5);
+  partial.host_block_tables.set(
+      BlockType::SWA,
+      partial.host_block_tables.at(BlockType::SWA).slice(0, 0, 5));
   expect_eager(planner, 6, partial, EagerReason::INVALID_LAYOUT);
   partial = model_managed_input(5);
   partial.meta.num_speculative_tokens = 5;
@@ -554,7 +562,8 @@ TEST(MluGraphPlannerTest, DraftGraphMetadataDoesNotRequireLinearState) {
   params.meta.q_max_seq_len = 5;
   params.attention.host.q_seq_lens = {0, 5, 10, 15};
   params.attention.device.new_cache_slots = torch::zeros({15}, torch::kInt32);
-  params.multi_block_tables = {params.attention.device.block_tables};
+  params.host_block_tables.set(BlockType::SWA,
+                               params.attention.device.block_tables);
   params.attention.device.block_tables = torch::Tensor();
   const auto decision = MluGraphPlanner(config).plan({15, params});
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));

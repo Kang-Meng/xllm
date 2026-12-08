@@ -85,11 +85,11 @@ TEST_F(SequenceInflightBlocksTest, EmptyAndNonOwningTypesReturnNoBlocks) {
 
 TEST_F(SequenceInflightBlocksTest, MixedTypesRetainTheirOwnRangesAndSlots) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl kv(options);
-  options.block_size(16).swa_block_size(16).block_type(BlockType::SWA);
+  options.kv_block_size(16).block_type(BlockType::SWA);
   BlockManagerImpl swa(options);
-  options.block_size(1).block_type(BlockType::LINEAR);
+  options.kv_block_size(1).block_type(BlockType::LINEAR);
   BlockManagerImpl linear(options);
   options.block_type(BlockType::EMBEDDING);
   BlockManagerImpl embedding(options);
@@ -141,8 +141,7 @@ TEST_F(SequenceInflightBlocksTest, PrefillRetainsTailFromCachedTokens) {
     const size_t block_size = 4 * cache.ratio;
     BlockManager::Options options;
     options.num_blocks(8)
-        .block_size(static_cast<int32_t>(block_size))
-        .swa_block_size(static_cast<int32_t>(block_size))
+        .kv_block_size(static_cast<int32_t>(block_size))
         .block_type(cache.type)
         .enable_prefix_cache(false);
     BlockManagerImpl manager(options);
@@ -194,7 +193,7 @@ TEST_F(SequenceInflightBlocksTest, DecodeRetainsConservativeTail) {
             (token_end + block_size - 1) / block_size + 2;
         BlockManager::Options options;
         options.num_blocks(static_cast<uint32_t>(block_count + 1))
-            .block_size(block_size)
+            .kv_block_size(block_size)
             .enable_prefix_cache(false);
         BlockManagerImpl manager(options);
         Sequence sequence = make_sequence(prompt_tokens);
@@ -234,7 +233,7 @@ TEST_F(SequenceInflightBlocksTest, DecodeRetainsConservativeTail) {
 
 TEST_F(SequenceInflightBlocksTest, RetainsReservedTailWithoutPredictingEnd) {
   BlockManager::Options options;
-  options.num_blocks(80).block_size(1).enable_prefix_cache(false);
+  options.num_blocks(80).kv_block_size(1).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(8);
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(72));
@@ -253,8 +252,7 @@ TEST_F(SequenceInflightBlocksTest, RetainsReservedTailWithoutPredictingEnd) {
 TEST_F(SequenceInflightBlocksTest, SwaSelectsTailUsingAbsoluteBlockIndices) {
   BlockManager::Options options;
   options.num_blocks(8)
-      .block_size(4)
-      .swa_block_size(4)
+      .kv_block_size(4)
       .block_type(BlockType::SWA)
       .enable_prefix_cache(false);
   BlockManagerImpl manager(options);
@@ -281,7 +279,7 @@ TEST_F(SequenceInflightBlocksTest, SwaSelectsTailUsingAbsoluteBlockIndices) {
 
 TEST_F(SequenceInflightBlocksTest, SlotsRetainAllHbmButNoHostBlocks) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl linear(options);
   BlockManagerImpl embedding(options);
   BlockManagerImpl host(options);
@@ -307,7 +305,7 @@ TEST_F(SequenceInflightBlocksTest, SlotsRetainAllHbmButNoHostBlocks) {
 
 TEST_F(SequenceInflightBlocksTest, SkipsHolesAndNonOwningIds) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(32);
   std::vector<Block> blocks(5);
@@ -326,7 +324,7 @@ TEST_F(SequenceInflightBlocksTest, SkipsHolesAndNonOwningIds) {
 
 TEST_F(SequenceInflightBlocksTest, FullyCachedTokensStillRetainAllocatedTail) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
+  options.num_blocks(8).kv_block_size(4).enable_prefix_cache(false);
   BlockManagerImpl manager(options);
   Sequence sequence = make_sequence(8);
   sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(4));

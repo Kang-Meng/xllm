@@ -48,6 +48,7 @@ limitations under the License.
 
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/model/mtp_topk_state.h"
+#include "core/framework/model/typed_block_tables.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/platform/platform.h"
 #include "framework/batch/batch_forward_type.h"
@@ -868,11 +869,78 @@ class WeightForwardContext;
 
 struct ModelInputParams {
   std::shared_ptr<WeightForwardContext> weight_forward_context;
+  // Returns true when either the host or device typed block table map holds
+  // an entry for `type`.
+  bool has_block_table(BlockType type) const {
+    return host_block_tables.contains(type) ||
+           device_block_tables.contains(type);
+  }
+
+  bool has_swa_block_table() const { return has_block_table(BlockType::SWA); }
+
+  // Export host block tables with TypedBlockTables as the single source of
+  // truth. Legacy mirror fields only backfill a BlockType when it is absent
+  // from host_block_tables (e.g. legacy tests that populate only old fields).
+  TypedBlockTables resolve_host_block_tables_for_export() const {
+    TypedBlockTables out = host_block_tables;
+    if (!out.contains(BlockType::KV)) {
+      const torch::Tensor& kv_src = attention.host.block_tables.defined()
+                                        ? attention.host.block_tables
+                                        : attention.device.block_tables;
+      if (kv_src.defined()) {
+        out.set(BlockType::KV, kv_src);
+      }
+    }
+    if (!out.contains(BlockType::EMBEDDING) &&
+        !embedding.embedding_ids.empty()) {
+      const int64_t rows = static_cast<int64_t>(embedding.embedding_ids.size());
+      torch::Tensor emb = torch::empty({rows, 1}, torch::kInt32);
+      std::copy(embedding.embedding_ids.begin(),
+                embedding.embedding_ids.end(),
+                emb.data_ptr<int32_t>());
+      out.set(BlockType::EMBEDDING, std::move(emb));
+    }
+    if (!out.contains(BlockType::LINEAR) &&
+        !embedding.linear_state_ids.empty()) {
+      const int64_t rows =
+          static_cast<int64_t>(embedding.linear_state_ids.size());
+      const bool has_read =
+          embedding.linear_state_read_ids.size() == static_cast<size_t>(rows);
+      bool has_valid_linear = false;
+      for (int64_t i = 0; i < rows; ++i) {
+        const int32_t w = embedding.linear_state_ids[static_cast<size_t>(i)];
+        const int32_t r =
+            has_read ? embedding.linear_state_read_ids[static_cast<size_t>(i)]
+                     : w;
+        if (w >= 0 || r >= 0) {
+          has_valid_linear = true;
+          break;
+        }
+      }
+      if (has_valid_linear) {
+        torch::Tensor lin = torch::empty({rows, 2}, torch::kInt32);
+        int32_t* dst = lin.data_ptr<int32_t>();
+        for (int64_t i = 0; i < rows; ++i) {
+          const int32_t w = embedding.linear_state_ids[static_cast<size_t>(i)];
+          const int32_t r =
+              has_read ? embedding.linear_state_read_ids[static_cast<size_t>(i)]
+                       : w;
+          dst[i * 2] = w;
+          dst[i * 2 + 1] = r;
+        }
+        out.set(BlockType::LINEAR, std::move(lin));
+      }
+    }
+    return out;
+  }
+
   // Drops every recurrent (linear attention) state field. Pure full-attention
   // drafts in the DFlash family and MTP reuse a hybrid target's ForwardInput
   // and must call this so target-only slot ids do not classify their rows as
   // recurrent, which would enter a stateful path the draft has no cache for.
   void clear_linear_attention_state() {
+    host_block_tables.erase(BlockType::LINEAR);
+    device_block_tables.erase(BlockType::LINEAR);
     embedding.linear_state_ids.clear();
     embedding.linear_state_indices = torch::Tensor();
     embedding.linear_state_read_ids.clear();
@@ -887,7 +955,38 @@ struct ModelInputParams {
     params.meta = meta;
     params.execution_batch = execution_batch;
     params.sampling = sampling;
-    params.attention = attention.to(device);
+    params.host_block_tables = host_block_tables.to_cpu(/*non_blocking=*/true);
+    if (!device_block_tables.empty()) {
+      params.device_block_tables =
+          device_block_tables.to(device, /*non_blocking=*/true);
+    } else if (!host_block_tables.empty()) {
+      params.device_block_tables =
+          host_block_tables.to(device, /*non_blocking=*/true);
+    }
+    const bool share_kv_device_table =
+        !params.host_block_tables.contains(BlockType::SWA) &&
+        params.device_block_tables.contains(BlockType::KV) &&
+        attention.device.block_tables.defined() &&
+        host_block_tables.contains(BlockType::KV) &&
+        attention.device.block_tables.is_same(
+            host_block_tables.at(BlockType::KV));
+    if (share_kv_device_table) {
+      // Avoid uploading the identical KV block table twice; reuse the
+      // device_block_tables[KV] tensor directly.
+      auto attn_without_dup_kv = attention;
+      attn_without_dup_kv.device.block_tables = torch::Tensor();
+      params.attention = attn_without_dup_kv.to(device);
+      params.attention.device.block_tables =
+          params.device_block_tables.at(BlockType::KV);
+    } else {
+      params.attention = attention.to(device);
+      if (!params.host_block_tables.contains(BlockType::SWA) &&
+          !params.attention.device.block_tables.defined() &&
+          params.device_block_tables.contains(BlockType::KV)) {
+        params.attention.device.block_tables =
+            params.device_block_tables.at(BlockType::KV);
+      }
+    }
     params.embedding = embedding.to(device);
     params.block_copy = block_copy.to(device);
     params.multimodal = multimodal.to(device);
@@ -909,9 +1008,33 @@ struct ModelInputParams {
     }
     params.mtp_topk_state =
         mtp_topk_state == nullptr ? nullptr : mtp_topk_state->to(device);
-    for (const auto& table : multi_block_tables) {
-      params.multi_block_tables.push_back(
-          safe_to(table, table.options().device(torch::kCPU), true));
+    if (params.host_block_tables.contains(BlockType::LINEAR) &&
+        params.embedding.linear_state_ids.empty()) {
+      const torch::Tensor lin =
+          params.host_block_tables.at(BlockType::LINEAR).contiguous();
+      if (lin.defined() && lin.dim() == 2 && lin.size(1) >= 2) {
+        const int64_t rows = lin.size(0);
+        const int32_t* ptr = lin.data_ptr<int32_t>();
+        params.embedding.linear_state_ids.resize(static_cast<size_t>(rows));
+        params.embedding.linear_state_read_ids.resize(
+            static_cast<size_t>(rows));
+        for (int64_t i = 0; i < rows; ++i) {
+          params.embedding.linear_state_ids[static_cast<size_t>(i)] =
+              ptr[i * 2];
+          params.embedding.linear_state_read_ids[static_cast<size_t>(i)] =
+              ptr[i * 2 + 1];
+        }
+      }
+    }
+    if (params.host_block_tables.contains(BlockType::EMBEDDING) &&
+        params.embedding.embedding_ids.empty()) {
+      const torch::Tensor emb =
+          params.host_block_tables.at(BlockType::EMBEDDING).contiguous();
+      if (emb.defined() && emb.dim() == 2 && emb.size(1) >= 1) {
+        const int64_t rows = emb.size(0);
+        const int32_t* ptr = emb.data_ptr<int32_t>();
+        params.embedding.embedding_ids.assign(ptr, ptr + rows);
+      }
     }
     params.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     if (!params.embedding.linear_state_indices.defined() &&
@@ -1060,9 +1183,10 @@ struct ModelInputParams {
   ExpertInput expert;
   GraphInput graph;
 
-  // Multi block manager block tables for DeepSeek V4.
-  // Each tensor is [batch_size, max_block_len] for one manager.
-  std::vector<torch::Tensor> multi_block_tables;
+  // Unified per-BlockType block tables dispatched to workers.
+  // Each entry carries a 2D int32 tensor [num_sequences, cols_for_type].
+  TypedBlockTables host_block_tables;
+  TypedBlockTables device_block_tables;
 
   // Shifted target token ids for MTP training/evaluation paths.
   torch::Tensor mtp_shifted_token_ids;

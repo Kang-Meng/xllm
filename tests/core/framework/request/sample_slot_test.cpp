@@ -212,7 +212,7 @@ TEST(RequestTest, GenerateOutputReturnsSequenceFailureStatus) {
 TEST(SampleSlotTest, RequestOutputSplitsSampleResultsBySampleId) {
   torch::Device device(Platform::type_torch(), 0);
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   CharTokenizer tokenizer;
@@ -294,7 +294,7 @@ TEST(SampleSlotTest, RequestOutputSplitsSampleResultsBySampleId) {
 TEST(SampleSlotTest, RequestOutputStableSortsOutOfOrderSampleIds) {
   torch::Device device(Platform::type_torch(), 0);
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
 
   CharTokenizer tokenizer;

@@ -108,9 +108,8 @@ void prepare_compress_metadata(Csa2Context& shared,
   };
   pack(shared.query_prefix, prefix);
   pack(shared.chunk_begins, begins);
-  const int64_t swa_columns = input.multi_block_tables.empty()
-                                  ? 0
-                                  : input.multi_block_tables.front().size(1);
+  const torch::Tensor* swa_table = input.host_block_tables.find(BlockType::SWA);
+  const int64_t swa_columns = swa_table == nullptr ? 0 : swa_table->size(1);
   CHECK_LE(swa_columns, kernel::mlu::bangc::kDeepseekV41MaxSwaColumns);
   pack(shared.swa_columns,
        {static_cast<int32_t>(std::max<int64_t>(1, swa_columns))});
@@ -153,13 +152,21 @@ void prepare_block_tables(Csa2Context& shared,
                           int64_t kv_seq_len_capacity) {
   const int64_t batch = input.meta.num_sequences;
   CHECK_GE(kv_seq_len_capacity, 0);
+  std::vector<torch::Tensor> logical_tables;
+  if (const torch::Tensor* swa = input.host_block_tables.find(BlockType::SWA);
+      swa != nullptr) {
+    logical_tables.push_back(*swa);
+    if (const torch::Tensor* kv = input.host_block_tables.find(BlockType::KV);
+        kv != nullptr) {
+      logical_tables.push_back(*kv);
+    }
+  }
   // Window-only drafts export SWA alone; history-bearing models share one KV
   // table across all compression ratios.
-  CHECK((batch == 0 || !input.multi_block_tables.empty()) &&
-        input.multi_block_tables.size() <= 2)
+  CHECK((batch == 0 || !logical_tables.empty()) && logical_tables.size() <= 2)
       << "V4.1 expects logical [SWA, KV] block tables (SWA only for drafts); "
          "only an empty batch may omit them.";
-  for (const auto& table : input.multi_block_tables) {
+  for (const auto& table : logical_tables) {
     CHECK_EQ(table.dim(), 2);
     CHECK_GE(table.size(0), shared.num_sequences);
     CHECK_LE(table.size(0), batch);
@@ -168,9 +175,9 @@ void prepare_block_tables(Csa2Context& shared,
   auto& tables = shared.block_tables;
   if (kv_seq_len_capacity == 0) {
     tables.clear();
-    tables.reserve(input.multi_block_tables.size());
-    for (size_t group = 0; group < input.multi_block_tables.size(); ++group) {
-      auto rows = input.multi_block_tables[group].to(device, torch::kInt32);
+    tables.reserve(logical_tables.size());
+    for (size_t group = 0; group < logical_tables.size(); ++group) {
+      auto rows = logical_tables[group].to(device, torch::kInt32);
       if (rows.size(0) < batch) {
         auto padded = torch::zeros({batch, rows.size(1)}, rows.options());
         padded.narrow(0, 0, rows.size(0)).copy_(rows);
@@ -185,10 +192,10 @@ void prepare_block_tables(Csa2Context& shared,
     return;
   }
   if (tables.empty()) {
-    tables.reserve(input.multi_block_tables.size());
-    for (size_t group = 0; group < input.multi_block_tables.size(); ++group) {
+    tables.reserve(logical_tables.size());
+    for (size_t group = 0; group < logical_tables.size(); ++group) {
       const int64_t columns = std::max<int64_t>(
-          input.multi_block_tables[group].size(1),
+          logical_tables[group].size(1),
           (kv_seq_len_capacity + kDeepseekV41MluKVBlockSize - 1) /
               kDeepseekV41MluKVBlockSize);
       tables.emplace_back(torch::zeros(
@@ -196,9 +203,9 @@ void prepare_block_tables(Csa2Context& shared,
           torch::TensorOptions().device(device).dtype(torch::kInt32)));
     }
   }
-  CHECK_EQ(tables.size(), input.multi_block_tables.size());
+  CHECK_EQ(tables.size(), logical_tables.size());
   for (size_t group = 0; group < tables.size(); ++group) {
-    const auto source = input.multi_block_tables[group].to(torch::kInt32);
+    const auto source = logical_tables[group].to(torch::kInt32);
     auto& target = tables[group];
     CHECK(target.device() == device);
     CHECK_EQ(target.size(0), batch);
@@ -217,8 +224,8 @@ void prepare_block_tables(Csa2Context& shared,
     }
   }
   if (!tables.empty()) {
-    shared.swa_block_table = tables[0].slice(
-        1, 0, std::max<int64_t>(1, input.multi_block_tables[0].size(1)));
+    shared.swa_block_table =
+        tables[0].slice(1, 0, std::max<int64_t>(1, logical_tables[0].size(1)));
     // Captured compression uses the expanded table without a logical wrap.
     // All pages it can access must lie in that absolute-page extent.
     for (int32_t seq = 0; seq < shared.num_sequences; ++seq) {

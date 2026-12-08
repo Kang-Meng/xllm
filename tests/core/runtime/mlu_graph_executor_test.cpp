@@ -285,8 +285,11 @@ class GraphInputsModel final : public MockCausalLM {
       output.hidden_states +=
           params.linear_state_validity_mask_tensor.unsqueeze(1);
     }
-    for (const auto& table : params.multi_block_tables) {
-      output.hidden_states += table.sum(1, /*keepdim=*/true);
+    for (const auto& entry : params.host_block_tables) {
+      if (entry.block_type == BlockType::SWA ||
+          entry.block_type == BlockType::KV) {
+        output.hidden_states += entry.table.sum(1, /*keepdim=*/true);
+      }
     }
     return output;
   }
@@ -317,8 +320,11 @@ class ReplayInputModel final : public MockCausalLM {
     values += mask.to(torch::kFloat32).unsqueeze(1);
     values += params.num_accepted_tokens.to(torch::kFloat32).unsqueeze(1);
     values += params.attention.device.block_tables.sum().to(torch::kFloat32);
-    for (const torch::Tensor& table : params.multi_block_tables) {
-      values += table.sum().to(torch::kFloat32);
+    for (const auto& entry : params.host_block_tables) {
+      if (entry.block_type == BlockType::SWA ||
+          entry.block_type == BlockType::KV) {
+        values += entry.table.sum().to(torch::kFloat32);
+      }
     }
     output.hidden_states = values;
     return output;
@@ -488,7 +494,9 @@ class HostMetadataModel final : public MockCausalLM {
         std::accumulate(params.embedding.engram_lookback_token_ids.begin(),
                         params.embedding.engram_lookback_token_ids.end(),
                         int64_t{0}));
-    storage.fill_(history + params.multi_block_tables[0].sum().item<float>());
+    storage.fill_(
+        history +
+        params.host_block_tables.at(BlockType::SWA).sum().item<float>());
     payload_ = storage;
   }
   ModelOutput forward(const torch::Tensor& /*tokens*/,
@@ -1038,8 +1046,10 @@ void MluGraphExecutorTest::check_reuses_graph_across_source_strides_and_rows() {
     auto& params = input.input_params;
     params.linear_state_validity_mask_tensor =
         torch::ones({rows}, tensor_options_.dtype(torch::kBool));
-    params.multi_block_tables = {torch::full(
-        {rows, 3}, round + 1, tensor_options_.dtype(torch::kInt32))};
+    params.host_block_tables.set(
+        BlockType::SWA,
+        torch::full(
+            {rows, 3}, round + 1, tensor_options_.dtype(torch::kInt32)));
     const auto strided = [](const torch::Tensor& tensor) {
       auto shape = tensor.sizes().vec();
       shape.back() *= 2;
@@ -1063,7 +1073,8 @@ void MluGraphExecutorTest::check_reuses_graph_across_source_strides_and_rows() {
           strided(params.attention.device.new_cache_slots);
       params.linear_state_validity_mask_tensor =
           strided(params.linear_state_validity_mask_tensor);
-      params.multi_block_tables[0] = strided(params.multi_block_tables[0]);
+      params.host_block_tables.set(
+          BlockType::SWA, strided(params.host_block_tables.at(BlockType::SWA)));
     }
     auto expected =
         model_->forward(input.token_ids, input.positions, kv_caches_, params);
@@ -1088,15 +1099,20 @@ void MluGraphExecutorTest::
     params.linear_state_validity_mask_tensor =
         torch::full({2}, round / 4, tensor_options_.dtype(torch::kBool));
     const int32_t columns = variant == 2 ? 4 : 3;
-    params.multi_block_tables = {torch::full(
-        {2, columns}, round + 1, tensor_options_.dtype(torch::kInt32))};
+    params.host_block_tables.set(
+        BlockType::SWA,
+        torch::full(
+            {2, columns}, round + 1, tensor_options_.dtype(torch::kInt32)));
     if (variant == 1 || variant == 3) {
-      params.multi_block_tables.emplace_back(
+      params.host_block_tables.set(
+          BlockType::KV,
           torch::full({2, 1}, round + 2, tensor_options_.dtype(torch::kInt32)));
     }
     if (variant == 1) {
-      std::reverse(params.multi_block_tables.begin(),
-                   params.multi_block_tables.end());
+      const torch::Tensor swa_t = params.host_block_tables.at(BlockType::SWA);
+      const torch::Tensor kv_t = params.host_block_tables.at(BlockType::KV);
+      params.host_block_tables.set(BlockType::SWA, kv_t);
+      params.host_block_tables.set(BlockType::KV, swa_t);
     }
     auto expected =
         model_->forward(input.token_ids, input.positions, kv_caches_, params);
@@ -1123,8 +1139,10 @@ void MluGraphExecutorTest::check_replays_shrunk_rows_and_clears_table_tails() {
     const int32_t value = static_cast<int32_t>(step) + 1;
     params.attention.device.block_tables =
         torch::full({rows, columns_by_step[step]}, value * 2, ints);
-    params.multi_block_tables = {torch::full({rows, 2}, value * 3, ints),
-                                 torch::full({rows, 3}, value * 5, ints)};
+    params.host_block_tables.set(BlockType::SWA,
+                                 torch::full({rows, 2}, value * 3, ints));
+    params.host_block_tables.set(BlockType::KV,
+                                 torch::full({rows, 3}, value * 5, ints));
     params.embedding.linear_state_ids.resize(rows);
     std::iota(params.embedding.linear_state_ids.begin(),
               params.embedding.linear_state_ids.end(),
@@ -1255,8 +1273,10 @@ TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
   full_params.linear_state_validity_mask = {1, 1, 1, 1};
   full_params.linear_state_validity_mask_tensor =
       torch::ones({4}, ints.dtype(torch::kBool));
-  full_params.multi_block_tables = {torch::full({4, 2}, 8, ints),
-                                    torch::full({4, 3}, 9, ints)};
+  full_params.host_block_tables.set(BlockType::SWA,
+                                    torch::full({4, 2}, 8, ints));
+  full_params.host_block_tables.set(BlockType::KV,
+                                    torch::full({4, 3}, 9, ints));
   mlu::GraphLayout layout;
   layout.num_reqs = 4;
   layout.padded_num_reqs = 4;
@@ -1284,8 +1304,10 @@ TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
   short_params.num_accepted_tokens = torch::tensor({4, 5}, ints);
   short_params.linear_state_validity_mask = {1, 0};
   short_params.linear_state_validity_mask_tensor = torch::Tensor();
-  short_params.multi_block_tables = {torch::full({2, 2}, 4, ints),
-                                     torch::full({2, 3}, 5, ints)};
+  short_params.host_block_tables.set(BlockType::SWA,
+                                     torch::full({2, 2}, 4, ints));
+  short_params.host_block_tables.set(BlockType::KV,
+                                     torch::full({2, 3}, 5, ints));
   short_params.embedding.input_embedding =
       torch::full({2, 1024}, 2, tensor_options_);
   layout.num_reqs = 2;
@@ -1322,12 +1344,14 @@ TEST_F(MluGraphExecutorTest, PersistentInputsClearShrunkTailsAndDefaults) {
       torch::equal(buffers.params_.embedding.input_embedding,
                    torch::cat({short_params.embedding.input_embedding,
                                torch::zeros({2, 1024}, tensor_options_)})));
-  EXPECT_TRUE(torch::equal(buffers.params_.multi_block_tables[0],
-                           torch::cat({short_params.multi_block_tables[0],
-                                       torch::zeros({2, 2}, ints)})));
-  EXPECT_TRUE(torch::equal(buffers.params_.multi_block_tables[1],
-                           torch::cat({short_params.multi_block_tables[1],
-                                       torch::zeros({2, 3}, ints)})));
+  EXPECT_TRUE(torch::equal(
+      buffers.params_.host_block_tables.at(BlockType::SWA),
+      torch::cat({short_params.host_block_tables.at(BlockType::SWA),
+                  torch::zeros({2, 2}, ints)})));
+  EXPECT_TRUE(torch::equal(
+      buffers.params_.host_block_tables.at(BlockType::KV),
+      torch::cat({short_params.host_block_tables.at(BlockType::KV),
+                  torch::zeros({2, 3}, ints)})));
 
   short_params.embedding.linear_state_indices = torch::tensor({13, 14}, ints);
   short_params.embedding.linear_state_read_indices =
@@ -1410,12 +1434,14 @@ TEST_F(MluGraphExecutorTest,
     auto input = prepare_inputs(rows, /*seed=*/114 + step);
     auto& params = input.input_params;
     params.embedding.engram_lookback_token_ids.assign(rows, step + 1);
-    params.multi_block_tables = {
+    params.host_block_tables.set(
+        BlockType::SWA,
         torch::full({rows, step == 1 ? 256 : 1},
                     step + 7,
-                    tensor_options_.dtype(torch::kInt32))};
-    const float payload = static_cast<float>(rows * (step + 1)) +
-                          params.multi_block_tables[0].sum().item<float>();
+                    tensor_options_.dtype(torch::kInt32)));
+    const float payload =
+        static_cast<float>(rows * (step + 1)) +
+        params.host_block_tables.at(BlockType::SWA).sum().item<float>();
     auto expected =
         (params.embedding.input_embedding.to(torch::kFloat32).sum(1) + payload)
             .unsqueeze(1)

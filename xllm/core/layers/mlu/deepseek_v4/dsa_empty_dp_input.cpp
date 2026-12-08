@@ -102,11 +102,13 @@ void fill_dsv4_empty_dp_params(ModelInputParams& params,
     table_columns[table_index] = std::max(table_columns[table_index],
                                           group_block_num(group_info, kv_len));
   }
-  params.multi_block_tables.clear();
-  params.multi_block_tables.reserve(table_count);
-  for (const int64_t columns : table_columns) {
-    params.multi_block_tables.emplace_back(
-        torch::zeros({1, columns}, int_options));
+  params.host_block_tables.erase(BlockType::SWA);
+  params.host_block_tables.erase(BlockType::KV);
+  for (size_t idx = 0; idx < table_columns.size(); ++idx) {
+    const BlockType block_type =
+        dsa_cache_block_type(static_cast<DSACacheType>(idx));
+    params.host_block_tables.set(
+        block_type, torch::zeros({1, table_columns[idx]}, int_options));
   }
 }
 

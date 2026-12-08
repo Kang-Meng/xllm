@@ -351,40 +351,11 @@ size_t KVCacheState::current_max_tokens_capacity() const {
   return 0;
 }
 
-std::vector<std::pair<BlockType, const std::vector<Block>*>>
-KVCacheState::multi_block_export_view() const {
-  std::vector<std::pair<BlockType, const std::vector<Block>*>> view;
-  if (!has_multi_block_export()) {
-    return view;
-  }
-  view.reserve(kMultiBlockExportOrder.size());
-  for (const BlockType type : kMultiBlockExportOrder) {
-    const auto it = composite_blocks_.find(type);
-    if (it != composite_blocks_.end() && !it->second.empty()) {
-      view.emplace_back(type, &it->second);
-    }
-  }
-  return view;
-}
-
-bool KVCacheState::has_multi_block_export() const {
-  return !blocks(BlockType::SWA).empty();
-}
-
-int32_t KVCacheState::get_embedding_block_id() const {
-  const auto it = composite_blocks_.find(BlockType::EMBEDDING);
-  if (it == composite_blocks_.end() || it->second.empty() ||
-      !it->second[0].is_valid()) {
-    return -1;
-  }
-  return it->second[0].id();
-}
-
-int32_t KVCacheState::get_linear_block_id() const {
-  const Slice<Block> linear_blocks = blocks(BlockType::LINEAR);
-  return linear_blocks.empty() || !linear_blocks.back().is_valid()
+int32_t KVCacheState::last_block_id(BlockType type) const {
+  const Slice<Block> type_blocks = blocks(type);
+  return type_blocks.empty() || !type_blocks.back().is_valid()
              ? -1
-             : linear_blocks.back().id();
+             : type_blocks.back().id();
 }
 
 void KVCacheState::set_transfer_kv_info(TransferKVInfo&& info) {

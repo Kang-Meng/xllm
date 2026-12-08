@@ -100,7 +100,6 @@ For deployments that relied on the previous 8 GiB default, set `--prefill_layerw
 | `store_master_server_address` | `string` | `""` | Store master address. Use `IP:Port` in standalone mode or `etcd://IP:Port;IP:Port;...` in etcd-backed HA mode. |
 | `store_metadata_server` | `string` | `""` | Address of the KV Cache Store metadata service. |
 | `store_local_hostname` | `string` | `""` | Local host name of the KV Cache Store client. |
-| `enable_control_h2d_block_num` | `bool` | `false` | Whether to control the number of H2D copy blocks. |
 
 ## BeamSearchConfig
 

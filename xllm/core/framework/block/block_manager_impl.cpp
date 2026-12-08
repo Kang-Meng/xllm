@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "block_manager_impl.h"
 
+#include <algorithm>
 #include <typeinfo>
 #include <unordered_set>
 
@@ -53,17 +54,12 @@ bool clear_used(std::vector<uint8_t>* usage_ids, int32_t block_id) {
 BlockManagerImpl::BlockManagerImpl(const Options& options)
     : BlockManager(options) {
   CHECK_GT(options.num_blocks(), 0) << "No blocks to allocate";
-  CHECK_GT(options.block_size(), 0) << "Block size must be positive";
-  if (options_.enable_prefix_cache()) {
-    PrefixCache::Options prefix_cache_options;
-    prefix_cache_options.block_size(block_size())
-        .num_lookahead_tokens(options.num_lookahead_tokens())
-        .block_type(options.block_type());
-    prefix_cache_ = create_prefix_cache(prefix_cache_options);
+  if (options_.block_type() == BlockType::KV) {
+    block_size_ = static_cast<size_t>(std::max(options_.kv_block_size(), 0));
+    init_prefix_cache();
   }
 
   size_t total_blocks = options_.num_blocks();
-  block_size_ = block_size();
   num_free_blocks_.store(total_blocks, std::memory_order_relaxed);
   usage_accounted_ids_.assign(total_blocks, 0);
   free_blocks_.reserve(total_blocks);
@@ -81,6 +77,17 @@ BlockManagerImpl::BlockManagerImpl(const Options& options)
   padding_block_ = std::move(padding[0]);
   CHECK_EQ(padding_block_.id(), 0) << "Padding block id should be 0";
   padding_block_.set_manager(nullptr);
+}
+
+void BlockManagerImpl::init_prefix_cache() {
+  if (!options_.enable_prefix_cache()) {
+    return;
+  }
+  PrefixCache::Options prefix_cache_options;
+  prefix_cache_options.block_size(block_size_)
+      .num_lookahead_tokens(options_.num_lookahead_tokens())
+      .block_type(options_.block_type());
+  prefix_cache_ = create_prefix_cache(prefix_cache_options);
 }
 
 std::vector<Block> BlockManagerImpl::allocate(size_t num_blocks) {
@@ -247,7 +254,7 @@ uint32_t BlockManagerImpl::dec_ref_count(std::atomic<uint32_t>* ref_count) {
 // caller should make sure the block_id is valid
 void BlockManagerImpl::free(Block* block) {
   CHECK(block != nullptr && block->id() != 0);
-  release_block_ref(block);
+  block->dec_ref_count();
 
   if (prefix_cache_ != nullptr) {
     const bool in_prefix_cache = prefix_cache_->update_evictable(block);

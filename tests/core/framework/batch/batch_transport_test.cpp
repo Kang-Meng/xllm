@@ -121,7 +121,7 @@ TEST(BatchTransportTest, PackedMediaIdentity) {
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000012ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000013ULL);
   proto::ForwardInput envelope;
   *envelope.mutable_packed_input() = packed;
   proto::ForwardInput received;
@@ -192,7 +192,7 @@ TEST(BatchTransportTest, SharedMediaIdentity) {
 
 TEST(BatchTransportTest, MultimodalPreviewMatchesMaterializedPayloadSize) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -332,7 +332,7 @@ TEST(BatchTransportTest, MissingOutputTimesOutAndGroupCancellationStopsWait) {
 
 TEST(BatchTransportTest, PreviewAndSplitPreserveUnexecutedSequenceState) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -378,7 +378,7 @@ TEST(BatchTransportTest, PreviewAndSplitPreserveUnexecutedSequenceState) {
 
 TEST(BatchTransportTest, HostRestoreBatchRemainsAtomicAfterPreview) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -414,7 +414,7 @@ TEST(BatchTransportTest, HostRestoreBatchRemainsAtomicAfterPreview) {
 
 TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   sampling.is_embeddings = true;
@@ -461,7 +461,7 @@ TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
 TEST(BatchTransportTest,
      CandidateCommitsMultimodalScheduleWithoutRebuildingTokens) {
   BlockManager::Options options;
-  options.num_blocks(4).block_size(4);
+  options.num_blocks(4).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -537,7 +537,7 @@ TEST(BatchTransportTest,
 
 TEST(BatchTransportTest, DecodeCandidateDefersHistoryTransferAndMropeUpdates) {
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
+  options.num_blocks(8).kv_block_size(4);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;
@@ -596,7 +596,7 @@ TEST(BatchTransportTest,
   constexpr int32_t kSequences = 4;
   constexpr int32_t kTokens = 16384;
   BlockManager::Options options;
-  options.num_blocks(128).block_size(1024);
+  options.num_blocks(128).kv_block_size(1024);
   BlockManagerImpl manager(options);
   RequestSamplingParam sampling;
   StoppingChecker stopping;

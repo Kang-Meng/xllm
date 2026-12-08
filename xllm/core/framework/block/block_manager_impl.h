@@ -43,11 +43,6 @@ class BlockManagerImpl : public BlockManager {
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
-  bool is_prefix_cache_resident(int32_t block_id) const override {
-    return prefix_cache_ != nullptr &&
-           prefix_cache_->contains_block_id(block_id);
-  }
-
   // allocate shared blocks when enable prefix cache
   std::vector<uint8_t> probe_prefix_hits(
       const Slice<XXH3Key>& hashes) const override;
@@ -89,6 +84,10 @@ class BlockManagerImpl : public BlockManager {
 
   size_t num_evictable_blocks() const override;
 
+  size_t num_available_blocks() const override {
+    return num_free_blocks() + num_evictable_blocks();
+  }
+
   // current kv cache utilization.
   double kv_cache_utilization() const override;
 
@@ -98,10 +97,14 @@ class BlockManagerImpl : public BlockManager {
   uint32_t dec_ref_count(std::atomic<uint32_t>* ref_count) override;
   void free(Block* block) override;
 
+  size_t block_size() const override {
+    return static_cast<size_t>(options_.kv_block_size());
+  }
+
   // total blocks num
   size_t num_total_blocks() const override { return free_blocks_.size() - 1; }
 
-  void set_block_allocator(BlockManager* allocator) override {
+  void set_block_allocator(BlockManager* allocator) {
     block_allocator_ = allocator;
   }
 
@@ -114,6 +117,8 @@ class BlockManagerImpl : public BlockManager {
   bool has_enough_blocks(uint32_t num_blocks);
 
  protected:
+  void init_prefix_cache();
+
   BlockManager* block_allocator() const {
     return block_allocator_ == nullptr ? const_cast<BlockManagerImpl*>(this)
                                        : block_allocator_;

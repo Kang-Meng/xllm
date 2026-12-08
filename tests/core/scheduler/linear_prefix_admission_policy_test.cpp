@@ -581,15 +581,14 @@ class ScopedValue final {
 BlockManagerPool::Options make_linear_state_pool_options(
     int32_t linear_state_num_slots) {
   BlockManagerPool::Options options;
-  options.num_blocks(8).host_num_blocks(0).block_size(4).enable_prefix_cache(
+  options.num_blocks(8).host_num_blocks(0).kv_block_size(4).enable_prefix_cache(
       true);
-  // The EMBEDDING pool is sized directly by num_embedding_blocks and is only
-  // built under spec decode, so opt in here.
-  options.max_seqs_per_batch(0)
-      .num_embedding_blocks(4)
-      .num_speculative_tokens(1)
-      .enable_linear_state(true)
-      .linear_state_num_slots(linear_state_num_slots);
+  options.num_speculative_tokens(1);
+  options.kv_block_size(4);
+  options.block_pools()[BlockType::KV] = 8;
+  options.block_pools()[BlockType::EMBEDDING] = 4;
+  options.block_pools()[BlockType::LINEAR] =
+      static_cast<uint32_t>(linear_state_num_slots);
   return options;
 }
 
@@ -724,6 +723,7 @@ TEST_F(LinearPrefixCheckpointTest,
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
   BlockManagerPool::Options options = make_linear_state_pool_options(32);
   options.num_blocks(64);
+  options.block_pools()[BlockType::KV] = 64;
   block_test::TestBlockManagerPool pool(options);
   auto make_prompt = [](int32_t suffix) {
     return make_hot_front_prompt(suffix, /*prompt_tokens=*/43);
@@ -911,6 +911,7 @@ TEST_F(LinearPrefixCheckpointTest, RepeatedPlanningDoesNotAdmitOnePromptTwice) {
       &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(), 16);
   BlockManagerPool::Options options = make_linear_state_pool_options(32);
   options.num_blocks(64);
+  options.block_pools()[BlockType::KV] = 64;
   block_test::TestBlockManagerPool pool(options);
   std::vector<int32_t> tokens =
       make_hot_front_prompt(/*suffix=*/2, /*prompt_tokens=*/40);

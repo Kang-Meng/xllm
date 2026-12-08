@@ -342,11 +342,11 @@ void run_topk_scenario(Scenario scenario,
     // Flattened payload values match across ranks, but their field boundaries
     // describe distinct multi-table and selection layouts.
     schema = rank == 0 ? std::vector<int64_t>{3, 4} : std::vector<int64_t>{4};
-    input.params.multi_block_tables = {
-        torch::zeros({3, 2}, input.tokens.options())};
+    input.params.host_block_tables.set(
+        BlockType::SWA, torch::zeros({3, 2}, input.tokens.options()));
     if (rank == 1) {
-      input.params.multi_block_tables.emplace_back(
-          torch::zeros({3, 3}, input.tokens.options()));
+      input.params.host_block_tables.set(
+          BlockType::KV, torch::zeros({3, 3}, input.tokens.options()));
     }
   }
   const bool partial_hit = scenario == Scenario::MTP_PARTIAL_HIT;
@@ -663,7 +663,8 @@ int32_t run_device_scenario(Scenario scenario,
     if (rank == 1) {
       const auto ints =
           torch::TensorOptions().dtype(torch::kInt32).device(device);
-      input.params.multi_block_tables.emplace_back(torch::zeros({3, 2}, ints));
+      input.params.host_block_tables.set(BlockType::SWA,
+                                         torch::zeros({3, 2}, ints));
     }
     // Both plans capture and replay locally before their different
     // multi-table layouts are compared through the real DP group.

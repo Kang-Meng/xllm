@@ -176,10 +176,12 @@ void verify_cp_attention(ProcessGroup& group, const torch::Device& device) {
       input.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
       input.meta.num_sequences = 2;
       input.attention.host.q_seq_lens = {0, lengths[0], total};
-      input.multi_block_tables = {
-          torch::tensor({1, 0}, torch::kInt32).view({2, 1}),
+      input.host_block_tables.set(
+          BlockType::SWA, torch::tensor({1, 0}, torch::kInt32).view({2, 1}));
+      input.host_block_tables.set(
+          BlockType::KV,
           torch::tensor({6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5}, torch::kInt32)
-              .view({2, 6})};
+              .view({2, 6}));
       Csa2Context cp_shared, reference_shared;
       deepseek_v41::prepare_metadata(
           cp_shared, input, positions, /*num_sequences=*/2);

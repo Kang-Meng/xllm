@@ -52,8 +52,7 @@ class KVCacheStoreConfig final {
          "store_rdma_devices",
          "store_master_server_address",
          "store_metadata_server",
-         "store_local_hostname",
-         "enable_control_h2d_block_num"}};
+         "store_local_hostname"}};
     return kOptionCategory;
   }
 
@@ -85,8 +84,6 @@ class KVCacheStoreConfig final {
   PROPERTY(std::string, store_metadata_server);
 
   PROPERTY(std::string, store_local_hostname);
-
-  PROPERTY(bool, enable_control_h2d_block_num) = false;
 };
 
 }  // namespace xllm

@@ -204,7 +204,6 @@ BatchInputBuilder::BatchInputBuilder(
   state_.flatten_tokens_vec.reserve(reserve_size);
   state_.flatten_positions_vec.reserve(reserve_size);
   state_.mrope_positions_vec.reserve(sequences.size());
-  state_.block_tables_vec.reserve(sequences.size());
   state_.acc_logprob_vec.reserve(sequences.size());
   state_.num_scheduled_tokens.reserve(sequences.size());
   state_.num_computed_tokens.reserve(sequences.size());
@@ -303,9 +302,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
     step_mapping.remote_shared_num = full_mapping.remote_shared_num;
     if (block_type.value() == BlockType::LINEAR ||
         block_type.value() == BlockType::EMBEDDING) {
-      const int32_t local_id = block_type.value() == BlockType::LINEAR
-                                   ? sequence->get_linear_state_slot_id()
-                                   : sequence->get_embedding_block_id();
+      const int32_t local_id = sequence->last_block_id(block_type.value());
       if (local_id < 0 || full_mapping.remote_ids.empty()) {
         info.mappings.emplace_back(std::move(step_mapping));
         continue;
@@ -542,7 +539,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     }
     // Reserve per-thread scratch so parallel processing does not repeatedly
     // reallocate (which serializes on the allocator and erodes the speedup).
-    thread_state.block_tables_vec.reserve(sequences_per_thread);
     thread_state.new_token_slot_ids.reserve(sequences_per_thread);
     thread_state.num_scheduled_tokens.reserve(sequences_per_thread);
     thread_state.num_computed_tokens.reserve(sequences_per_thread);
@@ -553,9 +549,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
       thread_state.seq_lens.reserve(sequences_per_thread);
       thread_state.q_seq_lens.reserve(sequences_per_thread);
     }
-    thread_state.embedding_ids.reserve(sequences_per_thread);
-    thread_state.linear_state_ids.reserve(sequences_per_thread);
-    thread_state.linear_state_read_ids.reserve(sequences_per_thread);
     thread_state.request_ids.reserve(sequences_per_thread);
     thread_state.extra_token_ids.reserve(sequences_per_thread);
     size_t max_engram_history_per_sequence = 0;
@@ -622,14 +615,22 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   size_t total_engram_history = 0;
   size_t total_engram_lookback = 0;
   size_t total_multimodal_slots = 0;
+  std::vector<BlockType> merged_block_types;
   for (const auto& state : thread_builder_states) {
     total_tokens += state.flatten_tokens_vec.size();
-    total_seqs += state.block_tables_vec.size();
+    total_seqs += state.num_scheduled_tokens.size();
     total_slots += state.new_token_slot_ids.size();
     total_paged_indices += state.paged_kv_indices.size();
     total_engram_history += state.engram_history.size();
     total_engram_lookback += state.engram_lookback_token_ids.size();
     total_multimodal_slots += state.scheduled_mm_data_vec.size();
+    for (const auto& [block_type, rows] : state.typed_block_tables) {
+      if (!rows.empty() && std::find(merged_block_types.begin(),
+                                     merged_block_types.end(),
+                                     block_type) == merged_block_types.end()) {
+        merged_block_types.push_back(block_type);
+      }
+    }
   }
   state_.flatten_tokens_vec.reserve(total_tokens);
   if (!use_mrope_) {
@@ -637,7 +638,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   } else {
     state_.mrope_positions_vec.reserve(total_seqs);
   }
-  state_.block_tables_vec.reserve(total_seqs);
+  for (const BlockType block_type : merged_block_types) {
+    state_.typed_block_tables[block_type].reserve(total_seqs);
+  }
   state_.new_token_slot_ids.reserve(total_slots);
   state_.num_scheduled_tokens.reserve(total_seqs);
   state_.num_computed_tokens.reserve(total_seqs);
@@ -647,9 +650,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.seq_lens.reserve(total_seqs);
     state_.q_seq_lens.reserve(total_seqs);
   }
-  state_.embedding_ids.reserve(total_seqs);
-  state_.linear_state_ids.reserve(total_seqs);
-  state_.linear_state_read_ids.reserve(total_seqs);
   state_.request_ids.reserve(total_seqs);
   state_.sequence_attach_ids.reserve(total_seqs);
   state_.extra_token_ids.reserve(total_seqs);
@@ -682,9 +682,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
                                         state.mrope_positions_vec.begin(),
                                         state.mrope_positions_vec.end());
     }
-    state_.block_tables_vec.insert(state_.block_tables_vec.end(),
-                                   state.block_tables_vec.begin(),
-                                   state.block_tables_vec.end());
     state_.acc_logprob_vec.insert(state_.acc_logprob_vec.end(),
                                   state.acc_logprob_vec.begin(),
                                   state.acc_logprob_vec.end());
@@ -774,17 +771,35 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.new_token_slot_ids.insert(state_.new_token_slot_ids.end(),
                                      state.new_token_slot_ids.begin(),
                                      state.new_token_slot_ids.end());
+    const auto dst_emb_it =
+        state_.typed_block_tables.find(BlockType::EMBEDDING);
     const int32_t row_offset =
-        static_cast<int32_t>(state_.embedding_ids.size());
-    state_.embedding_ids.insert(state_.embedding_ids.end(),
-                                state.embedding_ids.begin(),
-                                state.embedding_ids.end());
-    state_.linear_state_ids.insert(state_.linear_state_ids.end(),
-                                   state.linear_state_ids.begin(),
-                                   state.linear_state_ids.end());
-    state_.linear_state_read_ids.insert(state_.linear_state_read_ids.end(),
-                                        state.linear_state_read_ids.begin(),
-                                        state.linear_state_read_ids.end());
+        dst_emb_it == state_.typed_block_tables.end()
+            ? 0
+            : static_cast<int32_t>(dst_emb_it->second.size());
+    const size_t thread_seqs = state.num_scheduled_tokens.size();
+    for (const BlockType block_type : merged_block_types) {
+      auto& dst_rows = state_.typed_block_tables[block_type];
+      const auto src_it = state.typed_block_tables.find(block_type);
+      if (src_it != state.typed_block_tables.end() && !src_it->second.empty()) {
+        if (block_type != BlockType::EMBEDDING) {
+          CHECK_EQ(src_it->second.size(), thread_seqs)
+              << "typed_block_tables row count mismatch while merging "
+              << "BlockType=" << static_cast<int32_t>(block_type);
+        }
+        dst_rows.insert(dst_rows.end(),
+                        std::make_move_iterator(src_it->second.begin()),
+                        std::make_move_iterator(src_it->second.end()));
+      } else if (block_type != BlockType::EMBEDDING) {
+        if (block_type == BlockType::LINEAR) {
+          for (size_t i = 0; i < thread_seqs; ++i) {
+            dst_rows.push_back({-1, -1});
+          }
+        } else {
+          dst_rows.resize(dst_rows.size() + thread_seqs);
+        }
+      }
+    }
     state_.request_ids.insert(state_.request_ids.end(),
                               state.request_ids.begin(),
                               state.request_ids.end());
@@ -830,24 +845,6 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.paged_kv_last_page_len.insert(state_.paged_kv_last_page_len.end(),
                                          state.paged_kv_last_page_len.begin(),
                                          state.paged_kv_last_page_len.end());
-
-    if (!state.multi_block_tables.empty()) {
-      if (state_.multi_block_tables.empty()) {
-        state_.multi_block_tables.resize(state.multi_block_tables.size());
-      }
-      CHECK_EQ(state_.multi_block_tables.size(),
-               state.multi_block_tables.size())
-          << "multi_block_tables manager count mismatch while merging thread "
-             "states. dst_manager_num="
-          << state_.multi_block_tables.size()
-          << ", src_manager_num=" << state.multi_block_tables.size();
-      for (size_t m = 0; m < state.multi_block_tables.size(); ++m) {
-        auto& dst_mgr_tables = state_.multi_block_tables[m];
-        const auto& src_mgr_tables = state.multi_block_tables[m];
-        dst_mgr_tables.insert(
-            dst_mgr_tables.end(), src_mgr_tables.begin(), src_mgr_tables.end());
-      }
-    }
   }
   for (const auto& write_block_ids : thread_write_block_ids) {
     write_block_ids_.insert(write_block_ids.begin(), write_block_ids.end());
@@ -1049,7 +1046,8 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     // last chunk of prefill and decode
     // add -1 as extra token id
     state.extra_token_ids.emplace_back(-1);
-    state.embedding_ids.emplace_back(sequence->get_embedding_block_id());
+    auto& emb_rows = state.typed_block_tables[BlockType::EMBEDDING];
+    emb_rows.push_back({sequence->last_block_id(BlockType::EMBEDDING)});
     state.request_ids.emplace_back(sequence->request_id());
     torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
     if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
@@ -1065,7 +1063,7 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
             << "overlap";
       } else {
         state.mtp_bootstrap_row_idxes.emplace_back(
-            static_cast<int32_t>(state.embedding_ids.size() - 1));
+            static_cast<int32_t>(emb_rows.size() - 1));
         if (mtp_bootstrap.dim() == 1) {
           state.mtp_bootstrap_embeddings.emplace_back(
               mtp_bootstrap.unsqueeze(0));
@@ -1084,28 +1082,24 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
 
 void BatchInputBuilder::append_linear_state_row(Sequence* sequence,
                                                 BuilderState& state) {
-  // linear_state_ids must stay aligned with logical batch rows even when the
-  // model has no linear-attention layers, because downstream consumers index by
-  // batch row. GDN models always hold a dedicated LINEAR slot, so read it
-  // directly; non-linear models emit -1 and return early below.
+  // LINEAR rows stay aligned with logical batch rows ([write_id, read_id]).
+  // Models without linear-attention layers emit {-1, -1}.
   const bool has_linear_attention =
       args_ && (has_linear_attention_layers(*args_) ||
-                sequence->has_linear_state_slot());
-  int32_t linear_state_id = sequence->get_linear_state_slot_id();
-  state.linear_state_ids.emplace_back(linear_state_id);
-  state.linear_state_read_ids.emplace_back(linear_state_id);
-  if (!has_linear_attention) {
-    return;
+                sequence->has_block(BlockType::LINEAR));
+  const int32_t write_id = sequence->last_block_id(BlockType::LINEAR);
+  int32_t read_id = write_id;
+  if (has_linear_attention) {
+    const Slice<Block> linear_blocks =
+        sequence->kv_state().blocks(BlockType::LINEAR);
+    CHECK(!linear_blocks.empty());
+    CHECK(linear_blocks.back().is_valid());
+    const size_t read_index =
+        linear_blocks.size() > 1 ? linear_blocks.size() - 2 : 0;
+    CHECK(linear_blocks[read_index].is_valid());
+    read_id = linear_blocks[read_index].id();
   }
-
-  const Slice<Block> linear_blocks =
-      sequence->kv_state().blocks(BlockType::LINEAR);
-  CHECK(!linear_blocks.empty());
-  CHECK(linear_blocks.back().is_valid());
-  const size_t read_index =
-      linear_blocks.size() > 1 ? linear_blocks.size() - 2 : 0;
-  CHECK(linear_blocks[read_index].is_valid());
-  state.linear_state_read_ids.back() = linear_blocks[read_index].id();
+  state.typed_block_tables[BlockType::LINEAR].push_back({write_id, read_id});
 }
 
 void BatchInputBuilder::handle_sampling_parameters(Sequence* sequence,
@@ -1198,85 +1192,63 @@ void BatchInputBuilder::setup_kv_cache_info(
     sequence->kv_state().incr_kv_cache_tokens_num(/*size=*/q_seq_len);
   });
 
-  const auto blocks = sequence->kv_state().blocks(BlockType::KV);
-  if (sequence->kv_state().has_multi_block_export()) {
-    const auto export_view = sequence->kv_state().multi_block_export_view();
-    if (state.multi_block_tables.empty()) {
-      state.multi_block_tables.resize(export_view.size());
-    }
-    CHECK_EQ(state.multi_block_tables.size(), export_view.size())
-        << "composite block manager count mismatch. existing_manager_num="
-        << state.multi_block_tables.size()
-        << ", current_manager_num=" << export_view.size();
-    for (size_t m = 0; m < export_view.size(); ++m) {
-      const auto& composite_block = *export_view[m].second;
+  const size_t seq_row_idx = state.num_scheduled_tokens.size() - 1;
+  const bool has_swa = !sequence->kv_state().blocks(BlockType::SWA).empty();
+
+  // Export every present token-cache BlockType (KV, SWA) unconditionally.
+  for (const BlockType block_type : {BlockType::KV, BlockType::SWA}) {
+    const Slice<Block> type_blocks = sequence->kv_state().blocks(block_type);
+    if (!type_blocks.empty()) {
+      auto& rows = state.typed_block_tables[block_type];
+      if (rows.size() < seq_row_idx) {
+        rows.resize(seq_row_idx);
+      }
       std::vector<int32_t> block_ids;
-      block_ids.reserve(composite_block.size());
-      for (const auto& block : composite_block) {
+      block_ids.reserve(type_blocks.size());
+      for (const Block& block : type_blocks) {
         block_ids.push_back(block.id());
       }
-      state.multi_block_tables[m].emplace_back(std::move(block_ids));
-    }
-    const std::optional<TransferKVInfo>& transfer_kv_info =
-        sequence->kv_state().transfer_kv_info();
-    if (transfer_kv_info.has_value()) {
-      TransferKVInfo step_info = build_step_transfer_info(
-          transfer_kv_info.value(),
-          sequence,
-          seq_len,
-          static_cast<uint32_t>(util::kv_split_size_effective()),
-          commit_sequence_state_,
-          &state.sequence_updates);
-      const bool has_transfer =
-          std::any_of(step_info.mappings.begin(),
-                      step_info.mappings.end(),
-                      [](const KVTransferMapping& mapping) {
-                        return !mapping.local_ids.empty();
-                      });
-      if (has_transfer) {
-        state.transfer_kv_infos.emplace_back(std::move(step_info));
+      rows.emplace_back(std::move(block_ids));
+    } else {
+      auto it = state.typed_block_tables.find(block_type);
+      if (it != state.typed_block_tables.end()) {
+        it->second.emplace_back();
       }
     }
-    return;
   }
 
-  // Keep [manager][batch][block_ids] row-aligned even if a sequence has no
-  // composite blocks.
-  if (!state.multi_block_tables.empty()) {
-    for (auto& mgr_tables : state.multi_block_tables) {
-      mgr_tables.emplace_back(std::vector<int32_t>{});
+  if (!has_swa) {
+    const auto blocks = sequence->kv_state().blocks(BlockType::KV);
+    const auto slot_ids = sequence->kv_state().cache_slots(
+        BlockType::KV, n_kv_cache_tokens, seq_len);
+    state.new_token_slot_ids.insert(
+        state.new_token_slot_ids.end(), slot_ids.begin(), slot_ids.end());
+
+    int32_t block_size = 0;
+    for (const auto& block : blocks) {
+      block_size = block.size();
+      state.paged_kv_indices.push_back(block.id());
+    }
+    state.paged_kv_indptr.push_back(state.paged_kv_indptr.back() +
+                                    blocks.size());
+    int32_t last_page_len =
+        (seq_len % block_size == 0) ? block_size : seq_len % block_size;
+    state.paged_kv_last_page_len.push_back(last_page_len);
+
+    // calculate the block ids that need to be written
+    const auto& kv_ids = state.typed_block_tables[BlockType::KV].back();
+    int32_t kv_cache_block_idx = n_kv_cache_tokens / block_size;
+    for (auto iter = kv_ids.cbegin() + kv_cache_block_idx;
+         iter != kv_ids.cend();
+         ++iter) {
+      write_block_ids.insert(*iter);
     }
   }
 
-  const auto slot_ids = sequence->kv_state().cache_slots(
-      BlockType::KV, n_kv_cache_tokens, seq_len);
-  state.new_token_slot_ids.insert(
-      state.new_token_slot_ids.end(), slot_ids.begin(), slot_ids.end());
-
-  std::vector<int32_t> block_ids;
-  block_ids.reserve(blocks.size());
-  int32_t block_size = 0;
-  for (const auto& block : blocks) {
-    block_size = block.size();
-    block_ids.push_back(block.id());
-    state.paged_kv_indices.push_back(block.id());
-  }
-  state.paged_kv_indptr.push_back(state.paged_kv_indptr.back() + blocks.size());
-  int32_t last_page_len =
-      (seq_len % block_size == 0) ? block_size : seq_len % block_size;
-  state.paged_kv_last_page_len.push_back(last_page_len);
-
-  // calculate the block ids that need to be written
-  int32_t kv_cache_block_idx = n_kv_cache_tokens / block_size;
-  for (auto iter = block_ids.cbegin() + kv_cache_block_idx;
-       iter != block_ids.cend();
-       ++iter) {
-    write_block_ids.insert(*iter);
-  }
-
-  auto& transfer_kv_info = sequence->kv_state().transfer_kv_info();
+  const std::optional<TransferKVInfo>& transfer_kv_info =
+      sequence->kv_state().transfer_kv_info();
   if (transfer_kv_info.has_value()) {
-    TransferKVInfo step_info = BatchInputBuilder::build_step_transfer_info(
+    TransferKVInfo step_info = build_step_transfer_info(
         transfer_kv_info.value(),
         sequence,
         seq_len,
@@ -1292,8 +1264,6 @@ void BatchInputBuilder::setup_kv_cache_info(
       state.transfer_kv_infos.emplace_back(std::move(step_info));
     }
   }
-
-  state.block_tables_vec.emplace_back(std::move(block_ids));
 }
 
 void BatchInputBuilder::padding_decode_batch_size(
@@ -1335,10 +1305,10 @@ void BatchInputBuilder::padding_decode_batch_size(
         // padded sequence so adapter_ids stays aligned with seq_lens and the
         // downstream size check does not reject the whole batch.
         state_.adapter_ids.push_back(0);
-        state_.block_tables_vec.emplace_back();
-        if (!state_.multi_block_tables.empty()) {
-          for (auto& mgr_tables : state_.multi_block_tables) {
-            mgr_tables.emplace_back(std::vector<int32_t>{});
+        for (const BlockType block_type : {BlockType::KV, BlockType::SWA}) {
+          auto it = state_.typed_block_tables.find(block_type);
+          if (it != state_.typed_block_tables.end() && !it->second.empty()) {
+            it->second.emplace_back();
           }
         }
         state_.paged_kv_indices.push_back(0);
@@ -1460,34 +1430,60 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       std::move(batch_mm_data_vec),
       /*materialize_tensors=*/commit_sequence_state_);
 
-  // Setup block tables
-  // DFlash2 checks future capacity before prelaunch. Keep a missing page
-  // distinct from the valid physical block 0.
-  util::pad_2d_vector(state_.block_tables_vec, block_table_padding_);
-  input_params.attention.device.block_tables =
-      create_2d_tensor(state_.block_tables_vec);
-  input_params.attention.host.block_tables =
-      input_params.attention.device.block_tables;
-
-  // Setup grouped cache block tables.
-  for (auto& mgr_tables : state_.multi_block_tables) {
-    util::pad_2d_vector(mgr_tables, /*pad_value=*/-1);
-    input_params.multi_block_tables.push_back(create_2d_tensor(mgr_tables));
+  // Setup unified per-BlockType block tables.
+  const auto swa_it = state_.typed_block_tables.find(BlockType::SWA);
+  const bool has_swa =
+      swa_it != state_.typed_block_tables.end() && !swa_it->second.empty();
+  for (auto& [block_type, rows] : state_.typed_block_tables) {
+    if (rows.empty()) {
+      continue;
+    }
+    if (block_type == BlockType::KV) {
+      // DFlash2 checks future capacity before prelaunch. Keep a missing page
+      // distinct from the valid physical block 0.
+      const int32_t pad_val = has_swa ? -1 : block_table_padding_;
+      util::pad_2d_vector(rows, pad_val);
+      torch::Tensor kv_table = create_2d_tensor(rows);
+      input_params.host_block_tables.set(BlockType::KV, kv_table);
+      if (!has_swa) {
+        input_params.attention.device.block_tables = kv_table;
+        input_params.attention.host.block_tables = kv_table;
+      }
+    } else if (block_type == BlockType::SWA) {
+      util::pad_2d_vector(rows, /*pad_value=*/-1);
+      torch::Tensor swa_table = create_2d_tensor(rows);
+      input_params.host_block_tables.set(BlockType::SWA, swa_table);
+    } else if (block_type == BlockType::EMBEDDING) {
+      torch::Tensor emb_table = create_2d_tensor(rows);
+      input_params.host_block_tables.set(BlockType::EMBEDDING, emb_table);
+      input_params.embedding.embedding_ids.reserve(rows.size());
+      for (const auto& row : rows) {
+        input_params.embedding.embedding_ids.push_back(row[0]);
+      }
+    } else if (block_type == BlockType::LINEAR) {
+      input_params.embedding.linear_state_ids.reserve(rows.size());
+      input_params.embedding.linear_state_read_ids.reserve(rows.size());
+      bool has_valid_linear = false;
+      for (const auto& row : rows) {
+        input_params.embedding.linear_state_ids.push_back(row[0]);
+        input_params.embedding.linear_state_read_ids.push_back(row[1]);
+        if (row[0] >= 0 || row[1] >= 0) {
+          has_valid_linear = true;
+        }
+      }
+      input_params.embedding.linear_state_indices =
+          torch::tensor(input_params.embedding.linear_state_ids, torch::kInt);
+      input_params.embedding.linear_state_read_indices = torch::tensor(
+          input_params.embedding.linear_state_read_ids, torch::kInt);
+      if (has_valid_linear) {
+        torch::Tensor lin_table = create_2d_tensor(rows);
+        input_params.host_block_tables.set(BlockType::LINEAR, lin_table);
+      }
+    }
   }
 
   if (input_embeddings_vec_.size() != 0) {
     input_params.embedding.input_embedding = torch::cat(input_embeddings_vec_);
-  }
-
-  input_params.embedding.embedding_ids = std::move(state_.embedding_ids);
-  input_params.embedding.linear_state_ids = std::move(state_.linear_state_ids);
-  input_params.embedding.linear_state_read_ids =
-      std::move(state_.linear_state_read_ids);
-  if (!input_params.embedding.linear_state_ids.empty()) {
-    input_params.embedding.linear_state_indices =
-        torch::tensor(input_params.embedding.linear_state_ids, torch::kInt);
-    input_params.embedding.linear_state_read_indices = torch::tensor(
-        input_params.embedding.linear_state_read_ids, torch::kInt);
   }
   input_params.embedding.request_ids = std::move(state_.request_ids);
   input_params.embedding.sequence_attach_ids =

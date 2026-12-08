@@ -19,7 +19,6 @@ limitations under the License.
 #include <openssl/sha.h>
 #include <string.h>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -47,20 +46,14 @@ class BlockManager;
 enum class BlockType : int8_t {
   KV = 0,         // token cache; model tensors share this resource
   SWA = 1,        // sliding-window token cache
-  EMBEDDING = 4,  // per-sequence spec-decode embedding-row slot, exported via
-                  // get_embedding_block_id() (embedding_ids). Value kept at 4
+  EMBEDDING = 4,  // per-sequence spec-decode embedding-row slot, queried via
+                  // last_block_id(BlockType::EMBEDDING). Value kept at 4
                   // for proto BlockType wire compatibility.
   LINEAR = 5,     // per-sequence linear-state (GDN recurrent) live slot, drawn
-                  // from LinearStateBlockManager; exported via
-                  // get_linear_block_id() (linear_state_ids). Also the cache
+                  // from LinearStateBlockManager; queried via
+                  // last_block_id(BlockType::LINEAR). Also the cache
                   // group for the conv/ssm recurrent-state KV tensors.
 };
-
-// Fixed order for nonempty token-cache tables exported to the worker.
-// Ordinary KV retains its single-table path.
-inline constexpr std::array<BlockType, 2> kMultiBlockExportOrder = {
-    BlockType::SWA,
-    BlockType::KV};
 
 // Stable cache-group identity used by PD transfer. BlockType remains a local
 // storage key; the serialized group id is intentionally opaque to transfer
@@ -189,7 +182,7 @@ class Block final {
   // The padding block has no manager and does not enter free().
   void release();
 
-  friend class BlockManager;
+  friend class BlockManagerImpl;
 
   // block id
   int32_t id_ = -1;
