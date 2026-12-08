@@ -71,6 +71,10 @@ class EmptyChoicesStreamService final : public proto::XllmAPIService {
     usage.num_total_tokens = 13;
     usage.num_cached_tokens = 5;
     api_service::set_proto_usage(response.mutable_usage(), usage);
+    RequestOutput output;
+    output.usage = usage;
+    output.engine_trace.emplace();
+    api_service::set_response_trace(response.mutable_xllm_trace(), output);
     StreamCall<Request, Response> call(controller,
                                        done,
                                        &request,
@@ -130,6 +134,8 @@ class EmptyChoicesStreamTest : public ::testing::Test {
     EXPECT_EQ(payload["usage"]["prompt_tokens"], 11);
     EXPECT_EQ(payload["usage"]["completion_tokens"], 2);
     EXPECT_EQ(payload["usage"]["total_tokens"], 13);
+    ASSERT_TRUE(payload.contains("xllm_trace"));
+    EXPECT_EQ(payload.at("xllm_trace").at("usage"), payload.at("usage"));
     ASSERT_TRUE(payload["usage"].contains("prompt_tokens_details"));
     EXPECT_EQ(payload["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
     ASSERT_TRUE(payload.contains("choices"));

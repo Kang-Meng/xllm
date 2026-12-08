@@ -42,7 +42,10 @@ class NonStreamCall : public Call {
                 Response* response,
                 bool use_arena = false,
                 bool is_http_request = false)
-      : Call(controller, request_body_x_request_id(request), is_http_request),
+      : Call(controller,
+             request_body_x_request_id(request),
+             is_http_request,
+             request_body_observation_context(request)),
         done_(done),
         request_(request),
         response_(response),

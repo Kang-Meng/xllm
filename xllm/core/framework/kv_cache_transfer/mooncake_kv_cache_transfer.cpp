@@ -15,16 +15,19 @@ limitations under the License.
 
 #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
 
+#include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <unordered_set>
 
 #include "absl/strings/str_join.h"
 #include "common/global_flags.h"
+#include "common/metrics.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
@@ -32,6 +35,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/push_route.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "platform/platform.h"
+#include "util/log_field.h"
 #include "util/net.h"
 #include "util/utils.h"
 #include "util/uuid.h"
@@ -39,6 +43,71 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+std::string join_log_ids(const std::vector<std::string>& ids) {
+  return absl::StrJoin(ids, ",", [](std::string* out, const std::string& id) {
+    append_log_field(*out, id);
+  });
+}
+
+// A merged transfer contributes once per worker and destination. Pre-submit
+// rejection has no observed submission interval and must not add a zero.
+void observe_transfer_span(const MooncakeTransferEngine::MoveObservation& obs,
+                           const char* direction) {
+  if (!obs.first_submit) {
+    return;
+  }
+  using Micros = std::chrono::microseconds;
+  MULTI_HISTOGRAM_OBSERVE(
+      pd_kv_first_submit_wait_microseconds,
+      direction,
+      std::chrono::duration_cast<Micros>(*obs.first_submit - obs.started)
+          .count());
+  MULTI_HISTOGRAM_OBSERVE(pd_kv_submit_span_microseconds,
+                          direction,
+                          std::chrono::duration_cast<Micros>(
+                              obs.last_submission_end - *obs.first_submit)
+                              .count());
+}
+
+// Log confirmed bytes per worker and destination, including partial success.
+// Shared PUSH members refer to the same bytes.
+void log_transfer(
+    const MooncakeTransferEngine::MoveObservation& obs,
+    const char* mode,
+    const std::string& peer,
+    const char* identity_key,
+    const std::string& encoded_identity,
+    bool success,
+    bool draft = false,
+    std::optional<std::string> encoded_reservations = std::nullopt) {
+  using Micros = std::chrono::microseconds;
+  std::ostringstream line;
+  line << "event=pd_kv_transfer mode=" << mode
+       << " peer=" << encode_log_field(peer) << " " << identity_key << "="
+       << encoded_identity << " draft=" << draft
+       << " result=" << (success ? "success" : "failed")
+       << " completed_bytes=" << obs.completed_bytes;
+  if (encoded_reservations.has_value()) {
+    line << " reservation_ids=" << *encoded_reservations;
+  }
+  if (obs.first_submit) {
+    line << " wait_to_first_submit_us="
+         << std::chrono::duration_cast<Micros>(*obs.first_submit - obs.started)
+                .count()
+         << " first_submit_to_last_end_us="
+         << std::chrono::duration_cast<Micros>(obs.last_submission_end -
+                                               *obs.first_submit)
+                .count()
+         << " submit_to_completion_total_us="
+         << std::chrono::duration_cast<Micros>(obs.submitted_time).count();
+  }
+  if (!success) {
+    line << " failure_stage="
+         << (obs.failure_stage ? obs.failure_stage : "transport");
+  }
+  LOG(INFO) << line.str();
+}
 
 std::string get_merge_key(const uint64_t dst_cluster_id,
                           const std::string& dst_addr) {
@@ -89,13 +158,18 @@ void merge_kv_info(
     append_mappings(kv_info.mappings, info.mappings);
     append_unique_request_id(
         seen_request_ids, key, kv_info.request_ids, info.request_id);
+    kv_info.reservation_ids.push_back(info.reservation_id);
     merged_kv_infos.emplace(key, std::move(kv_info));
     return;
   }
 
   append_mappings(it->second.mappings, info.mappings);
+  const auto members = it->second.request_ids.size();
   append_unique_request_id(
       seen_request_ids, key, it->second.request_ids, info.request_id);
+  if (members != it->second.request_ids.size()) {
+    it->second.reservation_ids.push_back(info.reservation_id);
+  }
 }
 
 }  // namespace
@@ -680,7 +754,22 @@ bool MooncakeKVCacheTransferDefault::prepare_draft_transfer_infos(
 bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
+  MooncakeTransferEngine::MoveObservation observation;
+  observation.failure_stage = "mapping";
+  bool success = false;
+  auto report = folly::makeGuard([&] {
+    observe_transfer_span(observation, "PULL");
+    if (!success || VLOG_IS_ON(2)) {
+      log_transfer(observation,
+                   "PULL",
+                   src_addr,
+                   "rpc_attempt_id",
+                   encode_log_field(rpc_attempt_id),
+                   success);
+    }
+  });
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(
@@ -692,8 +781,11 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
           spec_layout_, layer_ids, mappings, &buffer_mappings)) {
     return false;
   }
-  const bool success = mooncake_te_->move_memory_groups(
-      src_addr, buffer_mappings, MooncakeTransferEngine::MoveOpcode::READ);
+  success =
+      mooncake_te_->move_memory_groups(src_addr,
+                                       buffer_mappings,
+                                       MooncakeTransferEngine::MoveOpcode::READ,
+                                       &observation);
   if (!success) {
     LOG(ERROR) << "Pull KV cache mappings failed.";
     return false;
@@ -721,7 +813,10 @@ void MooncakeKVCacheTransferBase::merge_kv_blocks(
         info.dp_rank >= dst_dp_size ||
         info.remote_instance_info.addrs.size() !=
             info.remote_instance_info.cluster_ids.size()) {
-      LOG(ERROR) << "Invalid destination topology while merging KV regions.";
+      LOG(ERROR) << "event=pd_kv_transfer mode=PUSH result=failed"
+                 << " completed_bytes=0 failure_stage=topology request_ids="
+                 << encode_log_field(info.request_id) << " reservation_ids="
+                 << encode_log_field(info.reservation_id);
       continue;
     }
     const int32_t dst_tp_size = dst_world_size / dst_dp_size;
@@ -753,6 +848,15 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
     keys = rotate_dst_rank(keys, kv_split_rank);
   }
 
+  std::unordered_map<std::string, MooncakeTransferEngine::MoveObservation>
+      observations;
+  for (const auto& key : keys) {
+    auto& observation = observations[key];
+    const auto& queued = merged_kv_infos.at(key).queued_at;
+    if (queued) {
+      observation.started = *queued;
+    }
+  }
   std::unordered_set<std::string> failed_keys;
   std::unordered_set<std::string> unsafe_keys;
   const CacheNamespace cache_namespace =
@@ -760,7 +864,11 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
   for (int64_t layer_index = 0; layer_index < num_layers; ++layer_index) {
     if (!layer_synchronizer->synchronize_layer(layer_index)) {
       LOG(ERROR) << "Synchronize KV cache layer failed, layer=" << layer_index;
-      failed_keys.insert(keys.begin(), keys.end());
+      for (const auto& key : keys) {
+        if (failed_keys.insert(key).second) {
+          observations.at(key).failure_stage = "layer_sync";
+        }
+      }
       if (!is_spec_draft) {
         notify_push_completion(layer_index, false);
       }
@@ -783,6 +891,7 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
         LOG(ERROR) << "Bind KV byte regions failed, layer=" << layer_index
                    << ", destination=" << kv_info.dst_addr << ": "
                    << bind_status.message();
+        observations.at(key).failure_stage = "bind";
         failed_keys.insert(key);
         continue;
       }
@@ -794,7 +903,8 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
           kv_info.dst_addr,
           regions,
           MooncakeTransferEngine::MoveOpcode::WRITE,
-          &unsafe);
+          &unsafe,
+          &observations.at(key));
       if (!success) {
         LOG(ERROR) << "Push KV byte regions failed, layer=" << layer_index
                    << ", destination=" << kv_info.dst_addr
@@ -813,7 +923,20 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
   std::vector<KVTransferTaskResult> results;
   results.reserve(failed_keys.size());
   for (const std::string& key : keys) {
-    if (failed_keys.find(key) == failed_keys.end()) {
+    const bool success = failed_keys.find(key) == failed_keys.end();
+    observe_transfer_span(observations.at(key), "PUSH");
+    if (!success || VLOG_IS_ON(2)) {
+      const auto& info = merged_kv_infos.at(key);
+      log_transfer(observations.at(key),
+                   "PUSH",
+                   info.dst_addr,
+                   "request_ids",
+                   join_log_ids(info.request_ids),
+                   success,
+                   is_spec_draft,
+                   join_log_ids(info.reservation_ids));
+    }
+    if (success) {
       continue;
     }
     results.push_back({merged_kv_infos.at(key).request_ids,

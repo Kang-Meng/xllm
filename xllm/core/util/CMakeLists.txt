@@ -30,6 +30,7 @@ cc_library(
     dit_model_discovery.h
     model_config_utils.h
     lightweightsemaphore.h
+    log_field.h
     net.h
     pretty_print.h
     pybind_helper.h
@@ -83,6 +84,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:ms_tools_ext>
     Boost::serialization
     absl::synchronization
+    absl::random_random
     ${Python_LIBRARIES}
     proto::xllm_proto
     SMHasherSupport

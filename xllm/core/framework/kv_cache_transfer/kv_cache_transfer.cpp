@@ -33,6 +33,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/mooncake_kv_cache_transfer.h"
 #endif
 #include "util/env_var.h"
+#include "util/log_field.h"
 
 namespace xllm {
 
@@ -48,6 +49,37 @@ std::vector<KVTransferTaskResult> failed_tasks_for_requests(
   return {KVTransferTaskResult{std::move(request_ids),
                                KVTransferErrorCode::FAILED}};
 }
+
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
+void log_rejected_push(const std::vector<TransferKVInfo>& transfer_kv_infos,
+                       const char* stage) {
+  // Parallel lists preserve request/reservation pairing in each record.
+  constexpr size_t kEntriesPerLog = 8;
+  for (size_t begin = 0; begin < transfer_kv_infos.size();) {
+    const size_t count =
+        std::min(kEntriesPerLog, transfer_kv_infos.size() - begin);
+    std::string request_ids;
+    std::string reservation_ids;
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        request_ids.push_back(',');
+        reservation_ids.push_back(',');
+      }
+      const auto& info = transfer_kv_infos[begin + i];
+      append_log_field(request_ids, info.request_id);
+      append_log_field(reservation_ids, info.reservation_id);
+    }
+    LOG(ERROR) << "event=pd_kv_transfer mode=PUSH result=failed"
+               << " completed_bytes=0 failure_stage=" << stage
+               << " entry_count=" << count
+               << " total_entries=" << transfer_kv_infos.size()
+               << " request_ids=" << request_ids
+               << " reservation_ids=" << reservation_ids;
+    begin += count;
+  }
+}
+#endif
 
 // Mirrors cp_utils.py: only an explicit, recognized value selects a mode, and
 // only "sharded" differs from the default. An empty value is deliberately not
@@ -317,20 +349,33 @@ bool KVCacheTransfer::validate_kv_split_width_plan(
 folly::SemiFuture<bool> KVCacheTransfer::pull_kv_blocks_async(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   if (!validate_transfer_mappings(
           mappings, /*request_id=*/"PULL", /*kv_split_size=*/1)) {
+    LOG(ERROR) << "event=pd_kv_transfer mode=PULL result=failed "
+                  "failure_stage=validation rpc_attempt_id="
+               << encode_log_field(rpc_attempt_id);
     promise.setValue(false);
     return future;
   }
+  const auto queued = std::chrono::steady_clock::now();
   threadpool_.schedule([this,
+                        queued,
                         src_cluster_id,
                         src_addr,
                         mappings,
+                        rpc_attempt_id,
                         promise = std::move(promise)]() mutable {
-    const bool success = pull_kv_blocks(src_cluster_id, src_addr, mappings);
+    VLOG(2) << "event=pd_kv_transfer_queue mode=PULL rpc_attempt_id="
+            << encode_log_field(rpc_attempt_id) << " worker_queue_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - queued)
+                   .count();
+    const bool success =
+        pull_kv_blocks(src_cluster_id, src_addr, mappings, rpc_attempt_id);
     promise.setValue(success);
   });
   return future;
@@ -483,7 +528,9 @@ KVCacheTransfer::push_kv_blocks_async(
     bool is_spec_draft) {
   folly::Promise<std::vector<KVTransferTaskResult>> promise;
   auto future = promise.getSemiFuture();
+  const auto queued = std::chrono::steady_clock::now();
   threadpool_.schedule([this,
+                        queued,
                         transfer_kv_infos = transfer_kv_infos,
                         parallel_args,
                         layer_synchronizer,
@@ -495,11 +542,18 @@ KVCacheTransfer::push_kv_blocks_async(
         notify_push_completion(std::nullopt, push_safe);
       }
     });
+    auto reject = [&](const char* stage) {
+      auto failures = failed_tasks_for_requests(transfer_kv_infos);
+      if (!failures.empty()) {
+        log_rejected_push(transfer_kv_infos, stage);
+      }
+      push_safe = true;
+      promise.setValue(std::move(failures));
+    };
     if (is_spec_draft && !prepare_draft_transfer_infos(transfer_kv_infos)) {
       // Structured request failure: no source consumer remains for these
       // mappings, so shared prefill slots do not need to stay quarantined.
-      push_safe = true;
-      promise.setValue(failed_tasks_for_requests(transfer_kv_infos));
+      reject("draft_mapping");
       return;
     }
     std::unordered_map<std::string, KVCacheInfo> merged_kv_infos;
@@ -517,13 +571,11 @@ KVCacheTransfer::push_kv_blocks_async(
     // declares width 1", and reading it as a width refused every push to a
     // destination that declares kv_split_size > 1.
     if (!validate_kv_split_width_plan(*kv_infos, kv_split_size)) {
-      push_safe = true;
-      promise.setValue(failed_tasks_for_requests(transfer_kv_infos));
+      reject("split_width");
       return;
     }
     if (!validate_transfer_mappings(*kv_infos, kv_split_size)) {
-      push_safe = true;
-      promise.setValue(failed_tasks_for_requests(transfer_kv_infos));
+      reject("mapping");
       return;
     }
     if (kv_split_size > 1) {
@@ -539,13 +591,15 @@ KVCacheTransfer::push_kv_blocks_async(
     // Post-filter identity: every rank's local_ids and remote_ids must line up
     // 1:1. The literal 1 below is that expectation, not a declared width.
     if (!validate_transfer_mappings(*kv_infos, /*kv_split_size=*/1)) {
-      push_safe = true;
-      promise.setValue(failed_tasks_for_requests(transfer_kv_infos));
+      reject("rank_mapping");
       return;
     }
     merge_kv_blocks(merged_kv_infos, *kv_infos, parallel_args);
     std::vector<KVTransferTaskResult> results;
     if (!merged_kv_infos.empty()) {
+      for (auto& item : merged_kv_infos) {
+        item.second.queued_at = queued;
+      }
       results = this->push_kv_blocks(merged_kv_infos,
                                      layer_synchronizer,
                                      is_spec_draft,

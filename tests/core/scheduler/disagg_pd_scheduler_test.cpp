@@ -42,6 +42,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/common/public_error.h"
+#include "core/framework/observability/request_observation_collector.h"
 #include "core/scheduler/perf_model.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "distributed_runtime/engine.h"
@@ -232,8 +233,10 @@ class FakeEngine final : public Engine {
                       const std::vector<uint64_t>& /*src_cluster_ids*/,
                       const std::vector<std::string>& /*src_addrs*/,
                       int32_t /*dst_dp_rank*/,
-                      const std::vector<KVTransferMapping>& mappings) override {
+                      const std::vector<KVTransferMapping>& mappings,
+                      const std::string& rpc_attempt_id) override {
     pulled_mappings = mappings;
+    pull_rpc_attempt_id = rpc_attempt_id;
     if (pull) {
       return pull();
     }
@@ -241,6 +244,7 @@ class FakeEngine final : public Engine {
   }
 
   std::function<bool()> pull;
+  std::string pull_rpc_attempt_id;
   std::vector<KVTransferMapping> pulled_mappings;
 
  private:
@@ -370,6 +374,7 @@ class TestDisaggPDScheduler final
   }
 
   using DisaggPDScheduler::do_permanent_rejection;
+  using DisaggPDScheduler::submit_reserved_prefill;
 
   bool pop_decode_request_for_test(std::shared_ptr<Request>* request) {
     return request_queue_.read(*request);
@@ -615,7 +620,8 @@ std::shared_ptr<Request> make_request(
     const std::string& req_id = "req",
     size_t num_sequences = 1,
     const std::string& x_request_id = "x-request-id",
-    const std::string& x_request_time = "x-request-time") {
+    const std::string& x_request_time = "x-request-time",
+    std::shared_ptr<RequestObservationCollector> observation = nullptr) {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
 
@@ -645,7 +651,9 @@ std::shared_ptr<Request> make_request(
                                    x_request_time,
                                    std::move(state),
                                    "service-req",
-                                   /*source_xservice_addr=*/"service-source");
+                                   /*source_xservice_addr=*/"service-source",
+                                   /*rate_limiter=*/nullptr,
+                                   std::move(observation));
 }
 
 void finish_prefill(Sequence* sequence) {
@@ -707,12 +715,15 @@ void release_prefix_cache(BlockManagerPool* block_manager) {
   EXPECT_EQ(first_cache_size(*block_manager), 0u);
 }
 
-bool recv_first_generation(DisaggPDScheduler* scheduler,
-                           const torch::Tensor& mtp_embedding,
-                           int32_t num_cached_tokens = 0,
-                           double time_to_first_token_latency_seconds = 0.1,
-                           double upstream_elapsed_seconds = 0.0,
-                           const std::string& transfer_mode = "PUSH") {
+bool recv_first_generation(
+    DisaggPDScheduler* scheduler,
+    const torch::Tensor& mtp_embedding,
+    int32_t num_cached_tokens = 0,
+    double time_to_first_token_latency_seconds = 0.1,
+    double upstream_elapsed_seconds = 0.0,
+    const std::string& transfer_mode = "PUSH",
+    const std::string& rpc_attempt_id = {},
+    const proto::RequestObservationContext* context = nullptr) {
   return scheduler->decode_recv_first_generation(
       "req",
       /*token_id=*/42,
@@ -730,7 +741,13 @@ bool recv_first_generation(DisaggPDScheduler* scheduler,
       /*src_dp_rank=*/0,
       /*prefill_text_withheld=*/false,
       mtp_embedding,
-      num_cached_tokens);
+      num_cached_tokens,
+      /*phase_timing=*/nullptr,
+      /*mrope_position_delta=*/std::nullopt,
+      /*confirmed_upstream_output_tokens=*/std::nullopt,
+      /*prefill_engine_trace=*/nullptr,
+      rpc_attempt_id,
+      context);
 }
 
 void expect_queue_sample(
@@ -1088,6 +1105,9 @@ TEST(DisaggPDSchedulerTest, PrefillTerminalTokenDoesNotHandoff) {
 }
 
 TEST(DisaggPDSchedulerTest, NonStreamHandoffFailureHasOneTerminalOutcome) {
+  const auto previous = google::SetVLOGLevel("disagg_pd_scheduler", 1);
+  ScopeGuard restore(
+      [previous] { google::SetVLOGLevel("disagg_pd_scheduler", previous); });
   for (bool batch_response : {false, true}) {
     TerminalLogSink sink;
     FakeEngine engine(
@@ -1170,6 +1190,10 @@ TEST(DisaggPDSchedulerTest, NonStreamHandoffFailureHasOneTerminalOutcome) {
     EXPECT_TRUE(request->has_terminal_outcome());
     EXPECT_FALSE(prefill.has_channel(request->request_id()));
     const std::string logged = sink.messages();
+    EXPECT_NE(logged.find("event=pd_handoff phase=prefill_first_generation "
+                          "result=failed"),
+              std::string::npos)
+        << logged;
     const std::string terminal_record = "record_type: request_terminal";
     const size_t first = logged.find(terminal_record);
     ASSERT_NE(first, std::string::npos) << logged;
@@ -1372,22 +1396,42 @@ TEST(DisaggPDSchedulerTest, V41DecodePrefixHitWaitsForSwaHandoff) {
                          : std::vector<KVTransferMapping>{},
           1,
           0,
-          /*prefill_text_withheld=*/false);
+          /*prefill_text_withheld=*/false,
+          {},
+          0,
+          nullptr,
+          std::nullopt,
+          std::nullopt,
+          nullptr,
+          "pull-attempt");
     });
+    std::optional<RequestTiming::TimePoint> pull_released;
     if (mode == "PULL") {
       EXPECT_EQ(started.wait_for(std::chrono::seconds(5)),
                 std::future_status::ready);
       EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
       EXPECT_EQ(receiving.wait_for(std::chrono::milliseconds(0)),
                 std::future_status::timeout);
+      pull_released = RequestTiming::Clock::now();
       finish_pull.set_value();
     }
     EXPECT_EQ(receiving.get(), pull_succeeds);
+    EXPECT_EQ(engine.pull_rpc_attempt_id, mode == "PULL" ? "pull-attempt" : "");
     if (pull_succeeds) {
       ASSERT_TRUE(scheduler.pop_decode_request_for_test(&queued));
       EXPECT_EQ(queued.get(), request.get());
+      const auto& handoff = queued->state().decode_handoff;
+      ASSERT_TRUE(handoff);
+      ASSERT_TRUE(handoff->kv_ready_observed);
+      EXPECT_LE(*handoff->kv_ready_observed, handoff->enqueue_started);
+      if (pull_released) {
+        EXPECT_GE(*handoff->kv_ready_observed, *pull_released);
+      } else {
+        EXPECT_EQ(*handoff->kv_ready_observed, handoff->received);
+      }
       pool->deallocate(queued.get());
     } else {
+      EXPECT_FALSE(request->state().decode_handoff);
       EXPECT_FALSE(scheduler.pop_decode_request_for_test(&queued));
       EXPECT_FALSE(sequence->has_any_blocks());
     }
@@ -2099,6 +2143,66 @@ TEST(DisaggPDSchedulerTest, LocalFailureReturnsDecodeReservation) {
   server.Join();
 }
 
+TEST(DisaggPDSchedulerTest, FullPrefillQueueReleasesDecodeReservation) {
+  int32_t& capacity = SchedulerConfig::get_instance().request_queue_size();
+  const int32_t previous_capacity = capacity;
+  ScopeGuard restore_capacity([&] { capacity = previous_capacity; });
+  capacity = 1;
+
+  FakeEngine decode_engine(/*num_blocks=*/16,
+                           /*block_size=*/2,
+                           /*num_speculative_tokens=*/1);
+  TestDisaggPDScheduler decode(&decode_engine, make_mtp_decode_options());
+  auto remote = make_request({1, 2, 3, 4});
+  remote->state().pd_reservation_id = "reservation";
+  const auto free_before =
+      decode_engine.block_manager_pool()->num_free_blocks();
+  ASSERT_EQ(decode.try_admit(remote), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(decode.decode_schedule(remote, "prefill"));
+
+  ReservationService service(&decode);
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+
+  // Simulate a full local queue after the separate Decode reservation has
+  // already been accepted. Only the newly submitted request should fail.
+  std::atomic<int32_t> terminal_errors{0};
+  FakeEngine prefill_engine(/*num_blocks=*/16, /*block_size=*/2);
+  TestDisaggPDScheduler prefill(&prefill_engine, make_options());
+  auto blocker = make_request({5, 6}, "blocker");
+  prefill.admit_prefill(blocker);
+  auto local = make_request({1, 2, 3, 4});
+  local->state().pd_reservation_id = "reservation";
+  local->state().decode_rpc_address =
+      "127.0.0.1:" + std::to_string(server.listen_address().port);
+  local->state().output_func = [&](const RequestOutput& output) {
+    // Error delivery claims the terminal outcome through status. The
+    // finished flag describes a completed generation output.
+    EXPECT_TRUE(output.terminal_status_recorded);
+    const Status status = output.status.value_or(Status());
+    EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(status.reason(), FailureReason::TEMPORARY_OVERLOAD);
+    ++terminal_errors;
+    return true;
+  };
+
+  EXPECT_FALSE(prefill.submit_reserved_prefill(local));
+  prefill.wait_notifications();
+  prefill.wait_responses();
+  EXPECT_EQ(terminal_errors.load(), 1);
+  EXPECT_TRUE(local->has_terminal_outcome());
+  EXPECT_EQ(service.released.load(), 1);
+  EXPECT_TRUE(decode.reservations_empty());
+  EXPECT_EQ(decode_engine.block_manager_pool()->num_free_blocks(), free_before);
+  std::shared_ptr<Request> queued;
+  ASSERT_TRUE(prefill.pop_decode_request_for_test(&queued));
+  EXPECT_EQ(queued, blocker);
+  EXPECT_FALSE(prefill.pop_decode_request_for_test(&queued));
+  server.Stop(0);
+  server.Join();
+}
+
 TEST(DisaggPDSchedulerTest, UnsafeLocalFailureLeasesDecodeReservation) {
   FakeEngine decode_engine(/*num_blocks=*/16,
                            /*block_size=*/2,
@@ -2732,6 +2836,60 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
   EXPECT_TRUE(decode_.reservations_empty());
 }
 
+class HandoffLogLevelTest : public ReservationTest,
+                            public ::testing::WithParamInterface<int> {};
+
+TEST_P(HandoffLogLevelTest, RecordsOneDecodeOutcomePerAttempt) {
+  const int level = GetParam();
+  const auto previous = google::SetVLOGLevel("disagg_pd_scheduler", level);
+  ScopeGuard restore(
+      [previous] { google::SetVLOGLevel("disagg_pd_scheduler", previous); });
+  TerminalLogSink sink;
+  reserve();
+  proto::RequestObservationContext context;
+  context.mutable_correlation()->set_request_uid("uid-1");
+  context.mutable_correlation()->set_attempt_seq(7);
+  const auto receive = [&] {
+    return recv_first_generation(&decode_,
+                                 torch::tensor({1.0f}),
+                                 0,
+                                 0.1,
+                                 0.0,
+                                 "PUSH",
+                                 "rpc-1",
+                                 &context);
+  };
+  EXPECT_TRUE(receive());
+  EXPECT_FALSE(receive());
+  const std::string log = sink.messages();
+  for (const std::string outcome :
+       {"succeeded reason=none", "failed reason=missing_reservation"}) {
+    const std::string marker =
+        "event=pd_handoff phase=decode_first_generation result=" + outcome;
+    const size_t offset = log.find(marker);
+    if (level == 0) {
+      EXPECT_EQ(offset, std::string::npos);
+    } else {
+      ASSERT_NE(offset, std::string::npos) << log;
+      EXPECT_EQ(log.find(marker, offset + 1), std::string::npos);
+      const auto line = log.substr(offset, log.find('\n', offset) - offset);
+      EXPECT_NE(line.find("request_id=req"), std::string::npos);
+      EXPECT_NE(line.find("rpc_attempt_id=rpc-1"), std::string::npos);
+      EXPECT_NE(line.find("request_uid=uid-1 attempt_seq=7"),
+                std::string::npos);
+      EXPECT_NE(line.find("transfer_mode=PUSH"), std::string::npos);
+      EXPECT_NE(line.find("elapsed_us="), std::string::npos);
+    }
+  }
+  std::shared_ptr<Request> queued;
+  ASSERT_TRUE(decode_.pop_decode_request_for_test(&queued));
+  queued->sequences()[0]->reset();
+}
+
+INSTANTIATE_TEST_SUITE_P(Verbosity,
+                         HandoffLogLevelTest,
+                         testing::Values(0, 1, 2));
+
 TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
   auto request = reserve();
   EXPECT_TRUE(recv_first_generation(&decode_, torch::tensor({1.0f})));
@@ -2754,6 +2912,19 @@ TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
 }
 
 TEST(DisaggPDSchedulerTest, FullFirstGenerationQueueRollsBackOnlyTarget) {
+  auto* queue_failures = MULTI_COUNTER_xllm_pd_handoff_attempts_total.get_stats(
+      {"decode_first_generation", "failed", "decode_queue_full"});
+  auto* successes = MULTI_COUNTER_xllm_pd_handoff_attempts_total.get_stats(
+      {"decode_first_generation", "succeeded", "none"});
+  auto* enqueue_latency =
+      MULTI_HISTOGRAM_xllm_pd_handoff_latency_microseconds.get_stats(
+          {"decode_enqueue"});
+  ASSERT_NE(queue_failures, nullptr);
+  ASSERT_NE(successes, nullptr);
+  ASSERT_NE(enqueue_latency, nullptr);
+  const double queue_failures_before = queue_failures->get_value();
+  const double successes_before = successes->get_value();
+  const int64_t enqueue_samples_before = enqueue_latency->count();
   int32_t& queue_capacity =
       SchedulerConfig::get_instance().request_queue_size();
   const int32_t previous_capacity = queue_capacity;
@@ -2816,6 +2987,9 @@ TEST(DisaggPDSchedulerTest, FullFirstGenerationQueueRollsBackOnlyTarget) {
   pool->deallocate(retry.get());
   pool->deallocate(blocker.get());
   EXPECT_EQ(pool->num_used_blocks(), (std::vector<size_t>{0}));
+  EXPECT_DOUBLE_EQ(queue_failures->get_value(), queue_failures_before + 1);
+  EXPECT_DOUBLE_EQ(successes->get_value(), successes_before + 1);
+  EXPECT_EQ(enqueue_latency->count(), enqueue_samples_before + 2);
 }
 
 TEST(DisaggPDSchedulerTest, CancelAfterHandoffUsesSchedulerAndOneTerminal) {
@@ -3292,6 +3466,7 @@ namespace {
 class PositionHandoffChannel final : public google::protobuf::RpcChannel {
  public:
   std::optional<int32_t> delta;
+  std::optional<proto::EngineRequestTrace> prefill_trace;
   void CallMethod(const google::protobuf::MethodDescriptor* method,
                   google::protobuf::RpcController*,
                   const google::protobuf::Message* request,
@@ -3302,6 +3477,9 @@ class PositionHandoffChannel final : public google::protobuf::RpcChannel {
         static_cast<const proto::DisaggGenerationsRequests&>(*request);
     if (handoff.multi_gens(0).has_mrope_position_delta()) {
       delta = handoff.multi_gens(0).mrope_position_delta();
+    }
+    if (handoff.multi_gens(0).has_prefill_engine_trace()) {
+      prefill_trace = handoff.multi_gens(0).prefill_engine_trace();
     }
     static_cast<proto::Status*>(response)->set_ok(true);
     if (done != nullptr) {
@@ -3317,17 +3495,39 @@ TEST(VlmPDMetadataTest, ProductionFirstGenerationSendsNegativeDelta) {
   PositionHandoffChannel channel;
   proto::DisaggPDService_Stub stub(&channel);
   TestDisaggPDScheduler prefill(&engine, options);
-  auto request = make_request({1, 2, 3, 4});
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(3);
+  context.set_return_trace(true);
+  context.mutable_correlation()->set_request_uid("handoff-uid");
+  auto request =
+      make_request({1, 2, 3, 4},
+                   "req",
+                   /*num_sequences=*/1,
+                   "x-request-id",
+                   "x-request-time",
+                   RequestObservationCollector::resolve(
+                       context, nullptr, /*trust_wire_context=*/true));
   request->state().output_func = [](const RequestOutput&) { return true; };
   request->sequences()[0]->set_mrope_position_delta(-9);
   prefill.admit_prefill(request, &stub);
   const auto batches = prefill.prepare();
   ASSERT_FALSE(batches[0].empty());
+  // The fake Engine stages the token without reclaim. Seed the known history
+  // and inspect the production FirstGeneration payload at the mock channel.
+  request->sequences()[0]->record_step(
+      {.batch_id = 17, .tokens = 4, .prefill = true});
   finish_prefill(request->sequences()[0].get());
   prefill.prefill_send_first_generation();
   prefill.wait_prefill_completion();
   ASSERT_TRUE(channel.delta.has_value());
   EXPECT_EQ(*channel.delta, -9);
+  ASSERT_TRUE(channel.prefill_trace.has_value());
+  EXPECT_EQ(channel.prefill_trace->request_uid(), "handoff-uid");
+  EXPECT_TRUE(channel.prefill_trace->prefill().producer_id().starts_with("prefill:"));
+  ASSERT_EQ(channel.prefill_trace->prefill().sequences_size(), 1);
+  ASSERT_EQ(channel.prefill_trace->prefill().sequences(0).steps_size(), 1);
+  EXPECT_EQ(channel.prefill_trace->prefill().sequences(0).steps(0).batch_id(), 17u);
 }
 
 }  // namespace

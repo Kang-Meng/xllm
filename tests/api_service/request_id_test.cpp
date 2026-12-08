@@ -52,9 +52,11 @@ limitations under the License.
 #include "chat.pb.h"
 #include "completion.pb.h"
 #include "core/common/metrics.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/request/request.h"
 #include "core/runtime/xservice_client.h"
 #include "core/util/closure_guard.h"
+#include "core/util/scope_guard.h"
 #include "xllm_service.pb.h"
 #include "xservice.pb.h"
 
@@ -255,6 +257,41 @@ TEST(RequestPayloadTest, HttpAndTypedRpcPreserveBinaryPayload) {
     EXPECT_TRUE(call.request_payload_status().ok());
     EXPECT_EQ(call.take_request_iobuf().to_string(), "1234");
   }
+}
+
+TEST(RequestIdTest, HttpTraceLevelCapAppliesToHeaderAndTerminalTrace) {
+  auto& config = ServiceConfig::get_instance();
+  const auto previous = config.max_trace_level();
+  SCOPE_GUARD([&] { config.max_trace_level(previous); });
+  config.max_trace_level(2);
+  brpc::Controller controller;
+  controller.http_request().SetHeader("X-Trace-Level", "5");
+  controller.http_request().SetHeader("X-Return-Trace", "true");
+  proto::CompletionRequest input;
+  proto::CompletionResponse output;
+  NoopClosure done;
+  CompletionCallForTest call(&controller,
+                             &done,
+                             &input,
+                             &output,
+                             /*use_arena=*/true,
+                             /*is_http_request=*/true);
+  const auto* level = controller.http_response().GetHeader("X-Trace-Level");
+  ASSERT_NE(level, nullptr);
+  EXPECT_EQ(*level, "2");
+  ASSERT_TRUE(call.observation_collector()->context().return_trace());
+  RequestState state;
+  state.prompt_tokens = {1};
+  state.seq_capacity = 8;
+  Request request("capped",
+                  "",
+                  "",
+                  std::move(state),
+                  "",
+                  "",
+                  nullptr,
+                  call.observation_collector());
+  EXPECT_FALSE(request.snapshot_engine_trace().has_value());
 }
 
 TEST(RequestIdTest, HeaderTakesPrecedenceOverBody) {
@@ -1169,7 +1206,7 @@ TEST(RequestMetricsTest, HandoffDoesNotCountAsCompletion) {
   {
     ClosureGuard guard(
         &done,
-        [](void* context) { request_in_metric(context); },
+        [](void* /*unused*/) { request_in_metric("test"); },
         [&controller](void*) { request_out_metric(&controller); });
     CompletionCallForTest call(&controller,
                                guard.release(),
@@ -1196,7 +1233,7 @@ TEST(RequestMetricsTest, EarlyHttpErrorIsNotSuccessful) {
   {
     ClosureGuard guard(
         &done,
-        [](void* context) { request_in_metric(context); },
+        [](void* /*unused*/) { request_in_metric("test"); },
         [&controller](void*) { request_out_metric(&controller); });
     api_service::write_bad_request(&controller, "invalid request");
   }

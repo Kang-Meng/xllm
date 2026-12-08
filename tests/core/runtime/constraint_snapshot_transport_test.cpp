@@ -128,7 +128,7 @@ TEST_F(ConstraintSnapshotTransportTest, PagedHostMirrorsRespectGraphOwnership) {
 }
 #endif
 
-TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV18WithAndWithoutIds) {
+TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV20WithAndWithoutIds) {
   ForwardInput input;
   input.input_params.adapter_ids = {5, 7};
   input.input_params.parallel.dp_prefill_max_num_sequences = 3;
@@ -142,7 +142,7 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV18WithAndWithoutIds) {
     uint64_t tag = 0;
     ASSERT_GE(packed.payload().size(), sizeof(tag));
     std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-    EXPECT_EQ(tag, 0x584C4C4D00000013ULL);
+    EXPECT_EQ(tag, 0x584C4C4D00000014ULL);
     ForwardInput lazy = stage_packed_input_on_cpu(packed);
     lazy.input_params.execution_batch.sequence_instance_ids = {99};
     ForwardInput restored;
@@ -158,8 +158,8 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV18WithAndWithoutIds) {
   }
   proto::PackedForwardInput packed;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
-  constexpr uint64_t kV18Tag = 0x584C4C4D00000012ULL;
-  std::memcpy(packed.mutable_payload()->data(), &kV18Tag, sizeof(kV18Tag));
+  constexpr uint64_t kV19Tag = 0x584C4C4D00000013ULL;
+  std::memcpy(packed.mutable_payload()->data(), &kV19Tag, sizeof(kV19Tag));
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput restored;
   EXPECT_DEATH(detail::unpack_from_input_host_buffer(
@@ -348,7 +348,10 @@ TEST_F(ConstraintSnapshotTransportTest,
   info.mappings.emplace_back(std::move(mapping));
   input.transfer_kv_infos.emplace_back(std::move(info));
   input.sample_sequence_ids = {"descriptor-after-transfer-mappings"};
+  input.input_params.meta.batch_log_producer_id = 0x123456789abcdef0ULL;
   auto expect_mapping = [&](const ForwardInput& restored) {
+    EXPECT_EQ(restored.input_params.meta.batch_log_producer_id,
+              input.input_params.meta.batch_log_producer_id);
     ASSERT_EQ(restored.transfer_kv_infos.size(), 1u);
     const TransferKVInfo& out = restored.transfer_kv_infos.front();
     EXPECT_EQ(out.request_id, "shared-prefix-and-cursor");
@@ -366,7 +369,7 @@ TEST_F(ConstraintSnapshotTransportTest,
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000013ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000014ULL);
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput unpacked;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(

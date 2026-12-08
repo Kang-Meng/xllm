@@ -160,13 +160,13 @@ class FakeEngine final : public Engine {
     return {0};
   }
   bool init() override { return true; }
-  bool pull_kv_blocks(
-      int32_t /*src_dp_size*/,
-      int32_t /*src_dp_rank*/,
-      const std::vector<uint64_t>& /*src_cluster_ids*/,
-      const std::vector<std::string>& /*src_addrs*/,
-      int32_t /*dst_dp_rank*/,
-      const std::vector<KVTransferMapping>& /*mappings*/) override {
+  bool pull_kv_blocks(int32_t /*src_dp_size*/,
+                      int32_t /*src_dp_rank*/,
+                      const std::vector<uint64_t>& /*src_cluster_ids*/,
+                      const std::vector<std::string>& /*src_addrs*/,
+                      int32_t /*dst_dp_rank*/,
+                      const std::vector<KVTransferMapping>& /*mappings*/,
+                      const std::string& rpc_attempt_id) override {
     return pull ? pull() : true;
   }
   std::function<bool()> pull;

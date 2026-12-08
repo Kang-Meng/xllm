@@ -157,6 +157,10 @@ void RequestTiming::update_from_output(TimePoint now) {
   }
   // Several Sequences can commit concurrently. Aggregate the earliest/latest
   // local result event, regardless of lock acquisition order.
+  if (pd_decode_tokens_at_start_ &&
+      (!pd_first_decode_commit_ || now < *pd_first_decode_commit_)) {
+    pd_first_decode_commit_ = now;
+  }
   const TimePoint first_token =
       first_token_ts_.has_value() ? std::min(*first_token_ts_, now) : now;
   last_token_ts_ =
@@ -220,6 +224,17 @@ void RequestTiming::record_pd_decode_start(uint64_t num_generation_tokens,
   pending_output_.store(false, std::memory_order_release);
 }
 
+std::optional<double> RequestTiming::first_token_ready_ms() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pd_imported_ || !arrival_ts_.has_value() ||
+      !first_token_ts_.has_value() || *first_token_ts_ < *arrival_ts_) {
+    return std::nullopt;
+  }
+  return std::chrono::duration<double, std::milli>(*first_token_ts_ -
+                                                   *arrival_ts_)
+      .count();
+}
+
 RequestTimingSnapshot RequestTiming::snapshot(TimePoint now) const {
   std::lock_guard<std::mutex> lock(mutex_);
   RequestTimingSnapshot result;
@@ -228,6 +243,9 @@ RequestTimingSnapshot RequestTiming::snapshot(TimePoint now) const {
   result.pd_handoff_accepted = pd_handoff_accepted_;
   result.pd_imported = pd_imported_;
   result.pd_decode_tokens_at_start = pd_decode_tokens_at_start_;
+  if (generation_events_complete_) {
+    result.pd_first_decode_commit = pd_first_decode_commit_;
+  }
   // Freeze diagnostic partial spans at terminal. A missing end still yields
   // valid=false/partial=true and is never admitted as a complete metric.
   now = finished_ts_.value_or(now);
@@ -286,6 +304,7 @@ void RequestTiming::restore_pd(const RequestTimingSnapshot& upstream) {
   pd_queued_ts_.reset();
   pd_scheduled_ts_.reset();
   pd_decode_tokens_at_start_.reset();
+  pd_first_decode_commit_.reset();
   pd_needs_scheduling_.store(true, std::memory_order_release);
   upstream_queue_ = upstream.queued_time;
   upstream_prefill_ = upstream.prefill_time;

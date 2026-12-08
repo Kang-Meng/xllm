@@ -148,6 +148,7 @@ void EmbeddingServiceImpl::process_async_impl(
   // set is_embeddings and max_tokens = 1 to control engine step once.
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.observation = call->observation_collector();
 
   // TODO only support input_str for now
   auto& input = rpc_request.input();
@@ -195,7 +196,12 @@ void MMEmbeddingServiceImpl::process_async_impl(
   // check if model is supported
   const auto& model = rpc_request.model();
   const Status admission_status = api_service_internal::admit_rpc_request(
-      model, models_, master_->get_rate_limiter());
+      model,
+      models_,
+      master_->get_rate_limiter(),
+      /*supports_lora=*/false,
+      /*num_requests=*/1,
+      call->observation_collector()->context().correlation().request_uid());
   if (!admission_status.ok()) {
     call->finish_with_error(admission_status);
     return;
@@ -207,6 +213,7 @@ void MMEmbeddingServiceImpl::process_async_impl(
   // set is_embeddings and max_tokens = 1 to control engine step once.
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+  request_params.observation = call->observation_collector();
 
   auto& req_messages = rpc_request.messages();
 

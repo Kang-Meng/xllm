@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
+#include <folly/executors/InlineExecutor.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
@@ -45,8 +46,10 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_utils.h"
+#include "core/framework/observability/batch_observation.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/platform/platform.h"
+#include "core/util/verbose_trace_logger.h"
 #include "framework/block/block_utils.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
@@ -68,6 +71,35 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+// The original per-rank futures have completed before this snapshot is read.
+void log_worker_dispatch(const std::vector<Batch>& batch,
+                         uint32_t workers_per_dp,
+                         const std::vector<int64_t>& rank_dispatch_us) {
+  // Same process-local clock as batch_completion.reclaim_ns. Under
+  // overlap the join can precede the original batch's scheduler reclaim.
+  const auto master_join_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  for (size_t dp = 0; dp < batch.size(); ++dp) {
+    if (!batch[dp].selected_for_batch_log()) {
+      continue;
+    }
+    const auto begin = rank_dispatch_us.begin() + dp * workers_per_dp;
+    const auto end = begin + workers_per_dp;
+    const auto slowest = std::max_element(begin, end);
+    XLLM_VERBOSE_TRACE()
+        << "event=batch_worker_dispatch batch_log_producer_id="
+        << batch_log_producer_id() << " batch_id=" << batch[dp].batch_id()
+        << " master_join_ns=" << master_join_ns << " dp_rank=" << dp
+        << " expected_ranks=" << static_cast<uint64_t>(workers_per_dp)
+        << " observed_ranks="
+        << std::count_if(begin, end, [](int64_t us) { return us >= 0; })
+        << " slowest_observed_rank=" << (slowest - rank_dispatch_us.begin())
+        << " max_dispatch_to_ready_us=" << *slowest;
+  }
+}
 
 bool contains_graph_warmup(const std::vector<ForwardInput>& inputs) {
   return std::any_of(
@@ -355,7 +387,8 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
                                const std::vector<uint64_t>& src_cluster_ids,
                                const std::vector<std::string>& src_addrs,
                                const int32_t dst_dp_rank,
-                               const std::vector<KVTransferMapping>& mappings) {
+                               const std::vector<KVTransferMapping>& mappings,
+                               const std::string& rpc_attempt_id) {
   int32_t src_world_size = src_cluster_ids.size();
   int32_t src_tp_size = src_world_size / src_dp_size;
   int32_t dst_world_size = options_.nnodes();
@@ -373,7 +406,8 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
     results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
         src_cluster_ids[src_worker_rank],
         src_addrs[src_worker_rank],
-        mappings));
+        mappings,
+        rpc_attempt_id));
   }
 
   for (bool result : results) {
@@ -597,6 +631,7 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
       << " and actual batch size as " << batch.size() << ".";
 
   auto forward_inputs = prepare_inputs(batch);
+  std::shared_ptr<std::vector<int64_t>> rank_dispatch_us;
   const bool is_graph_warmup = contains_graph_warmup(forward_inputs);
   int64_t dispatched_activation_token = -1;
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
@@ -622,12 +657,43 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
   // Engine sends full global tokens; model-side CP shards inside the worker.
   for (auto worker_rank = 0; worker_rank < worker_clients_num_; ++worker_rank) {
     const int32_t dp_rank = worker_rank / dp_local_size_;
-    futures.emplace_back(worker_clients_[worker_rank]->step_remote_async(
-        forward_inputs[dp_rank]));
+    ForwardInput& input = forward_inputs[dp_rank];
+    if (!batch[dp_rank].selected_for_batch_log()) {
+      futures.emplace_back(
+          worker_clients_[worker_rank]->step_remote_async(input));
+      continue;
+    }
+    // All ranks in a DP group consume the same prepared input. Publish the
+    // producer before handing the first copy to any worker in that group.
+    if (worker_rank % dp_local_size_ == 0) {
+      input.input_params.meta.batch_log_producer_id = batch_log_producer_id();
+    }
+    if (!rank_dispatch_us) {
+      rank_dispatch_us =
+          std::make_shared<std::vector<int64_t>>(worker_clients_num_, -1);
+    }
+    // Timestamp readiness on the completing thread, before collectAll waits
+    // for other ranks. Each callback owns a distinct slot and the storage.
+    const auto start = std::chrono::steady_clock::now();
+    futures.emplace_back(
+        worker_clients_[worker_rank]
+            ->step_remote_async(input)
+            .via(&folly::InlineExecutor::instance())
+            .ensure([rank_dispatch_us, worker_rank, start]() {
+              (*rank_dispatch_us)[worker_rank] =
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+            })
+            .semi());
   }
 
   // wait for the all future to complete
   auto results = folly::collectAll(futures).get();
+
+  if (rank_dispatch_us) {
+    log_worker_dispatch(batch, dp_local_size_, *rank_dispatch_us);
+  }
 
   DCHECK_EQ(dp_size_, worker_clients_num_ / dp_local_size_);
   // Every worker must have produced a value before EPLB consumes all results

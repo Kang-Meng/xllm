@@ -17,9 +17,11 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "observability.pb.h"
 #include "util/threadpool.h"
 
 namespace xllm {
@@ -36,7 +38,8 @@ class AsyncResponseProcessor final {
       const std::optional<InstanceRole>& role,
       bool enable_service_routing,
       bool disable_log_stats,
-      std::function<void(std::shared_ptr<Request>)> cancel_request);
+      std::function<void(std::shared_ptr<Request>)> cancel_request,
+      bool speculative_enabled = false);
   ~AsyncResponseProcessor();
 
   // terminal=false is only a PD Prefill handoff after Decode admission.
@@ -84,6 +87,7 @@ class AsyncResponseProcessor final {
   // Returns false when a terminal response cannot be emitted.
   bool prepare_completed_output(Request& request,
                                 bool terminal,
+                                std::optional<proto::EngineRequestTrace> trace,
                                 ThreadPool* generation_threadpool,
                                 RequestOutput* output);
 
@@ -112,6 +116,7 @@ class AsyncResponseProcessor final {
   bool enable_batch_response_ = false;
 
   bool disable_log_stats_ = false;
+  const bool speculative_enabled_;
 
   std::function<void(std::shared_ptr<Request>)> cancel_request_;
 };

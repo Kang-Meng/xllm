@@ -102,6 +102,10 @@ struct ScheduleBudget {
   // current scheduling round.
   std::vector<size_t> dp_group_token_caps;
   std::vector<size_t> dp_group_token_used;
+  // Independent facts: a round can encounter both constraints as policy
+  // tries different queues or preempts another request.
+  bool candidate_exceeded_budget = false;
+  bool candidate_lacked_blocks = false;
 };
 
 inline bool budget_exhausted(const ScheduleBudget& budget) {

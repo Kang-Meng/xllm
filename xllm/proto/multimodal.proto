@@ -208,9 +208,6 @@ message MMChatRequest {
 
   optional int32 beam_width = 32;
 
-  // Final number of beam results to return. Defaults to beam_width when unset.
-  optional int32 num_return_sequences = 42;
-
   optional bool add_special_tokens = 33;
 
   optional google.protobuf.Struct chat_template_kwargs = 34;
@@ -229,6 +226,9 @@ message MMChatRequest {
 
   // xllm_service rpc addr(ip:rpc_port) that forwards this request.
   optional string source_xservice_addr = 41;
+
+  // Final number of beam results to return. Defaults to beam_width when unset.
+  optional int32 num_return_sequences = 42;
 
   // whether to include stop strings or stop tokens in the output text.
   // default = false

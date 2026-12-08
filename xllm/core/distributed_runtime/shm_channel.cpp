@@ -16,13 +16,14 @@ limitations under the License.
 #include "shm_channel.h"
 
 #include "common/global_flags.h"
+#include "common/metrics.h"
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/execution_config.h"
 #include "util/net.h"
+#include "util/timer.h"
 
 namespace xllm {
-
 ShmChannel::ShmChannel(int dp_group,
                        int rank,
                        bool is_driver,
@@ -54,7 +55,11 @@ ShmChannel::ShmChannel(int dp_group,
 
 bool ShmChannel::execute_model_with_shm(const ForwardInput& input,
                                         RawForwardOutput& raw_output) {
+  Timer dispatch_timer;
   if (is_driver_) {
+    // Only the driver rank actually writes a fresh input this dispatch;
+    // other ranks in the same group block on the same output below without
+    // re-writing, so counting input size per-rank here would overcount.
     bool use_shm_ret = input_shm_manager_->input_write(input);
     if (!use_shm_ret) {
       input_shm_manager_->cancel();
@@ -66,6 +71,7 @@ bool ShmChannel::execute_model_with_shm(const ForwardInput& input,
           << "Worker SHM input write failed; cancelling the worker group";
       return false;
     }
+    observe_dispatch_input_metrics(input, "shm");
   }
   const bool success = output_shm_manager_->raw_output_read(
       raw_output,
@@ -79,6 +85,12 @@ bool ShmChannel::execute_model_with_shm(const ForwardInput& input,
     HealthCheckManager::instance().report_worker_failure(
         brpc::ERPCTIMEDOUT, "Worker SHM execution timed out");
   }
+  // Recorded for every rank, success or timeout -- a slow/stuck straggler
+  // rank is exactly what per-rank latency is for.
+  MULTI_HISTOGRAM_OBSERVE(worker_dispatch_latency_microseconds,
+                          "shm",
+                          static_cast<int64_t>(
+                              dispatch_timer.elapsed_microseconds()));
   return success;
 }
 

@@ -31,6 +31,7 @@ limitations under the License.
 #include <utility>
 
 #include "common/global_flags.h"
+#include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/health_check_manager.h"
 #include "core/framework/config/execution_config.h"
@@ -320,11 +321,12 @@ bool CommChannel::estimate_kv_cache_capacity(int64_t& available_memory,
   return true;
 }
 
-bool CommChannel::pull_kv_blocks(
-    const uint64_t src_cluster_id,
-    const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+bool CommChannel::pull_kv_blocks(const uint64_t src_cluster_id,
+                                 const std::string& src_addr,
+                                 const std::vector<KVTransferMapping>& mappings,
+                                 const std::string& rpc_attempt_id) {
   proto::PullKVCacheRequest request;
+  request.set_rpc_attempt_id(rpc_attempt_id);
   request.set_cluster_id(src_cluster_id);
   request.set_addr(src_addr);
 
@@ -684,6 +686,21 @@ bool CommChannel::get_active_activation_memory_async(
   return true;
 }
 
+void CommChannel::observe_dispatch_input_metrics(const ForwardInput& input,
+                                                 const char* transport) {
+  const int64_t token_count =
+      input.token_ids.defined() ? input.token_ids.numel() : 0;
+  // This is sequence context already represented by KV, regardless of its
+  // source. Keep the published metric name for existing consumers.
+  int64_t kv_context_tokens = 0;
+  for (int32_t count : input.input_params.attention.host.kv_cache_tokens_nums) {
+    kv_context_tokens += count;
+  }
+  MULTI_HISTOGRAM_OBSERVE(worker_dispatch_token_count, transport, token_count);
+  MULTI_HISTOGRAM_OBSERVE(
+      worker_dispatch_kv_cache_hit_tokens, transport, kv_context_tokens);
+}
+
 bool CommChannel::execute_model_with_brpc(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
@@ -694,6 +711,7 @@ bool CommChannel::execute_model_with_brpc(
     promise.setValue(std::optional<RawForwardOutput>(std::nullopt));
     return false;
   }
+  observe_dispatch_input_metrics(input, "brpc");
 
   auto done = new ExecuteModelClosure();
   done->cntl.set_timeout_ms(
@@ -707,6 +725,12 @@ bool CommChannel::execute_model_with_brpc(
 
 void ExecuteModelClosure::Run() {
   std::unique_ptr<ExecuteModelClosure> self_guard(this);
+  // Recorded for both outcomes below -- a slow failure is still a dispatch
+  // latency worth seeing, same reasoning as the shm path.
+  MULTI_HISTOGRAM_OBSERVE(
+      worker_dispatch_latency_microseconds,
+      "brpc",
+      static_cast<int64_t>(dispatch_timer.elapsed_microseconds()));
 
   if (cntl.Failed()) {
     LOG(ERROR) << "Execute_model_async failed. Error code : "

@@ -943,6 +943,8 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     }
   }
 
+  budget.candidate_exceeded_budget |= budget_exhausted;
+  budget.candidate_lacked_blocks |= blocks_exhausted;
   // Handle unschedulable head request.
   handle_unschedulable_head(
       queue, state, finished, budget_exhausted, blocks_exhausted);
@@ -1522,7 +1524,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
             continue;
           }
           state.kv_cache_manager->deallocate(request.get());
-          request->set_preempted();
+          request->set_preempted(PreemptionReason::BEAM_ALLOCATE_FAILED);
           mark_dp_waiting(request, state);
           state.prefill_queue.push(request);
           continue;
@@ -1645,6 +1647,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
       continue;
     }
 
+    budget.candidate_exceeded_budget |= !has_enough_budget;
+    budget.candidate_lacked_blocks |= !has_enough_blocks;
     // Budget exhausted: partial schedule or fail.
     if (!has_enough_budget) {
       // handle_abnormal_decode_request commits a partial schedule when
@@ -1792,7 +1796,9 @@ void SchedulerPolicy::enqueue_decode_restore(
     clear_mtp_bootstrap(request.get(), state);
   }
   state.kv_cache_manager->deallocate(request.get());
-  request->set_preempted();
+  // Both destinations below (decode_restore_waiting and the prefill_queue
+  // recompute fallback) are KV-pressure outcomes of the same decision.
+  request->set_preempted(PreemptionReason::KV_CAPACITY);
   mark_dp_waiting(request, state);
   if (should_wait) {
     DecodeRestoreEntry entry{request, absl::Now()};

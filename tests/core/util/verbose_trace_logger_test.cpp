@@ -37,6 +37,7 @@ TEST(VerboseTraceLoggerTest, FlushesQueuedEntryOnShutdown) {
                     log_path.string(),
                     /*max_size_mb=*/1,
                     /*max_files=*/1);
+  EXPECT_FALSE(logger.take_batch_log_slot());
   logger.log("event=test_entry");
   logger.shutdown();
 
@@ -47,6 +48,34 @@ TEST(VerboseTraceLoggerTest, FlushesQueuedEntryOnShutdown) {
 
   log_file.close();
   std::filesystem::remove(log_path, ec);
+}
+
+TEST(VerboseTraceLoggerTest, LimitsPhysicalBatchesAndRotatesIncludingActive) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("xllm_batch_rotation_" + std::to_string(getpid()));
+  std::filesystem::create_directory(path);
+  auto& logger = VerboseTraceLogger::get_instance();
+  logger.initialize(true, (path / "trace.log").string(), 1, 2, 1);
+  EXPECT_TRUE(logger.take_batch_log_slot());
+  EXPECT_FALSE(logger.take_batch_log_slot());
+  // Force three rotations and verify the active writer still accepts entries.
+  const std::string entry(600 * 1024, 'x');
+  for (int32_t i = 0; i < 4; ++i) {
+    logger.log(entry);
+  }
+  logger.log("last-entry");
+  logger.shutdown();
+  EXPECT_TRUE(std::filesystem::exists(path / "trace.1.log"));
+  EXPECT_FALSE(std::filesystem::exists(path / "trace.2.log"));
+  std::ifstream active(path / "trace.log");
+  std::string line;
+  std::getline(active, line);
+  std::getline(active, line);
+  EXPECT_NE(line.find("last-entry"), std::string::npos);
+  active.close();
+  std::filesystem::remove(path / "trace.log");
+  std::filesystem::remove(path / "trace.1.log");
+  std::filesystem::remove(path);
 }
 
 TEST(VerboseTraceLogPathTest, SingleRankPreservesConfiguredPath) {

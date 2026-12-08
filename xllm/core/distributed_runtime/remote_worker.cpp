@@ -113,8 +113,10 @@ std::tuple<int64_t, int64_t> RemoteWorker::estimate_kv_cache_capacity() {
 bool RemoteWorker::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-  return channel_->pull_kv_blocks(src_cluster_id, src_addr, mappings);
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
+  return channel_->pull_kv_blocks(
+      src_cluster_id, src_addr, mappings, rpc_attempt_id);
 }
 
 ForwardInput RemoteWorker::prepare_inputs(Batch& batch) {
@@ -202,15 +204,18 @@ CacheAllocation RemoteWorker::allocate_kv_cache(const CacheBlockCounts& hbm) {
 folly::SemiFuture<bool> RemoteWorker::pull_kv_blocks_async(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
                         src_cluster_id,
                         src_addr,
                         mappings,
+                        rpc_attempt_id,
                         promise = std::move(promise)]() mutable {
-    if (!channel_->pull_kv_blocks(src_cluster_id, src_addr, mappings)) {
+    if (!channel_->pull_kv_blocks(
+            src_cluster_id, src_addr, mappings, rpc_attempt_id)) {
       LOG(ERROR) << "PullKVCache failed";
       promise.setValue(false);
     } else {

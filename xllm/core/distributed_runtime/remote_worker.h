@@ -73,7 +73,8 @@ class RemoteWorker : public WorkerClient {
   // P2P link for weight transfer
   bool pull_kv_blocks(const uint64_t src_cluster_id,
                       const std::string& src_addr,
-                      const std::vector<KVTransferMapping>& mappings) override;
+                      const std::vector<KVTransferMapping>& mappings,
+                      const std::string& rpc_attempt_id = {}) override;
 
   // prepare input request
   ForwardInput prepare_inputs(Batch& batch) override;
@@ -94,7 +95,8 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,
-      const std::vector<KVTransferMapping>& mappings) override;
+      const std::vector<KVTransferMapping>& mappings,
+      const std::string& rpc_attempt_id = {}) override;
 
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info) override;

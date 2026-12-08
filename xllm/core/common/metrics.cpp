@@ -224,6 +224,33 @@ DEFINE_COUNTER(store_prefetch_worker_probed_present_units_total,
 DEFINE_COUNTER(allocate_blocks_latency_seconds,
                "Latency of blocks allocation in seconds");
 
+DEFINE_MULTI_HISTOGRAM(
+    pd_kv_first_submit_wait_microseconds,
+    "direction",
+    "Local worker wait to first Mooncake submission per submitted operation");
+DEFINE_MULTI_HISTOGRAM(pd_kv_submit_span_microseconds,
+                       "direction",
+                       "First submission through last submission end per "
+                       "worker and target, including gaps");
+DEFINE_MULTI_HISTOGRAM(
+    worker_dispatch_latency_microseconds,
+    "transport",
+    "Latency of one Scheduler->Worker model-execution dispatch "
+    "(shm: full blocking round trip; brpc: issue to response callback), "
+    "per transport");
+DEFINE_MULTI_HISTOGRAM(
+    worker_dispatch_token_count,
+    "transport",
+    "Input tokens per physical dispatch (one bRPC request or one SHM input "
+    "published by a driver); multiple workers may receive the same DP input");
+DEFINE_MULTI_HISTOGRAM(
+    worker_dispatch_kv_cache_hit_tokens,
+    "transport",
+    "KV context tokens referenced per physical dispatch, including tokens "
+    "computed earlier by the same request; use "
+    "sequence_prefix_cache_hit_tokens "
+    "for prefix-cache reuse");
+
 namespace {
 
 std::mutex prefix_cache_hit_metrics_mutex;
@@ -451,6 +478,13 @@ DEFINE_MULTI_HISTOGRAM(xllm_pd_request_tpot_microseconds,
                        "role",
                        "PD local Decode duration per newly committed local "
                        "token in microseconds; received tokens excluded");
+DEFINE_MULTI_HISTOGRAM(xllm_pd_handoff_latency_microseconds,
+                       "phase",
+                       "Role-local P/D handoff stage duration in microseconds");
+bvar::MultiDimension<bvar::Adder<double>>
+    MULTI_COUNTER_xllm_pd_handoff_attempts_total(
+        "xllm_pd_handoff_attempts_total",
+        {"phase", "result", "reason"});
 bvar::MultiDimension<bvar::Adder<int64_t>>
     MULTI_COUNTER_xllm_request_phase_skipped_total(
         "xllm_request_phase_skipped_total",
@@ -471,8 +505,9 @@ DEFINE_HISTOGRAM(end_2_end_latency_milliseconds,
                  "Histogram of end to end latency in milliseconds");
 
 // xllm service metrics
-DEFINE_COUNTER(server_request_in_total,
-               "Total number of request that server received");
+DEFINE_MULTI_COUNTER(server_request_in_total,
+                     "service",
+                     "Total number of requests received, by endpoint");
 
 DEFINE_COUNTER(server_request_total_ok,
                "Total number of ok request that server processed");
@@ -564,6 +599,76 @@ DEFINE_MULTI_HISTOGRAM(
     decode_active_activation_size_in_kilobytes,
     "dp_rank",
     "Active activation size in kilobytes per dp rank during decode phase");
+DEFINE_MULTI_HISTOGRAM(
+    prefill_step_token_count,
+    "dp_rank",
+    "Context (prefill/chunked-prefill) tokens actually computed this "
+    "scheduling step, per dp rank");
+DEFINE_MULTI_HISTOGRAM(
+    decode_step_token_count,
+    "dp_rank",
+    "Decode tokens actually computed this scheduling step, per dp rank");
+DEFINE_MULTI_HISTOGRAM(batch_sequence_count,
+                       "dp_rank",
+                       "Sequences in one dp-rank batch dispatched this step");
+DEFINE_MULTI_HISTOGRAM(batch_request_count,
+                       "dp_rank",
+                       "Distinct requests in one dp-rank batch this step");
+DEFINE_MULTI_HISTOGRAM(
+    batch_step_milliseconds,
+    "dp_rank",
+    "Synchronous path only: wall time of one engine_->step() call, which "
+    "blocks until the forward pass and result application complete. Emitted "
+    "only when schedule overlap is disabled. Not comparable with "
+    "batch_step_interval_milliseconds.");
+DEFINE_MULTI_HISTOGRAM(
+    batch_step_interval_milliseconds,
+    "dp_rank",
+    "Schedule-overlap path only: dispatch->reclaim pipeline period for one "
+    "batch, from accounting time through submission of the next step's batch "
+    "until this batch's result is reclaimed. Includes the next step's "
+    "scheduling work, so it is a step period, not a forward cost. Not "
+    "comparable with batch_step_milliseconds.");
+DEFINE_MULTI_HISTOGRAM(
+    sequence_prefix_cache_hit_tokens,
+    "dp_rank",
+    "Per-sequence prefix cache hit tokens, sampled once at the sequence's "
+    "first dispatch. Reused work, not part of the step's computed tokens.");
+DEFINE_MULTI_COUNTER(requeue_total,
+                     "reason",
+                     "Sequences re-scheduled after preemption, by reason");
+DEFINE_MULTI_COUNTER(
+    request_observation_debug_level_total,
+    "debug_level",
+    "API ingresses by effective observation level (label 3 includes higher "
+    "levels; internal P/D handoffs are excluded)");
+
+void xllm::observe_pd_handoff_latency(const char* phase, int64_t elapsed_us) {
+  MULTI_HISTOGRAM_OBSERVE(
+      xllm_pd_handoff_latency_microseconds, phase, elapsed_us);
+}
+
+void xllm::record_pd_handoff_result(const char* phase,
+                                    const char* result,
+                                    const char* reason) {
+  auto* count = MULTI_COUNTER_xllm_pd_handoff_attempts_total.get_stats(
+      {phase, result, reason});
+  if (count != nullptr) {
+    *count << 1;
+  }
+}
+
+void xllm::record_request_observation_debug_level(uint32_t debug_level) {
+  constexpr uint32_t kStepDetailLevel = 3;
+  constexpr const char* kLevelLabels[] = {"0", "1", "2", "3"};
+  MULTI_COUNTER_ADD(request_observation_debug_level_total,
+                    kLevelLabels[std::min(debug_level, kStepDetailLevel)],
+                    1);
+}
+
+DEFINE_COUNTER(recompute_tokens_total,
+               "Tokens recomputed by sequences whose prefill restarted from an "
+               "empty KV cache (extra work, not user input)");
 
 DEFINE_COUNTER(engine_heartbeat_total,
                "Total Native Engine heartbeat attempts");

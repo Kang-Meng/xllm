@@ -16,6 +16,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/mooncake_transfer_engine.h"
 
 #include <brpc/controller.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 
 #include "tests/core/common/scoped_environment_variable.h"
@@ -54,6 +55,7 @@ limitations under the License.
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "util/net.h"
+#include "util/scope_guard.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -61,6 +63,24 @@ namespace xllm {
 namespace {
 
 constexpr size_t kScaleBlockBytes = 96 * sizeof(float);
+
+TEST(MooncakeByteRegionBatchesTest, CountsOnlyRetiredBytesAcrossSubmissions) {
+  MooncakeTransferEngine::MoveObservation observed;
+  const auto start = observed.started;
+  const auto tick = std::chrono::microseconds(1);
+  std::vector<mooncake::TransferRequest> entries(2);
+  entries[0].length = 31;
+  entries[1].length = 17;
+  observed.finish_batch(start + tick, start + 3 * tick, entries, nullptr);
+  observed.finish_batch(
+      start + 8 * tick, start + 9 * tick, entries, "completion");
+  ASSERT_TRUE(observed.first_submit);
+  EXPECT_EQ(*observed.first_submit, start + tick);
+  EXPECT_EQ(observed.submitted_time, 3 * tick);
+  EXPECT_EQ(observed.last_submission_end - *observed.first_submit, 8 * tick);
+  EXPECT_EQ(observed.completed_bytes, 48u);
+  EXPECT_STREQ(observed.failure_stage, "completion");
+}
 
 TEST(MooncakeByteRegionBatchesTest, CoversMixedPlacementsWithoutGaps) {
   mooncake_detail::ByteRegionBatches batches(/*separate_placements=*/true);
@@ -231,7 +251,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
 
   bool move_memory_groups(const std::string& remote_addr,
                           const std::vector<BufferTransferMapping>& mappings,
-                          MoveOpcode opcode) override {
+                          MoveOpcode opcode,
+                          MoveObservation* = nullptr) override {
     move_calls.emplace_back(MoveCall{remote_addr, mappings, opcode});
     return move_result;
   }
@@ -239,7 +260,8 @@ class RecordingMooncakeTransferEngine final : public MooncakeTransferEngine {
   bool move_memory_regions(const std::string& remote_addr,
                            const std::vector<ByteRegion>& /*regions*/,
                            MoveOpcode opcode,
-                           bool* unsafe = nullptr) override {
+                           bool* unsafe = nullptr,
+                           MoveObservation* = nullptr) override {
     move_calls.emplace_back(MoveCall{remote_addr, {}, opcode});
     if (unsafe != nullptr) {
       *unsafe = move_unsafe;
@@ -651,8 +673,16 @@ TEST(MooncakeTransferEngineTest,
   EXPECT_FALSE(transfer.register_memory({}, {}, {}));
   ByteRegion region;
   region.length = 1;
-  EXPECT_FALSE(transfer.move_memory_regions(
-      "127.0.0.1:5001", {region}, MooncakeTransferEngine::MoveOpcode::WRITE));
+  MooncakeTransferEngine::MoveObservation obs;
+  EXPECT_FALSE(
+      transfer.move_memory_regions("127.0.0.1:5001",
+                                   {region},
+                                   MooncakeTransferEngine::MoveOpcode::WRITE,
+                                   nullptr,
+                                   &obs));
+  EXPECT_FALSE(obs.first_submit);
+  EXPECT_EQ(obs.completed_bytes, 0u);
+  EXPECT_STREQ(obs.failure_stage, "prepare");
 }
 
 TEST(MooncakeTransferEngineTest, LinksAllPcpSourcesWithOneActiveOwner) {
@@ -785,15 +815,27 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                           torch::Device(torch::kCPU),
                                           /*model_type=*/"test",
                                           std::move(engine));
-  const TransferKVInfo info = make_info(/*dst_dp_size=*/1,
-                                        /*dst_tp_size=*/4,
-                                        /*dst_dp_rank=*/0);
+  TransferKVInfo info = make_info(/*dst_dp_size=*/1,
+                                  /*dst_tp_size=*/4,
+                                  /*dst_dp_rank=*/0);
   const ParallelArgs parallel_args = make_args(/*rank=*/0,
                                                /*world_size=*/2,
                                                /*dp_size=*/1);
   std::unordered_map<std::string, KVCacheTransfer::KVCacheInfo> merged_kv_infos;
 
-  transfer.merge_kv_blocks(merged_kv_infos, {info}, parallel_args);
+  info.request_id = "request-a";
+  info.reservation_id = "reservation-a";
+  auto second = info;
+  second.request_id = "request-b";
+  second.reservation_id = "reservation-b";
+  transfer.merge_kv_blocks(
+      merged_kv_infos, {info, second, info}, parallel_args);
+  for (const auto& [key, merged] : merged_kv_infos) {
+    EXPECT_EQ(merged.request_ids,
+              (std::vector<std::string>{"request-a", "request-b"}));
+    EXPECT_EQ(merged.reservation_ids,
+              (std::vector<std::string>{"reservation-a", "reservation-b"}));
+  }
 
   ASSERT_EQ(merged_kv_infos.size(), 4U);
   EXPECT_NE(merged_kv_infos.find("100_addr_0"), merged_kv_infos.end());
@@ -2812,8 +2854,15 @@ TEST(MooncakeKVCacheTransferDefaultTest, PullRejectsInvalidMappings) {
   mismatched.group_id = cache_group_id(BlockType::KV);
   mismatched.local_ids = {1, 2};
   mismatched.remote_ids = {11};
-  EXPECT_FALSE(
-      transfer.pull_kv_blocks(/*src_cluster_id=*/1, "remote", {mismatched}));
+  const bool previous = FLAGS_logtostderr;
+  SCOPE_GUARD([&] { FLAGS_logtostderr = previous; });
+  FLAGS_logtostderr = true;
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(transfer.pull_kv_blocks(
+      /*src_cluster_id=*/1, "remote addr", {mismatched}, "rpc, 1"));
+  const std::string logs = testing::internal::GetCapturedStderr();
+  EXPECT_NE(logs.find(R"(peer=remote\040addr rpc_attempt_id=rpc\054\0401 )"),
+            std::string::npos);
 
   KVTransferMapping duplicate;
   duplicate.group_id = cache_group_id(BlockType::KV);
@@ -3007,11 +3056,34 @@ TEST(MooncakeKVCacheTransferDefaultTest,
         completion.set_value(success);
       });
 
-  folly::SemiFuture<std::vector<KVTransferTaskResult>> future =
-      transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
-  EXPECT_FALSE(std::move(future).get().empty());
+  std::vector<TransferKVInfo> infos(9, info);
+  for (size_t i = 0; i < infos.size(); ++i) {
+    infos[i].request_id = "req," + std::to_string(i);
+    infos[i].reservation_id = "res " + std::to_string(i);
+  }
+  testing::internal::CaptureStderr();
+  auto future = transfer.push_kv_blocks_async(
+      infos, parallel_args, synchronizer, /*is_spec_draft=*/false);
+  const auto failures = std::move(future).get();
   EXPECT_TRUE(completion.get_future().get());
+  const std::string logs = testing::internal::GetCapturedStderr();
+  ASSERT_EQ(failures.size(), 1U);
+  EXPECT_EQ(failures.front().request_ids.size(), infos.size());
+  const std::string event = "event=pd_kv_transfer mode=PUSH result=failed";
+  const size_t first = logs.find(event);
+  ASSERT_NE(first, std::string::npos);
+  const size_t second = logs.find(event, first + event.size());
+  ASSERT_NE(second, std::string::npos);
+  EXPECT_EQ(logs.find(event, second + event.size()), std::string::npos);
+  EXPECT_NE(
+      logs.substr(first, second - first)
+          .find(
+              R"(entry_count=8 total_entries=9 request_ids=req\0540,req\0541)"),
+      std::string::npos);
+  EXPECT_NE(
+      logs.substr(second).find(
+          R"(entry_count=1 total_entries=9 request_ids=req\0548 reservation_ids=res\0408)"),
+      std::string::npos);
   EXPECT_TRUE(engine_observer->move_calls.empty());
 }
 
@@ -3581,6 +3653,8 @@ TEST(MooncakeKVCacheTransferDefaultTest,
   KVCacheTransfer::KVCacheInfo info;
   info.dst_cluster_id = 1;
   info.dst_addr = "remote";
+  info.request_ids = {"id,1", "id 2"};
+  info.reservation_ids = {"", "r,2"};
   info.mappings.emplace_back(std::move(mapping));
   std::unordered_map<std::string, KVCacheTransfer::KVCacheInfo> merged_infos;
   merged_infos.emplace("remote", std::move(info));
@@ -3588,6 +3662,10 @@ TEST(MooncakeKVCacheTransferDefaultTest,
       std::make_shared<KVPushSynchronizerImpl>(/*num_layers=*/1);
   synchronizer->abort();
 
+  const bool previous = FLAGS_logtostderr;
+  SCOPE_GUARD([&] { FLAGS_logtostderr = previous; });
+  FLAGS_logtostderr = true;
+  testing::internal::CaptureStderr();
   EXPECT_FALSE(transfer
                    .push_kv_blocks(merged_infos,
                                    synchronizer,
@@ -3595,6 +3673,9 @@ TEST(MooncakeKVCacheTransferDefaultTest,
                                    /*kv_split_rank=*/0,
                                    /*kv_split_size=*/1)
                    .empty());
+  const std::string logs = testing::internal::GetCapturedStderr();
+  EXPECT_NE(logs.find(R"(request_ids=id\0541,id\0402 )"), std::string::npos);
+  EXPECT_NE(logs.find(R"(reservation_ids=,r\0542 )"), std::string::npos);
   EXPECT_TRUE(engine_observer->move_calls.empty());
 }
 

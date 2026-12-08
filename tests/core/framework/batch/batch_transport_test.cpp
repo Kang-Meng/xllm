@@ -115,13 +115,14 @@ void expect_media_transport(const ForwardInput& restored) {
 }
 
 TEST(BatchTransportTest, PackedMediaIdentity) {
-  const ForwardInput input = make_media_transport_input();
+  ForwardInput input = make_media_transport_input();
+  input.input_params.meta.batch_log_producer_id = 0xfedcba9876543210ULL;
   proto::PackedForwardInput packed;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000013ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000014ULL);
   proto::ForwardInput envelope;
   *envelope.mutable_packed_input() = packed;
   proto::ForwardInput received;
@@ -137,13 +138,18 @@ TEST(BatchTransportTest, PackedMediaIdentity) {
       torch::kFloat32,
       restored,
       /*materialize_device_buffer=*/false));
+  EXPECT_EQ(restored.input_params.meta.batch_log_producer_id,
+            input.input_params.meta.batch_log_producer_id);
   expect_media_transport(restored);
   EXPECT_TRUE(torch::equal(restored.host_token_ids(), input.token_ids));
 }
 
 TEST(BatchTransportTest, SharedMediaIdentity) {
-  const ForwardInput input = make_media_transport_input();
+  ForwardInput input = make_media_transport_input();
+  const uint64_t unsampled_size = ForwardSharedMemoryManager::input_size(input);
+  input.input_params.meta.batch_log_producer_id = 0xfedcba9876543210ULL;
   const uint64_t size = ForwardSharedMemoryManager::input_size(input);
+  EXPECT_EQ(size, unsampled_size);
   proto::PackedForwardInput packed;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
   EXPECT_EQ(
@@ -161,6 +167,8 @@ TEST(BatchTransportTest, SharedMediaIdentity) {
       restored,
       torch::Device(torch::kCPU),
       InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
+  EXPECT_EQ(restored.input_params.meta.batch_log_producer_id,
+            input.input_params.meta.batch_log_producer_id);
   expect_media_transport(restored);
   // The production layout selects one representation for the whole batch.
   // Exercise the dict representation in a separate message on this channel.
@@ -172,6 +180,7 @@ TEST(BatchTransportTest, SharedMediaIdentity) {
       restored,
       torch::Device(torch::kCPU),
       InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
+  EXPECT_EQ(restored.input_params.meta.batch_log_producer_id, 0u);
   const auto& dict_requests =
       restored.input_params.multimodal.mm_data.mm_data_vec();
   ASSERT_EQ(dict_requests.size(), 1u);

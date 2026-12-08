@@ -20,8 +20,9 @@ package xllm.proto;
 option cc_generic_services = true;
 
 import "common.proto";
-import "tensor.proto";
 import "multimodal.proto";
+import "observability.proto";
+import "tensor.proto";
 
 message ClusterInfos {
   repeated uint64 cluster_ids = 1;
@@ -37,6 +38,8 @@ message DisaggRequests {
   string prefill_name = 1;
   repeated DisaggRequest reqs = 2;
   ClusterInfos cluster_infos = 3;
+  // Correlation shared by the entire AddNewRequests RPC.
+  optional RpcObservationContext rpc_context = 4;
 }
 
 message StopSequence {
@@ -104,9 +107,11 @@ message DisaggRequest {
   string grammar_source = 45;
   bool grammar_strict = 46;
 
+  // Forward the originating request context to Decode when available.
+  optional RequestObservationContext observation_context = 47;
+
   // Tensor-free media identity and prompt-relative spans. Absence means text.
   optional MMDataEntry mm_data = 51;
-
 }
 
 // response for DisaggRequests from decode instance.
@@ -246,10 +251,14 @@ message DisaggStreamGeneration {
   OutputUsage usage = 5;
   bool finished = 6;
   bool finished_on_prefill_instance = 7;
+  // Request correlation for this output item.
+  optional GenerationObservation generation_observation = 8;
 }
 
 message DisaggStreamGenerations {
   repeated DisaggStreamGeneration gens = 1;
+  // Correlation for the entire Generations RPC.
+  optional RpcObservationContext rpc_context = 2;
 }
 
 message StatusSet {
@@ -309,10 +318,16 @@ message DisaggGenerationsRequest {
   optional uint64 confirmed_upstream_output_tokens = 23;
   // Required for metadata-only VLM Decode; zero is a valid explicit delta.
   optional int32 mrope_position_delta = 25;
+  // Request context forwarded from Prefill to Decode.
+  optional RequestObservationContext observation_context = 26;
+  // Bounded Prefill snapshot, present only for a request opting into return.
+  EngineRequestTrace prefill_engine_trace = 27;
 }
 
 message DisaggGenerationsRequests {
   repeated DisaggGenerationsRequest multi_gens = 1;
+  // Correlation shared by all items in this FirstGeneration RPC batch.
+  optional RpcObservationContext rpc_context = 2;
 }
 
 message InstanceClusterInfo {

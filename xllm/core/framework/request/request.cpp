@@ -16,6 +16,7 @@ limitations under the License.
 
 #include "core/framework/request/request.h"
 
+#include <absl/strings/ascii.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <glog/logging.h>
@@ -33,9 +34,12 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/call.h"
+#include "core/common/instance_name.h"
 #include "core/common/metrics.h"
+#include "core/framework/observability/batch_observation.h"
 #include "core/framework/request/sequence.h"
 #include "core/util/env_var.h"
+#include "core/util/log_field.h"
 #include "core/util/timer.h"
 
 namespace xllm {
@@ -222,19 +226,22 @@ void observe_request_pd_prefill_metrics(const RequestTimingSnapshot& snapshot,
           exclusion);
 }
 
-Request::Request(const std::string& request_id,
-                 const std::string& x_request_id,
-                 const std::string& x_request_time,
-                 RequestState state,
-                 const std::string& service_request_id,
-                 const std::string& source_xservice_addr,
-                 RateLimiter* rate_limiter)
+Request::Request(
+    const std::string& request_id,
+    const std::string& x_request_id,
+    const std::string& x_request_time,
+    RequestState state,
+    const std::string& service_request_id,
+    const std::string& source_xservice_addr,
+    RateLimiter* rate_limiter,
+    std::shared_ptr<RequestObservationCollector> observation_collector)
     : RequestBase(request_id,
                   x_request_id,
                   x_request_time,
                   service_request_id,
                   source_xservice_addr,
-                  rate_limiter),
+                  rate_limiter,
+                  std::move(observation_collector)),
       state_(std::move(state)) {
   if (!state_.timing) {
     state_.timing = std::make_shared<RequestTiming>();
@@ -625,6 +632,28 @@ RequestTerminalOutcome Request::claim_terminal_outcome(
   return outcome;
 }
 
+namespace {
+
+// The Collector formats its local aggregate. The terminal log adds correlation
+// presence and marks the dispatch-time coverage visible to log consumers.
+void log_request_observation_summary(
+    const std::string& request_id,
+    const RequestObservationCollector& collector,
+    const RequestTimingSnapshot& timing,
+    const SequenceScheduleSummary& schedule) {
+  const proto::RequestCorrelation& correlation =
+      collector.context().correlation();
+  VLOG(2) << collector.format_summary(timing, schedule)
+          << ", request_id: " << encode_log_field(request_id)
+          << ", batch_attribution_scope: observed_steps"
+          << (correlation.has_attempt_seq()
+                  ? ", attempt_seq: " +
+                        std::to_string(correlation.attempt_seq())
+                  : "");
+}
+
+}  // namespace
+
 void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
                                      const Status& status,
                                      double total_latency) {
@@ -643,6 +672,107 @@ void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
             << ", outcome: " << outcome_name
             << ", status_code: " << static_cast<int32_t>(logged_status.code())
             << optional_field(", x-request-time: ", x_request_time_);
+  if (VLOG_IS_ON(1) && observation_context()) {
+    const auto& ids = observation_context()->correlation();
+    VLOG(1) << "event=request_finished request_uid=" << ids.request_uid()
+            << " request_id=" << request_id_
+            << (ids.has_attempt_seq()
+                    ? " attempt_seq=" + std::to_string(ids.attempt_seq())
+                    : "")
+            << " stream=" << state_.stream
+            << " elapsed_ms=" << total_latency * 1000;
+  }
+  if (VLOG_IS_ON(2) && observation_collector_ != nullptr) {
+    // Sum per-sequence dispatch counts; a batch can contain multiple siblings.
+    SequenceScheduleSummary schedule;
+    schedule.preemptions = num_preemptions();
+    uint64_t steps_min = std::numeric_limits<uint64_t>::max();
+    // Bounded detail dump: at most kTerminalDumpSequences sequences and
+    // kTerminalDumpSteps steps each, so the terminal line stays readable.
+    constexpr size_t kTerminalDumpSequences = 4;
+    constexpr size_t kTerminalDumpSteps = 8;
+    size_t sequence_index = 0;
+    for (const auto& seq : sequences()) {
+      if (seq == nullptr) {
+        continue;
+      }
+      const uint64_t steps = seq->num_scheduled();
+      ++schedule.sequence_count;
+      schedule.steps_total += steps;
+      schedule.steps_max = std::max(schedule.steps_max, steps);
+      steps_min = std::min(steps_min, steps);
+      schedule.steps_prefill += seq->num_scheduled_prefill();
+      schedule.steps_chunked_prefill += seq->num_scheduled_chunked_prefill();
+      schedule.steps_decode += seq->num_scheduled_decode();
+      schedule.reschedules += seq->num_rescheduled();
+      schedule.reschedules_pause +=
+          seq->num_rescheduled(PreemptionReason::PAUSE);
+      schedule.reschedules_kv_capacity +=
+          seq->num_rescheduled(PreemptionReason::KV_CAPACITY);
+      schedule.reschedules_beam_allocate_failed +=
+          seq->num_rescheduled(PreemptionReason::BEAM_ALLOCATE_FAILED);
+      schedule.reschedules_kv_lost +=
+          seq->num_rescheduled(PreemptionReason::KV_LOST);
+      schedule.speculative_accepted_total += seq->speculative_accepted_tokens();
+      schedule.speculative_proposed_total += seq->speculative_proposed_tokens();
+      // Request shape: max across sequences so a beam/best_of request reports
+      // the same input size and output budget it would have as a single
+      // sequence, not a multiple of them.
+      schedule.prompt_tokens =
+          std::max<uint64_t>(schedule.prompt_tokens, seq->num_prompt_tokens());
+      schedule.max_tokens = std::max<uint64_t>(
+          schedule.max_tokens,
+          seq->stopping_checker()->get_max_generated_tokens());
+      schedule.stream = schedule.stream || state_.stream;
+      // Read at terminal time: the hit is fixed at admission and
+      // num_prefix_cache_tokens() clamps by prompt length, so this is the
+      // sequence's own hit, not a step-local derivative.
+      const uint64_t prefix_cache_tokens = seq->num_prefix_cache_tokens();
+      schedule.prefix_cache_tokens_total += prefix_cache_tokens;
+      schedule.prefix_cache_tokens_max =
+          std::max(schedule.prefix_cache_tokens_max, prefix_cache_tokens);
+      if (VLOG_IS_ON(3) && sequence_index < kTerminalDumpSequences) {
+        const auto history = seq->snapshot_step_history();
+        const auto& records = history.steps;
+        const size_t record_count = records.size();
+        const size_t begin =
+            record_count - std::min(record_count, kTerminalDumpSteps);
+        for (size_t i = begin; i < record_count; ++i) {
+          const SequenceStepRecord& record = records[i];
+          if (!schedule.recent_steps.empty()) {
+            schedule.recent_steps += ';';
+          }
+          schedule.recent_steps +=
+              "s" + std::to_string(sequence_index) + "/b" +
+              std::to_string(record.batch_id) + "/d" +
+              std::to_string(record.dp_rank) + (record.prefill ? "/P" : "/D") +
+              "/t" + std::to_string(record.tokens) + "/c" +
+              std::to_string(record.device_kv_tokens) + "/p" +
+              std::to_string(record.prefix_cache_tokens) +
+              // Only when the logical cursor differs
+              // from the device count, i.e. a Host match
+              // or restore the device has not caught up
+              // with yet; otherwise it is noise.
+              (record.scheduler_kv_tokens != record.device_kv_tokens
+                   ? "/k" + std::to_string(record.scheduler_kv_tokens)
+                   : "") +
+              // Speculative acceptance so far, printed
+              // only when the feature is in use.
+              (record.speculative_proposed > 0
+                   ? "/a" + std::to_string(record.speculative_accepted) + "n" +
+                         std::to_string(record.speculative_proposed)
+                   : "") +
+              (record.restart ? "/R" : "");
+        }
+      }
+      ++sequence_index;
+    }
+    schedule.steps_min = schedule.sequence_count == 0 ? 0 : steps_min;
+    log_request_observation_summary(request_id_,
+                                    *observation_collector_,
+                                    state_.timing->snapshot(),
+                                    schedule);
+  }
   if (outcome == RequestTerminalOutcome::SUCCESS) {
     log_statistic(total_latency, /*prefill_stage=*/false);
   } else {
@@ -737,7 +867,7 @@ void Request::log_statistic(double total_latency, bool prefill_stage) {
               << seq->stopping_checker()->get_max_generated_tokens()
               << ", temperature: " << std::defaultfloat << std::setprecision(6)
               << seq->sampling_param()->temperature
-              << ", num_prefix_cache_tokens: " << num_prefix_cache_tokens_
+              << ", num_prefix_cache_tokens: " << seq->num_prefix_cache_tokens()
               << speculative_stats_log << store_prefetch_log
               << optional_field(", x-request-time: ", request_time);
     // only log once when beam search is enabled
@@ -792,6 +922,326 @@ void Request::handle_last_token() {
   }
 }
 
+bool Request::can_return_engine_trace() const {
+  const auto& context = observation_context();
+  return context.has_value() && context->trace_level() >= 3 &&
+         context->return_trace();
+}
+
+std::optional<double> Request::trace_tpot_ms(
+    const RequestTimingSnapshot& timing) const {
+  const auto& sequences = sequences_group_->sequences();
+  if (!supports_single_output_timing() || sequences.size() != 1) {
+    return std::nullopt;
+  }
+  const uint64_t generated =
+      sequences.front()->num_committed_generated_tokens();
+  const RequestTimingSample sample =
+      timing.pd_imported ? request_pd_tpot_sample(timing, generated)
+                         : request_tpot_sample(timing, generated);
+  return complete(sample) ? sample.milliseconds : std::nullopt;
+}
+
+void Request::fill_engine_trace_timing(InstanceRole role,
+                                       proto::EngineRequestTrace& trace) const {
+  const RequestTimingSnapshot timing = state_.timing->snapshot();
+  const auto ttft = state_.timing->first_token_ready_ms();
+  if (role == InstanceRole::PREFILL) {
+    auto* visit = trace.mutable_prefill()->mutable_timing();
+    if (ttft) {
+      visit->set_ttft_ms(*ttft);
+    }
+    if (complete(timing.queued_time)) {
+      visit->set_queue_ms(*timing.queued_time.milliseconds);
+    }
+    return;
+  }
+
+  auto* summary = trace.mutable_timing_summary();
+  if (ttft) {
+    summary->set_ttft_ms(*ttft);
+  } else if (timing.pd_imported && trace.prefill().timing().has_ttft_ms()) {
+    summary->set_ttft_ms(trace.prefill().timing().ttft_ms());
+  }
+  if (complete(timing.queued_time)) {
+    summary->set_ingress_queue_ms(*timing.queued_time.milliseconds);
+  }
+  if (const auto tpot = trace_tpot_ms(timing)) {
+    summary->set_tpot_ms(*tpot);
+  }
+  if (role != InstanceRole::DECODE) {
+    return;
+  }
+  if (complete(timing.pd_queued_time)) {
+    const double queue_ms = *timing.pd_queued_time.milliseconds;
+    summary->set_decode_queue_ms(queue_ms);
+    trace.mutable_decode()->mutable_timing()->set_queue_ms(queue_ms);
+  }
+  const auto& handoff = state_.decode_handoff;
+  if (handoff && timing.pd_first_decode_commit &&
+      *timing.pd_first_decode_commit >= handoff->received) {
+    using Millis = std::chrono::duration<double, std::milli>;
+    trace.mutable_decode()
+        ->mutable_timing()
+        ->set_receive_to_first_decode_token_ms(
+            Millis(*timing.pd_first_decode_commit - handoff->received).count());
+  }
+}
+
+namespace {
+
+// Compare dispatch points on the same sequence/visit clock. A pending step
+// keeps its dispatch offset and footprint. Elapsed time is available when
+// reclaim precedes the snapshot.
+void append_trace_batch_fields(const SequenceStepRecord& record,
+                               InstanceRole role,
+                               std::optional<int64_t> first_dispatch_at_ns,
+                               proto::EngineSequenceTraceStep* step) {
+  constexpr double kNanosecondsPerMillisecond = 1'000'000.0;
+  if (first_dispatch_at_ns.has_value() && record.scheduled_at_ns.has_value() &&
+      *record.scheduled_at_ns >= *first_dispatch_at_ns) {
+    step->set_dispatch_offset_ms(
+        static_cast<double>(*record.scheduled_at_ns - *first_dispatch_at_ns) /
+        kNanosecondsPerMillisecond);
+  }
+  if (record.receive_to_first_dispatch_ns.has_value()) {
+    step->set_receive_to_first_dispatch_ms(
+        static_cast<double>(*record.receive_to_first_dispatch_ns) /
+        kNanosecondsPerMillisecond);
+  }
+  if (record.batch_elapsed_ns.has_value()) {
+    step->set_elapsed_ms(static_cast<double>(*record.batch_elapsed_ns) /
+                               kNanosecondsPerMillisecond);
+  }
+  if (record.batch_footprint.has_value()) {
+    const auto& batch = *record.batch_footprint;
+    step->set_total_tokens(batch.total_tokens);
+    step->set_sequence_count(batch.sequence_count);
+    if (batch.request_count != batch.sequence_count) {
+      step->set_request_count(batch.request_count);
+    }
+    // Totals describe the physical batch even when unrelated requests share
+    // it. On P only exceptional composition needs an override; on D keep
+    // the full breakdown whenever any prefill work ran.
+    if (role == InstanceRole::PREFILL) {
+      if (batch.prefill_sequences != batch.sequence_count) {
+        step->set_prefill_sequences(batch.prefill_sequences);
+      }
+      if (batch.prefill_tokens != batch.total_tokens) {
+        step->set_prefill_tokens(batch.prefill_tokens);
+      }
+      return;
+    }
+    if (role == InstanceRole::DECODE && batch.prefill_sequences == 0 &&
+        batch.prefill_tokens == 0) {
+      return;
+    }
+    step->set_prefill_sequences(batch.prefill_sequences);
+    step->set_decode_sequences(batch.decode_sequences);
+    step->set_prefill_tokens(batch.prefill_tokens);
+    step->set_decode_tokens(batch.decode_tokens);
+    step->set_stage(batch_stage_name(
+        classify_batch_stage(batch.prefill_sequences, batch.decode_sequences)));
+  }
+}
+
+// Use fixed defaults for the common Decode step. Emit overrides for measured
+// values that differ, including a zero token count, and for unfinished reclaim.
+void append_compact_step(const SequenceStepRecord& record,
+                         InstanceRole role,
+                         const proto::EngineTraceStepDefaults& defaults,
+                         std::optional<int64_t> first_dispatch_at_ns,
+                         proto::EngineSequenceTraceStep* step) {
+  step->set_batch_id(record.batch_id);
+  step->set_dp_rank(record.dp_rank);
+  if (record.tokens != defaults.tokens()) {
+    step->set_tokens(record.tokens);
+  }
+  step->set_device_kv_tokens(record.device_kv_tokens);
+  step->set_prefix_cache_tokens(record.prefix_cache_tokens);
+  if (record.scheduler_kv_tokens != record.device_kv_tokens) {
+    step->set_scheduler_kv_tokens(record.scheduler_kv_tokens);
+  }
+  if (record.speculative_proposed > 0) {
+    step->set_draft_accepted(record.speculative_accepted);
+    step->set_draft_proposed(record.speculative_proposed);
+  }
+  if (record.prefill != (role == InstanceRole::PREFILL)) {
+    step->set_prefill(record.prefill);
+  }
+  step->set_restarted(record.restart);
+  if (!record.got_real_result.has_value()) {
+    step->set_result(proto::EngineSequenceTraceStep::PENDING);
+  } else if (!*record.got_real_result) {
+    step->set_result(proto::EngineSequenceTraceStep::MISSED);
+  }
+  append_trace_batch_fields(record, role, first_dispatch_at_ns, step);
+}
+
+}  // namespace
+
+std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
+    InstanceRole role,
+    bool speculative_enabled) const {
+  if (!can_return_engine_trace()) {
+    return std::nullopt;
+  }
+  const auto& context = *observation_context();
+  proto::EngineRequestTrace trace;
+  trace.set_request_id(request_id_);
+  trace.set_request_uid(context.correlation().request_uid());
+  // A handoff identifies the D visit even on a mixed-role worker.
+  if (state_.decode_handoff || prefill_engine_trace_) {
+    role = InstanceRole::DECODE;
+  }
+  const bool separated = role == InstanceRole::PREFILL || role == InstanceRole::DECODE;
+  trace.set_mode(separated ? "pd-disagg" : "mix");
+  proto::EngineTraceVisit* visit;
+  if (role == InstanceRole::PREFILL) {
+    visit = trace.mutable_prefill();
+  } else if (role == InstanceRole::DECODE) {
+    visit = trace.mutable_decode();
+  } else {
+    visit = trace.mutable_mix();
+  }
+  if (role != InstanceRole::PREFILL) {
+    visit->set_scheduling_mode(state_.enable_schedule_overlap ? "overlap"
+                                                              : "sequential");
+  }
+  if (role == InstanceRole::DECODE && num_decode_cached_tokens_.has_value()) {
+    visit->set_admission_cached_tokens(*num_decode_cached_tokens_);
+  }
+  visit->set_batch_producer_id(std::to_string(batch_log_producer_id()));
+  if (const auto& observation = state_.decode_handoff) {
+    auto* handoff = trace.mutable_decode_handoff();
+    handoff->set_rpc_attempt_id(observation->rpc_attempt_id);
+    handoff->set_reservation_id(state_.pd_reservation_id);
+    handoff->set_transfer_mode(observation->transfer_mode);
+    if (observation->pull_started && observation->kv_ready_observed) {
+      using Millis = std::chrono::duration<double, std::milli>;
+      handoff->set_receive_to_pull_start_ms(
+          Millis(*observation->pull_started - observation->received).count());
+      handoff->set_pull_call_ms(
+          Millis(*observation->kv_ready_observed - *observation->pull_started)
+              .count());
+      handoff->set_receive_to_kv_ready_ms(
+          Millis(*observation->kv_ready_observed - observation->received)
+              .count());
+    }
+    handoff->set_receive_to_enqueue_start_ms(
+        std::chrono::duration<double, std::milli>(observation->enqueue_started -
+                                                  observation->received)
+            .count());
+  }
+  if (context.correlation().has_attempt_seq()) {
+    trace.set_attempt_seq(context.correlation().attempt_seq());
+  }
+  visit->set_producer_id(absl::AsciiStrToLower(role.to_string()) + ":" +
+                        InstanceName::name()->get_name_hash());
+  if (prefill_engine_trace_ != nullptr) {
+    *trace.mutable_prefill() = *prefill_engine_trace_;
+  }
+  fill_engine_trace_timing(role, trace);
+  if (const auto& collector = observation_collector()) {
+    auto summary = collector->snapshot_batch_summary();
+    // Freeze the request-wide output counters before handing the terminal
+    // snapshot to the response thread. Step retention does not affect them.
+    if (speculative_enabled && role != InstanceRole::PREFILL) {
+      summary.set_draft_accepted(speculative_token_stats_->accepted_tokens);
+      summary.set_draft_proposed(speculative_token_stats_->proposed_tokens);
+    }
+    *visit->mutable_batch_summary() = std::move(summary);
+  }
+  uint64_t locally_committed = 0;
+  // Physical batches may contain unrelated requests. Project only the
+  // sequences in this request's group and preserve their batch IDs.
+  for (const auto& sequence : sequences_group_->sequences()) {
+    locally_committed += sequence->num_locally_committed_output_tokens();
+    const auto history = sequence->snapshot_step_history();
+    if (history.steps.empty()) {
+      continue;
+    }
+    auto* sequence_trace = visit->add_sequences();
+    sequence_trace->set_sequence_id(sequence->sample_sequence_id());
+    sequence_trace->set_dropped_steps(history.dropped_steps);
+    sequence_trace->set_dropped_prefill_steps(history.dropped_prefill_steps);
+    sequence_trace->set_dropped_exception_steps(
+        history.dropped_exception_steps);
+    sequence_trace->set_step_format("compact_v1");
+    auto* defaults = sequence_trace->mutable_step_defaults();
+    defaults->set_tokens(1);
+    defaults->set_result(proto::EngineSequenceTraceStep::PROCESSED);
+    sequence_trace->mutable_steps()->Reserve(
+        static_cast<int32_t>(history.steps.size()));
+    for (const auto& step : history.steps) {
+      append_compact_step(step,
+                          role,
+                          *defaults,
+                          history.first_dispatch_at_ns,
+                          sequence_trace->add_steps());
+    }
+  }
+  visit->mutable_batch_summary()->set_committed_output_tokens(
+      locally_committed);
+  return trace;
+}
+
+namespace {
+
+bool matches_engine_trace_identity(const proto::EngineRequestTrace& trace,
+                                   const std::string& request_id,
+                                   const proto::RequestCorrelation& ids) {
+  return trace.request_id() == request_id && !ids.request_uid().empty() &&
+         trace.request_uid() == ids.request_uid() &&
+         trace.has_attempt_seq() == ids.has_attempt_seq() &&
+         trace.attempt_seq() == ids.attempt_seq();
+}
+
+bool valid_engine_trace_sequences(const proto::EngineTraceVisit& trace,
+                                  const std::string& request_id,
+                                  size_t sequence_limit) {
+  const std::string sequence_prefix = request_id + "#";
+  return (!trace.sequences().empty() || trace.has_timing() ||
+          trace.has_batch_summary()) &&
+         static_cast<size_t>(trace.sequences_size()) <= sequence_limit &&
+         std::all_of(
+             trace.sequences().begin(),
+             trace.sequences().end(),
+             [&sequence_prefix](const proto::EngineSequenceTrace& sequence) {
+               return sequence.sequence_id().starts_with(sequence_prefix) &&
+                      static_cast<size_t>(sequence.steps_size()) <=
+                          SequenceStepHistory::kMaxRecords;
+             });
+}
+
+}  // namespace
+
+void Request::import_prefill_engine_trace(
+    const proto::EngineRequestTrace* trace) {
+  if (trace == nullptr || trace->request_id().empty() ||
+      !can_return_engine_trace()) {
+    return;
+  }
+  const auto& correlation = observation_context()->correlation();
+  // Prefill and Decode share request and attempt identity. The additional
+  // namespace is accepted only from a single upstream visit with bounded
+  // per-sequence history.
+  if (!matches_engine_trace_identity(*trace, request_id_, correlation) ||
+      trace->mode() != "pd-disagg" || !trace->has_prefill() ||
+      trace->has_decode() || trace->has_mix() ||
+      !trace->prefill().producer_id().starts_with("prefill:")) {
+    VLOG(1) << "Discarding mismatched Prefill trace, request_id="
+            << request_id_;
+    return;
+  }
+  if (!valid_engine_trace_sequences(trace->prefill(), request_id_, best_of())) {
+    VLOG(1) << "Discarding invalid Prefill trace history, request_id="
+            << request_id_;
+    return;
+  }
+  prefill_engine_trace_ = std::make_unique<proto::EngineTraceVisit>(trace->prefill());
+}
+
 RequestOutput Request::generate_output(const Tokenizer& tokenizer,
                                        ThreadPool* thread_pool) {
   // summarize statistics for all sequences
@@ -811,6 +1261,7 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   output.request_id = request_id_;
   output.service_request_id = service_request_id_;
   output.target_xservice_addr = source_xservice_addr_;
+  output.observation_context = observation_context();
   output.usage = usage;
   output.finished = finished();
   output.cancelled = cancelled();

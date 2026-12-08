@@ -2,6 +2,17 @@ include(cc_test)
 
 cc_test(
   NAME
+    sequence_step_history_test
+  CPU_ONLY
+  SRCS
+    sequence_step_history_test.cpp
+  DEPS
+    :sequence_step_history
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     sequence_inflight_blocks_test
   CPU_ONLY
   SRCS

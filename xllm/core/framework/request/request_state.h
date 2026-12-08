@@ -181,6 +181,19 @@ class RequestState final {
   // Survives Sequence::reset() on local allocation failure. The RPC address is
   // populated only after Decode explicitly accepts the reservation.
   std::string pd_reservation_id;
+  // Decode writes this once before publishing to the scheduler. Both stamps
+  // use Decode's steady clock and never travel as absolute times.
+  struct DecodeHandoffObservation {
+    RequestTiming::TimePoint received;
+    RequestTiming::TimePoint enqueue_started;
+    std::string rpc_attempt_id;
+    std::string transfer_mode;
+    std::optional<RequestTiming::TimePoint> kv_ready_observed = std::nullopt;
+    std::optional<RequestTiming::TimePoint> pull_started = std::nullopt;
+  };
+  std::optional<DecodeHandoffObservation> decode_handoff;
+  // Local queue entry for the next P-side allocation attempt, reset on retry.
+  RequestTiming::TimePoint pd_dispatch_queued_at;
   std::string decode_rpc_address;
   // P-side link generation observed before requesting a Decode reservation.
   uint64_t decode_link_epoch = 0;

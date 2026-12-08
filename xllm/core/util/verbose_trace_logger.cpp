@@ -63,7 +63,8 @@ VerboseTraceLogger::~VerboseTraceLogger() { shutdown(); }
 void VerboseTraceLogger::initialize(bool enabled,
                                     const std::string& file_path,
                                     int32_t max_size_mb,
-                                    int32_t max_files) {
+                                    int32_t max_files,
+                                    uint32_t batch_limit) {
   if (!enabled) {
     LOG(INFO) << "Verbose trace logging is disabled.";
     return;
@@ -125,10 +126,30 @@ void VerboseTraceLogger::initialize(bool enabled,
     return;
   }
 
+  batch_limit_ = batch_limit;
+  batches_in_window_ = 0;
+  batch_window_end_ = {};
   enabled_.store(true, std::memory_order_release);
   LOG(INFO) << "Verbose trace logging enabled, writing to " << file_path
             << " (rotating at " << max_size_mb << " MiB, keeping up to "
             << total_files << " files).";
+}
+
+bool VerboseTraceLogger::take_batch_log_slot() {
+  if (!enabled_.load(std::memory_order_acquire) || batch_limit_ == 0) {
+    return false;
+  }
+  std::lock_guard lock(batch_mutex_);
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= batch_window_end_) {
+    batch_window_end_ = now + std::chrono::seconds(1);
+    batches_in_window_ = 0;
+  }
+  if (batches_in_window_ >= batch_limit_) {
+    return false;
+  }
+  ++batches_in_window_;
+  return true;
 }
 
 void VerboseTraceLogger::log(const std::string& entry) {

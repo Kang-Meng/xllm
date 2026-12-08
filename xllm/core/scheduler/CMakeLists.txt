@@ -36,10 +36,12 @@ cc_library(
   DEPS
     :batch
     :distributed_runtime
+    :observability
     :request
     :runtime
     :profile
     :pd_topology_guard
+    :util
     glog::glog
     Folly::folly
     absl::strings

@@ -344,6 +344,8 @@ struct KVTransferMapping {
 
 struct TransferKVInfo {
   std::string request_id;
+  // Decode reservation associated with this PUSH attempt.
+  std::string reservation_id;
   // True when mappings are scoped to the current KV rank and remote_ids maps
   // one-to-one to local_ids. False means remote_ids is expanded across all
   // KV-split ranks and must be filtered before transfer.

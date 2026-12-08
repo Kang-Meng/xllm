@@ -32,6 +32,7 @@ limitations under the License.
 #include "common/bounded_retry.h"
 #include "common/metrics.h"
 #include "core/common/etcd_schema.h"
+#include "core/common/instance_name.h"
 #include "core/common/public_error.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -113,10 +114,43 @@ bool request_output_to_proto(const RequestOutput& output,
   generation->set_finished(output.finished);
   generation->set_finished_on_prefill_instance(
       output.finished_on_prefill_instance);
+  if (output.observation_context.has_value()) {
+    proto::GenerationObservation* gen_obs =
+        generation->mutable_generation_observation();
+    *gen_obs->mutable_correlation() = output.observation_context->correlation();
+    if (output.observation_context->has_trace()) {
+      *gen_obs->mutable_trace() = output.observation_context->trace();
+    }
+    if (output.engine_trace.has_value()) {
+      *gen_obs->mutable_engine_trace() = *output.engine_trace;
+    }
+    // A terminal trace carries the scheduler's role, including when Prefill
+    // produced the terminal output without handing off to Decode. Outputs
+    // without a trace retain the existing generation producer convention.
+    if (output.engine_trace) {
+      const auto& trace = *output.engine_trace;
+      const auto& visit = trace.has_decode() ? trace.decode()
+                          : trace.has_mix()  ? trace.mix()
+                                             : trace.prefill();
+      gen_obs->set_producer_id(visit.producer_id());
+    } else {
+      gen_obs->set_producer_id(
+          (output.finished_on_prefill_instance ? "prefill:" : "decode:") +
+          InstanceName::name()->get_name_hash());
+    }
+  }
   if (output.usage.has_value()) {
     const Usage& usage = *output.usage;
+    // P and D can cover the same prompt prefix. Validate each role against
+    // the prompt independently and preserve an unobserved D as absent.
+    const int32_t decode_cached = usage.num_decode_cached_tokens.value_or(0);
     if (usage.num_prompt_tokens < 0 || usage.num_generated_tokens < 0 ||
-        usage.num_total_tokens < 0 || usage.num_cached_tokens < 0) {
+        usage.num_cached_tokens < 0 ||
+        usage.num_cached_tokens > usage.num_prompt_tokens ||
+        decode_cached < 0 || decode_cached > usage.num_prompt_tokens ||
+        usage.num_total_tokens !=
+            static_cast<int64_t>(usage.num_prompt_tokens) +
+                usage.num_generated_tokens) {
       return false;
     }
     proto::OutputUsage* proto_usage = generation->mutable_usage();
@@ -1262,6 +1296,9 @@ std::vector<bool> XServiceClient::generations(
     ctx.service_addr = std::move(batch.service_addr);
     ctx.gens = std::move(batch.gens);
     ctx.output_indices = std::move(batch.output_indices);
+    // Correlation for the entire Generations RPC.
+    ctx.gens.mutable_rpc_context()->set_schema_version(1);
+    ctx.gens.mutable_rpc_context()->set_rpc_attempt_id(ShortUUID().random());
 
     if (!connect_to_xservice(ctx.service_addr)) {
       LOG(ERROR) << "Failed to connect target xservice: " << ctx.service_addr;

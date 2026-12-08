@@ -21,10 +21,14 @@ limitations under the License.
 
 #include <cstdint>
 #include <deque>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "common.pb.h"
+#include "core/framework/observability/request_observation_collector.h"
+#include "observability.pb.h"
 #include "request_state.h"
 #include "sequences_group.h"
 #include "stopping_checker.h"
@@ -40,7 +44,9 @@ class RequestBase {
               const std::string& x_request_time,
               const std::string& service_request_id = "",
               const std::string& source_xservice_addr = "",
-              RateLimiter* rate_limiter = nullptr);
+              RateLimiter* rate_limiter = nullptr,
+              std::shared_ptr<RequestObservationCollector>
+                  observation_collector = nullptr);
 
   virtual ~RequestBase();
 
@@ -68,6 +74,18 @@ class RequestBase {
 
   const std::string& x_request_time() const { return x_request_time_; }
 
+  // Stable diagnostic context copied from the collector when available.
+  // Profile and warmup requests may omit it.
+  const std::optional<proto::RequestObservationContext>& observation_context()
+      const {
+    return observation_context_;
+  }
+
+  const std::shared_ptr<RequestObservationCollector>& observation_collector()
+      const {
+    return observation_collector_;
+  }
+
  protected:
   // request create time
   absl::Time created_time_;
@@ -83,6 +101,12 @@ class RequestBase {
 
   // x-request-time header value from client
   std::string x_request_time_;
+
+  std::shared_ptr<RequestObservationCollector> observation_collector_;
+
+  // Snapshot of observation_collector_->context() taken once at construction,
+  // so hot-path readers keep the original const-reference accessor.
+  std::optional<proto::RequestObservationContext> observation_context_;
 
   // Non-owning; nullptr for profile/warmup requests and PD-decode-side
   // forwarded requests that don't count against the concurrency budget. The

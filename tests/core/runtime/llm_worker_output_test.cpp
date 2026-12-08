@@ -197,7 +197,8 @@ class WaitingPushTransfer final : public KVCacheTransfer {
   }
   bool pull_kv_blocks(uint64_t,
                       const std::string&,
-                      const std::vector<KVTransferMapping>&) override {
+                      const std::vector<KVTransferMapping>&,
+                      const std::string& rpc_attempt_id) override {
     return false;
   }
   std::vector<KVTransferTaskResult> push_kv_blocks(

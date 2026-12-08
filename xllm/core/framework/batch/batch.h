@@ -40,7 +40,6 @@ namespace xllm {
 struct ModelArgs;
 class PreparedForwardInput;
 
-static uint64_t batch_counter_ = 1;
 constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
 
 class Batch {
@@ -64,15 +63,12 @@ class Batch {
     swap_block_transfer_infos_ = std::move(swap_block_transfer_infos);
   }
 
-  void set_batch_id() {
-    if (batch_id_ == UNINITIALIZED_BATCH_ID) {
-      batch_id_ = batch_counter_;
-      batch_counter_++;
-      if (batch_counter_ == UINT64_MAX) {
-        batch_counter_ = 1;
-      }
-    }
-  }
+  // Assign a process-wide ID once, before the scheduler or KV restore uses it.
+  void set_batch_id();
+
+  // Preserve the formation decision until dispatch, including across DP ranks.
+  void select_for_batch_log() { selected_for_batch_log_ = true; }
+  bool selected_for_batch_log() const { return selected_for_batch_log_; }
 
   uint64_t batch_id() const { return batch_id_; }
 
@@ -198,6 +194,7 @@ class Batch {
 
   BatchForwardType batch_forward_type_;
 
+  bool selected_for_batch_log_ = false;
   uint64_t batch_id_ = UNINITIALIZED_BATCH_ID;
   bool requires_host_restore_ = false;
 };

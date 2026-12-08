@@ -2295,7 +2295,9 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
                        std::nullopt,
                        std::vector<int32_t>{1, 3},
                        /*max_context_len=*/40000);
-  requests[1]->sequences().front()->kv_state().set_kv_cache_tokens_num(1);
+  auto& victim = *requests[1]->sequences().front();
+  victim.note_scheduled();
+  victim.kv_state().set_kv_cache_tokens_num(1);
   DequeQueue prefill_queue;
   DequeQueue chunk_queue;
   DequeQueue decode_queue;
@@ -2347,6 +2349,18 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
             (std::vector<size_t>{kPromptTokens - kRestoreTokens}));
   EXPECT_EQ(budget.num_preempted_requests, 1u);
   EXPECT_TRUE(finished.empty());
+  ASSERT_TRUE(requests[1]->preempted());
+
+  // Dispatch the evicted sequence again so the normal restart path consumes
+  // the reason recorded by UnifiedPolicy.
+  auto restart_options = create_scheduler_options(40000, 16, 0, 40000, 1);
+  restart_options.enable_schedule_overlap(false);
+  scheduler_test::ContinuousSchedulerAdapter scheduler(profile_engine.get(),
+                                                       restart_options);
+  scheduler.add_request(requests[1]);
+  scheduler.step(absl::Milliseconds(100));
+  EXPECT_EQ(victim.num_rescheduled(PreemptionReason::KV_CAPACITY), 1u);
+  EXPECT_EQ(victim.num_rescheduled(PreemptionReason::KV_LOST), 0u);
 }
 
 TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {

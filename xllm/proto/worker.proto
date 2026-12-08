@@ -118,6 +118,7 @@ message PullKVCacheRequest {
   uint64 cluster_id = 1;
   string addr = 6;
   repeated KVTransferMapping mappings = 12;
+  string rpc_attempt_id = 13;
 }
 
 enum TransferType {
@@ -191,8 +192,8 @@ message InstanceInfo {
   string rpc_address = 2;
   string type = 3;
   repeated uint64 cluster_ids = 4;
-  repeated string addrs = 8;
   int32 dp_size = 7;
+  repeated string addrs = 8;
 }
 
 message TransferKVInfo {
@@ -391,11 +392,6 @@ message MMSideOutput {
 
 message ForwardOutput {
   repeated SquenceOutput outputs = 2;
-  reserved 11;
-  // Multimodal side outputs aligned with batch positions (an empty entry
-  // means the sequence has none this step); decoupled from the sampled rows
-  // so non-final prefill chunks (no sample target) still deliver.
-  repeated MMSideOutput mm_dict_vec = 12;
   repeated int64 expert_load_data = 3;
   int64 prepared_token = 4;
   repeated int32 src_seq_idxes = 5;
@@ -404,6 +400,11 @@ message ForwardOutput {
   DiTForwardOutput dit_forward_output = 8;
   repeated JsonObjectOutputError json_object_errors = 9;
   repeated string failed_request_ids = 10;
+  reserved 11;
+  // Multimodal side outputs aligned with batch positions (an empty entry
+  // means the sequence has none this step); decoupled from the sampled rows
+  // so non-final prefill chunks (no sample target) still deliver.
+  repeated MMSideOutput mm_dict_vec = 12;
   // Subset of failed_request_ids whose PUSH transfer could not prove that the
   // destination buffers stopped being written.
   repeated string unsafe_request_ids = 13;

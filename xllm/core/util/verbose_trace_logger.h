@@ -17,10 +17,14 @@ limitations under the License.
 
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+
+#include "core/util/log_field.h"
 
 namespace spdlog {
 class logger;
@@ -53,7 +57,12 @@ class VerboseTraceLogger final {
   void initialize(bool enabled,
                   const std::string& file_path,
                   int32_t max_size_mb,
-                  int32_t max_files);
+                  int32_t max_files,
+                  uint32_t batch_limit = 0);
+
+  // Shared by all scheduler producers in this process. Charge only at
+  // formation.
+  bool take_batch_log_slot();
 
   bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
 
@@ -65,9 +74,17 @@ class VerboseTraceLogger final {
   VerboseTraceLogger() = default;
   ~VerboseTraceLogger();
 
+  uint32_t batch_limit_ = 0;
+  std::mutex batch_mutex_;
+  std::chrono::steady_clock::time_point batch_window_end_;
+  uint32_t batches_in_window_ = 0;
   std::atomic<bool> enabled_{false};
   std::shared_ptr<spdlog::details::thread_pool> thread_pool_;
   std::shared_ptr<spdlog::logger> logger_;
+};
+
+struct TraceLogField {
+  std::string_view value;
 };
 
 namespace detail {
@@ -83,6 +100,11 @@ class VerboseTraceMessage final {
 
   VerboseTraceMessage& operator<<(std::string_view val) {
     buf().append(val);
+    return *this;
+  }
+
+  VerboseTraceMessage& operator<<(TraceLogField field) {
+    append_log_field(buf(), field.value);
     return *this;
   }
 

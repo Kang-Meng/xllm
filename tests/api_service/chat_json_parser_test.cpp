@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "anthropic.pb.h"
 #include "api_service/mm_service_utils.h"
+#include "api_service/tool_parser_request_params.h"
 #include "api_service/utils.h"
 #include "chat.pb.h"
 #include "core/framework/request/request_params.h"

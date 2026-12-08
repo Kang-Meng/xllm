@@ -127,7 +127,10 @@ class DisaggPDScheduler : public ContinuousScheduler {
       int32_t num_cached_tokens = 0,
       const proto::RequestPhaseTiming* phase_timing = nullptr,
       std::optional<int32_t> mrope_position_delta = std::nullopt,
-      std::optional<uint64_t> confirmed_upstream_output_tokens = std::nullopt);
+      std::optional<uint64_t> confirmed_upstream_output_tokens = std::nullopt,
+      const proto::EngineRequestTrace* prefill_engine_trace = nullptr,
+      const std::string& rpc_attempt_id = {},
+      const proto::RequestObservationContext* rpc_observation = nullptr);
 
   // Only consumes a matching waiting reservation, never a running request.
   // `unsafe` comes from the Prefill transfer result: when set, the
@@ -178,6 +181,10 @@ class DisaggPDScheduler : public ContinuousScheduler {
                     bool start_services);
 
   void release_failed_request(const std::shared_ptr<Request>& request) override;
+
+  // Publishes the local request after Decode has reserved its KV blocks.
+  // Failure releases that reservation and terminates the request on Prefill.
+  bool submit_reserved_prefill(const std::shared_ptr<Request>& request);
   bool reject_queued_request(const std::shared_ptr<Request>& request) override;
 
   // Fail a request whose kv_split pair resolve_kv_split_plan marked
@@ -240,7 +247,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void enqueue_ready_request(std::shared_ptr<Request> request) override;
   bool overlaps_decode_admission(const Request& request) const override;
   bool enqueue_input_ready_request(std::shared_ptr<Request> request) override;
-  void admit_decode_grant(std::shared_ptr<Request> request);
+  bool admit_decode_grant(std::shared_ptr<Request> request);
 
   // Pre-execute prefill requests of different lengths at startup and obtain the
   // corresponding TTFT for calculating the estimated TTFT of requests.

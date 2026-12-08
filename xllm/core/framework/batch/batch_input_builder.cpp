@@ -278,6 +278,7 @@ TransferKVInfo BatchInputBuilder::build_step_transfer_info(
 
   TransferKVInfo info;
   info.request_id = full_info.request_id;
+  info.reservation_id = full_info.reservation_id;
   info.rank_local_mapping = full_info.rank_local_mapping;
   info.dp_rank = full_info.dp_rank;
   info.remote_instance_info = full_info.remote_instance_info;

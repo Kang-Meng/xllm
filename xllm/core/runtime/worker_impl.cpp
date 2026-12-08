@@ -46,6 +46,7 @@ limitations under the License.
 #include <c10/cuda/CUDACachingAllocator.h>
 #endif
 
+#include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
@@ -124,10 +125,12 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
 #endif
+#include "util/scope_guard.h"
 #include "util/tensor_helper.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
 #include "util/utils.h"
+#include "util/verbose_trace_logger.h"
 
 #define USE_ASYNC true
 
@@ -2425,9 +2428,34 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
   prepare_work_before_execute(input, input_on_device);
   folly::Promise<std::optional<ForwardOutput>> promise;
   auto future = promise.getSemiFuture();
+  // Queue and task time are Worker-local host intervals. A completed task
+  // may still have outstanding device work when schedule overlap is enabled.
+  using Clock = std::chrono::steady_clock;
+  // Packed RPC input can still be lazy on entry. Read the decoded metadata.
+  std::optional<Clock::time_point> queued;
+  if (input_on_device.input_params.meta.batch_log_producer_id != 0 &&
+      VerboseTraceLogger::get_instance().enabled()) {
+    queued = Clock::now();
+  }
   threadpool_.schedule([this,
+                        queued,
                         input = std::move(input_on_device),
                         promise = std::move(promise)]() mutable {
+    const auto started = queued ? Clock::now() : Clock::time_point{};
+    ScopeGuard record_worker_task([&] {
+      if (queued) {
+        const auto& meta = input.input_params.meta;
+        using Micros = std::chrono::microseconds;
+        const auto finished = Clock::now();
+        XLLM_VERBOSE_TRACE()
+            << "event=batch_worker_task batch_log_producer_id="
+            << meta.batch_log_producer_id << " batch_id=" << meta.batch_id
+            << " worker_rank=" << parallel_args_.rank() << " worker_queue_us="
+            << std::chrono::duration_cast<Micros>(started - *queued).count()
+            << " worker_host_task_us="
+            << std::chrono::duration_cast<Micros>(finished - started).count();
+      }
+    });
     std::shared_ptr<WeightForwardContext> weight_forward;
     try {
       // The only set_hierarchy_layer_synchronizer site that can observe the
@@ -3263,11 +3291,12 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
 folly::SemiFuture<bool> WorkerImpl::pull_kv_blocks_async(
     uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
   return kv_cache_transfer_->pull_kv_blocks_async(
-      src_cluster_id, src_addr, mappings);
+      src_cluster_id, src_addr, mappings, rpc_attempt_id);
 #else
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();

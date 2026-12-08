@@ -18,6 +18,7 @@ syntax = "proto3";
 option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
+import "common.proto";
 import "provider.proto";
 
 // Request event schema version 1 carries correlation and local durations. A
@@ -130,12 +131,15 @@ message RequestCorrelation {
   string global_request_id = 1;
   string trace_id = 2;
   string request_uid = 3;
+  // Service retry count for this UID, preserved across Engine handoff.
   optional uint64 attempt_seq = 4;
   CorrelationIdSource global_request_id_source = 5;
   CorrelationIdSource trace_id_source = 6;
   // Optional caller label supplied by the gateway, preserved including any
   // suffix. Observability only: never an authorization, tenant, cache, metric
   // label or attempt identity. Service accepts at most 256 visible ASCII bytes.
+  // Not read by Engine when forwarded -- Service's own logging/event path is
+  // the only consumer today.
   string erp = 7;
 }
 
@@ -191,4 +195,318 @@ message RequestEvent {
   optional RequestMetric metric = 16;
   MetricValidity stage_duration_validity = 17;
   InvalidMetricReason stage_duration_invalid_reason = 18;
+  string target_incarnation_id = 19 [json_name = "target_incarnation_id"];
+  ServicePdRoute service_pd_route = 20 [json_name = "service_pd_route"];
+}
+
+// W3C context forwarded unchanged for this physical send.
+message TraceContext {
+  string traceparent = 1;
+  optional string tracestate = 2;
+}
+
+// Carries request identity, Service retry count and physical hop IDs.
+message RequestObservationContext {
+  // Version of this observation payload shape, not a model/business
+  // protocol version.
+  uint32 schema_version = 1;
+  // The existing request correlation, unchanged -- carries request_uid and
+  // Service's attempt_seq across this hop.
+  RequestCorrelation correlation = 2;
+  // Optional: absent when the original request had no traceparent header.
+  optional TraceContext trace = 3;
+  // Identifies one physical send within a Service request attempt.
+  string rpc_attempt_id = 4;
+  // Sender-local visit ID for this hop.
+  string source_role_visit_id = 5;
+  EffectiveObservationPolicy policy = 6;
+  // Deployment-capped detail level. Level 3 maintains bounded sequence step
+  // history, while level 0 keeps the default collection policy.
+  uint32 trace_level = 7 [json_name = "trace_level"];
+  // Client opt-in for trace data in the terminal response. Collection is
+  // governed by trace_level independently of this setting.
+  bool return_trace = 8 [json_name = "return_trace"];
+}
+
+// Deployment policy extensions can be added independently of the request level.
+message EffectiveObservationPolicy {}
+
+// One outer batch RPC. Not attributed to any single request inside it.
+message RpcObservationContext {
+  uint32 schema_version = 1;
+  // Standard call context for this one physical RPC, if present on the
+  // sender's side. Optional: batch RPCs spanning many unrelated requests
+  // commonly have none.
+  optional TraceContext trace = 2;
+  // Engine-assigned ID for this outer RPC attempt.
+  string rpc_attempt_id = 3;
+}
+
+// Per-output-item correlation for one generation result flowing back from
+// Engine (Decode, or the aggregated role) to Service, so a
+// DisaggStreamGeneration can be tied back to its originating request without
+// Service having to look it up purely by req_id.
+message GenerationObservation {
+  RequestCorrelation correlation = 1;
+  // Sending component/role + its local visit id, e.g. "decode:<visit_id>".
+  string producer_id = 2;
+  // Set only when the producer tracks output ordering for this request.
+  optional uint64 output_seq = 3;
+  optional TraceContext trace = 4;
+  RequestObservationSummary summary = 5;
+  EngineRequestTrace engine_trace = 6;
+}
+
+// Extension point for per-generation observation summaries.
+message RequestObservationSummary {}
+
+// Terminal Level 3 projection. The Engine populates this from one request's
+// sequences. The Service validates identity and attempt before disclosure.
+message EngineRequestTrace {
+  string request_id = 1 [json_name = "request_id"];
+  string request_uid = 2 [json_name = "request_uid"];
+  optional uint64 attempt_seq = 3 [json_name = "attempt_seq"];
+  // Scheduling layout; a mixed physical batch can also run on a Decode node.
+  string mode = 4;
+  EngineTraceVisit mix = 5;
+  EngineTraceVisit prefill = 6;
+  EngineTimingSummary timing_summary = 7 [json_name = "timing_summary"];
+  EngineTraceVisit decode = 8;
+  DecodeHandoff decode_handoff = 9 [json_name = "decode_handoff"];
+}
+
+// Public Chat/Completion response. Direct Engine responses omit service.
+message RequestTraceResponse {
+  EngineRequestTrace engine = 1;
+  ServiceRequestTrace service = 2;
+  // Final request usage, including cache details when available.
+  Usage usage = 3;
+}
+
+// Router-owned observations for the validated request and attempt.
+message ServiceRequestTrace {
+  ServiceTraceTiming timing = 1;
+  ServicePdRoute pd_route = 2 [json_name = "pd_route"];
+  // Public endpoint selected at ingress and the requested response mode.
+  ApiKind api_kind = 3 [json_name = "api_kind"];
+  // Preserve false in JSON so an ordinary response is explicit in the trace.
+  optional bool stream = 4;
+  repeated ServicePdReselection pd_reselections = 5 [json_name = "pd_reselections"];
+  repeated ServiceRouteSelection routing = 6;
+}
+
+// One adopted CAR selection. Sequence numbers start at one within the request.
+message ServiceRouteSelection {
+  optional uint64 attempt_seq = 1 [json_name = "attempt_seq"];
+  uint64 selection_seq = 2 [json_name = "selection_seq"];
+  string reason = 3;
+  optional uint32 candidate_count = 4 [json_name = "candidate_count"];
+  optional uint32 near_equal_count = 5 [json_name = "near_equal_count"];
+  optional uint64 near_equal_cost_us = 6 [json_name = "near_equal_cost_us"];
+  ServiceRouteCandidate selected = 7;
+  ServiceRouteCandidate alternative = 8;
+  string router = 9;
+}
+
+message ServiceRouteCandidate {
+  optional double cost_us = 1 [json_name = "cost_us"];
+  ServiceRouteLoad prefill = 2;
+  ServiceRouteLoad decode = 3;
+}
+
+message ServiceRouteLoad {
+  string engine = 1;
+  optional uint64 waiting_requests = 2 [json_name = "waiting_requests"];
+  optional uint64 local_pending_tokens = 3 [json_name = "local_pending_tokens"];
+  optional uint64 remote_pending_tokens = 4 [json_name = "remote_pending_tokens"];
+  // Time since this Router received the load view used by this selection.
+  optional uint64 engine_load_age_ms = 5 [json_name = "engine_load_age_ms"];
+}
+
+// One submitted replacement of a remote P/D attempt before first output.
+message ServicePdReselection {
+  optional uint64 old_attempt_seq = 1 [json_name = "old_attempt_seq"];
+  optional uint64 new_attempt_seq = 2 [json_name = "new_attempt_seq"];
+  string trigger = 3;
+  ServicePdRoute old_route = 4 [json_name = "old_route"];
+  ServicePdRoute new_route = 5 [json_name = "new_route"];
+  ExecutionMode new_execution_mode = 6 [json_name = "new_execution_mode"];
+}
+
+// Service monotonic clock. Offsets are relative to request ingress. Absent
+// measurements have no observed boundary at terminal trace preparation.
+message ServiceTraceTiming {
+  // Ingress to first successful route selection.
+  optional double route_select_ms = 1 [json_name = "route_select_ms"];
+  // Ingress to first credit acquisition (logical dispatch).
+  optional double dispatch_offset_ms = 2 [json_name = "dispatch_offset_ms"];
+  // Number of wallet waits across the request.
+  optional uint32 credit_wait_count = 3 [json_name = "credit_wait_count"];
+  // Elapsed blocked time across disjoint wallet wait intervals.
+  optional double credit_wait_ms = 4 [json_name = "credit_wait_ms"];
+  // First generated output received from Engine for this attempt.
+  optional double engine_rx_first_ms = 5 [json_name = "engine_rx_first_ms"];
+  // First accepted HTTP stream write (Service-side first packet).
+  optional double ttfp_ms = 6 [json_name = "ttfp_ms"];
+  // First accepted SSE content delta, excluding role and usage frames.
+  optional double first_content_ms = 7 [json_name = "first_content_ms"];
+  // First token boundary already accounted by Service before serialization.
+  optional double ttft_ms = 8 [json_name = "ttft_ms"];
+  // First credit acquisition to the accounted token boundary.
+  optional double dispatch_to_first_token_ms = 9 [json_name = "dispatch_to_first_token_ms"];
+  // Ingress to terminal trace preparation, before the final write.
+  optional double response_ready_ms = 10 [json_name = "response_ready_ms"];
+}
+
+message ServicePdRoute {
+  string prefill_instance = 1 [json_name = "prefill_instance"];
+  string decode_instance = 2 [json_name = "decode_instance"];
+  string prefill_incarnation = 3 [json_name = "prefill_incarnation"];
+  string decode_incarnation = 4 [json_name = "decode_incarnation"];
+  uint64 coordinator_epoch = 5 [json_name = "coordinator_epoch"];
+  uint64 adjacency_generation = 6 [json_name = "adjacency_generation"];
+  uint64 link_generation = 7 [json_name = "link_generation"];
+  optional double decode_admission_ms = 8 [json_name = "decode_admission_ms"];
+  // The pair selector and the final execution-mode check decide independently.
+  string selection_reason = 9 [json_name = "selection_reason"];
+  string mode_reason = 10 [json_name = "mode_reason"];
+}
+
+message DecodeHandoff {
+  string rpc_attempt_id = 1 [json_name = "rpc_attempt_id"];
+  string reservation_id = 2 [json_name = "reservation_id"];
+  string transfer_mode = 3 [json_name = "transfer_mode"];
+  optional double receive_to_enqueue_start_ms = 4 [json_name = "receive_to_enqueue_start_ms"];
+  // PULL only: FirstGeneration receipt to successful D-local KV restore.
+  optional double receive_to_kv_ready_ms = 5 [json_name = "receive_to_kv_ready_ms"];
+  // Decode-local interval before issuing PULL and the blocking worker call.
+  optional double receive_to_pull_start_ms = 6 [json_name = "receive_to_pull_start_ms"];
+  optional double pull_call_ms = 7 [json_name = "pull_call_ms"];
+}
+
+message EngineTraceVisit {
+  string producer_id = 1 [json_name = "producer_id"];
+  repeated EngineSequenceTrace sequences = 2;
+  EngineVisitTiming timing = 3;
+  EngineBatchSummary batch_summary = 4 [json_name = "batch_summary"];
+  // Unsigned decimal Master process ID used with batch_id to join batch logs.
+  string batch_producer_id = 5 [json_name = "batch_producer_id"];
+  // Local prompt prefix reused at remote Decode admission. Zero is a measured miss.
+  optional int32 admission_cached_tokens = 6 [json_name = "admission_cached_tokens"];
+  // Effective step scheduling on Decode and mixed visits: sequential or overlap.
+  optional string scheduling_mode = 7 [json_name = "scheduling_mode"];
+}
+
+// Durations in milliseconds. Presence distinguishes a measured zero from an
+// unavailable sample. For P/D, TTFT and queue use the Prefill ingress visit.
+message EngineTimingSummary {
+  // Engine ingress to the first committed core token on the ingress host.
+  optional double ttft_ms = 1 [json_name = "ttft_ms"];
+  // Mean core TPOT for a single output. For P/D this is Decode-local,
+  // from first-token receipt per newly committed Decode token.
+  optional double tpot_ms = 2 [json_name = "tpot_ms"];
+  optional double ingress_queue_ms = 3 [json_name = "ingress_queue_ms"];
+  // Engine total_latency at terminal output preparation. P/D uses the
+  // existing upstream elapsed offset and local time; HTTP delivery is later.
+  optional double total_ms = 4 [json_name = "total_ms"];
+  optional double decode_queue_ms = 5 [json_name = "decode_queue_ms"];
+}
+
+// All samples belong to one Engine visit and use its local monotonic clock.
+message EngineVisitTiming {
+  optional double ttft_ms = 1 [json_name = "ttft_ms"];
+  optional double queue_ms = 3 [json_name = "queue_ms"];
+  // Prefill-local preparation up to the FirstGeneration send boundary.
+  optional double handoff_prepare_ms = 6 [json_name = "handoff_prepare_ms"];
+  // FirstGeneration receipt to the earliest new Decode commit across outputs.
+  optional double receive_to_first_decode_token_ms = 7 [json_name = "receive_to_first_decode_token_ms"];
+}
+
+// Node-local counts across all observed batches of this request. Scheduled
+// tokens and reclaim outcomes belong to this request; batch sizes describe
+// the containing batches. A terminal snapshot may still have in-flight steps.
+message EngineBatchSummary {
+  uint64 steps = 1 [json_name = "steps"];
+  optional uint64 completions = 2 [json_name = "completions"];
+  optional uint64 prefill_steps = 3 [json_name = "prefill_steps"];
+  optional uint64 scheduled_tokens = 4 [json_name = "scheduled_tokens"];
+  optional double avg_sequences = 5 [json_name = "avg_sequences"];
+  uint64 max_sequences = 6 [json_name = "max_sequences"];
+  optional double elapsed_sum_ms = 7 [json_name = "elapsed_sum_ms"];
+  optional uint64 reclaimed_results = 8 [json_name = "reclaimed_results"];
+  optional uint64 missed_results = 9 [json_name = "missed_results"];
+  // Verified draft tokens for this request on a speculative Decode or mixed visit.
+  optional int64 draft_accepted = 10 [json_name = "draft_accepted"];
+  optional int64 draft_proposed = 11 [json_name = "draft_proposed"];
+  // Committed outputs in this visit's sequences, excluding imported tokens.
+  optional uint64 committed_output_tokens = 12 [json_name = "committed_output_tokens"];
+}
+
+message EngineSequenceTrace {
+  string sequence_id = 1 [json_name = "sequence_id"];
+  uint64 dropped_steps = 2 [json_name = "dropped_steps"];
+  repeated EngineSequenceTraceStep steps = 3;
+  // Per-sequence discriminator: a Prefill visit may come from an older Engine
+  // and carry dense steps with no format or defaults.
+  string step_format = 4 [json_name = "step_format"];
+  EngineTraceStepDefaults step_defaults = 5 [json_name = "step_defaults"];
+  // Priority classes are disjoint. These are subsets of dropped_steps.
+  uint64 dropped_prefill_steps = 6 [json_name = "dropped_prefill_steps"];
+  uint64 dropped_exception_steps = 7 [json_name = "dropped_exception_steps"];
+}
+
+message EngineTraceStepDefaults {
+  int32 tokens = 1;
+  EngineSequenceTraceStep.Result result = 2;
+}
+
+message EngineSequenceTraceStep {
+  enum Result {
+    RESULT_UNSPECIFIED = 0;
+    PROCESSED = 1;
+    MISSED = 2;
+    PENDING = 3;
+  }
+
+  uint64 batch_id = 1 [json_name = "batch_id"];
+  int64 dp_rank = 2 [json_name = "dp_rank"];
+  // In compact_v1 an absent value inherits step_defaults.tokens. Presence
+  // preserves a measured zero for a step with no scheduled tokens.
+  optional int32 tokens = 3;
+  // Number of tokens with KV on the device at dispatch.
+  int32 device_kv_tokens = 4 [json_name = "device_kv_tokens"];
+  int32 prefix_cache_tokens = 5 [json_name = "prefix_cache_tokens"];
+  // Logical KV cursor at dispatch, including host KV and selected restores.
+  // In compact_v1, omission means the cursor equals device_kv_tokens.
+  optional int32 scheduler_kv_tokens = 6 [json_name = "scheduler_kv_tokens"];
+  // Drafts verified for this sequence by this batch. Present when drafts were proposed.
+  optional int64 draft_accepted = 7 [json_name = "draft_accepted"];
+  optional int64 draft_proposed = 8 [json_name = "draft_proposed"];
+  // Absent inherits the visit role (true on Prefill, false elsewhere).
+  optional bool prefill = 9;
+  bool restarted = 10;
+  // Dense history from older Engines used an absent value for pending reclaim.
+  optional bool got_real_result = 11 [json_name = "got_real_result"];
+  // In compact_v1 a missing result inherits step_defaults.result. PENDING
+  // explicitly marks a dispatch that had yet to be reclaimed at snapshot.
+  Result result = 12;
+  // Local monotonic offset from this sequence's first dispatch in this
+  // Engine visit. The origin survives retention trimming.
+  optional double dispatch_offset_ms = 13 [json_name = "dispatch_offset_ms"];
+  // Time from dispatch accounting to original batch completion/reclaim.
+  // Pending batches have no duration at the terminal snapshot.
+  optional double elapsed_ms = 14 [json_name = "elapsed_ms"];
+  // Physical batch totals on dp_rank, including members of other requests.
+  optional int64 total_tokens = 15 [json_name = "total_tokens"];
+  optional int64 sequence_count = 16 [json_name = "sequence_count"];
+  // In compact_v1, absence inherits this step's sequence_count. If both
+  // counts are absent, batch membership is unknown.
+  optional int64 request_count = 17 [json_name = "request_count"];
+  optional int64 prefill_sequences = 18 [json_name = "prefill_sequences"];
+  optional int64 decode_sequences = 19 [json_name = "decode_sequences"];
+  optional int64 prefill_tokens = 20 [json_name = "prefill_tokens"];
+  optional int64 decode_tokens = 21 [json_name = "decode_tokens"];
+  string stage = 22 [json_name = "stage"];
+  // First physical batch of this sequence after a remote handoff, on D's clock.
+  optional double receive_to_first_dispatch_ms = 23 [json_name = "receive_to_first_dispatch_ms"];
 }

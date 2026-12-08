@@ -18,8 +18,11 @@ limitations under the License.
 #include <absl/container/flat_hash_set.h>
 #include <brpc/controller.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -31,6 +34,7 @@ limitations under the License.
 #include "api_service/rpc_request_metrics.h"
 #include "api_service/stream_call.h"
 #include "completion.pb.h"
+#include "encoder.pb.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/service_config.h"
@@ -38,6 +42,7 @@ limitations under the License.
 #include "core/framework/request/request_base.h"
 #include "core/util/closure_guard.h"
 #include "core/util/scope_guard.h"
+#include "core/util/verbose_trace_logger.h"
 
 namespace xllm {
 namespace {
@@ -96,6 +101,34 @@ class EmbeddingsEntryMetricsTest : public ::testing::Test {
   std::string previous_api_key_;
 };
 
+TEST_F(EmbeddingsEntryMetricsTest, EncodeWithoutBackendCountsOnce) {
+  APIService service(/*master=*/nullptr,
+                     /*model_names=*/{"test"},
+                     /*model_repository_names=*/{"test"},
+                     /*model_versions=*/{"1"});
+  ConnectedController controller;
+  proto::EncoderRequest request;
+  proto::EncoderResponse response;
+  CountingClosure done;
+  auto* incoming = MULTI_COUNTER_server_request_in_total.get_stats({"encode"});
+  const double before = incoming->get_value();
+
+  service.Encode(&controller, &request, &response, &done);
+
+  EXPECT_TRUE(controller.Failed());
+  EXPECT_NE(controller.ErrorText().find("Encoder service is not available"),
+            std::string::npos);
+  EXPECT_EQ(done.count(), 1);
+  EXPECT_EQ(incoming->get_value(), before + 1);
+}
+
+TEST(ApiEntryMetricsTest, NullServiceUsesUnknownLabel) {
+  auto* incoming = MULTI_COUNTER_server_request_in_total.get_stats({"unknown"});
+  const double before = incoming->get_value();
+  request_in_metric(nullptr);
+  EXPECT_EQ(incoming->get_value(), before + 1);
+}
+
 TEST_F(EmbeddingsEntryMetricsTest, NoServiceEarlyExitsCountOnce) {
   for (bool authentication : {false, true}) {
     SCOPED_TRACE(authentication);
@@ -110,7 +143,9 @@ TEST_F(EmbeddingsEntryMetricsTest, NoServiceEarlyExitsCountOnce) {
     proto::HttpResponse response;
     CountingClosure done;
     const char* outcome = authentication ? "authentication" : "invalid_request";
-    const double incoming = COUNTER_VALUE(server_request_in_total);
+    const double incoming =
+        MULTI_COUNTER_server_request_in_total.get_stats({"embeddings"})
+            ->get_value();
     const double successes = COUNTER_VALUE(server_request_total_ok);
     const double failures = COUNTER_VALUE(server_request_total_fail);
     const double classified =
@@ -122,7 +157,10 @@ TEST_F(EmbeddingsEntryMetricsTest, NoServiceEarlyExitsCountOnce) {
     EXPECT_EQ(controller.http_response().status_code(),
               authentication ? 401 : 400);
     EXPECT_EQ(done.count(), 1);
-    EXPECT_EQ(COUNTER_VALUE(server_request_in_total), incoming + 1);
+    EXPECT_EQ(
+        MULTI_COUNTER_server_request_in_total.get_stats({"embeddings"})
+            ->get_value(),
+        incoming + 1);
     EXPECT_EQ(COUNTER_VALUE(server_request_total_ok), successes);
     EXPECT_EQ(COUNTER_VALUE(server_request_total_fail), failures + 1);
     EXPECT_EQ(MULTI_COUNTER_api_request_terminal_total.get_stats({outcome})
@@ -147,7 +185,7 @@ TEST(ApiTerminalMetricsTest, SuccessfulHandoffCountsOnceAfterGuardDestruction) {
   {
     ClosureGuard guard(
         &done,
-        [](void* context) { request_in_metric(context); },
+        [](void* /*unused*/) { request_in_metric("test"); },
         [&controller](void* /*unused*/) { request_out_metric(&controller); });
     {
       NonStreamCall<proto::CompletionRequest, proto::CompletionResponse> call(
@@ -415,7 +453,7 @@ class RateLimitMetricsTest : public testing::Test {
                                        ->get_value();
     ClosureGuard guard(
         &done,
-        [](void* context) { request_in_metric(context); },
+        [](void* /*unused*/) { request_in_metric("test"); },
         [&controller](void* /*unused*/) { request_out_metric(&controller); });
     {
       CallType call(&controller,
@@ -504,6 +542,39 @@ TEST_F(RateLimitMetricsTest, RerankBatchSlotsReleaseWithRequests) {
     requests.clear();
     EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 0);
   }
+}
+
+TEST_F(RateLimitMetricsTest, RejectionFieldsStayOnOneLine) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("admission_trace_" + std::to_string(getpid()) + ".log");
+  std::filesystem::remove(path);
+  auto& logger = VerboseTraceLogger::get_instance();
+  logger.initialize(true, path.string(), 1, 1);
+  RateLimiter limiter;
+  const absl::flat_hash_set<std::string> models = {"ok"};
+  EXPECT_FALSE(api_service_internal::admit_rpc_request(
+                   "bad\nmodel", models, &limiter, false, 1, "id x\nz")
+                   .ok());
+  EXPECT_TRUE(
+      api_service_internal::admit_rpc_request("ok", models, &limiter).ok());
+  EXPECT_FALSE(
+      api_service_internal::admit_rpc_request("ok", models, &limiter).ok());
+  limiter.decrease_one_request();
+  logger.shutdown();
+
+  std::ifstream log(path);
+  std::string line;
+  ASSERT_TRUE(std::getline(log, line));
+  EXPECT_NE(
+      line.find(
+          R"(model=bad\012model request_uid=id\040x\012z reason=model_not_supported)"),
+      std::string::npos);
+  ASSERT_TRUE(std::getline(log, line));
+  EXPECT_NE(line.find("model=ok reason=concurrency_limit"), std::string::npos);
+  EXPECT_EQ(line.find("request_uid="), std::string::npos);
+  EXPECT_FALSE(std::getline(log, line));
+  log.close();
+  std::filesystem::remove(path);
 }
 
 TEST_F(RateLimitMetricsTest, RerankOversizedBatchIsNotRetryable) {
@@ -653,7 +724,7 @@ TEST_F(RateLimitMetricsTest, EarlyHttp429WithoutCallCountsOnce) {
   {
     ClosureGuard guard(
         &done,
-        [](void* context) { request_in_metric(context); },
+        [](void* /*unused*/) { request_in_metric("test"); },
         [&controller](void* /*unused*/) { request_out_metric(&controller); });
     api_service::write_http_error(
         &controller,
@@ -684,7 +755,7 @@ TEST(RequestAdmissionTest, EarlyHttpErrorsHaveOneClassifiedApiTerminal) {
     {
       ClosureGuard guard(
           &done,
-          [](void* context) { request_in_metric(context); },
+          [](void* /*unused*/) { request_in_metric("test"); },
           [&controller](void* /*unused*/) { request_out_metric(&controller); });
       if (outcome == "authentication") {
         EXPECT_FALSE(authenticator.prepare_request(&controller));

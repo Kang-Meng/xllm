@@ -19,6 +19,7 @@ limitations under the License.
 #include <brpc/channel.h>
 #include <brpc/server.h>
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -202,6 +203,36 @@ class MooncakeTransferEngine {
  public:
   enum class MoveOpcode { READ = 0, WRITE = 1 };
 
+  // Totals for one worker and destination across layers and submissions.
+  // Count bytes only for successfully retired batches.
+  class MoveObservation final {
+   public:
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point started = Clock::now();
+    std::optional<Clock::time_point> first_submit;
+    Clock::time_point last_submission_end{};
+    Clock::duration submitted_time{};
+    uint64_t completed_bytes = 0;
+    const char* failure_stage = nullptr;
+
+    void finish_batch(Clock::time_point submit,
+                      Clock::time_point end,
+                      const std::vector<TransferRequest>& entries,
+                      const char* failure) {
+      if (!first_submit) {
+        first_submit = submit;
+      }
+      last_submission_end = end;
+      submitted_time += end - submit;
+      failure_stage = failure;
+      if (!failure) {
+        for (const auto& entry : entries) {
+          completed_bytes += entry.length;
+        }
+      }
+    }
+  };
+
   struct BufferTransferMapping {
     int64_t buf_id = 0;
     std::vector<uint64_t> local_ids;
@@ -229,12 +260,14 @@ class MooncakeTransferEngine {
   virtual bool move_memory_groups(
       const std::string& remote_addr,
       const std::vector<BufferTransferMapping>& mappings,
-      MoveOpcode move_opcode);
+      MoveOpcode move_opcode,
+      MoveObservation* observation = nullptr);
 
   virtual bool move_memory_regions(const std::string& remote_addr,
                                    const std::vector<ByteRegion>& regions,
                                    MoveOpcode move_opcode,
-                                   bool* unsafe = nullptr);
+                                   bool* unsafe = nullptr,
+                                   MoveObservation* observation = nullptr);
 
   bool link_sessions(const std::vector<uint64_t>& cluster_ids,
                      const std::vector<std::string>& remote_addrs);

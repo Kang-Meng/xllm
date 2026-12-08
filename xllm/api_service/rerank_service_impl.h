@@ -27,6 +27,14 @@ limitations under the License.
 
 namespace xllm {
 
+struct RequestParams;
+
+// Documents and the query share ingress correlation but own their scheduler
+// identity and batch counters.
+std::vector<RequestParams> make_rerank_member_params(
+    const RequestParams& parent,
+    size_t member_count);
+
 using RerankCall = NonStreamCall<proto::RerankRequest, proto::RerankResponse>;
 
 struct RerankRequestOutput {

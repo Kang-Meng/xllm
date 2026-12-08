@@ -24,7 +24,9 @@ limitations under the License.
 #include <utility>
 
 #include "core/common/types.h"
+#include "core/framework/observability/request_observation_collector.h"
 #include "core/framework/request/request_timing.h"
+#include "observability.pb.h"
 
 namespace xllm {
 
@@ -41,17 +43,47 @@ std::string request_body_x_request_id(const Request* request) {
   return "";
 }
 
+// The same request proto carries trusted Service context or untrusted HTTP
+// input. The ingress path selects the trust policy.
+template <typename Request>
+std::optional<proto::RequestObservationContext>
+request_body_observation_context(const Request* request) {
+  if constexpr (requires(const Request& value) {
+                  value.has_observation_context();
+                  value.observation_context();
+                }) {
+    if (request != nullptr && request->has_observation_context()) {
+      return request->observation_context();
+    }
+  }
+  return std::nullopt;
+}
+
+// Resolve and count a request once at its API ingress. Internal P/D handoff
+// uses the collector's plain resolve() and does not count another ingress.
+std::shared_ptr<RequestObservationCollector> resolve_ingress_observation(
+    std::optional<proto::RequestObservationContext> wire_context,
+    const brpc::Controller* controller,
+    bool trust_wire_context = true,
+    uint32_t max_trace_level = 2);
+
 class Call {
  public:
   Call(brpc::Controller* controller,
        std::string body_x_request_id = "",
-       bool is_http_request = false);
+       bool is_http_request = false,
+       std::optional<proto::RequestObservationContext>
+           wire_observation_context = std::nullopt);
   virtual ~Call() = default;
 
   const std::string& get_x_request_id() const { return x_request_id_; }
   const std::string& get_x_request_time() const { return x_request_time_; }
   const std::shared_ptr<RequestTiming>& request_timing() const {
     return request_timing_;
+  }
+  const std::shared_ptr<RequestObservationCollector>& observation_collector()
+      const {
+    return observation_collector_;
   }
   const Status& request_payload_status() const {
     return request_payload_status_;
@@ -72,7 +104,10 @@ class Call {
   bool has_response_error() const { return error_status_.has_value(); }
 
  protected:
-  void init(std::string body_x_request_id, bool is_http_request);
+  void init(std::string body_x_request_id,
+           bool is_http_request,
+           std::optional<proto::RequestObservationContext>
+               wire_observation_context);
   void record_result(bool connected,
                      bool stream_disconnected = false,
                      bool controller_released = false) const;
@@ -92,6 +127,7 @@ class Call {
   std::optional<Status> error_status_;
   std::shared_ptr<RequestTiming> request_timing_ =
       std::make_shared<RequestTiming>();
+  std::shared_ptr<RequestObservationCollector> observation_collector_;
 };
 
 }  // namespace xllm

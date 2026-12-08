@@ -30,6 +30,7 @@ limitations under the License.
 #include "completion.pb.h"
 #include "core/common/macros.h"
 #include "core/common/types.h"
+#include "core/framework/observability/request_observation_collector.h"
 #include "embedding.pb.h"
 #include "multimodal.pb.h"
 #include "request.h"
@@ -107,6 +108,8 @@ struct RequestParams {
   std::string source_xservice_addr = "";
   std::string x_request_id;
   std::string x_request_time;
+  // Request-scoped collector for ingress correlation and diagnostic counters.
+  std::shared_ptr<RequestObservationCollector> observation;
   std::shared_ptr<RequestTiming> timing;
   // Service-rendered text tokens bypass local templating and tokenization.
   // Typed media retains its own token/span validation and never uses this.

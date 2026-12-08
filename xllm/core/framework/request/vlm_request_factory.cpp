@@ -614,7 +614,8 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                                    std::move(req_state),
                                    sp.service_request_id,
                                    sp.source_xservice_addr,
-                                   rate_limiter_);
+                                   rate_limiter_,
+                                   sp.observation);
 }
 
 std::optional<StoppingChecker> VLMRequestFactory::build_stopping_checker(

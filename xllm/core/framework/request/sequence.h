@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request_timing.h"
+#include "core/framework/request/sequence_step_history.h"
 #include "core/framework/sampling/json_object_grammar.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/sampling/xgrammar_constraint.h"
@@ -81,6 +82,17 @@ enum class CacheAllocationMode : uint8_t {
 
 // Shared by every sequence in a request, including overlap batches.
 const std::optional<Status>& pd_decode_preemption_error();
+
+// Reason recorded at preemption. Use KV_LOST for an unattributed restart.
+enum class PreemptionReason : uint8_t {
+  UNKNOWN = 0,
+  PAUSE = 1,
+  KV_CAPACITY = 2,
+  BEAM_ALLOCATE_FAILED = 3,
+  KV_LOST = 4,
+};
+
+const char* preemption_reason_name(PreemptionReason reason);
 
 struct RequestFailureState final {
   std::atomic<bool> pd_decode_preempted{false};
@@ -261,6 +273,81 @@ class Sequence final {
   size_t num_committed_generated_tokens() const {
     return num_valid_tokens() - num_prompt_tokens_;
   }
+  // Capture the transferred prefix once, before the first Decode dispatch.
+  void mark_imported_output_tokens() {
+    imported_output_tokens_ = num_committed_generated_tokens();
+  }
+  size_t num_locally_committed_output_tokens() const {
+    const auto committed = num_committed_generated_tokens();
+    return committed - std::min(committed, imported_output_tokens_);
+  }
+  // Count each dispatch of this sequence, including chunked prefill and
+  // work scheduled again after preemption.
+  uint32_t num_scheduled() const {
+    return num_scheduled_.load(std::memory_order_relaxed);
+  }
+  void note_scheduled() {
+    num_scheduled_.fetch_add(1, std::memory_order_relaxed);
+  }
+  // Normal-step breakdown of num_scheduled(): which stage this step actually
+  // computed. A step that re-prefills a preempted sequence still counts as
+  // prefill/chunked; the abnormal part is reported separately by
+  // num_rescheduled(reason). The three add up to num_scheduled().
+  void note_scheduled_stage(SequenceStage stage);
+  uint32_t num_scheduled_prefill() const {
+    return num_scheduled_prefill_.load(std::memory_order_relaxed);
+  }
+  uint32_t num_scheduled_chunked_prefill() const {
+    return num_scheduled_chunked_prefill_.load(std::memory_order_relaxed);
+  }
+  uint32_t num_scheduled_decode() const {
+    return num_scheduled_decode_.load(std::memory_order_relaxed);
+  }
+
+  // The preemption reason is recorded where it is known (the call site that
+  // decided to preempt) instead of being inferred from an empty KV cache.
+  // Only the first reason sticks: one decision can touch several call sites,
+  // and the next restart should report the decision, not the last touch.
+  void set_pending_preemption_reason(PreemptionReason reason) {
+    uint8_t expected = static_cast<uint8_t>(PreemptionReason::UNKNOWN);
+    const uint8_t desired = static_cast<uint8_t>(reason);
+    pending_preemption_reason_.compare_exchange_strong(
+        expected, desired, std::memory_order_relaxed);
+  }
+  // Consumed at the restart step; clears the slot so a later restart without a
+  // fresh preemption is reported as KV_LOST rather than reusing a stale
+  // reason.
+  PreemptionReason take_pending_preemption_reason() {
+    return static_cast<PreemptionReason>(pending_preemption_reason_.exchange(
+        static_cast<uint8_t>(PreemptionReason::UNKNOWN),
+        std::memory_order_relaxed));
+  }
+
+  // Allocate step history only when the scheduler records a detailed trace.
+  void record_step(const SequenceStepRecord& record);
+  // Match the original dispatch, even if the scheduler sent a later step.
+  void record_step_reclaim(
+      uint64_t batch_id,
+      bool got_real_result,
+      std::optional<int64_t> batch_elapsed_ns = std::nullopt) {
+    if (step_history_ != nullptr) {
+      step_history_->reclaim(batch_id, got_real_result, batch_elapsed_ns);
+    }
+  }
+  SequenceStepHistorySnapshot snapshot_step_history() const;
+  // Bumped by the scheduler whenever record_step's restart condition holds;
+  // kept independent of record_step so the metric and counter are not limited
+  // to requests that opted into per-step history. `reason` is the pending
+  // preemption reason consumed at that same step.
+  void note_rescheduled(PreemptionReason reason);
+  // Steps that re-prefilled from an empty KV cache after at least one prior
+  // step, i.e. the sequence was preempted (or lost its blocks) and got
+  // scheduled again.
+  uint32_t num_rescheduled() const {
+    return num_rescheduled_.load(std::memory_order_relaxed);
+  }
+  // Same total, split by the reason recorded at preemption time.
+  uint32_t num_rescheduled(PreemptionReason reason) const;
   Slice<int32_t> tokens() const { return {tokens_, num_tokens_}; }
   // get tokens in kv cache
   Slice<int32_t> cached_tokens() const {
@@ -306,7 +393,17 @@ class Sequence final {
   void update_encoder_result(const EncoderResult& result);
   void update_embeddings(const torch::Tensor& embedding);
   void update_mtp_bootstrap_embedding(const torch::Tensor& embedding);
-  void record_speculative_token_stats(const SpeculativeTokenStats& stats);
+  void record_speculative_token_stats(uint64_t batch_id,
+                                      const SpeculativeTokenStats& stats);
+  // Speculative decoding totals for this sequence alone. The request-level
+  // SpeculativeTokenStats object is shared by every sequence of the request,
+  // so it cannot attribute acceptance to one sequence; these can.
+  int64_t speculative_accepted_tokens() const {
+    return speculative_accepted_tokens_.load(std::memory_order_relaxed);
+  }
+  int64_t speculative_proposed_tokens() const {
+    return speculative_proposed_tokens_.load(std::memory_order_relaxed);
+  }
   torch::Tensor get_mtp_bootstrap_embedding() const {
     return mtp_bootstrap_embedding_;
   }
@@ -334,6 +431,7 @@ class Sequence final {
   std::string sample_sequence_id() const {
     return sequence_params_.request_id + "#" + std::to_string(index_);
   }
+  size_t sample_sequence_slot() const { return index_; }
 
   bool is_graph_warmup() const { return sequence_params_.is_graph_warmup; }
   // get input embedding
@@ -693,6 +791,7 @@ class Sequence final {
 
   // the length of the prompt tokens
   size_t num_prompt_tokens_ = 0;
+  size_t imported_output_tokens_ = 0;
 
   std::map<std::pair<uint32_t, size_t>, std::vector<XXH3Key>> block_hashes_;
 
@@ -759,6 +858,25 @@ class Sequence final {
   // 1) beams that were already finished before current step and
   // 2) beams that just became finished in current step.
   bool updated_since_last_beam_search_ = false;
+
+  // Read by the response thread while the scheduler updates the dispatch count.
+  std::atomic<uint32_t> num_scheduled_{0};
+  std::atomic<uint32_t> num_scheduled_prefill_{0};
+  std::atomic<uint32_t> num_scheduled_chunked_prefill_{0};
+  std::atomic<uint32_t> num_scheduled_decode_{0};
+  std::atomic<uint32_t> num_rescheduled_{0};
+  // Indexed by PreemptionReason; only the four counted buckets are stored.
+  std::atomic<uint32_t> num_rescheduled_pause_{0};
+  std::atomic<uint32_t> num_rescheduled_kv_capacity_{0};
+  std::atomic<uint32_t> num_rescheduled_beam_allocate_failed_{0};
+  std::atomic<uint32_t> num_rescheduled_kv_lost_{0};
+  std::atomic<uint8_t> pending_preemption_reason_{
+      static_cast<uint8_t>(PreemptionReason::UNKNOWN)};
+  std::atomic<int64_t> speculative_accepted_tokens_{0};
+  std::atomic<int64_t> speculative_proposed_tokens_{0};
+
+  // Created on the scheduler before terminal response processing can read it.
+  std::unique_ptr<SequenceStepHistory> step_history_;
 };
 
 }  // namespace xllm

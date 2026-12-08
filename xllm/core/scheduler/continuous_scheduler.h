@@ -36,6 +36,7 @@ limitations under the License.
 #include "async_response_processor.h"
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/framework/observability/batch_observation.h"
 #include "framework/batch/batch.h"
 #include "framework/block/kv_cache_manager.h"
 #include "framework/request/priority_comparator.h"
@@ -409,6 +410,14 @@ class ContinuousScheduler : public Scheduler {
 
   // params for enable_schedule_overlap case
   std::vector<Batch> last_batch_;
+  // Rotate observations with their batches so overlap reclaim uses the
+  // original dispatch timestamp and membership.
+  std::vector<BatchObservation> last_batch_observations_;
+  std::vector<BatchObservation> pending_batch_observations_;
+  // Rotate the request lookup with last_batch_ to attribute reclaimed results
+  // to their original owners.
+  std::unordered_map<std::string, Request*> current_request_by_id_;
+  std::unordered_map<std::string, Request*> last_request_by_id_;
   std::vector<std::shared_ptr<Request>> last_running_requests_;
   std::vector<Sequence*> last_running_sequences_;
   bool is_first_step_ = true;
@@ -440,6 +449,98 @@ class ContinuousScheduler : public Scheduler {
   void process_batch_output(bool enable_schedule_overlap);
 
   void step_with_schedule_overlap(const absl::Duration& timeout);
+
+  // Count scheduled tokens after per-sequence chunk limits. Attribute every
+  // member independently of physical batch log sampling.
+  void record_step_observation(std::vector<Batch>& batch);
+
+  // Per-request token contribution within a DP batch. Request IDs keep
+  // the always-on request_count independent of the optional trace index.
+  struct RequestBatchSlice {
+    int64_t tokens = 0;
+    bool any_prefill = false;
+  };
+
+  // Captured only for traced members. Publish after totaling all members of
+  // the same DP batch so the recorded footprint includes ordinary requests.
+  struct TraceStepDispatch {
+    Sequence* sequence;
+    SequenceStepRecord record;
+  };
+
+  // Rebuilds current_request_by_id_ from running_requests_, or clears it
+  // without rebuilding when `collect_request_level` is false (see
+  // record_step_observation's comment on why this index is conditional).
+  void rebuild_current_request_index(bool collect_all_requests);
+
+  // The per-dp-rank-batch fields known before any sequence is inspected.
+  BatchObservation build_batch_observation_header(
+      const Batch& one_batch,
+      int64_t dp_rank,
+      int64_t scheduled_at_ns) const;
+
+  // Record one member's scheduling, prefix hit and restart reason. Capture
+  // bounded step history for L3 requests.
+  void accumulate_sequence_observation(
+      Sequence& sequence,
+      size_t index_in_batch,
+      const std::vector<uint32_t>& allowed_max_tokens,
+      int64_t dp_rank,
+      bool collect_request_level,
+      bool verbose_trace_enabled,
+      BatchObservation& observation,
+      std::unordered_map<std::string, RequestBatchSlice>& slices,
+      std::vector<TraceStepDispatch>& trace_steps);
+
+  // Closes out one dp-rank batch: request_count/stage, the dispatch log line,
+  // folding into each member request's collector, and the batch-level
+  // histograms.
+  void finalize_batch_observation(
+      BatchObservation& observation,
+      const std::unordered_map<std::string, RequestBatchSlice>& slices,
+      bool collect_request_level,
+      bool verbose_trace_enabled,
+      int64_t dp_rank);
+
+  // Measures the synchronous engine call before recording its completion.
+  void record_synchronous_step_duration(std::vector<Batch>& batch,
+                                        int64_t elapsed_ns);
+
+  // Both modes use the same completion accounting at real result processing.
+  // Keep observations and the request index from the original dispatch so
+  // log toggles and the next overlap batch cannot misattribute results.
+  void record_step_completion(
+      std::vector<Batch>& batch,
+      std::vector<BatchObservation>& observations,
+      const std::unordered_map<std::string, Request*>& request_by_id,
+      int64_t finished_at_ns);
+
+  // The caller reserves a request-level slot before copying member identity.
+  void trace_request_step_dispatch(const proto::RequestCorrelation* correlation,
+                                   const SequenceStepIdentity& sequence,
+                                   const BatchObservation& observation,
+                                   int64_t tokens_this_step,
+                                   int32_t prefix_cache_tokens,
+                                   int32_t device_kv_tokens);
+
+  const proto::RequestCorrelation* step_dispatch_trace_correlation(
+      const Request* request);
+
+  bool step_dispatch_trace_budget_available();
+  int64_t step_dispatch_trace_window_start_ns_ = 0;
+  uint32_t step_dispatch_trace_lines_in_window_ = 0;
+
+  // Emit one record for each dispatch member after applying the result of
+  // this batch. Use sample identities because beam search can change the
+  // sequence objects and their order. Count unsuccessful results only in the
+  // displayed physical prefix, even when further L3 members were retained.
+  size_t trace_sequence_step_completions(
+      Batch& batch,
+      const BatchObservation& observation,
+      const std::unordered_map<std::string, Request*>& request_by_id);
+
+  // The overlap interval includes the next dispatch and ends at reclaim.
+  void record_overlap_step_completion(std::vector<Batch>& last_batch);
 
   void refresh_sequences_from_requests(
       const std::vector<std::shared_ptr<Request>>& requests,

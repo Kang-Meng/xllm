@@ -109,6 +109,19 @@ DEFINE_int32(
     "file once this many exist; this is not a deployment-wide limit. Defaults "
     "to 1000.");
 
+DEFINE_uint32(batch_log_max_batches_per_sec,
+              0,
+              "Maximum physical batches logged per second by this Engine; 0 "
+              "disables batch logs.");
+
+DEFINE_uint32(
+    max_trace_level,
+    2,
+    "Deployment cap on the per-request X-Trace-Level header for clients "
+    "connecting to this Engine directly (bypassing xllm_service). Does not "
+    "affect the via-service path, where xllm_service applies its own cap "
+    "before forwarding. 0 disables direct-client opt-in.");
+
 namespace xllm {
 
 void ServiceConfig::from_flags() {
@@ -136,6 +149,8 @@ void ServiceConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(verbose_trace_log_path);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(verbose_trace_log_max_size_mb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(verbose_trace_log_max_files);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(batch_log_max_batches_per_sec);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(max_trace_level);
 }
 
 void ServiceConfig::from_json(const JsonReader& json) {
@@ -159,6 +174,8 @@ void ServiceConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(verbose_trace_log_path);
   XLLM_CONFIG_ASSIGN_FROM_JSON(verbose_trace_log_max_size_mb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(verbose_trace_log_max_files);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(batch_log_max_batches_per_sec);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(max_trace_level);
 }
 
 void ServiceConfig::append_config_json(
@@ -198,6 +215,10 @@ void ServiceConfig::append_config_json(
       config_json, default_config, verbose_trace_log_max_size_mb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, verbose_trace_log_max_files);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, batch_log_max_batches_per_sec);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, max_trace_level);
 }
 
 ServiceConfig& ServiceConfig::get_instance() {

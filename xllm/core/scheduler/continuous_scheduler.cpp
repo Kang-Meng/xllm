@@ -32,6 +32,7 @@ limitations under the License.
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,6 +44,8 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/observability/request_observation_collector.h"
+#include "core/util/verbose_trace_logger.h"
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
 #endif
@@ -59,6 +62,16 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
+namespace {
+
+int64_t steady_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+}  // namespace
 
 void RequestHandoffQueue::submit(std::shared_ptr<Request> request) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -243,7 +256,8 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
       [cancel_request_queue =
            cancel_request_queue_](std::shared_ptr<Request> request) {
         cancel_request_queue->submit(std::move(request));
-      });
+      },
+      options_.num_speculative_tokens() > 0);
   // Token-level input readiness has one definition, shared with
   // SchedulerPolicy::allocate_for_prefill.
   enable_chunked_embedding_receive_ =
@@ -775,6 +789,8 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
     budget.dp_group_token_used.assign(static_cast<size_t>(dp_size), 0);
   }
 
+  const size_t initial_tokens = budget.remaining_token_budget;
+  const size_t initial_sequences = budget.remaining_seq_budget;
   // Strategy-driven scheduling
   policy_->schedule(state, budget, finished);
   schedule_rerank_group(budget);
@@ -791,6 +807,29 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
                            running_sequences_,
                            running_sequences_budgets_,
                            kv_cache_manager_->get_swap_block_transfer_infos());
+
+  // Report round-wide admission constraints separately from the per-rank
+  // batch footprint. Overlap completion may occur in a later round.
+  if (VerboseTraceLogger::get_instance().enabled()) {
+    for (auto& batch : batches) {
+      if (!batch.empty() &&
+          VerboseTraceLogger::get_instance().take_batch_log_slot()) {
+        batch.select_for_batch_log();
+        XLLM_VERBOSE_TRACE()
+            << "event=batch_formed producer_id=" << batch_log_producer_id()
+            << " batch_id=" << batch.batch_id()
+            << " round_token_budget=" << initial_tokens
+            << " remaining_tokens=" << budget.remaining_token_budget
+            << " round_sequence_budget=" << initial_sequences
+            << " remaining_sequences=" << budget.remaining_seq_budget
+            << " candidate_exceeded_budget="
+            << static_cast<int32_t>(budget.candidate_exceeded_budget)
+            << " candidate_lacked_blocks="
+            << static_cast<int32_t>(budget.candidate_lacked_blocks)
+            << " preempted_requests=" << budget.num_preempted_requests;
+      }
+    }
+  }
 
   bool is_batches_empty = std::all_of(
       batches.begin(), batches.end(), [](const Batch& b) { return b.empty(); });
@@ -938,7 +977,11 @@ void ContinuousScheduler::step(const absl::Duration& timeout) {
       return;
     }
 
+    record_step_observation(batch);
+
+    const int64_t step_started_ns = steady_now_ns();
     engine_->step(batch);
+    record_synchronous_step_duration(batch, steady_now_ns() - step_started_ns);
 
     // process request output in batch
     process_batch_output(false);
@@ -963,15 +1006,25 @@ void ContinuousScheduler::step_with_schedule_overlap(
     return;
   }
 
+  pending_batch_observations_.clear();
   if (!cur_batch_all_empty) {
+    record_step_observation(batch);
     engine_->step(batch);
+  } else {
+    // Nothing scheduled this round: keep current_request_by_id_ from going
+    // stale so the rotation below does not hand an old map to the completion
+    // accounting of a batch it does not describe.
+    current_request_by_id_.clear();
   }
 
   // producer-consumer mode, make sure only one step is scheduled in advance
   if (!is_first_step_ && !last_batch_all_empty) {
     engine_->update_last_step_result(last_batch_);
+    record_overlap_step_completion(last_batch_);
     process_batch_output(true);
   }
+  last_batch_observations_ = std::move(pending_batch_observations_);
+  last_request_by_id_ = std::move(current_request_by_id_);
   last_batch_ = std::move(batch);
   last_running_sequences_ = running_sequences_;
   last_running_requests_ = running_requests_;
@@ -995,7 +1048,10 @@ void ContinuousScheduler::generate() {
     }
 
     // run inference for the batch
+    record_step_observation(batch);
+    const int64_t step_started_ns = steady_now_ns();
     engine_->step(batch);
+    record_synchronous_step_duration(batch, steady_now_ns() - step_started_ns);
 
     // process request output in batch
     process_batch_output(false);
@@ -1215,6 +1271,533 @@ void ContinuousScheduler::update_memory_metrics(
   }
 }
 
+void ContinuousScheduler::record_step_observation(std::vector<Batch>& batch) {
+  const bool verbose_trace_enabled =
+      ::xllm::VerboseTraceLogger::get_instance().enabled();
+  // Ordinary members need request attribution only for a sampled batch or
+  // the process-level batch summary. L3 requests are always indexed.
+  const bool sampled =
+      std::any_of(batch.begin(), batch.end(), [](const Batch& one_batch) {
+        return one_batch.selected_for_batch_log();
+      });
+  rebuild_current_request_index(VLOG_IS_ON(2) || sampled);
+  const bool collect_request_level = !current_request_by_id_.empty();
+  pending_batch_observations_.clear();
+  // Use a common dispatch timestamp across DP ranks to exclude scan-order skew.
+  const int64_t step_accounted_at_ns = steady_now_ns();
+  for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
+    Batch& one_batch = batch[dp_rank];
+    const std::vector<uint32_t>& allowed_max_tokens =
+        one_batch.get_allowed_max_tokens();
+    BatchObservation observation = build_batch_observation_header(
+        one_batch, static_cast<int64_t>(dp_rank), step_accounted_at_ns);
+    observation.log_physical_batch = one_batch.selected_for_batch_log();
+    if (observation.log_physical_batch) {
+      observation.dispatched_sequences.reserve(std::min<size_t>(
+          one_batch.size(), BatchObservation::kMaxLoggedMembers));
+    }
+    std::unordered_map<std::string, RequestBatchSlice> slices;
+    std::vector<TraceStepDispatch> trace_steps;
+    for (size_t i = 0; i < one_batch.size(); ++i) {
+      Sequence* sequence = one_batch[i];
+      if (sequence == nullptr) {
+        continue;
+      }
+      accumulate_sequence_observation(*sequence,
+                                      i,
+                                      allowed_max_tokens,
+                                      static_cast<int64_t>(dp_rank),
+                                      collect_request_level,
+                                      verbose_trace_enabled,
+                                      observation,
+                                      slices,
+                                      trace_steps);
+    }
+    const SequenceStepBatchFootprint footprint{
+        observation.total_tokens(),
+        observation.sequence_count,
+        static_cast<int64_t>(slices.size()),
+        observation.prefill_sequences,
+        observation.decode_sequences,
+        observation.prefill_tokens,
+        observation.decode_tokens};
+    for (auto& dispatch : trace_steps) {
+      dispatch.record.batch_footprint = footprint;
+      dispatch.sequence->record_step(dispatch.record);
+    }
+    finalize_batch_observation(observation,
+                               slices,
+                               collect_request_level,
+                               verbose_trace_enabled,
+                               static_cast<int64_t>(dp_rank));
+  }
+}
+
+void ContinuousScheduler::rebuild_current_request_index(
+    bool collect_all_requests) {
+  // Sequence -> owning Request lookup. Sequence has no back-pointer to its
+  // Request, so it is rebuilt here each step. Kept as a member so the
+  // completion accounting on the synchronous path can reuse it without
+  // building a second map per step.
+  current_request_by_id_.clear();
+  if (collect_all_requests) {
+    current_request_by_id_.reserve(running_requests_.size());
+  }
+  for (const std::shared_ptr<Request>& request : running_requests_) {
+    if (request == nullptr) {
+      continue;
+    }
+    const auto& context = request->observation_context();
+    // Level 3 retention is request-scoped and independent of file logging.
+    if (collect_all_requests ||
+        (context.has_value() && context->trace_level() >= 3)) {
+      current_request_by_id_.emplace(request->request_id(), request.get());
+    }
+  }
+}
+
+BatchObservation ContinuousScheduler::build_batch_observation_header(
+    const Batch& one_batch,
+    int64_t dp_rank,
+    int64_t scheduled_at_ns) const {
+  BatchObservation observation;
+  observation.batch_id = one_batch.batch_id();
+  observation.dp_rank = dp_rank;
+  observation.sequence_count = static_cast<int64_t>(one_batch.size());
+  observation.scheduled_at_ns = scheduled_at_ns;
+  return observation;
+}
+
+void ContinuousScheduler::accumulate_sequence_observation(
+    Sequence& sequence,
+    size_t index_in_batch,
+    const std::vector<uint32_t>& allowed_max_tokens,
+    int64_t dp_rank,
+    bool collect_request_level,
+    bool verbose_trace_enabled,
+    BatchObservation& observation,
+    std::unordered_map<std::string, RequestBatchSlice>& slices,
+    std::vector<TraceStepDispatch>& trace_steps) {
+  // Count each sequence once per dispatch. Sample its prefix hit on first use.
+  const bool first_schedule = sequence.num_scheduled() == 0;
+  sequence.note_scheduled();
+  // Cap remaining tokens by the per-sequence chunk budget for this dispatch.
+  const size_t need_compute = sequence.num_need_compute_tokens();
+  const size_t cap =
+      index_in_batch < allowed_max_tokens.size()
+          ? static_cast<size_t>(allowed_max_tokens[index_in_batch])
+          : need_compute;
+  const int64_t tokens_this_step =
+      static_cast<int64_t>(std::min(need_compute, cap));
+  const bool prefill_stage = sequence.is_prefill_stage();
+  // Sampled before the forward pass, so it is the cache state this step
+  // started from.
+  const int32_t device_kv_tokens =
+      static_cast<int32_t>(sequence.cached_tokens().size());
+  // Shared-prefix tokens reused by this sequence, clamped by prompt length
+  // and the usable KV cursor. The device cursor also includes tokens this
+  // request computed in earlier steps.
+  const int32_t prefix_cache_tokens =
+      static_cast<int32_t>(sequence.num_prefix_cache_tokens());
+  observation.prefix_cache_hit_tokens += prefix_cache_tokens;
+  // A sequence's hit is fixed by admission, so one sample per sequence at
+  // its first dispatch is a per-sequence distribution; sampling every
+  // step would just repeat the same value.
+  if (first_schedule) {
+    MULTI_HISTOGRAM_OBSERVE(sequence_prefix_cache_hit_tokens,
+                            std::to_string(dp_rank),
+                            static_cast<int64_t>(prefix_cache_tokens));
+  }
+  // Normal-step breakdown: the stage this step actually computes. A step
+  // that re-prefills a preempted sequence still counts here, so these
+  // three always add up to num_scheduled().
+  const SequenceStage sequence_stage = sequence.stage();
+  sequence.note_scheduled_stage(sequence_stage);
+  // A prefill starting from an empty KV cache, after this sequence has
+  // already been scheduled at least once, means it was preempted (or lost
+  // its blocks) and is now being recomputed. Counted for every request,
+  // not only those that asked for step-level detail.
+  const bool restart =
+      prefill_stage && device_kv_tokens == 0 && sequence.num_scheduled() > 1;
+  if (restart) {
+    // The reason was recorded by whatever decided to preempt; a restart
+    // with nothing recorded is reported as kv_lost rather than mislabelled.
+    const PreemptionReason reason = sequence.take_pending_preemption_reason();
+    const PreemptionReason counted_reason = reason == PreemptionReason::UNKNOWN
+                                                ? PreemptionReason::KV_LOST
+                                                : reason;
+    MULTI_COUNTER_ADD(requeue_total, preemption_reason_name(counted_reason), 1);
+    COUNTER_ADD(recompute_tokens_total, tokens_this_step);
+    sequence.note_rescheduled(counted_reason);
+  }
+  if (prefill_stage) {
+    observation.prefill_sequences += 1;
+    observation.prefill_tokens += tokens_this_step;
+  } else {
+    observation.decode_sequences += 1;
+    observation.decode_tokens += tokens_this_step;
+  }
+  // Always accumulated: this both feeds request_count (an always-on
+  // metric) and carries the per-request token slice used below.
+  RequestBatchSlice& slice = slices[sequence.request_id()];
+  slice.tokens += tokens_this_step;
+  slice.any_prefill = slice.any_prefill || prefill_stage;
+  Request* owning_request = nullptr;
+  if (collect_request_level) {
+    const auto it = current_request_by_id_.find(sequence.request_id());
+    if (it != current_request_by_id_.end()) {
+      owning_request = it->second;
+    }
+  }
+  std::optional<int64_t> receive_to_first_dispatch_ns;
+  if (first_schedule && owning_request &&
+      owning_request->state().decode_handoff) {
+    const auto received = owning_request->state().decode_handoff->received;
+    const int64_t received_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            received.time_since_epoch())
+            .count();
+    receive_to_first_dispatch_ns = observation.scheduled_at_ns - received_ns;
+  }
+  if (owning_request != nullptr) {
+    // Retain bounded step history for requests with trace level 3 or higher.
+    const std::optional<proto::RequestObservationContext>& context =
+        owning_request->observation_context();
+    if (context.has_value() && context->trace_level() >= 3) {
+      SequenceStepRecord record;
+      record.batch_id = observation.batch_id;
+      record.dp_rank = observation.dp_rank;
+      record.tokens = static_cast<int32_t>(tokens_this_step);
+      record.device_kv_tokens = device_kv_tokens;
+      record.prefix_cache_tokens = prefix_cache_tokens;
+      record.scheduler_kv_tokens =
+          static_cast<int32_t>(sequence.kv_cache_tokens_num());
+      record.prefill = prefill_stage;
+      record.restart = restart;
+      record.scheduled_at_ns = observation.scheduled_at_ns;
+      record.receive_to_first_dispatch_ns = receive_to_first_dispatch_ns;
+      trace_steps.push_back({&sequence, std::move(record)});
+    }
+  }
+  // Only materialize identity for a displayed member or a budgeted L3 request.
+  const auto* correlation =
+      verbose_trace_enabled ? step_dispatch_trace_correlation(owning_request)
+                            : nullptr;
+  if (correlation || (observation.log_physical_batch &&
+                      index_in_batch < BatchObservation::kMaxLoggedMembers)) {
+    observation.dispatched_sequences.push_back(
+        {sequence.request_id(),
+         sequence.sample_sequence_id(),
+         sequence.sample_sequence_slot(),
+         static_cast<uint64_t>(index_in_batch),
+         prefill_stage,
+         tokens_this_step,
+         device_kv_tokens,
+         prefix_cache_tokens,
+         {},
+         std::nullopt,
+         receive_to_first_dispatch_ns});
+    auto& member = observation.dispatched_sequences.back();
+    if (owning_request && owning_request->observation_context()) {
+      const auto& ids = owning_request->observation_context()->correlation();
+      member.request_uid = ids.request_uid();
+      if (ids.has_attempt_seq()) {
+        member.attempt_seq = ids.attempt_seq();
+      }
+    }
+    trace_request_step_dispatch(correlation,
+                                observation.dispatched_sequences.back(),
+                                observation,
+                                tokens_this_step,
+                                prefix_cache_tokens,
+                                device_kv_tokens);
+  }
+}
+
+void ContinuousScheduler::finalize_batch_observation(
+    BatchObservation& observation,
+    const std::unordered_map<std::string, RequestBatchSlice>& slices,
+    bool collect_request_level,
+    bool verbose_trace_enabled,
+    int64_t dp_rank) {
+  observation.request_count = static_cast<int64_t>(slices.size());
+  observation.stage = classify_batch_stage(observation.prefill_sequences,
+                                           observation.decode_sequences);
+  // Write the original membership before overlap or beam selection can
+  // replace it. Request-level detail logging keeps its separate line budget.
+  if (verbose_trace_enabled && observation.log_physical_batch) {
+    XLLM_VERBOSE_TRACE() << observation.format_dispatch_line();
+  }
+  // Same numbers attributed to each member request, so the request-level
+  // terminal summary can report batch size/stage/token history too. One
+  // index lookup per distinct request, and only when request-level
+  // collection is on.
+  if (collect_request_level) {
+    for (const auto& [request_id, slice] : slices) {
+      const auto it = current_request_by_id_.find(request_id);
+      if (it == current_request_by_id_.end() || it->second == nullptr) {
+        continue;
+      }
+      if (const std::shared_ptr<RequestObservationCollector>& collector =
+              it->second->observation_collector()) {
+        collector->record_batch_participation(
+            observation, slice.tokens, slice.any_prefill);
+      }
+    }
+  }
+  MULTI_HISTOGRAM_OBSERVE(batch_sequence_count,
+                          std::to_string(dp_rank),
+                          observation.sequence_count);
+  MULTI_HISTOGRAM_OBSERVE(
+      batch_request_count, std::to_string(dp_rank), observation.request_count);
+  if (observation.prefill_tokens > 0) {
+    MULTI_HISTOGRAM_OBSERVE(prefill_step_token_count,
+                            std::to_string(dp_rank),
+                            observation.prefill_tokens);
+  }
+  if (observation.decode_tokens > 0) {
+    MULTI_HISTOGRAM_OBSERVE(decode_step_token_count,
+                            std::to_string(dp_rank),
+                            observation.decode_tokens);
+  }
+  // Move the dispatch membership along with the original rank observation.
+  pending_batch_observations_.push_back(std::move(observation));
+}
+
+void ContinuousScheduler::record_synchronous_step_duration(
+    std::vector<Batch>& batch,
+    int64_t elapsed_ns) {
+  const int64_t elapsed_ms = elapsed_ns / 1'000'000;
+  for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
+    MULTI_HISTOGRAM_OBSERVE(
+        batch_step_milliseconds, std::to_string(dp_rank), elapsed_ms);
+  }
+  // Synchronous step() has applied results when it returns; account them now.
+  record_step_completion(batch,
+                         pending_batch_observations_,
+                         current_request_by_id_,
+                         steady_now_ns());
+}
+
+bool ContinuousScheduler::step_dispatch_trace_budget_available() {
+  constexpr int64_t kWindowNs = 1'000'000'000;
+  constexpr uint32_t kMaxLinesPerWindow = 1000;
+  const int64_t now = steady_now_ns();
+  if (now - step_dispatch_trace_window_start_ns_ >= kWindowNs) {
+    step_dispatch_trace_window_start_ns_ = now;
+    step_dispatch_trace_lines_in_window_ = 0;
+  }
+  if (step_dispatch_trace_lines_in_window_ >= kMaxLinesPerWindow) {
+    return false;
+  }
+  ++step_dispatch_trace_lines_in_window_;
+  return true;
+}
+
+namespace {
+
+const proto::RequestCorrelation* request_trace_correlation(
+    const Request* request) {
+  if (request != nullptr && request->observation_context().has_value()) {
+    return &request->observation_context()->correlation();
+  }
+  return nullptr;
+}
+
+void append_sequence_step_identity(detail::VerboseTraceMessage& line,
+                                   const SequenceStepIdentity& sequence,
+                                   const BatchObservation& observation,
+                                   const proto::RequestCorrelation* correlation,
+                                   bool detailed) {
+  line << " producer_id=" << batch_log_producer_id()
+       << " batch_id=" << observation.batch_id
+       << " dp_rank=" << observation.dp_rank;
+  const bool has_uid =
+      correlation != nullptr && !correlation->request_uid().empty();
+  if (has_uid) {
+    line << " request_uid=" << correlation->request_uid();
+  }
+  if (!has_uid || detailed) {
+    line << " request_id=" << sequence.request_id;
+  }
+  if (correlation != nullptr && correlation->has_attempt_seq()) {
+    line << " attempt_seq=" << correlation->attempt_seq();
+  }
+  line << " sequence_slot=" << sequence.sequence_slot;
+  if (detailed) {
+    line << " batch_sequence_index=" << sequence.batch_sequence_index;
+  }
+}
+
+// Successfully applying a step may produce no generated token, e.g. for
+// chunked prefill. This status describes result processing at the Scheduler.
+const char* sequence_step_completion_status(const Sequence* sequence) {
+  if (sequence == nullptr) {
+    return "unmatched";
+  }
+  if (sequence->cancelled()) {
+    return "cancelled";
+  }
+  return sequence->error_status().has_value() ? "failed" : "processed";
+}
+
+}  // namespace
+
+const proto::RequestCorrelation*
+ContinuousScheduler::step_dispatch_trace_correlation(const Request* request) {
+  if (request == nullptr) {
+    return nullptr;
+  }
+  const auto& context = request->observation_context();
+  if (!context.has_value() || context->trace_level() < 3 ||
+      !step_dispatch_trace_budget_available()) {
+    return nullptr;
+  }
+  return &context->correlation();
+}
+
+void ContinuousScheduler::trace_request_step_dispatch(
+    const proto::RequestCorrelation* correlation,
+    const SequenceStepIdentity& sequence,
+    const BatchObservation& observation,
+    int64_t tokens_this_step,
+    int32_t prefix_cache_tokens,
+    int32_t device_kv_tokens) {
+  if (correlation == nullptr) {
+    return;
+  }
+  detail::VerboseTraceMessage line;
+  line << "event=request_step_dispatch";
+  append_sequence_step_identity(
+      line, sequence, observation, correlation, /*detailed=*/true);
+  line << " batch_member_count=" << observation.sequence_count
+       << " tokens_this_step=" << tokens_this_step
+       << " prefix_cache_tokens=" << prefix_cache_tokens
+       << " device_kv_tokens=" << device_kv_tokens;
+}
+
+size_t ContinuousScheduler::trace_sequence_step_completions(
+    Batch& batch,
+    const BatchObservation& observation,
+    const std::unordered_map<std::string, Request*>& request_by_id) {
+  // The result path can reorder or replace Sequence objects. Resolve by the
+  // forward path's sample identity and emit in the original dispatch order.
+  std::unordered_map<std::string, const Sequence*> completed_by_id;
+  completed_by_id.reserve(batch.size());
+  for (size_t i = 0; i < batch.size(); ++i) {
+    if (const Sequence* sequence = batch[i]) {
+      completed_by_id.emplace(sequence->sample_sequence_id(), sequence);
+    }
+  }
+
+  size_t missed_sequences = 0;
+  const bool detailed = VLOG_IS_ON(3);
+  for (const SequenceStepIdentity& dispatched :
+       observation.dispatched_sequences) {
+    const auto result = completed_by_id.find(dispatched.sequence_id);
+    const Sequence* sequence =
+        result == completed_by_id.end() ? nullptr : result->second;
+    const auto owner = request_by_id.find(dispatched.request_id);
+    const Request* request =
+        owner == request_by_id.end() ? nullptr : owner->second;
+    const char* outcome = sequence_step_completion_status(sequence);
+    missed_sequences += static_cast<size_t>(
+        dispatched.batch_sequence_index < BatchObservation::kMaxLoggedMembers &&
+        std::string_view(outcome) != "processed");
+    detail::VerboseTraceMessage line;
+    line << "event=sequence_step_completed";
+    append_sequence_step_identity(line,
+                                  dispatched,
+                                  observation,
+                                  request_trace_correlation(request),
+                                  detailed);
+    line << " outcome=" << outcome;
+  }
+  return missed_sequences;
+}
+
+void ContinuousScheduler::record_overlap_step_completion(
+    std::vector<Batch>& last_batch) {
+  record_step_completion(last_batch,
+                         last_batch_observations_,
+                         last_request_by_id_,
+                         steady_now_ns());
+  // Only the overlap path spans the next dispatch before reclaim.
+  const size_t batch_count =
+      std::min(last_batch.size(), last_batch_observations_.size());
+  for (size_t i = 0; i < batch_count; ++i) {
+    const BatchObservation& observation = last_batch_observations_[i];
+    MULTI_HISTOGRAM_OBSERVE(batch_step_interval_milliseconds,
+                            std::to_string(observation.dp_rank),
+                            observation.elapsed_ns() / 1'000'000);
+  }
+}
+
+void ContinuousScheduler::record_step_completion(
+    std::vector<Batch>& batch,
+    std::vector<BatchObservation>& observations,
+    const std::unordered_map<std::string, Request*>& request_by_id,
+    int64_t finished_at_ns) {
+  const size_t batch_count = std::min(batch.size(), observations.size());
+  const bool verbose_trace_enabled =
+      VerboseTraceLogger::get_instance().enabled();
+  // Per-request view of the reclaimed/missed counts for this dp-rank batch,
+  // so a request with several sequences here is folded in once with their sum
+  // instead of once per sequence.
+  struct RequestCompletion {
+    int64_t reclaimed = 0;
+    int64_t missed = 0;
+  };
+  std::unordered_map<Request*, RequestCompletion> completions;
+  for (size_t dp_rank = 0; dp_rank < batch_count; ++dp_rank) {
+    Batch& one_batch = batch[dp_rank];
+    BatchObservation& observation = observations[dp_rank];
+    observation.finished_at_ns = finished_at_ns;
+    const int64_t batch_elapsed_ns = observation.elapsed_ns();
+    completions.clear();
+    if (!request_by_id.empty()) {
+      completions.reserve(one_batch.size());
+    }
+    for (size_t i = 0; i < one_batch.size(); ++i) {
+      Sequence* sequence = one_batch[i];
+      if (sequence == nullptr) {
+        continue;
+      }
+      // The original batch has been processed on both execution paths.
+      // A successful step can still produce no token, e.g. chunked prefill.
+      const bool got_real_result =
+          !sequence->cancelled() && !sequence->error_status().has_value();
+      sequence->record_step_reclaim(
+          observation.batch_id, got_real_result, batch_elapsed_ns);
+      if (request_by_id.empty()) {
+        continue;
+      }
+      const auto it = request_by_id.find(sequence->request_id());
+      if (it == request_by_id.end() || it->second == nullptr) {
+        continue;
+      }
+      RequestCompletion& completion = completions[it->second];
+      completion.reclaimed += static_cast<int64_t>(got_real_result);
+      completion.missed += static_cast<int64_t>(!got_real_result);
+    }
+    if (verbose_trace_enabled && !observation.dispatched_sequences.empty()) {
+      const size_t missed_sequences = trace_sequence_step_completions(
+          one_batch, observation, request_by_id);
+      if (observation.log_physical_batch) {
+        XLLM_VERBOSE_TRACE()
+            << observation.format_completion_line(missed_sequences);
+      }
+    }
+    for (const auto& [request, completion] : completions) {
+      if (const std::shared_ptr<RequestObservationCollector>& collector =
+              request->observation_collector()) {
+        collector->record_batch_completion(
+            batch_elapsed_ns, completion.reclaimed, completion.missed);
+      }
+    }
+  }
+}
+
 bool ContinuousScheduler::try_complete_pause() {
   if (pause_state_.load(std::memory_order_acquire) != PauseState::PAUSING) {
     return false;
@@ -1259,6 +1842,7 @@ bool ContinuousScheduler::try_complete_pause() {
         });
     if (!last_batch_all_empty) {
       engine_->update_last_step_result(last_batch_);
+      record_overlap_step_completion(last_batch_);
       process_batch_output(true);
     }
     last_batch_.clear();
@@ -1404,7 +1988,7 @@ void ContinuousScheduler::preempt_all_running_requests() {
     kv_cache_manager_->deallocate(request.get());
 
     // Mark as preempted
-    request->set_preempted();
+    request->set_preempted(PreemptionReason::PAUSE);
     dp_request_load_.mark_waiting(request);
 
     // Push back to prefill queue (will need re-prefill on resume)

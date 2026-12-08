@@ -276,6 +276,8 @@ void UnifiedPolicy::schedule_from_unified_queue(
       continue;
     }
 
+    budget.candidate_exceeded_budget |= budget_exhausted;
+    budget.candidate_lacked_blocks |= blocks_exhausted;
     if (!blocks_exhausted && !budget_exhausted) {
       unified.pop_front();
       request->record_first_batched_time();
@@ -337,7 +339,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
           if (!fail_preempted_pd_decode(request_to_preempt, state)) {
             clear_mtp_bootstrap(request_to_preempt.get(), state);
             state.kv_cache_manager->deallocate(request_to_preempt.get());
-            request_to_preempt->set_preempted();
+            request_to_preempt->set_preempted(PreemptionReason::KV_CAPACITY);
             mark_dp_waiting(request_to_preempt, state);
             preempted_request_vec.push_back(request_to_preempt);
           }

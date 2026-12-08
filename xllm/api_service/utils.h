@@ -25,21 +25,17 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "api_service/stream_output_parser.h"
+#include "api_service/stream_tool_args.h"
 #include "chat.pb.h"
 #include "common.pb.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/thinking_mode_resolver.h"
-#include "core/framework/request/request_params.h"
+#include "core/framework/request/request_output.h"
 #include "core/framework/request/usage.h"
 #include "function_call/function_call.h"
 
 namespace xllm {
 namespace api_service {
-
-// Check for unstreamed tool arguments and send them using the provided sender
-// This is shared between Chat API and Anthropic API implementations
-using SendFunc = std::function<bool(const std::string&, int)>;
 
 inline void set_proto_usage(proto::Usage* proto_usage,
                             const xllm::Usage& usage) {
@@ -55,6 +51,15 @@ inline void set_proto_usage(proto::Usage* proto_usage,
       proto_usage->mutable_completion_tokens_details();
   completion_tokens_details->set_reasoning_tokens(0);
   completion_tokens_details->set_audio_tokens(0);
+}
+
+// A terminal trace carries usage even when the separate SSE usage was omitted.
+inline void set_response_trace(proto::RequestTraceResponse* trace,
+                               const RequestOutput& output) {
+  *trace->mutable_engine() = *output.engine_trace;
+  if (output.usage.has_value()) {
+    set_proto_usage(trace->mutable_usage(), *output.usage);
+  }
 }
 
 inline bool get_enable_thinking_from_request(
@@ -81,54 +86,6 @@ inline bool should_run_tool_call_parser(
   }
   return should_run_tool_call_parser(
       tools, function_call::FunctionCallParser(tools, parser_format));
-}
-
-inline void preserve_special_tokens_for_tool_parser(
-    RequestParams& params,
-    const std::string& parser_format) {
-  if (should_run_tool_call_parser(params.tools, parser_format)) {
-    params.skip_special_tokens = false;
-  }
-}
-
-inline bool check_for_unstreamed_tool_args(
-    std::shared_ptr<StreamOutputParser> stream_parser,
-    size_t index,
-    SendFunc send_func) {
-  auto* parser = stream_parser->get_tool_call_parser(index);
-  if (!parser) {
-    return true;
-  }
-
-  auto* detector = parser->get_detector();
-  if (!detector) {
-    return true;
-  }
-
-  if (!detector->prev_tool_call_arr_.empty() &&
-      !detector->streamed_args_for_tool_.empty()) {
-    size_t tool_index = detector->prev_tool_call_arr_.size() - 1;
-    if (tool_index < detector->streamed_args_for_tool_.size()) {
-      const auto& expected_args = detector->prev_tool_call_arr_[tool_index];
-      const std::string& actual_args =
-          detector->streamed_args_for_tool_[tool_index];
-
-      if (expected_args.find("arguments") != expected_args.end()) {
-        const std::string& expected_call = expected_args.at("arguments");
-
-        if (expected_call.length() > actual_args.length()) {
-          std::string remaining_call =
-              expected_call.substr(actual_args.length());
-
-          if (!remaining_call.empty()) {
-            return send_func(remaining_call, static_cast<int>(tool_index));
-          }
-        }
-      }
-    }
-  }
-
-  return true;
 }
 
 struct ToolCallResult {

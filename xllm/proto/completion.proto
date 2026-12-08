@@ -19,6 +19,7 @@ option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
+import "observability.proto";
 import "provider.proto";
 
 // Next ID: 52
@@ -112,9 +113,6 @@ message CompletionRequest {
 
   optional int32 beam_width = 29;
 
-  // Final number of beam results to return. Defaults to beam_width when unset.
-  optional int32 num_return_sequences = 41;
-
   optional bool add_special_tokens = 30;
   reserved 31;
   reserved "input_tensors";
@@ -138,6 +136,9 @@ message CompletionRequest {
   optional string x_request_id = 39;
   optional string x_request_time = 40;
 
+  // Final number of beam results to return. Defaults to beam_width when unset.
+  optional int32 num_return_sequences = 41;
+
   // whether to include stop strings or stop tokens in the output text.
   // default = false
   optional bool include_stop_str_in_output = 42;
@@ -147,6 +148,9 @@ message CompletionRequest {
 
   // Prepared text and ordered media sources, independent of ExecutionPlan.
   MultimodalPrompt multimodal_prompt = 51;
+
+  // Request context forwarded by Service to Engine.
+  optional RequestObservationContext observation_context = 52;
 }
 
 message LogProbs {
@@ -201,4 +205,5 @@ message CompletionResponse {
 
   reserved 7;
   reserved "output_tensors";
+  RequestTraceResponse xllm_trace = 8 [json_name = "xllm_trace"];
 }

@@ -829,7 +829,8 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
                                const std::vector<uint64_t>& src_cluster_ids,
                                const std::vector<std::string>& src_addrs,
                                const int32_t dst_dp_rank,
-                               const std::vector<KVTransferMapping>& mappings) {
+                               const std::vector<KVTransferMapping>& mappings,
+                               const std::string& rpc_attempt_id) {
   if (src_dp_size <= 0 || src_dp_rank < 0 || src_dp_rank >= src_dp_size ||
       dst_dp_rank < 0 || static_cast<uint32_t>(dst_dp_rank) >= dp_size_ ||
       src_cluster_ids.empty() || src_addrs.size() != src_cluster_ids.size() ||
@@ -864,7 +865,8 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
     results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
         src_cluster_ids[src_worker_rank],
         src_addrs[src_worker_rank],
-        mappings));
+        mappings,
+        rpc_attempt_id));
   }
 
   for (bool result : results) {

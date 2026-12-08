@@ -513,6 +513,9 @@ struct BatchInputMeta {
   int32_t kv_max_seq_len = 0;
   int32_t q_max_seq_len = 0;
   uint64_t batch_id = 0;
+  // Zero for unsampled input. Otherwise pair with batch_id to identify the
+  // dispatch even when a Worker persists across a Master restart.
+  uint64_t batch_log_producer_id = 0;
   bool requires_host_restore = false;
   bool is_graph_warmup = false;
   // Rows per logical sequence of a NON-expanded spec-verify batch (1 = not a

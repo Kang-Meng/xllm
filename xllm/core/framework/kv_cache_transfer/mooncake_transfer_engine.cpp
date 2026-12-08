@@ -1244,7 +1244,11 @@ bool MooncakeTransferEngine::move_memory_blocks(
 bool MooncakeTransferEngine::move_memory_groups(
     const std::string& remote_addr,
     const std::vector<BufferTransferMapping>& mappings,
-    MoveOpcode move_opcode) {
+    MoveOpcode move_opcode,
+    MoveObservation* observation) {
+  if (observation) {
+    observation->failure_stage = "mapping";
+  }
   std::vector<ByteRegion> regions;
   for (const BufferTransferMapping& mapping : mappings) {
     if (mapping.local_ids.size() != mapping.remote_ids.size()) {
@@ -1290,14 +1294,19 @@ bool MooncakeTransferEngine::move_memory_groups(
     }
   }
 
-  return move_memory_regions(remote_addr, regions, move_opcode);
+  return move_memory_regions(
+      remote_addr, regions, move_opcode, nullptr, observation);
 }
 
 bool MooncakeTransferEngine::move_memory_regions(
     const std::string& remote_addr,
     const std::vector<ByteRegion>& regions,
     MoveOpcode move_opcode,
-    bool* unsafe) {
+    bool* unsafe,
+    MoveObservation* observation) {
+  if (observation) {
+    observation->failure_stage = "prepare";
+  }
   if (unsafe != nullptr) {
     *unsafe = false;
   }
@@ -1359,9 +1368,14 @@ bool MooncakeTransferEngine::move_memory_regions(
                                                entries.begin() + end);
     const size_t task_count = batch_entries.size();
     const BatchID batch_id = engine->allocateBatchID(task_count);
+    const auto submitted = MoveObservation::Clock::now();
     const mooncake::Status submit_status =
         engine->submitTransfer(batch_id, batch_entries);
     if (!submit_status.ok()) {
+      if (observation) {
+        observation->finish_batch(submitted, MoveObservation::Clock::now(),
+                                  batch_entries, "submit");
+      }
       // A failed submit can leave unsubmitted tasks with zero slices, which
       // status queries report as COMPLETED; no retirement can be proven for
       // entries whose submission was rejected. Match the pre-existing failure
@@ -1382,6 +1396,12 @@ bool MooncakeTransferEngine::move_memory_regions(
     }
     const BatchRetirement retirement =
         wait_batch_and_free(engine, batch_id, task_count);
+    if (observation) {
+      observation->finish_batch(submitted, MoveObservation::Clock::now(),
+                                batch_entries,
+                                retirement == BatchRetirement::RETIRED
+                                    ? nullptr : "completion");
+    }
     if (retirement != BatchRetirement::RETIRED) {
       if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {
         *unsafe = true;

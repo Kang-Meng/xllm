@@ -518,7 +518,12 @@ void SpeechToTextServiceImpl::process_async_impl(
     model = *models_.begin();
   }
   const Status admission_status = api_service_internal::admit_rpc_request(
-      model, models_, master_->get_rate_limiter());
+      model,
+      models_,
+      master_->get_rate_limiter(),
+      /*supports_lora=*/false,
+      /*num_requests=*/1,
+      call->observation_collector()->context().correlation().request_uid());
   if (!admission_status.ok()) {
     call->finish_with_error(admission_status);
     return;
@@ -643,6 +648,7 @@ void SpeechToTextServiceImpl::process_async_impl(
   request_params.x_request_id = call->get_x_request_id();
   request_params.x_request_time = call->get_x_request_time();
   request_params.streaming = stream;
+  request_params.observation = call->observation_collector();
   if (rpc_request.has_max_completion_tokens() &&
       rpc_request.max_completion_tokens() > 0) {
     request_params.max_tokens = rpc_request.max_completion_tokens();

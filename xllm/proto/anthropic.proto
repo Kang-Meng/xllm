@@ -19,6 +19,7 @@ option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
+import "observability.proto";
 import "google/protobuf/struct.proto";
 
 // Anthropic API Protocol Definitions
@@ -198,6 +199,9 @@ message AnthropicMessagesRequest {
 
   // Thinking configuration supplied by the Anthropic Messages API.
   optional AnthropicThinkingConfig thinking = 22;
+
+  // Request context forwarded by Service to Engine.
+  optional RequestObservationContext observation_context = 23;
 }
 
 message AnthropicDelta {

@@ -64,9 +64,10 @@ std::tuple<int64_t, int64_t> WorkerClient::estimate_kv_cache_capacity() {
 bool WorkerClient::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-  auto future =
-      worker_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
+  auto future = worker_->pull_kv_blocks_async(
+      src_cluster_id, src_addr, mappings, rpc_attempt_id);
   return std::move(future).get();
 }
 
@@ -119,8 +120,10 @@ CacheAllocation WorkerClient::allocate_kv_cache(const CacheBlockCounts& hbm) {
 folly::SemiFuture<bool> WorkerClient::pull_kv_blocks_async(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
-    const std::vector<KVTransferMapping>& mappings) {
-  return worker_->pull_kv_blocks_async(src_cluster_id, src_addr, mappings);
+    const std::vector<KVTransferMapping>& mappings,
+    const std::string& rpc_attempt_id) {
+  return worker_->pull_kv_blocks_async(
+      src_cluster_id, src_addr, mappings, rpc_attempt_id);
 }
 
 folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(

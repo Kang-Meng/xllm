@@ -61,6 +61,8 @@ struct RequestTimingSnapshot {
   RequestTimingSample pd_queued_time;
   RequestTimingSample pd_decode_time;
   std::optional<uint64_t> pd_decode_tokens_at_start;
+  // Local only. The imported token is excluded from this timestamp.
+  std::optional<std::chrono::steady_clock::time_point> pd_first_decode_commit;
 };
 
 // Supply the committed token count only for a single supported output. The
@@ -131,6 +133,9 @@ class RequestTiming final {
   void record_pd_decode_start(uint64_t num_generation_tokens,
                               TimePoint now = Clock::now());
 
+  // Ingress-to-first-core-token on this clock. Available on Prefill before
+  // handoff; Decode uses the upstream snapshot instead of a remote timestamp.
+  std::optional<double> first_token_ready_ms() const;
   RequestTimingSnapshot snapshot(TimePoint now = Clock::now()) const;
 
   // Preserve source-local Queue/Prefill only. Destination token events start
@@ -154,6 +159,7 @@ class RequestTiming final {
   std::optional<TimePoint> pd_queued_ts_;
   std::optional<TimePoint> pd_scheduled_ts_;
   std::optional<uint64_t> pd_decode_tokens_at_start_;
+  std::optional<TimePoint> pd_first_decode_commit_;
   // These flags mirror the matching *_ts_ optionals so the scheduler/token hot
   // paths can test them lock-free. Writers use set_timestamp_locked, including
   // restore_pd when clearing generation. pending_output_ is independent state,

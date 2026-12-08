@@ -25,8 +25,24 @@ limitations under the License.
 
 #include "core/framework/config/service_config.h"
 #include "core/framework/lora/lora_runtime.h"
+#include "core/util/verbose_trace_logger.h"
 
 namespace xllm::api_service_internal {
+
+namespace {
+
+void log_admission_rejected(const std::string& model,
+                            const std::string& request_uid,
+                            const char* reason,
+                            const Status& status) {
+  XLLM_VERBOSE_TRACE() << "event=admission_rejected model="
+                       << TraceLogField{model}
+                       << (request_uid.empty() ? "" : " request_uid=")
+                       << TraceLogField{request_uid} << " reason=" << reason
+                       << " status=" << TraceLogField{status.message()};
+}
+
+}  // namespace
 
 Status rate_limiter_rejection_status(const RateLimiter& rate_limiter) {
   if (rate_limiter.is_sleeping()) {
@@ -55,7 +71,8 @@ Status admit_rpc_request(const std::string& model,
                          const absl::flat_hash_set<std::string>& models,
                          RateLimiter* rate_limiter,
                          bool supports_lora,
-                         int64_t num_requests) {
+                         int64_t num_requests,
+                         const std::string& request_uid) {
   // Only services that resolve and pin an adapter may admit its name.
   // Otherwise a request can pass admission and silently execute the base.
   if (!models.contains(model)) {
@@ -63,7 +80,9 @@ Status admit_rpc_request(const std::string& model,
         supports_lora && LoRARuntime::instance().enabled() &&
         LoRARuntime::instance().registry().lookup(model).has_value();
     if (!is_lora_adapter) {
-      return model_not_supported_status();
+      const Status status = model_not_supported_status();
+      log_admission_rejected(model, request_uid, "model_not_supported", status);
+      return status;
     }
   }
 
@@ -81,7 +100,9 @@ Status admit_rpc_request(const std::string& model,
   }
   CHECK(rate_limiter != nullptr);
   if (rate_limiter->is_limited(static_cast<int32_t>(num_requests))) {
-    return rate_limiter_rejection_status(*rate_limiter);
+    const Status status = rate_limiter_rejection_status(*rate_limiter);
+    log_admission_rejected(model, request_uid, "concurrency_limit", status);
+    return status;
   }
   return {};
 }

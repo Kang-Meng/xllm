@@ -87,7 +87,7 @@ void process_typed_brpc_request(std::unique_ptr<Service>& service_impl,
                                 const char* service_name) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [service_name](void* /*unused*/) { request_in_metric(service_name); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -219,7 +219,7 @@ void APIService::CompletionsHttp(::google::protobuf::RpcController* controller,
                                  ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("completions"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -298,7 +298,7 @@ void APIService::Sample(::google::protobuf::RpcController* controller,
                         ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("sample"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -326,7 +326,7 @@ void APIService::SampleHttp(::google::protobuf::RpcController* controller,
                             ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("sample"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -632,7 +632,7 @@ void APIService::ChatCompletionsHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("chat_completions"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -661,7 +661,7 @@ void APIService::Encode(google::protobuf::RpcController* controller,
                         google::protobuf::Closure* done) {
   ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("encode"); },
       [controller](void* /*unused*/) { request_out_metric(controller); });
   if (!mm_embedding_service_impl_) {
     controller->SetFailed("Encoder service is not available on this server");
@@ -687,7 +687,7 @@ void APIService::Embeddings(::google::protobuf::RpcController* controller,
                             ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("embeddings"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -729,7 +729,7 @@ void handle_embedding_request(std::unique_ptr<Service>& embedding_service_impl_,
                               ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("embeddings"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -814,7 +814,7 @@ void APIService::EmbeddingsHttp(::google::protobuf::RpcController* controller,
   } else {
     xllm::ClosureGuard done_guard(
         done,
-        [](void* /*unused*/) { request_in_metric(nullptr); },
+        [](void* /*unused*/) { request_in_metric("embeddings"); },
         [controller](void* /*unused*/) {
           if (controller != nullptr) {
             request_out_metric(static_cast<void*>(controller));
@@ -853,7 +853,7 @@ void APIService::ImageGenerationHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("image_generation"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -895,7 +895,7 @@ void APIService::AudioGenerationHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("audio_generation"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -938,7 +938,7 @@ void APIService::AudioTranscriptionHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("audio_transcription"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -979,7 +979,7 @@ void APIService::AudioTranslationHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("audio_translation"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -1020,7 +1020,7 @@ void APIService::TextGenerationHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("text_generation"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -1086,7 +1086,7 @@ void APIService::VideoGenerationHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("video_generation"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -1122,7 +1122,7 @@ void APIService::RerankHttp(::google::protobuf::RpcController* controller,
                             ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("rerank"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });
@@ -1313,7 +1313,7 @@ void APIService::AnthropicMessagesHttp(
     ::google::protobuf::Closure* done) {
   xllm::ClosureGuard done_guard(
       done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
+      [](void* /*unused*/) { request_in_metric("anthropic_messages"); },
       [controller](void* /*unused*/) {
         request_out_metric(static_cast<void*>(controller));
       });

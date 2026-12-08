@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <iterator>
 #include <string>
 #include <unordered_map>
@@ -46,6 +47,17 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
+void Batch::set_batch_id() {
+  if (batch_id_ != UNINITIALIZED_BATCH_ID) {
+    return;
+  }
+  static std::atomic<uint64_t> next_batch_id{1};
+  // Keep zero reserved for batches that have no assigned identity.
+  do {
+    batch_id_ = next_batch_id.fetch_add(1, std::memory_order_relaxed);
+  } while (batch_id_ == UNINITIALIZED_BATCH_ID);
+}
 
 namespace {
 
@@ -642,7 +654,7 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
             *raw_output.outputs[output_idx].encoder_result);
       }
       seq->record_speculative_token_stats(
-          raw_output.outputs[output_idx].speculative_token_stats);
+          batch_id(), raw_output.outputs[output_idx].speculative_token_stats);
       const auto& seq_mm_embeddings =
           raw_output.outputs[output_idx].mm_embeddings;
       if (!seq_mm_embeddings.empty()) {
@@ -777,7 +789,7 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
 
     if (output_idx < sample_output.speculative_token_stats.size()) {
       seq->record_speculative_token_stats(
-          sample_output.speculative_token_stats[output_idx]);
+          batch_id(), sample_output.speculative_token_stats[output_idx]);
     }
 
     if (!target.from_sample_slot) {

@@ -63,7 +63,9 @@ class ServiceConfig final {
          "enable_verbose_trace_log",
          "verbose_trace_log_path",
          "verbose_trace_log_max_size_mb",
-         "verbose_trace_log_max_files"}};
+         "verbose_trace_log_max_files",
+         "batch_log_max_batches_per_sec",
+         "max_trace_level"}};
     return kOptionCategory;
   }
 
@@ -108,6 +110,11 @@ class ServiceConfig final {
   PROPERTY(int32_t, verbose_trace_log_max_size_mb) = 1024;
 
   PROPERTY(int32_t, verbose_trace_log_max_files) = 1000;
+  PROPERTY(uint32_t, batch_log_max_batches_per_sec) = 0;
+
+  // Cap trace detail for direct HTTP clients. Service RPCs carry their
+  // already capped level. Zero disables additional direct-client detail.
+  PROPERTY(uint32_t, max_trace_level) = 2;
 };
 
 }  // namespace xllm

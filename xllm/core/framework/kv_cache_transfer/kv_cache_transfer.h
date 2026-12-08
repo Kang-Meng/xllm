@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <folly/futures/Future.h>
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
@@ -186,6 +187,9 @@ class KVCacheTransfer {
     std::string dst_addr;
     std::vector<KVTransferMapping> mappings;
     std::vector<std::string> request_ids;
+    std::vector<std::string> reservation_ids;
+    std::optional<std::chrono::steady_clock::time_point> queued_at =
+        std::nullopt;
   };
 
   static std::vector<std::string> rotate_dst_rank(
@@ -229,15 +233,16 @@ class KVCacheTransfer {
                               const uint16_t port,
                               bool force_flag = true) = 0;
 
-  virtual bool pull_kv_blocks(
-      const uint64_t src_cluster_id,
-      const std::string& src_addr,
-      const std::vector<KVTransferMapping>& mappings) = 0;
+  virtual bool pull_kv_blocks(const uint64_t src_cluster_id,
+                              const std::string& src_addr,
+                              const std::vector<KVTransferMapping>& mappings,
+                              const std::string& rpc_attempt_id = {}) = 0;
 
   virtual folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,
-      const std::vector<KVTransferMapping>& mappings);
+      const std::vector<KVTransferMapping>& mappings,
+      const std::string& rpc_attempt_id = {});
 
   // Installed during worker initialization. A layer notification follows all
   // of its writes; nullopt closes the batch, including validation/no-work

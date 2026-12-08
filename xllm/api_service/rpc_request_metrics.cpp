@@ -116,7 +116,8 @@ void record_api_request_terminal(brpc::Controller* controller,
                                  const Status* error_status,
                                  bool stream_disconnected,
                                  const std::string& x_request_id,
-                                 bool controller_released) {
+                                 bool controller_released,
+                                 const std::string& request_uid) {
   // Call resolves the ID before releasing its controller; this is defensive.
   if (controller_released ? x_request_id.empty() : controller == nullptr) {
     return;
@@ -150,9 +151,11 @@ void record_api_request_terminal(brpc::Controller* controller,
           ? x_request_id
           : api_service::ensure_http_x_request_id(controller);
   MULTI_COUNTER_ADD(api_request_terminal_total, outcome, 1);
-  XLLM_VERBOSE_TRACE() << "x-request-id: " << id
+  XLLM_VERBOSE_TRACE() << "x-request-id: " << TraceLogField{id}
                        << ", record_type: api_request_terminal, outcome: "
-                       << outcome;
+                       << outcome
+                       << (request_uid.empty() ? "" : ", request_uid: ")
+                       << TraceLogField{request_uid};
 }
 
 }  // namespace xllm

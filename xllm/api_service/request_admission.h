@@ -55,11 +55,13 @@ bool admit_text_call(Call& call, RateLimiter& rate_limiter) {
 // Validates model, batch budget, then current occupancy. Callers must validate
 // request shape and supply a positive count. A batch larger than the total
 // budget is a non-retryable parameter error; contention remains retryable.
+// Include the observation UID in admission failures when available.
 Status admit_rpc_request(const std::string& model,
                          const absl::flat_hash_set<std::string>& models,
                          RateLimiter* rate_limiter,
                          bool supports_lora = false,
-                         int64_t num_requests = 1);
+                         int64_t num_requests = 1,
+                         const std::string& request_uid = "");
 
 // Resolves the static adapter list before acquiring an admission slot.
 Status admit_dit_request(const std::string& model,

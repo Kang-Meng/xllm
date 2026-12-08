@@ -28,6 +28,21 @@ limitations under the License.
 
 namespace xllm {
 
+std::vector<RequestParams> make_rerank_member_params(
+    const RequestParams& parent,
+    size_t member_count) {
+  std::vector<RequestParams> members(member_count, parent);
+  for (size_t i = 0; i < members.size(); ++i) {
+    auto& member = members[i];
+    member.request_id += "-" + std::to_string(i);
+    if (parent.observation) {
+      member.observation = RequestObservationCollector::resolve(
+          parent.observation->context(), nullptr, /*trust_wire_context=*/true);
+    }
+  }
+  return members;
+}
+
 void RerankContext::finalize() {
   // Group rejection is a request error, not a missing-score success. Validate
   // before indexing model outputs, which are empty on preprocessing failure.
@@ -133,7 +148,8 @@ void RerankServiceImpl::process_async_impl(std::shared_ptr<RerankCall> call) {
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
-  std::vector<RequestParams> sps(documents.size(), request_params);
+  request_params.observation = call->observation_collector();
+  auto sps = make_rerank_member_params(request_params, documents.size());
   auto request_id = request_params.request_id;
 
   int32_t top_n = static_cast<int32_t>(documents.size() - 1);

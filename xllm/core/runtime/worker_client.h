@@ -102,7 +102,8 @@ class WorkerClient {
   // P2P link for weight transfer
   virtual bool pull_kv_blocks(const uint64_t src_cluster_id,
                               const std::string& src_addr,
-                              const std::vector<KVTransferMapping>& mappings);
+                              const std::vector<KVTransferMapping>& mappings,
+                              const std::string& rpc_attempt_id = {});
 
   // prepare input for execution
   virtual ForwardInput prepare_inputs(Batch& batch);
@@ -125,7 +126,8 @@ class WorkerClient {
   virtual folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,
-      const std::vector<KVTransferMapping>& mappings);
+      const std::vector<KVTransferMapping>& mappings,
+      const std::string& rpc_attempt_id = {});
 
   virtual folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info);

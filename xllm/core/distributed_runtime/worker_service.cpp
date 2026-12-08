@@ -601,8 +601,8 @@ void WorkerService::PullKVCache(::google::protobuf::RpcController* controller,
                                 proto_mapping.remote_ids().end());
       mappings.emplace_back(std::move(mapping));
     }
-    auto future =
-        worker_->pull_kv_blocks_async(req->cluster_id(), req->addr(), mappings);
+    auto future = worker_->pull_kv_blocks_async(
+        req->cluster_id(), req->addr(), mappings, req->rpc_attempt_id());
     bool status = std::move(future).get();
     resp->set_ok(status);
   });

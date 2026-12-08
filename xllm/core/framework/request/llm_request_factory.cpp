@@ -430,7 +430,8 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                                    std::move(req_state),
                                    sp.service_request_id,
                                    sp.source_xservice_addr,
-                                   rate_limiter_);
+                                   rate_limiter_,
+                                   sp.observation);
 }
 
 std::shared_ptr<Request> LLMRequestFactory::create(

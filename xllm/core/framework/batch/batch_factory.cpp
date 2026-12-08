@@ -70,6 +70,9 @@ std::vector<Batch> BatchFactory::create_batches(
     if (batches[i].empty()) {
       continue;
     }
+    // Assign before dispatch accounting and preserve the same ID for H2D
+    // restore registration and overlap result collection.
+    batches[i].set_batch_id();
     if (swap_block_transfer_infos != nullptr &&
         swap_block_transfer_infos->size() == dp_size_) {
       batches[i].set_swap_block_transfer_infos(

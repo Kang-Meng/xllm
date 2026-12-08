@@ -123,15 +123,19 @@ bool send_delta_to_client_brpc(std::shared_ptr<CompletionCall> call,
     }
   }
 
-  if (include_usage && output.usage.has_value()) {
-    const auto& usage = output.usage.value();
+  const bool write_trace = output.finished && output.engine_trace.has_value();
+  if ((include_usage && output.usage.has_value()) || write_trace) {
     response.Clear();
     response.set_object("text_completion");
     response.set_id(request_id);
     response.set_created(created_time);
     response.set_model(model);
-    auto* proto_usage = response.mutable_usage();
-    api_service::set_proto_usage(proto_usage, usage);
+    if (include_usage && output.usage.has_value()) {
+      api_service::set_proto_usage(response.mutable_usage(), *output.usage);
+    }
+    if (write_trace) {
+      api_service::set_response_trace(response.mutable_xllm_trace(), output);
+    }
     if (!call->write(response, /*empty_array_field=*/"choices")) {
       return false;
     }
@@ -188,6 +192,9 @@ bool send_result_to_client_brpc(std::shared_ptr<CompletionCall> call,
     api_service::set_proto_usage(proto_usage, usage);
   }
 
+  if (req_output.engine_trace.has_value()) {
+    api_service::set_response_trace(response.mutable_xllm_trace(), req_output);
+  }
   return call->write_and_finish(response);
 }
 
@@ -226,6 +233,9 @@ void CompletionServiceImpl::process_async_rpc_impl(
   const auto& service_request_id = request->service_request_id();
   const auto& target_xservice_addr = request->source_xservice_addr();
   RequestParams request_params(*request, "", "");
+  // Native RPC bypasses Call::init(); resolve the Service context here.
+  request_params.observation = resolve_ingress_observation(
+      request_body_observation_context(request), /*controller=*/nullptr);
   OutputCallback callback =
       [master = master_](const RequestOutput& req_output) -> bool {
     req_output.log_request_status();
@@ -243,7 +253,12 @@ void CompletionServiceImpl::process_async_rpc_impl(
   const auto& rpc_request = *request;
   const auto& model = rpc_request.model();
   Status admission_status = api_service_internal::admit_rpc_request(
-      model, models_, master_->get_rate_limiter());
+      model,
+      models_,
+      master_->get_rate_limiter(),
+      /*supports_lora=*/false,
+      /*num_requests=*/1,
+      request_params.observation->context().correlation().request_uid());
   if (unlikely(!admission_status.ok())) {
     callback({std::move(admission_status),
               service_request_id,
@@ -293,6 +308,7 @@ void CompletionServiceImpl::process_async_impl(
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
   request_params.timing = call->request_timing();
+  request_params.observation = call->observation_collector();
   bool include_usage = false;
   if (rpc_request.has_stream_options()) {
     include_usage = rpc_request.stream_options().include_usage();
@@ -360,8 +376,20 @@ void MMCompletionServiceImpl::process_async_rpc_impl(
     const auto accepted = XServiceClient::get_instance()->generations({output});
     return accepted.size() == 1 && accepted.front();
   };
+  // Resolved before admission (unlike this class's HTTP path, which already
+  // has a Call and its collector before admission runs) so a rejection here
+  // can still be tied to a request_uid; resolve() has no side effects, so
+  // moving it ahead of the admission check is safe.
+  const std::shared_ptr<RequestObservationCollector> observation =
+      resolve_ingress_observation(request_body_observation_context(request),
+                                  /*controller=*/nullptr);
   Status status = api_service_internal::admit_rpc_request(
-      request->model(), models_, master_->get_rate_limiter());
+      request->model(),
+      models_,
+      master_->get_rate_limiter(),
+      /*supports_lora=*/false,
+      /*num_requests=*/1,
+      observation->context().correlation().request_uid());
   if (!status.ok()) {
     callback({std::move(status),
               request->service_request_id(),
@@ -371,6 +399,7 @@ void MMCompletionServiceImpl::process_async_rpc_impl(
   ScopeGuard rate_limit_guard(
       [this] { master_->get_rate_limiter()->decrease_one_request(); });
   RequestParams request_params(*request, "", "");
+  request_params.observation = observation;
   request_params.timing = std::make_shared<RequestTiming>();
   request_params.timing->record_arrival(arrival_time);
   if (request->has_multimodal_prompt()) {
@@ -408,7 +437,12 @@ void MMCompletionServiceImpl::process_async_impl(
   call->request_timing()->record_arrival();
   const auto& request = call->request();
   auto admission = api_service_internal::admit_rpc_request(
-      request.model(), models_, master_->get_rate_limiter());
+      request.model(),
+      models_,
+      master_->get_rate_limiter(),
+      /*supports_lora=*/false,
+      /*num_requests=*/1,
+      call->observation_collector()->context().correlation().request_uid());
   if (!admission.ok()) {
     call->finish_with_error(admission);
     return;
@@ -418,6 +452,7 @@ void MMCompletionServiceImpl::process_async_impl(
   RequestParams params(
       request, call->get_x_request_id(), call->get_x_request_time());
   params.timing = call->request_timing();
+  params.observation = call->observation_collector();
   PreparedMultimodalInput input;
   Status status;
   if (!request.has_multimodal_prompt()) {

@@ -438,6 +438,7 @@ DECLARE_string(verbose_trace_log_path);
 DECLARE_int32(verbose_trace_log_max_size_mb);
 
 DECLARE_int32(verbose_trace_log_max_files);
+DECLARE_uint32(batch_log_max_batches_per_sec);
 
 // --- flux2 text encoder tokenizer config ---
 DECLARE_int32(max_sequence_length);

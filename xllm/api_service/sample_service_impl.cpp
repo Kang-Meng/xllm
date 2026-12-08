@@ -401,6 +401,7 @@ void SampleServiceImpl::process_async_impl(std::shared_ptr<SampleCall> call) {
     return;
   }
   request_params.set_x_request_id_if_absent(call->get_x_request_id());
+  request_params.observation = call->observation_collector();
 
   if (request_params.sample_slots.empty()) {
     if (!sample_service_internal::build_empty_response(

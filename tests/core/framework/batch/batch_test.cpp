@@ -1049,6 +1049,9 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
   second.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
 
   Batch batch({&first, &second});
+  batch.set_batch_id();
+  first.record_step({.batch_id = batch.batch_id()});
+  second.record_step({.batch_id = batch.batch_id()});
   (void)batch.prepare_forward_input(
       /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, ModelArgs());
 
@@ -1070,6 +1073,14 @@ TEST(BatchTest, ProcessRawOutputAccumulatesRequestSpeculativeStats) {
                  .count()));
   EXPECT_EQ(sample.decode_time.milliseconds, 0.0);
 
+  const auto first_steps = first.snapshot_step_history().steps;
+  const auto second_steps = second.snapshot_step_history().steps;
+  ASSERT_EQ(first_steps.size(), 1u);
+  ASSERT_EQ(second_steps.size(), 1u);
+  EXPECT_EQ(first_steps.front().speculative_accepted, 2);
+  EXPECT_EQ(first_steps.front().speculative_proposed, 5);
+  EXPECT_EQ(second_steps.front().speculative_accepted, 1);
+  EXPECT_EQ(second_steps.front().speculative_proposed, 3);
   EXPECT_EQ(request_stats->accepted_tokens, 3);
   EXPECT_EQ(request_stats->proposed_tokens, 8);
 }
@@ -3661,6 +3672,7 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateMetadata) {
 
   TransferKVInfo transfer_info;
   transfer_info.request_id = "dsv4-round-trip";
+  transfer_info.reservation_id = "reservation-round-trip";
   transfer_info.rank_local_mapping = true;
   KVTransferMapping transfer_mapping;
   transfer_mapping.group_id = cache_group_id(BlockType::KV);
@@ -3688,6 +3700,8 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateMetadata) {
             std::vector<int32_t>({4, 6}));
   ASSERT_EQ(from_shm.transfer_kv_infos.size(), 1u);
   EXPECT_EQ(from_shm.transfer_kv_infos[0].request_id, "dsv4-round-trip");
+  EXPECT_EQ(from_shm.transfer_kv_infos[0].reservation_id,
+            "reservation-round-trip");
   EXPECT_TRUE(from_shm.transfer_kv_infos[0].rank_local_mapping);
   ASSERT_EQ(from_shm.transfer_kv_infos[0].mappings.size(), 1u);
   const KVTransferMapping& from_shm_mapping =

@@ -60,6 +60,7 @@ TEST(RequestTimingTest, LocalStagesUseDistinctAndFrozenBoundaries) {
                                       at_ms(300));
   const auto sample = timing.snapshot(at_ms(1000));
   EXPECT_EQ(sample.server_ttft.milliseconds, 55.0);
+  EXPECT_EQ(timing.first_token_ready_ms(), 40.0);
   EXPECT_EQ(sample.queued_time.milliseconds, 10.0);
   EXPECT_EQ(sample.prefill_time.milliseconds, 20.0);
   EXPECT_EQ(sample.decode_time.milliseconds, 70.0);
@@ -202,8 +203,13 @@ TEST(RequestTimingTest, PdLocalSegmentsExcludeImportsAndResetOnReturn) {
       timing.restore_pd(timing.snapshot());
     }
     EXPECT_TRUE(timing.needs_pd_scheduling());
+    EXPECT_FALSE(timing.snapshot().pd_first_decode_commit);
     EXPECT_FALSE(timing.snapshot().pd_queued_time.valid);
     record_pd_segment(timing, /*tokens=*/3, /*start=*/20000);
+    // Sequences share this clock and their commit callbacks may arrive out of
+    // order.
+    timing.note_generated_token();
+    EXPECT_TRUE(timing.record_core_output(at_ms(20090)));
     timing.record_pd_decode_start(/*num_generation_tokens=*/4, at_ms(20150));
     timing.update_from_finished_request(/*generation_complete=*/true,
                                         at_ms(20200));
@@ -211,6 +217,7 @@ TEST(RequestTimingTest, PdLocalSegmentsExcludeImportsAndResetOnReturn) {
     EXPECT_EQ(sample.queued_time.milliseconds, 10.0);
     EXPECT_EQ(sample.prefill_time.milliseconds, 30.0);
     EXPECT_EQ(sample.pd_queued_time.milliseconds, 20.0);
+    EXPECT_EQ(sample.pd_first_decode_commit, at_ms(20090));
     EXPECT_EQ(sample.pd_decode_time.milliseconds, 100.0);
     EXPECT_TRUE(sample.pd_queued_time.valid);
     EXPECT_TRUE(sample.pd_decode_time.valid);

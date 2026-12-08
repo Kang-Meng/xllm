@@ -1,14 +1,19 @@
 #include "continuous_scheduler.h"
 
 #include <absl/time/clock.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -18,11 +23,14 @@
 #include <vector>
 
 #include "api_service/call.h"
+#include "api_service/rerank_service_impl.h"
 #include "common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/request/request_params.h"
 #include "core/scheduler/scheduler_test_adapter.h"
+#include "core/util/verbose_trace_logger.h"
 #include "distributed_runtime/engine.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "scheduler/async_response_processor.h"
@@ -501,7 +509,9 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
     const std::vector<int32_t>& prompt_token_ids,
     int32_t max_tokens,
     int32_t max_context_len,
-    const std::string& service_request_id = "1") {
+    const std::string& service_request_id = "1",
+    const std::string& request_id = "1",
+    std::shared_ptr<RequestObservationCollector> collector = nullptr) {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
 
@@ -526,8 +536,14 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
                          nullptr,
                          nullptr);
 
-  return std::make_shared<Request>(
-      "1", "1", "1", std::move(req_state), service_request_id);
+  return std::make_shared<Request>(request_id,
+                                   "1",
+                                   "1",
+                                   std::move(req_state),
+                                   service_request_id,
+                                   /*source_xservice_addr=*/"",
+                                   /*rate_limiter=*/nullptr,
+                                   std::move(collector));
 }
 
 // A small chunk budget deliberately cannot hold either full prompt. Atomic
@@ -1691,6 +1707,7 @@ class OverlapFinishEngine final : public FakeEngine {
       if (batch.empty()) {
         continue;
       }
+      dispatched_batch_ids_.push_back(batch.batch_id());
       batch.prepare_forward_input(1, 0, model_args());
       RawForwardOutput output;
       for (Sequence* sequence : batch.get_sequences()) {
@@ -1718,6 +1735,7 @@ class OverlapFinishEngine final : public FakeEngine {
       if (batch.empty()) {
         continue;
       }
+      collected_batch_ids_.push_back(batch.batch_id());
       RawForwardOutput output;
       for (Sequence* sequence : batch.get_sequences()) {
         collected_blocks_[sequence->request_id()].emplace_back(
@@ -1741,6 +1759,13 @@ class OverlapFinishEngine final : public FakeEngine {
 
   size_t step_calls() const { return step_calls_; }
   size_t completed_batches() const { return completed_batches_; }
+
+  const std::vector<uint64_t>& dispatched_batch_ids() const {
+    return dispatched_batch_ids_;
+  }
+  const std::vector<uint64_t>& collected_batch_ids() const {
+    return collected_batch_ids_;
+  }
   size_t dispatches_at_finished_collection() const {
     return dispatches_at_finished_collection_;
   }
@@ -1768,6 +1793,8 @@ class OverlapFinishEngine final : public FakeEngine {
   size_t step_calls_ = 0;
   size_t completed_batches_ = 0;
   size_t dispatches_at_finished_collection_ = 0;
+  std::vector<uint64_t> dispatched_batch_ids_;
+  std::vector<uint64_t> collected_batch_ids_;
   std::unordered_map<std::string, std::vector<std::vector<int32_t>>>
       dispatched_blocks_;
   std::unordered_map<std::string, std::vector<std::vector<int32_t>>>
@@ -1829,6 +1856,11 @@ TEST(ContinuousSchedulerTest, OverlapFinishedRequestOutlivesInflightResult) {
 
   EXPECT_EQ(engine.step_calls(), 2u);
   EXPECT_EQ(engine.completed_batches(), 2u);
+  ASSERT_EQ(engine.dispatched_batch_ids().size(), 2u);
+  EXPECT_NE(engine.dispatched_batch_ids()[0], UNINITIALIZED_BATCH_ID);
+  EXPECT_NE(engine.dispatched_batch_ids()[1], UNINITIALIZED_BATCH_ID);
+  EXPECT_NE(engine.dispatched_batch_ids()[0], engine.dispatched_batch_ids()[1]);
+  EXPECT_EQ(engine.collected_batch_ids(), engine.dispatched_batch_ids());
   scheduler.wait_for_responses();
   // The scheduler no longer holds the request: the deferred pipeline drained
   // and the last_running_requests_ snapshot was replaced.
@@ -2912,6 +2944,346 @@ TEST(ContinuousSchedulerTest, RejectedStreamCancelsAtSchedulingBoundary) {
   EXPECT_TRUE(scheduler->running_requests().empty());
   EXPECT_EQ(util::max(block_manager_pool->num_free_blocks()),
             initial_free_blocks);
+}
+
+class StepTraceLogTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(StepTraceLogTest, CompletesAllMembersWithoutTraceOptIn) {
+  const bool detailed = GetParam();
+  const int32_t prior_verbosity =
+      google::SetVLOGLevel("continuous_scheduler", detailed ? 3 : 0);
+  ScopeGuard restore_verbosity([prior_verbosity] {
+    google::SetVLOGLevel("continuous_scheduler", prior_verbosity);
+  });
+  const std::filesystem::path trace_path =
+      std::filesystem::temp_directory_path() /
+      ("xllm_step_completion_" + std::to_string(getpid()) + ".log");
+  std::error_code error;
+  std::filesystem::remove(trace_path, error);
+  auto& logger = VerboseTraceLogger::get_instance();
+  ScopeGuard cleanup([&] {
+    logger.shutdown();
+    std::filesystem::remove(trace_path, error);
+  });
+  logger.initialize(/*enabled=*/true,
+                    trace_path.string(),
+                    /*max_size_mb=*/1,
+                    /*max_files=*/1,
+                    /*batch_limit=*/1);
+  ASSERT_TRUE(logger.enabled());
+
+  FakeEngine engine(/*num_blocks=*/32, /*block_size=*/4);
+  auto options = create_scheduler_options(16, 4, 0, 4, 1);
+  options.enable_schedule_overlap(false);
+  ContinuousScheduler scheduler(&engine, options);
+
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.mutable_correlation()->set_request_uid("first-uid");
+  context.mutable_correlation()->set_attempt_seq(7);
+  auto first = generate_request_with_prompt_tokens(
+      {1, 2},
+      /*max_tokens=*/4,
+      /*max_context_len=*/32,
+      "",
+      "trace-first",
+      RequestObservationCollector::resolve(
+          context, nullptr, /*trust_wire_context=*/true));
+  auto second = generate_request_with_prompt_tokens(
+      {3, 4}, /*max_tokens=*/4, /*max_context_len=*/32, "", "trace-second");
+  ASSERT_FALSE(second->observation_context().has_value());
+  ASSERT_TRUE(scheduler.add_request(first));
+  ASSERT_TRUE(scheduler.add_request(second));
+  scheduler.step(absl::ZeroDuration());
+  logger.shutdown();
+
+  std::ifstream trace(trace_path);
+  ASSERT_TRUE(trace.is_open());
+  const std::string trace_text(std::istreambuf_iterator<char>(trace), {});
+  const std::string batch_event = "event=batch_step_completed ";
+  const size_t batch_line = trace_text.find(batch_event);
+  ASSERT_NE(batch_line, std::string::npos);
+  EXPECT_EQ(trace_text.find(batch_event, batch_line + batch_event.size()),
+            std::string::npos);
+  EXPECT_NE(trace_text.find("event=batch_step_dispatched "), std::string::npos);
+  EXPECT_NE(trace_text.find("event=batch_formed "), std::string::npos);
+  EXPECT_NE(trace_text.find("round_token_budget="), std::string::npos);
+  EXPECT_NE(trace_text.find("candidate_lacked_blocks="), std::string::npos);
+  EXPECT_NE(trace_text.find("member[0]={request="), std::string::npos);
+  EXPECT_NE(trace_text.find("member[1]={request="), std::string::npos);
+  EXPECT_NE(trace_text.find("dispatch_ns="), std::string::npos);
+  EXPECT_NE(trace_text.find("reclaim_ns="), std::string::npos);
+  EXPECT_EQ(trace_text.find("batch_id=0 "), std::string::npos);
+  EXPECT_NE(trace_text.find("requests=2 sequences=2 scheduled_tokens=4"),
+            std::string::npos);
+  EXPECT_EQ(trace_text.find("event=request_step_dispatch"), std::string::npos);
+  EXPECT_EQ(trace_text.find("got_real_result="), std::string::npos);
+  EXPECT_EQ(trace_text.find("missed_sequences="), std::string::npos);
+  EXPECT_EQ(trace_text.find("batch_sequence_index=") != std::string::npos,
+            detailed);
+
+  const size_t key_start = batch_line + batch_event.size();
+  const size_t key_end = trace_text.find(" stage=", key_start);
+  ASSERT_NE(key_end, std::string::npos);
+  const std::string batch_key =
+      trace_text.substr(key_start, key_end - key_start);
+  EXPECT_TRUE(batch_key.starts_with("producer_id="));
+  const std::string reclaim = "event=sequence_step_completed " + batch_key;
+  const size_t first_reclaim = trace_text.find(reclaim);
+  ASSERT_NE(first_reclaim, std::string::npos);
+  const size_t second_reclaim =
+      trace_text.find(reclaim, first_reclaim + reclaim.size());
+  ASSERT_NE(second_reclaim, std::string::npos);
+  EXPECT_EQ(trace_text.find(reclaim, second_reclaim + reclaim.size()),
+            std::string::npos);
+  EXPECT_NE(trace_text.find(" request_uid=first-uid"), std::string::npos);
+  EXPECT_NE(trace_text.find(" attempt_seq=7 sequence_slot=0"),
+            std::string::npos);
+  EXPECT_NE(trace_text.find(" request_id=trace-second sequence_slot=0"),
+            std::string::npos);
+  EXPECT_EQ(trace_text.find(" request_id=trace-first") != std::string::npos,
+            detailed);
+}
+
+TEST_P(StepTraceLogTest, ZeroBatchBudgetStillTracesSelectedRequest) {
+  const bool overlap = GetParam();
+  const auto trace_path =
+      std::filesystem::temp_directory_path() /
+      ("xllm_request_only_" + std::to_string(getpid()) + ".log");
+  std::error_code error;
+  std::filesystem::remove(trace_path, error);
+  auto& logger = VerboseTraceLogger::get_instance();
+  ScopeGuard cleanup([&] {
+    logger.shutdown();
+    std::filesystem::remove(trace_path, error);
+  });
+  logger.initialize(true, trace_path.string(), 1, 1);
+  ASSERT_TRUE(logger.enabled());
+  OverlapDrainEngine engine;
+  auto options = create_scheduler_options(16, 4, 0, 4, 1);
+  options.enable_schedule_overlap(overlap);
+  ContinuousScheduler scheduler(&engine, options);
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(3);
+  context.mutable_correlation()->set_request_uid("traced-uid");
+  auto traced = generate_request_with_prompt_tokens(
+      {1, 2},
+      4,
+      32,
+      "",
+      "traced",
+      RequestObservationCollector::resolve(
+          context, nullptr, /*trust_wire_context=*/true));
+  ASSERT_TRUE(scheduler.add_request(traced));
+  auto ordinary =
+      generate_request_with_prompt_tokens({3, 4}, 4, 32, "", "ordinary");
+  ASSERT_TRUE(scheduler.add_request(ordinary));
+  scheduler.step(absl::ZeroDuration());
+  if (overlap) {
+    scheduler.step(absl::ZeroDuration());
+  }
+  logger.shutdown();
+  std::ifstream trace(trace_path);
+  const std::string lines(std::istreambuf_iterator<char>(trace), {});
+  EXPECT_EQ(lines.find("event=batch_formed "), std::string::npos);
+  EXPECT_EQ(lines.find("event=batch_step_"), std::string::npos);
+  EXPECT_NE(lines.find("event=request_step_dispatch "), std::string::npos);
+  EXPECT_NE(lines.find("event=sequence_step_completed "), std::string::npos);
+  EXPECT_NE(lines.find(" request_uid=traced-uid"), std::string::npos);
+  EXPECT_EQ(lines.find(" request_id=ordinary sequence_slot="),
+            std::string::npos);
+  EXPECT_FALSE(
+      traced->sequences().front()->snapshot_step_history().steps.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(CompactAndDetailed,
+                         StepTraceLogTest,
+                         ::testing::Bool());
+
+TEST(ContinuousSchedulerRerankTest, AttributesBatchWorkToEachDocumentAndQuery) {
+  class SingleStepEngine final : public FakeEngine {
+   public:
+    using FakeEngine::FakeEngine;
+    ForwardOutput step(std::vector<Batch>& batches) override {
+      for (auto& batch : batches) {
+        for (Sequence* sequence : batch.get_sequences()) {
+          sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
+          sequence->append_token(Token(65));
+        }
+        batch.record_core_output();
+      }
+      return {};
+    }
+  } engine(/*num_blocks=*/32, /*block_size=*/4);
+  auto options = create_scheduler_options(32, 3, 0, 32, 1);
+  options.enable_schedule_overlap(false);
+  ContinuousScheduler scheduler(&engine, options);
+
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(3);
+  context.mutable_correlation()->set_request_uid("rerank-uid");
+  context.mutable_correlation()->set_attempt_seq(4);
+  RequestParams parent;
+  parent.request_id = "rerank";
+  parent.observation = RequestObservationCollector::resolve(context, nullptr);
+  const std::vector<std::vector<int32_t>> prompts = {{1, 2}, {3, 4, 5}, {6}};
+  const auto members = make_rerank_member_params(parent, prompts.size());
+  ASSERT_EQ(members.size(), prompts.size());
+  for (size_t i = 0; i < members.size(); ++i) {
+    const auto& member = members[i];
+    EXPECT_EQ(member.request_id, parent.request_id + "-" + std::to_string(i));
+    ASSERT_NE(member.observation, nullptr);
+    EXPECT_EQ(member.observation->context().SerializeAsString(),
+              parent.observation->context().SerializeAsString());
+    auto request = generate_request_with_prompt_tokens(
+        prompts[i], 1, 32, "", member.request_id, member.observation);
+    request->state().output_func = [](const RequestOutput&) { return true; };
+    ASSERT_TRUE(scheduler.add_request(request));
+    // Both documents share the first batch. The query runs in the next batch.
+    if (i > 0) {
+      scheduler.step(absl::ZeroDuration());
+    }
+  }
+  for (size_t i = 0; i < members.size(); ++i) {
+    const auto batch = members[i].observation->snapshot_batch_summary();
+    EXPECT_EQ(batch.steps(), 1u);
+    EXPECT_EQ(batch.completions(), 1u);
+    EXPECT_EQ(batch.scheduled_tokens(), prompts[i].size());
+    EXPECT_EQ(batch.max_sequences(), i < 2 ? 2u : 1u);
+  }
+  EXPECT_EQ(parent.observation->snapshot_batch_summary().steps(), 0u);
+}
+
+TEST(ContinuousSchedulerTest, TraceReturnIsIsolatedInMixedBatch) {
+  class MixedBatchEngine final : public FakeEngine {
+   public:
+    MixedBatchEngine() : FakeEngine(/*num_blocks=*/32, /*block_size=*/4) {}
+
+    ForwardOutput step(std::vector<Batch>& batches) override {
+      EXPECT_EQ(batches.front().size(), 3u);
+      batch_id_ = batches.front().batch_id();
+      return {};
+    }
+
+    uint64_t batch_id() const { return batch_id_; }
+
+   private:
+    uint64_t batch_id_ = 0;
+  } engine;
+  EXPECT_FALSE(VerboseTraceLogger::get_instance().enabled());
+  auto options = create_scheduler_options(16, 4, 0, 4, 1);
+  options.enable_schedule_overlap(false);
+  ContinuousScheduler scheduler(&engine, options);
+
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(3);
+  context.set_return_trace(true);
+  context.mutable_correlation()->set_request_uid("returned-uid");
+  auto returned = generate_request_with_prompt_tokens(
+      {1, 2},
+      4,
+      32,
+      "",
+      "returned",
+      RequestObservationCollector::resolve(
+          context, nullptr, /*trust_wire_context=*/true));
+
+  context.set_return_trace(false);
+  context.mutable_correlation()->set_request_uid("collected-uid");
+  auto collected = generate_request_with_prompt_tokens(
+      {3, 4},
+      4,
+      32,
+      "",
+      "collected",
+      RequestObservationCollector::resolve(
+          context, nullptr, /*trust_wire_context=*/true));
+  auto normal =
+      generate_request_with_prompt_tokens({5, 6}, 4, 32, "", "normal");
+  ASSERT_TRUE(scheduler.add_request(returned));
+  ASSERT_TRUE(scheduler.add_request(collected));
+  ASSERT_TRUE(scheduler.add_request(normal));
+  scheduler.step(absl::ZeroDuration());
+
+  ASSERT_NE(engine.batch_id(), UNINITIALIZED_BATCH_ID);
+  const auto trace = returned->snapshot_engine_trace();
+  ASSERT_TRUE(trace.has_value());
+  EXPECT_EQ(trace->request_uid(), "returned-uid");
+  EXPECT_EQ(trace->mode(), "mix");
+  EXPECT_FALSE(trace->has_decode());
+  ASSERT_EQ(trace->mix().sequences_size(), 1);
+  EXPECT_EQ(trace->mix().sequences(0).sequence_id(), "returned#0");
+  ASSERT_EQ(trace->mix().sequences(0).steps_size(), 1);
+  EXPECT_EQ(trace->mix().sequences(0).step_format(), "compact_v1");
+  const auto& step = trace->mix().sequences(0).steps(0);
+  EXPECT_EQ(step.batch_id(), engine.batch_id());
+  EXPECT_EQ(step.tokens(), 2);
+  // The footprint includes the other traced request and the ordinary
+  // request, while the step's own tokens count just this sequence.
+  EXPECT_EQ(step.total_tokens(), 6);
+  EXPECT_EQ(step.sequence_count(), 3);
+  EXPECT_FALSE(step.has_request_count());
+  EXPECT_EQ(step.stage(), "prefill");
+  EXPECT_EQ(step.prefill_sequences(), 3);
+  EXPECT_EQ(step.decode_sequences(), 0);
+  EXPECT_EQ(step.prefill_tokens(), 6);
+  EXPECT_TRUE(step.has_decode_tokens());
+  EXPECT_EQ(step.decode_tokens(), 0);
+  EXPECT_TRUE(step.has_dispatch_offset_ms());
+  EXPECT_EQ(step.dispatch_offset_ms(), 0.0);
+  EXPECT_TRUE(step.has_elapsed_ms());
+  EXPECT_GE(step.elapsed_ms(), 0.0);
+  EXPECT_EQ(trace->mix().sequences(0).step_defaults().result(),
+            proto::EngineSequenceTraceStep::PROCESSED);
+  EXPECT_EQ(step.result(), proto::EngineSequenceTraceStep::RESULT_UNSPECIFIED);
+  ASSERT_TRUE(trace->mix().has_batch_summary());
+  const auto& summary = trace->mix().batch_summary();
+  EXPECT_EQ(summary.steps(), 1u);
+  EXPECT_EQ(summary.completions(), 1u);
+  EXPECT_EQ(summary.scheduled_tokens(), 2u);
+  EXPECT_EQ(summary.max_sequences(), 3u);
+  EXPECT_EQ(summary.reclaimed_results(), 1u);
+  const auto history = collected->sequences().front()->snapshot_step_history();
+  ASSERT_EQ(history.steps.size(), 1u);
+  ASSERT_TRUE(history.steps.front().batch_footprint.has_value());
+  EXPECT_EQ(history.steps.front().batch_footprint->request_count, 3);
+  EXPECT_FALSE(collected->snapshot_engine_trace().has_value());
+  EXPECT_TRUE(
+      normal->sequences().front()->snapshot_step_history().steps.empty());
+  EXPECT_FALSE(normal->snapshot_engine_trace().has_value());
+
+  // A remote history may reuse the local batch number, but it must match
+  // this request and remain in its own Prefill namespace.
+  auto upstream = *trace;
+  upstream.set_mode("pd-disagg");
+  upstream.mutable_prefill()->Swap(upstream.mutable_mix());
+  upstream.clear_mix();
+  upstream.mutable_prefill()->set_producer_id("prefill:remote");
+  upstream.mutable_prefill()->mutable_sequences(0)->mutable_steps(0)->set_tokens(5);
+  upstream.mutable_prefill()->mutable_batch_summary()->set_scheduled_tokens(5);
+  auto wrong_request = upstream;
+  wrong_request.set_request_uid("normal-uid");
+  returned->import_prefill_engine_trace(&wrong_request);
+  EXPECT_FALSE(returned->snapshot_engine_trace()->has_prefill());
+  auto wrong_attempt = upstream;
+  wrong_attempt.set_attempt_seq(2);
+  returned->import_prefill_engine_trace(&wrong_attempt);
+  EXPECT_FALSE(returned->snapshot_engine_trace()->has_prefill());
+  collected->import_prefill_engine_trace(&upstream);
+  EXPECT_FALSE(collected->snapshot_engine_trace().has_value());
+
+  returned->import_prefill_engine_trace(&upstream);
+  const auto combined = returned->snapshot_engine_trace(InstanceRole::DECODE);
+  ASSERT_TRUE(combined.has_value());
+  ASSERT_TRUE(combined->has_prefill());
+  EXPECT_EQ(combined->prefill().producer_id(), "prefill:remote");
+  EXPECT_EQ(combined->prefill().sequences(0).steps(0).tokens(), 5);
+  EXPECT_EQ(combined->decode().sequences(0).steps(0).tokens(), 2);
+  EXPECT_EQ(combined->prefill().batch_summary().scheduled_tokens(), 5u);
+  EXPECT_EQ(combined->decode().batch_summary().scheduled_tokens(), 2u);
 }
 
 TEST(ContinuousSchedulerTest, EmptyOutputDoesNotPublishLegacyOrServerTtft) {

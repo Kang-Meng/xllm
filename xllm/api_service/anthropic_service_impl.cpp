@@ -28,6 +28,7 @@ limitations under the License.
 #include "api_service/anthropic_stream_utils.h"
 #include "api_service/request_admission.h"
 #include "api_service/stream_output_parser.h"
+#include "api_service/tool_parser_request_params.h"
 #include "api_service/utils.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
@@ -688,6 +689,7 @@ void AnthropicServiceImpl::process_async_impl(
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
   request_params.timing = call->request_timing();
+  request_params.observation = call->observation_collector();
 
   api_service::preserve_special_tokens_for_tool_parser(
       request_params, tool_call_parser_format_);

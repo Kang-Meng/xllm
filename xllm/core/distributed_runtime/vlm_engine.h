@@ -83,7 +83,8 @@ class VLMEngine : public Engine {
                       const std::vector<uint64_t>& src_cluster_ids,
                       const std::vector<std::string>& src_addrs,
                       const int32_t dst_dp_rank,
-                      const std::vector<KVTransferMapping>& mappings) override;
+                      const std::vector<KVTransferMapping>& mappings,
+                      const std::string& rpc_attempt_id = {}) override;
 
   HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,

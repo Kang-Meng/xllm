@@ -17,19 +17,52 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <chrono>
+#include <sstream>
+#include <utility>
+
 #include "common/global_flags.h"
 #include "common/types.h"
+#include "core/common/metrics.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/multimodal/mm_batch_data.h"
+#include "core/framework/observability/request_observation_collector.h"
+#include "core/framework/request/request_timing.h"
 #include "core/framework/sampling/json_object_grammar.h"
+#include "core/util/log_field.h"
+#include "core/util/verbose_trace_logger.h"
 #include "distributed_runtime/llm_engine.h"
 #include "framework/request/request_output.h"
 #include "scheduler/disagg_pd_scheduler.h"
+#include "util/scope_guard.h"
 #include "util/utils.h"
 
 namespace xllm {
+
+namespace {
+
+// Use the authoritative per-item reply. Internal failures share status 500
+// on the wire, but the caller supplies the local stage that failed.
+std::pair<const char*, const char*> reservation_observation_result(
+    int32_t status,
+    const char* internal_failure) {
+  switch (status) {
+    case 200:
+      return {"succeeded", "none"};
+    case 404:
+      return {"rejected", "decode_capacity"};
+    case kDecodeAddNewPromptTooLongStatusCode:
+      return {"rejected", "prompt_capacity"};
+    case kDecodeConstraintRejectedStatusCode:
+      return {"rejected", "constraint"};
+    default:
+      return {"failed", internal_failure};
+  }
+}
+
+}  // namespace
 
 DisaggPDServiceImpl::DisaggPDServiceImpl(DisaggPDScheduler* scheduler,
                                          Engine* engine)
@@ -256,12 +289,20 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
   }
 
   req_state.pd_reservation_id = req.reservation_id();
-  auto new_request = std::make_shared<Request>(req.req_id(),
-                                               req.x_request_id(),
-                                               req.x_request_time(),
-                                               std::move(req_state),
-                                               req.service_req_id(),
-                                               req.source_xservice_addr());
+  std::optional<proto::RequestObservationContext> observation_context;
+  if (req.has_observation_context()) {
+    observation_context = req.observation_context();
+  }
+  auto new_request = std::make_shared<Request>(
+      req.req_id(),
+      req.x_request_id(),
+      req.x_request_time(),
+      std::move(req_state),
+      req.service_req_id(),
+      req.source_xservice_addr(),
+      /*rate_limiter=*/nullptr,
+      RequestObservationCollector::resolve(std::move(observation_context),
+                                           /*controller=*/nullptr));
 
   // add one sequence, rest will be added by scheduler
   if (req.request_token_accounting()) {
@@ -295,7 +336,28 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
     const proto::DisaggRequests* request,
     proto::DisaggResponses* response) {
   for (auto& req : request->reqs()) {
+    const auto started = RequestTiming::Clock::now();
     auto resp = response->add_resps();
+    const char* internal_failure = "request_rebuild";
+    // Log the result of each reservation item, including early failures. The
+    // outer RPC ID is shared with Prefill's send-side observation.
+    ScopeGuard reservation_observation([&] {
+      const auto elapsed = RequestTiming::Clock::now() - started;
+      const int64_t elapsed_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(elapsed)
+              .count();
+      const auto [outcome, reason] =
+          reservation_observation_result(resp->status_code(), internal_failure);
+      observe_pd_handoff_latency("decode_reservation", elapsed_us);
+      record_pd_handoff_result("decode_reservation", outcome, reason);
+      VLOG(1) << "event=pd_handoff phase=decode_reservation result=" << outcome
+              << " reason=" << reason << " elapsed_us=" << elapsed_us
+              << " request_id=" << req.req_id() << " request_uid="
+              << req.observation_context().correlation().request_uid()
+              << " reservation_id=" << req.reservation_id()
+              << " rpc_attempt_id=" << request->rpc_context().rpc_attempt_id()
+              << " peer=" << request->prefill_name();
+    });
     resp->set_req_id(req.req_id());
     bool constraint_rejected = false;
     auto new_request = generate_request(req, &constraint_rejected);
@@ -332,6 +394,7 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
       bool success =
           scheduler_->decode_schedule(new_request, request->prefill_name());
       if (!success) {
+        internal_failure = "reservation_rejected";
         LOG(ERROR) << "Failed to schedule new decode instance request: "
                    << req.req_id();
         // request and blocks are released in scheduler
@@ -392,6 +455,27 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
   for (auto& gen : request->multi_gens()) {
     // Process the first token from the tokens array
     if (gen.tokens().empty()) {
+      record_pd_handoff_result(
+          "decode_first_generation", "rejected", "missing_token");
+      const bool process_log = VLOG_IS_ON(1);
+      if (process_log || VerboseTraceLogger::get_instance().enabled()) {
+        const auto& ids = gen.observation_context().correlation();
+        std::ostringstream line;
+        line << "event=pd_handoff phase=decode_first_generation result=rejected"
+             << " reason=missing_token request_id="
+             << encode_log_field(gen.req_id())
+             << " request_uid=" << encode_log_field(ids.request_uid())
+             << " rpc_attempt_id="
+             << encode_log_field(request->rpc_context().rpc_attempt_id())
+             << " transfer_mode="
+             << encode_log_field(gen.kv_cache_transfer_mode());
+        if (ids.has_attempt_seq()) {
+          line << " attempt_seq=" << ids.attempt_seq();
+        }
+        const std::string message = line.str();
+        LOG_IF(INFO, process_log) << message;
+        XLLM_VERBOSE_TRACE() << message;
+      }
       response->set_ok(false);
       return;
     }
@@ -443,7 +527,10 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
             : std::nullopt,
         gen.has_confirmed_upstream_output_tokens()
             ? std::optional<uint64_t>(gen.confirmed_upstream_output_tokens())
-            : std::nullopt);
+            : std::nullopt,
+        &gen.prefill_engine_trace(),
+        request->rpc_context().rpc_attempt_id(),
+        gen.has_observation_context() ? &gen.observation_context() : nullptr);
     if (!success) {
       response->set_ok(false);
       return;

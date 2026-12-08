@@ -43,6 +43,17 @@ struct RequestTimingSnapshot;
 
 void record_request_status(StatusCode code);
 
+// Bound the metric to four buckets. Any level above 3 has the same
+// step-detail semantics as level 3.
+void record_request_observation_debug_level(uint32_t debug_level);
+
+// Handoff labels are fixed literals chosen at the scheduling boundary.
+// Latencies use local steady-clock durations in microseconds.
+void observe_pd_handoff_latency(const char* phase, int64_t elapsed_us);
+void record_pd_handoff_result(const char* phase,
+                              const char* result,
+                              const char* reason);
+
 // Observe once at first output and generation completion, before response work.
 // Only complete local single-output samples enter these latency recorders.
 void observe_request_ttft_metric(const RequestTimingSnapshot& snapshot,
@@ -407,6 +418,13 @@ DECLARE_COUNTER(store_prefetch_worker_probed_units_total);
 DECLARE_COUNTER(store_prefetch_worker_probed_present_units_total);
 DECLARE_COUNTER(allocate_blocks_latency_seconds);
 
+// Scheduler-to-worker dispatch metrics by transport (shm or brpc).
+DECLARE_MULTI_HISTOGRAM(worker_dispatch_latency_microseconds);
+DECLARE_MULTI_HISTOGRAM(pd_kv_first_submit_wait_microseconds);
+DECLARE_MULTI_HISTOGRAM(pd_kv_submit_span_microseconds);
+DECLARE_MULTI_HISTOGRAM(worker_dispatch_token_count);
+DECLARE_MULTI_HISTOGRAM(worker_dispatch_kv_cache_hit_tokens);
+
 // latency of detokenization operations in seconds
 DECLARE_COUNTER(detokenization_latency_seconds_stream);
 DECLARE_COUNTER(detokenization_latency_seconds_non_stream);
@@ -506,6 +524,9 @@ DECLARE_MULTI_HISTOGRAM(xllm_pd_request_queue_microseconds);
 DECLARE_MULTI_HISTOGRAM(xllm_pd_request_prefill_microseconds);
 DECLARE_MULTI_HISTOGRAM(xllm_pd_request_decode_microseconds);
 DECLARE_MULTI_HISTOGRAM(xllm_pd_request_tpot_microseconds);
+DECLARE_MULTI_HISTOGRAM(xllm_pd_handoff_latency_microseconds);
+extern bvar::MultiDimension<bvar::Adder<double>>
+    MULTI_COUNTER_xllm_pd_handoff_attempts_total;
 extern bvar::MultiDimension<bvar::Adder<int64_t>>
     MULTI_COUNTER_xllm_request_phase_skipped_total;
 DECLARE_HISTOGRAM(inter_token_latency_milliseconds);
@@ -517,8 +538,8 @@ DECLARE_COUNTER(responsing_latency_seconds_non_stream);
 
 DECLARE_HISTOGRAM(end_2_end_latency_milliseconds);
 
-// total number of request that server processed
-DECLARE_COUNTER(server_request_in_total);
+// Count requests by fixed RPC method name to bound label cardinality.
+DECLARE_MULTI_COUNTER(server_request_in_total);
 DECLARE_COUNTER(server_request_total_ok);
 DECLARE_COUNTER(server_request_total_limit);
 DECLARE_COUNTER(server_request_total_fail);
@@ -572,6 +593,29 @@ DECLARE_GAUGE(total_activation_size_in_kilobytes);
 DECLARE_MULTI_HISTOGRAM(active_kv_cache_size_in_kilobytes);
 DECLARE_MULTI_HISTOGRAM(prefill_active_activation_size_in_kilobytes);
 DECLARE_MULTI_HISTOGRAM(decode_active_activation_size_in_kilobytes);
+DECLARE_MULTI_HISTOGRAM(prefill_step_token_count);
+DECLARE_MULTI_HISTOGRAM(decode_step_token_count);
+// Per-DP-rank batch sizes and host dispatch-to-reclaim durations.
+DECLARE_MULTI_HISTOGRAM(batch_sequence_count);
+DECLARE_MULTI_HISTOGRAM(batch_request_count);
+// Wall time for synchronous forward execution and result application.
+DECLARE_MULTI_HISTOGRAM(batch_step_milliseconds);
+// Overlap dispatch-to-reclaim period includes scheduling the next batch.
+DECLARE_MULTI_HISTOGRAM(batch_step_interval_milliseconds);
+// Per-sequence prefix cache hit tokens, sampled once at the sequence's first
+// dispatch (the hit is fixed at admission). Distinct from the block-manager's
+// prefix_cache_hit_tokens_total counter: this is the per-sequence distribution
+// the scheduler can attribute to a request, that one counts cache events.
+DECLARE_MULTI_HISTOGRAM(sequence_prefix_cache_hit_tokens);
+// A sequence entering prefill with an empty KV cache after at least one prior
+// step was preempted and re-scheduled; the tokens it recomputes are extra
+// work, not part of the user's logical prompt.
+DECLARE_MULTI_COUNTER(requeue_total);
+DECLARE_COUNTER(recompute_tokens_total);
+// Requests by the observation detail level that actually took effect, sampled
+// once at ingress. Tells capacity planning how much step-level tracing is
+// being requested, which is what the step-trace budget has to absorb.
+DECLARE_MULTI_COUNTER(request_observation_debug_level_total);
 
 // Native control metrics. All names are intentionally label-free and
 // low-cardinality for bvar export.

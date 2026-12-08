@@ -22,9 +22,22 @@ limitations under the License.
 #include "api_service/rpc_request_metrics.h"
 #include "core/common/constants.h"
 #include "core/common/metrics.h"
+#include "core/framework/config/service_config.h"
 #include "core/util/verbose_trace_logger.h"
 
 namespace xllm {
+
+std::shared_ptr<RequestObservationCollector> resolve_ingress_observation(
+    std::optional<proto::RequestObservationContext> wire_context,
+    const brpc::Controller* controller,
+    bool trust_wire_context,
+    uint32_t max_trace_level) {
+  auto collector = RequestObservationCollector::resolve(
+      std::move(wire_context), controller, trust_wire_context, max_trace_level);
+  record_request_observation_debug_level(collector->context().trace_level());
+  return collector;
+}
+
 void Call::record_error(Status status) {
   request_timing_->update_from_finished_request(/*generation_complete=*/false);
   response_complete_ = false;
@@ -48,22 +61,36 @@ void Call::record_result(bool connected,
   } else {
     COUNTER_INC(server_request_total_fail);
   }
-  record_api_request_terminal(controller_,
-                              response_complete_ && connected,
-                              error_status_ ? &*error_status_ : nullptr,
-                              stream_disconnected,
-                              x_request_id_,
-                              controller_released);
+  record_api_request_terminal(
+      controller_,
+      response_complete_ && connected,
+      error_status_ ? &*error_status_ : nullptr,
+      stream_disconnected,
+      x_request_id_,
+      controller_released,
+      // The join key back to request_received and to the request-level
+      // summary; both are written by different sinks, so the uid is what ties
+      // them together.
+      observation_collector_ != nullptr
+          ? observation_collector_->context().correlation().request_uid()
+          : std::string{});
 }
 
 Call::Call(brpc::Controller* controller,
            std::string body_x_request_id,
-           bool is_http_request)
+           bool is_http_request,
+           std::optional<proto::RequestObservationContext>
+               wire_observation_context)
     : controller_(controller) {
-  init(std::move(body_x_request_id), is_http_request);
+  init(std::move(body_x_request_id),
+       is_http_request,
+       std::move(wire_observation_context));
 }
 
-void Call::init(std::string body_x_request_id, bool is_http_request) {
+void Call::init(std::string body_x_request_id,
+                bool is_http_request,
+                std::optional<proto::RequestObservationContext>
+                    wire_observation_context) {
   is_http_request_ = is_http_request;
   if (controller_->http_request().GetHeader("x-request-time")) {
     x_request_time_ = *controller_->http_request().GetHeader("x-request-time");
@@ -74,15 +101,54 @@ void Call::init(std::string body_x_request_id, bool is_http_request) {
 
   x_request_id_ =
       api_service::resolve_x_request_id(controller_, body_x_request_id);
+  // Trust the Service RPC context. Direct HTTP bodies are client-controlled.
+  observation_collector_ = resolve_ingress_observation(
+      std::move(wire_observation_context),
+      controller_,
+      /*trust_wire_context=*/!is_http_request,
+      /*max_trace_level=*/ServiceConfig::get_instance().max_trace_level());
   if (is_http_request) {
     controller_->http_response().SetHeader("x-request-id", x_request_id_);
+    controller_->http_response().SetHeader(
+        "x-request-uid",
+        observation_collector_->context().correlation().request_uid());
+    controller_->http_response().SetHeader(
+        "X-Debug-Level",
+        std::to_string(observation_collector_->context().trace_level()));
+    controller_->http_response().SetHeader(
+        "X-Trace-Level",
+        std::to_string(observation_collector_->context().trace_level()));
   }
 
-  XLLM_VERBOSE_TRACE() << "event=request_received x-request-id="
-                       << x_request_id_
-                       << " path=" << controller_->http_request().uri().path();
+  // request_uid/trace_id make this line joinable with the batch step traces
+  // and with the request-level summary; without them the chain could only be
+  // rebuilt from the response headers.
+  XLLM_VERBOSE_TRACE()
+      << "event=request_received x-request-id=" << TraceLogField{x_request_id_}
+      << " request_uid="
+      << TraceLogField{observation_collector_->context()
+                           .correlation()
+                           .request_uid()}
+      << " trace_id="
+      << TraceLogField{observation_collector_->context()
+                           .correlation()
+                           .trace_id()}
+      << " trace_level="
+      << static_cast<uint64_t>(observation_collector_->context().trace_level())
+      << " path=" << TraceLogField{controller_->http_request().uri().path()};
 
   init_request_payload();
+  // Payload parsing runs after the received event above, so its failure needs
+  // its own line; otherwise the request just stops appearing in the trace.
+  if (!request_payload_status_.ok()) {
+    XLLM_VERBOSE_TRACE() << "event=request_payload_failed x-request-id="
+                         << TraceLogField{x_request_id_} << " request_uid="
+                         << TraceLogField{observation_collector_->context()
+                                              .correlation()
+                                              .request_uid()}
+                         << " error="
+                         << TraceLogField{request_payload_status_.message()};
+  }
 }
 
 void Call::init_request_payload() {

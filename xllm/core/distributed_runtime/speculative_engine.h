@@ -86,7 +86,8 @@ class SpeculativeEngineBase final : public Engine {
                       const std::vector<uint64_t>& src_cluster_ids,
                       const std::vector<std::string>& src_addrs,
                       const int32_t dst_dp_rank,
-                      const std::vector<KVTransferMapping>& mappings) override;
+                      const std::vector<KVTransferMapping>& mappings,
+                      const std::string& rpc_attempt_id = {}) override;
 
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,

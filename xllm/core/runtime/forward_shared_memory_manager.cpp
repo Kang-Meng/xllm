@@ -152,7 +152,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v18: dp_prefill_max_num_sequences follows the original DP token counts.
 // v19: unifies block_tables, multi_block_tables, linear_state_ids, and
 // embedding_ids into TypedBlockTables.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000013ULL;
+// v20: sampled batch producer and PD reservation IDs.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000014ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -297,6 +298,7 @@ inline size_t get_kv_transfer_mappings_size(
 
 inline size_t get_transfer_kv_info_size(const TransferKVInfo& info) {
   return get_string_size(info.request_id) +
+         get_string_size(info.reservation_id) +
          type_size<bool> +     // rank_local_mapping
          type_size<int32_t> +  // dp_rank
          get_instance_info_size(info.remote_instance_info) +
@@ -923,6 +925,7 @@ inline void write_kv_transfer_mappings(
 
 inline void write_transfer_kv_info(char*& buffer, const TransferKVInfo& info) {
   write_string(buffer, info.request_id);
+  write_string(buffer, info.reservation_id);
   write_data(buffer, info.rank_local_mapping);
   write_data(buffer, info.dp_rank);
   write_instance_info(buffer, info.remote_instance_info);
@@ -932,6 +935,7 @@ inline void write_transfer_kv_info(char*& buffer, const TransferKVInfo& info) {
 inline void write_transfer_kv_info(RawInputSerializeContext& context,
                                    const TransferKVInfo& info) {
   write_string(context.descriptor, info.request_id);
+  write_string(context.descriptor, info.reservation_id);
   write_data(context.descriptor, info.rank_local_mapping);
   write_data(context.descriptor, info.dp_rank);
   write_instance_info(context, info.remote_instance_info);
@@ -1779,6 +1783,7 @@ inline void read_kv_transfer_mappings(
 
 inline void read_transfer_kv_info(const char*& buffer, TransferKVInfo& info) {
   read_string(buffer, info.request_id);
+  read_string(buffer, info.reservation_id);
   read_data(buffer, info.rank_local_mapping);
   read_data(buffer, info.dp_rank);
   read_instance_info(buffer, info.remote_instance_info);
@@ -1787,6 +1792,7 @@ inline void read_transfer_kv_info(const char*& buffer, TransferKVInfo& info) {
 
 inline void read_transfer_kv_info(ReadContext& context, TransferKVInfo& info) {
   read_string(context, info.request_id);
+  read_string(context, info.reservation_id);
   read_data(context, info.rank_local_mapping);
   read_data(context, info.dp_rank);
   read_instance_info(context, info.remote_instance_info);
@@ -2427,6 +2433,7 @@ inline void deserialize_forward_input_payload(
   read_data(context, input_params.meta.kv_max_seq_len);
   read_data(context, input_params.meta.q_max_seq_len);
   read_data(context, input_params.meta.batch_id);
+  read_data(context, input_params.meta.batch_log_producer_id);
   read_data(context, input_params.meta.requires_host_restore);
   read_data(context, input_params.meta.is_graph_warmup);
   read_data(context, input_params.execution_batch.num_reqs);
@@ -3040,6 +3047,7 @@ inline void serialize_forward_input_sections(
   write_data(context.descriptor, input_params.meta.kv_max_seq_len);
   write_data(context.descriptor, input_params.meta.q_max_seq_len);
   write_data(context.descriptor, input_params.meta.batch_id);
+  write_data(context.descriptor, input_params.meta.batch_log_producer_id);
   write_data(context.descriptor, input_params.meta.requires_host_restore);
   write_data(context.descriptor, input_params.meta.is_graph_warmup);
   write_data(context.descriptor, input_params.execution_batch.num_reqs);

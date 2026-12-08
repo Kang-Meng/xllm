@@ -15,6 +15,17 @@ cc_library(
 
 cc_library(
   NAME
+    sequence_step_history
+  HDRS
+    sequence_step_history.h
+  SRCS
+    sequence_step_history.cpp
+  DEPS
+    Threads::Threads
+)
+
+cc_library(
+  NAME
     request
   HDRS
     request_token_accounting.h
@@ -76,6 +87,8 @@ cc_library(
     :constraint
     :processors
     :request_timing
+    :sequence_step_history
+    :observability
     :kv_cache
     :block_hasher
     :encoder_cache

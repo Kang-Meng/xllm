@@ -33,6 +33,8 @@ cc_library(
     stream_call.h
     models_service_impl.h
     stream_output_parser.h
+    stream_tool_args.h
+    tool_parser_request_params.h
     mm_service_utils.h
     speech_to_text_service_impl.h
     embedding_output_builder.h
@@ -70,6 +72,8 @@ cc_library(
     :runtime
     :request
     :request_timing
+    :observability
+    :config
     :chat_template
     :chat_template_base
     :util

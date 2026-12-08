@@ -29,8 +29,10 @@ limitations under the License.
 
 #include "common.pb.h"
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
+#include "core/common/types.h"
 #include "core/framework/request/request_timing.h"
 #include "core/framework/request/request_token_accounting.h"
+#include "observability.pb.h"
 #include "request_base.h"
 #include "request_state.h"
 #include "sequences_group.h"
@@ -51,7 +53,9 @@ class Request : public RequestBase {
           RequestState state,
           const std::string& service_request_id = "",
           const std::string& source_xservice_addr = "",
-          RateLimiter* rate_limiter = nullptr);
+          RateLimiter* rate_limiter = nullptr,
+          std::shared_ptr<RequestObservationCollector>
+              observation_collector = nullptr);
 
   ~Request() override;
 
@@ -116,6 +120,16 @@ class Request : public RequestBase {
   // scheduler releases the Decode reservation.
   bool kv_push_unsafe() const { return failure_state_->kv_push_unsafe; }
 
+  // Snapshot while the scheduler owns the sequence history, before publishing
+  // the terminal output or transferring the request to the handoff worker.
+  std::optional<proto::EngineRequestTrace> snapshot_engine_trace(
+      InstanceRole role = InstanceRole::DEFAULT,
+      bool speculative_enabled = false) const;
+
+  // Decode imports a matching Prefill visit before publishing the request to
+  // its scheduling queue. Invalid or missing diagnostics do not fail handoff.
+  void import_prefill_engine_trace(const proto::EngineRequestTrace* trace);
+
   RequestOutput generate_output(const Tokenizer& tokenizer,
                                 ThreadPool* thread_pool = nullptr);
 
@@ -123,14 +137,24 @@ class Request : public RequestBase {
 
   bool last_token_handled() const { return state_.handle_last_token_done; }
 
-  void set_preempted() {
+  // Count preemption signals, including repeated signals for one decision.
+  // Each sequence retains its first pending reason until it restarts.
+  void set_preempted(PreemptionReason reason = PreemptionReason::UNKNOWN) {
     state_.preempted = true;
+    preemption_count_.fetch_add(1, std::memory_order_relaxed);
     for (const auto& sequence : sequences()) {
-      sequence->set_cache_allocation_mode(CacheAllocationMode::LOCAL_COMPUTE);
+      if (sequence != nullptr) {
+        sequence->set_cache_allocation_mode(CacheAllocationMode::LOCAL_COMPUTE);
+        sequence->set_pending_preemption_reason(reason);
+      }
     }
   }
 
   bool preempted() const { return state_.preempted; }
+
+  uint32_t num_preemptions() const {
+    return preemption_count_.load(std::memory_order_relaxed);
+  }
 
   // The first terminal callback owns the request-level summary and response.
   RequestTerminalOutcome claim_terminal_outcome(
@@ -287,6 +311,13 @@ class Request : public RequestBase {
 
  private:
   void set_sequence_embedding_receive_state();
+  bool can_return_engine_trace() const;
+  void fill_engine_trace_timing(InstanceRole role,
+                                proto::EngineRequestTrace& trace) const;
+  std::optional<double> trace_tpot_ms(
+      const RequestTimingSnapshot& timing) const;
+  std::unique_ptr<proto::EngineTraceVisit> prefill_engine_trace_;
+
   // Caller holds timing_metrics_mutex_; each phase records or skips once.
   void observe_terminal_timing_locked(const char* exclusion);
   RequestTokenAccounting request_tokens_;
@@ -314,6 +345,8 @@ class Request : public RequestBase {
   std::atomic<RequestTerminalOutcome> terminal_outcome_{
       RequestTerminalOutcome::NONE};
   std::atomic<bool> prefill_statistic_logged_{false};
+  // Count preemption signals independently of sequence restarts.
+  std::atomic<uint32_t> preemption_count_{0};
   // Serialize first/terminal sampling.
   // Ordinary decode rounds retain the existing atomic fast path.
   std::mutex timing_metrics_mutex_;

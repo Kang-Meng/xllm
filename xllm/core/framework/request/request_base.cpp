@@ -24,14 +24,20 @@ RequestBase::RequestBase(const std::string& request_id,
                          const std::string& x_request_time,
                          const std::string& service_request_id,
                          const std::string& source_xservice_addr,
-                         RateLimiter* rate_limiter)
+                         RateLimiter* rate_limiter,
+                         std::shared_ptr<RequestObservationCollector>
+                             observation_collector)
     : created_time_(absl::Now()),
       request_id_(request_id),
       service_request_id_(service_request_id),
       source_xservice_addr_(source_xservice_addr),
       x_request_id_(x_request_id),
       x_request_time_(x_request_time),
+      observation_collector_(std::move(observation_collector)),
       rate_limiter_(rate_limiter) {
+  if (observation_collector_ != nullptr) {
+    observation_context_ = observation_collector_->context();
+  }
   // The caller (a service_impl entry) already incremented the counter via
   // RateLimiter::is_limited() returning false. This constructor takes over
   // ownership of that slot; the destructor releases it. Pass nullptr for

@@ -190,6 +190,7 @@ Sequence::Sequence(const Sequence& other, size_t index)
       num_tokens_(other.num_tokens_),
       token_to_count_map_(other.token_to_count_map_),
       num_prompt_tokens_(other.num_prompt_tokens_),
+      imported_output_tokens_(other.imported_output_tokens_),
       block_hashes_(other.block_hashes_),
       linear_prefix_checkpoint_(other.linear_prefix_checkpoint_),
       // Beam candidates diverge: copy the matcher state, never share it.
@@ -210,7 +211,10 @@ Sequence::Sequence(const Sequence& other, size_t index)
       cur_generated_token_idx_(other.cur_generated_token_idx_),
       first_token_(other.first_token_),
       is_pre_scheduled_step_prefill_(other.is_pre_scheduled_step_prefill_),
-      updated_since_last_beam_search_(other.updated_since_last_beam_search_) {
+      updated_since_last_beam_search_(other.updated_since_last_beam_search_),
+      // A beam/best_of child shares the parent's step history up to the fork
+      // point, so its scheduling count starts where the parent's was.
+      num_scheduled_(other.num_scheduled()) {
   logprob_state_ = other.logprob_state_;
   mm_dict_ = other.mm_dict_;
   // A forked sequence (beam / best_of) shares the prompt KV prefix by
@@ -228,7 +232,19 @@ Sequence::Sequence(const Sequence& other, size_t index)
 }
 
 void Sequence::record_speculative_token_stats(
+    uint64_t batch_id,
     const SpeculativeTokenStats& stats) {
+  if (stats.proposed_tokens > 0 && step_history_) {
+    step_history_->add_speculative_tokens(
+        batch_id, stats.accepted_tokens, stats.proposed_tokens);
+  }
+  // Per-sequence totals first: the request-level object below is shared by
+  // every sequence of the request, so it cannot answer "how much did this
+  // sequence accept".
+  speculative_accepted_tokens_.fetch_add(stats.accepted_tokens,
+                                         std::memory_order_relaxed);
+  speculative_proposed_tokens_.fetch_add(stats.proposed_tokens,
+                                         std::memory_order_relaxed);
   if (sequence_params_.speculative_token_stats == nullptr) {
     return;
   }
@@ -895,7 +911,86 @@ size_t Sequence::num_prefix_cache_tokens() const {
   return std::min({cached_tokens, num_prompt_tokens_, usable_tokens});
 }
 
-// release all cache blocks
+void Sequence::record_step(const SequenceStepRecord& record) {
+  if (step_history_ == nullptr) {
+    step_history_ = std::make_unique<SequenceStepHistory>();
+  }
+  step_history_->record(record);
+}
+
+SequenceStepHistorySnapshot Sequence::snapshot_step_history() const {
+  return step_history_ != nullptr ? step_history_->snapshot()
+                                  : SequenceStepHistorySnapshot{};
+}
+
+const char* preemption_reason_name(PreemptionReason reason) {
+  switch (reason) {
+    case PreemptionReason::PAUSE:
+      return "pause";
+    case PreemptionReason::KV_CAPACITY:
+      return "kv_capacity";
+    case PreemptionReason::BEAM_ALLOCATE_FAILED:
+      return "beam_allocate_failed";
+    case PreemptionReason::KV_LOST:
+      return "kv_lost";
+    case PreemptionReason::UNKNOWN:
+      break;
+  }
+  return "unknown";
+}
+
+void Sequence::note_scheduled_stage(SequenceStage stage) {
+  switch (stage) {
+    case SequenceStage::PREFILL:
+      num_scheduled_prefill_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    case SequenceStage::CHUNKED_PREFILL:
+      num_scheduled_chunked_prefill_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    case SequenceStage::DECODE:
+      num_scheduled_decode_.fetch_add(1, std::memory_order_relaxed);
+      return;
+  }
+}
+
+void Sequence::note_rescheduled(PreemptionReason reason) {
+  num_rescheduled_.fetch_add(1, std::memory_order_relaxed);
+  switch (reason) {
+    case PreemptionReason::PAUSE:
+      num_rescheduled_pause_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    case PreemptionReason::KV_CAPACITY:
+      num_rescheduled_kv_capacity_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    case PreemptionReason::BEAM_ALLOCATE_FAILED:
+      num_rescheduled_beam_allocate_failed_.fetch_add(1,
+                                                      std::memory_order_relaxed);
+      return;
+    case PreemptionReason::UNKNOWN:
+    case PreemptionReason::KV_LOST:
+      // A restart with no recorded decision is labelled kv_lost so the four
+      // buckets always sum to num_rescheduled().
+      num_rescheduled_kv_lost_.fetch_add(1, std::memory_order_relaxed);
+      return;
+  }
+}
+
+uint32_t Sequence::num_rescheduled(PreemptionReason reason) const {
+  switch (reason) {
+    case PreemptionReason::PAUSE:
+      return num_rescheduled_pause_.load(std::memory_order_relaxed);
+    case PreemptionReason::KV_CAPACITY:
+      return num_rescheduled_kv_capacity_.load(std::memory_order_relaxed);
+    case PreemptionReason::BEAM_ALLOCATE_FAILED:
+      return num_rescheduled_beam_allocate_failed_.load(
+          std::memory_order_relaxed);
+    case PreemptionReason::UNKNOWN:
+    case PreemptionReason::KV_LOST:
+      return num_rescheduled_kv_lost_.load(std::memory_order_relaxed);
+  }
+  return 0;
+}
+
 void Sequence::reset() {
   is_engram_history_restored_ = false;
   kv_state_.reset();

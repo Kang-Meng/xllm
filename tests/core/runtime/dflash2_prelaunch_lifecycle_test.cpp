@@ -17,13 +17,17 @@ limitations under the License.
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -38,6 +42,7 @@ limitations under the License.
 #include "core/runtime/dflash2_worker_impl.h"
 #include "core/runtime/dflash_worker_impl.h"
 #include "core/runtime/worker_impl.h"
+#include "core/util/verbose_trace_logger.h"
 #include "platform/device.h"
 #include "runtime/dspark_worker_impl.h"
 #include "runtime/llm_worker_impl.h"
@@ -677,6 +682,47 @@ ForwardInput make_overlap_empty_input() {
 }
 
 class WorkerOverlapResultSlotTest : public ::testing::TestWithParam<int32_t> {};
+
+TEST_P(WorkerOverlapResultSlotTest, LogsOnlySampledWorkerTasks) {
+  Device device(GetParam());
+  device.set_device();
+  device.init_device_context();
+  const ParallelArgs parallel_args(1, 2, nullptr);
+  runtime::Options options;
+  options.enable_schedule_overlap(true);
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("xllm_worker_task_" + std::to_string(getpid()) + "_" +
+                     std::to_string(GetParam()) + ".log");
+  auto& logger = VerboseTraceLogger::get_instance();
+  logger.initialize(true, path.string(), 1, 1);
+  {
+    OverlapResultWorker worker(parallel_args, device.unwrap(), options);
+    auto input = make_overlap_empty_input();
+    input.input_params.meta.batch_id = 41;
+    input.input_params.meta.batch_log_producer_id = 18446744073709551615ULL;
+    EXPECT_FALSE(std::move(worker.step_async(input)).get().has_value());
+    input.input_params.meta.batch_id = 42;
+    input.input_params.meta.batch_log_producer_id = 0;
+    EXPECT_FALSE(std::move(worker.step_async(input)).get().has_value());
+  }
+  logger.shutdown();
+  std::ifstream log(path);
+  std::string line;
+  size_t events = 0;
+  const std::regex expected(
+      "event=batch_worker_task batch_log_producer_id=18446744073709551615 "
+      "batch_id=41 worker_rank=1 worker_queue_us=[0-9]+ "
+      "worker_host_task_us=[0-9]+");
+  while (std::getline(log, line)) {
+    if (line.find("event=batch_worker_task") != std::string::npos) {
+      ++events;
+      EXPECT_TRUE(std::regex_search(line, expected)) << line;
+    }
+  }
+  EXPECT_EQ(events, 1u);
+  log.close();
+  std::filesystem::remove(path);
+}
 
 TEST_P(WorkerOverlapResultSlotTest, ExecutionErrorExitsWithOriginalCause) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");

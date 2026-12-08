@@ -19,6 +19,7 @@ option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
 
 import "common.proto";
+import "observability.proto";
 import "provider.proto";
 import "tensor.proto";
 import "google/protobuf/struct.proto";
@@ -145,9 +146,6 @@ message ChatRequest {
 
   optional int32 beam_width = 33;
 
-  // Final number of beam results to return. Defaults to beam_width when unset.
-  optional int32 num_return_sequences = 45;
-
   optional bool add_special_tokens = 34;
 
   optional google.protobuf.Struct chat_template_kwargs = 35;
@@ -171,6 +169,9 @@ message ChatRequest {
   optional string x_request_id = 43;
   optional string x_request_time = 44;
 
+  // Final number of beam results to return. Defaults to beam_width when unset.
+  optional int32 num_return_sequences = 45;
+
   // whether to include stop strings or stop tokens in the output text.
   // default = false
   optional bool include_stop_str_in_output = 46;
@@ -178,6 +179,9 @@ message ChatRequest {
 
   // Prepared text and ordered media sources, independent of ExecutionPlan.
   MultimodalPrompt multimodal_prompt = 50;
+
+  // Request context forwarded by Service to Engine.
+  optional RequestObservationContext observation_context = 51;
 }
 
 message ChatLogProbData {
@@ -261,4 +265,5 @@ message ChatResponse {
   // Generic extension slot for side outputs (e.g. the audio CTC
   // transcript/confidence).
   ExternalData external_data = 7;
+  RequestTraceResponse xllm_trace = 8 [json_name = "xllm_trace"];
 }

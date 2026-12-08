@@ -2754,7 +2754,8 @@ def test_kda_cp_desc_cache_static_buffer_contract_npu(monkeypatch: pytest.Monkey
     q_in = l2_norm(global_qkv[:, :qkv_dim].reshape(hidden_shape).float()).to(torch.bfloat16).contiguous()
     k_in = l2_norm(global_qkv[:, qkv_dim : 2 * qkv_dim].reshape(hidden_shape).float()).to(torch.bfloat16).contiguous()
     v_in = global_qkv[:, 2 * qkv_dim :].reshape(hidden_shape).contiguous()
-    g_all = global_gate.view(hidden_shape).contiguous()
+    # Keep the restore source independent of the buffer mutated in place.
+    g_all = global_gate.view(hidden_shape).clone(memory_format=torch.contiguous_format)
     beta_all = global_beta.view(1, total, num_heads).sigmoid().contiguous()
 
     def _prepare(cu: list[int]) -> tuple[Any, ...]:

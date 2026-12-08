@@ -29,6 +29,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "runtime/forward_params.h"
 #include "runtime/params_utils.h"
+#include "util/timer.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -75,7 +76,8 @@ class CommChannel {
 
   virtual bool pull_kv_blocks(const uint64_t src_cluster_id,
                               const std::string& src_addr,
-                              const std::vector<KVTransferMapping>& mappings);
+                              const std::vector<KVTransferMapping>& mappings,
+                              const std::string& rpc_attempt_id = {});
 
   virtual void execute_model_async(
       const ForwardInput& input,
@@ -151,6 +153,11 @@ class CommChannel {
   bool shutdown_embedding_resources();
 
  protected:
+  // Measure a physical input submission at the transport boundary. SHM
+  // readers share the driver's input and must not record another sample.
+  static void observe_dispatch_input_metrics(const ForwardInput& input,
+                                             const char* transport);
+
   bool execute_model_with_brpc(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise);
@@ -178,6 +185,8 @@ class ExecuteModelClosure : public google::protobuf::Closure {
   proto::ForwardOutput pb_output;
   brpc::Controller cntl;
   folly::Promise<std::optional<RawForwardOutput>> promise;
+  // Measure from RPC issue to callback, including local callback delay.
+  Timer dispatch_timer;
 };
 
 class TransferBlocksClosure : public google::protobuf::Closure {

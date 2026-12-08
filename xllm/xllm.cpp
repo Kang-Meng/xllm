@@ -801,7 +801,8 @@ int main(int argc, char** argv) {
       service_config.enable_verbose_trace_log(),
       verbose_trace_log_path,
       service_config.verbose_trace_log_max_size_mb(),
-      service_config.verbose_trace_log_max_files());
+      service_config.verbose_trace_log_max_files(),
+      service_config.batch_log_max_batches_per_sec());
 
   // Check if model path is provided
   if (::xllm::ModelConfig::get_instance().model().empty()) {

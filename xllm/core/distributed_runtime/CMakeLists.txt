@@ -56,6 +56,7 @@ cc_library(
     :request
     :embedding_transfer
     :embedding_receive_state
+    :observability
     :runtime
     :util
     glog::glog

@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/request/usage.h"
+#include "observability.pb.h"
 
 namespace xllm {
 
@@ -129,6 +130,11 @@ struct RequestOutput {
 
   // whether the request is cancelled.
   bool cancelled = false;
+
+  // Optional diagnostic context inherited from the owning request.
+  std::optional<proto::RequestObservationContext> observation_context;
+  // Terminal snapshot of the owning request's retained scheduler diagnostics.
+  std::optional<proto::EngineRequestTrace> engine_trace;
 
   // Callback-scoped receipts are non-atomic: HTTP writes and accounting reads
   // must run synchronously on the same thread; the payload stays read-only.

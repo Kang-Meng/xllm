@@ -30,12 +30,15 @@ limitations under the License.
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "core/common/metrics.h"
 #include "core/framework/batch/batch.h"
+#include "core/framework/observability/batch_observation.h"
+#include "core/framework/observability/request_observation_collector.h"
 #include "core/framework/request/request.h"
 #include "core/scheduler/async_response_processor.h"
 
@@ -97,7 +100,8 @@ std::shared_ptr<Request> make_request(
     int32_t max_tokens = 2,
     bool stream = false,
     bool overlap = false,
-    const std::string& service_request_id = "") {
+    const std::string& service_request_id = "",
+    std::shared_ptr<RequestObservationCollector> observation = nullptr) {
   RequestState state;
   state.prompt = "A";
   state.prompt_tokens = {1};
@@ -108,8 +112,14 @@ std::shared_ptr<Request> make_request(
   state.enable_schedule_overlap = overlap;
   state.stopping_checker.set_max_generated_tokens(max_tokens);
   state.output_func = [](const RequestOutput&) { return true; };
-  auto request = std::make_shared<Request>(
-      "phase-output", "", "", std::move(state), service_request_id);
+  auto request = std::make_shared<Request>("phase-output",
+                                           "",
+                                           "",
+                                           std::move(state),
+                                           service_request_id,
+                                           /*source_xservice_addr=*/"",
+                                           /*rate_limiter=*/nullptr,
+                                           std::move(observation));
   request->state().timing =
       RequestTiming::start_ingress(request->state().timing, at_ms(0));
   request->state().timing->record_queued(at_ms(10));
@@ -121,6 +131,351 @@ std::shared_ptr<Request> make_request(
 void commit_token(Request& request, int32_t token, int64_t milliseconds) {
   request.sequences().front()->append_token(Token(token));
   request.state().timing->record_core_output(at_ms(milliseconds));
+}
+
+std::shared_ptr<RequestObservationCollector> returned_trace_context() {
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(3);
+  context.set_return_trace(true);
+  context.mutable_correlation()->set_request_uid("phase-trace-uid");
+  return RequestObservationCollector::resolve(
+      context, nullptr, /*trust_wire_context=*/true);
+}
+
+TEST(RequestPhaseOutputTest, ClientTraceCarriesTerminalTimingAndBatchSummary) {
+  const auto collector = returned_trace_context();
+  auto request = make_request(2, false, false, "", collector);
+  commit_token(*request, /*token=*/65, /*milliseconds=*/30);
+  commit_token(*request, /*token=*/66, /*milliseconds=*/50);
+  ASSERT_TRUE(request->finished());
+
+  // Simulate one completed and one still-unreclaimed batch at the terminal
+  // callback boundary. The summary is independent of retained step history.
+  BatchObservation batch;
+  batch.sequence_count = 2;
+  collector->record_batch_participation(
+      batch, 1, /*any_prefill_sequence=*/true);
+  collector->record_batch_participation(
+      batch, 1, /*any_prefill_sequence=*/false);
+  collector->record_batch_completion(4'000'000, /*reclaimed=*/1, /*missed=*/0);
+
+  PhaseTokenizer tokenizer;
+  AsyncResponseProcessor processor(&tokenizer,
+                                   InstanceRole::DEFAULT,
+                                   /*enable_service_routing=*/false,
+                                   /*disable_log_stats=*/true,
+                                   [](std::shared_ptr<Request>) {});
+  std::optional<proto::EngineRequestTrace> received;
+  request->state().output_func = [&received](const RequestOutput& output) {
+    received = output.engine_trace;
+    return true;
+  };
+  processor.process_completed_request(request);
+  processor.wait_completion();
+
+  ASSERT_TRUE(received.has_value());
+  const auto& timing = received->timing_summary();
+  EXPECT_EQ(timing.ttft_ms(), 30.0);
+  EXPECT_EQ(timing.tpot_ms(), 20.0);
+  EXPECT_EQ(timing.ingress_queue_ms(), 10.0);
+  EXPECT_TRUE(timing.has_total_ms());
+  EXPECT_GE(timing.total_ms(), 0.0);
+  EXPECT_FALSE(timing.has_decode_queue_ms());
+  const auto& summary = received->mix().batch_summary();
+  EXPECT_EQ(summary.steps(), 2u);
+  EXPECT_EQ(summary.completions(), 1u);
+  EXPECT_EQ(summary.scheduled_tokens(), 2u);
+  EXPECT_EQ(summary.committed_output_tokens(), 2u);
+  EXPECT_EQ(summary.elapsed_sum_ms(), 4.0);
+  EXPECT_TRUE(summary.has_missed_results());
+  EXPECT_EQ(summary.missed_results(), 0u);
+}
+
+TEST(RequestPhaseOutputTest,
+     DecodeLocalCountExcludesInheritedPrefixAndPendingToken) {
+  auto request = make_request(5, false, true, "", returned_trace_context());
+  auto& original = *request->sequences().front();
+  original.append_token(Token(-1));
+  original.update_last_step_token(Token(65));
+  original.mark_imported_output_tokens();
+  Sequence fork(original, 1);
+  fork.append_token(Token(-1));
+  EXPECT_EQ(fork.num_locally_committed_output_tokens(), 0u);
+  fork.update_last_step_token(Token(66));
+  EXPECT_EQ(fork.num_locally_committed_output_tokens(), 1u);
+  EXPECT_EQ(original.num_locally_committed_output_tokens(), 0u);
+}
+
+TEST(RequestPhaseOutputTest,
+     VisitReportsEffectiveSchedulingAndDecodeAdmission) {
+  for (bool overlap : {false, true}) {
+    auto request =
+        make_request(2, false, overlap, "", returned_trace_context());
+    const std::string expected_mode = overlap ? "overlap" : "sequential";
+    const auto mix = request->snapshot_engine_trace(InstanceRole::DEFAULT);
+    ASSERT_TRUE(mix.has_value());
+    EXPECT_EQ(mix->mix().scheduling_mode(), expected_mode);
+    EXPECT_FALSE(mix->mix().has_admission_cached_tokens());
+
+    const auto prefill = request->snapshot_engine_trace(InstanceRole::PREFILL);
+    ASSERT_TRUE(prefill.has_value());
+    EXPECT_FALSE(prefill->prefill().has_scheduling_mode());
+    EXPECT_FALSE(prefill->prefill().has_admission_cached_tokens());
+
+    const auto unsampled = request->snapshot_engine_trace(InstanceRole::DECODE);
+    ASSERT_TRUE(unsampled.has_value());
+    EXPECT_FALSE(unsampled->decode().has_admission_cached_tokens());
+    for (int32_t hits : {0, 1}) {
+      request->record_pd_prefix_cache_tokens(0, hits);
+      const auto trace = request->snapshot_engine_trace(InstanceRole::DECODE);
+      ASSERT_TRUE(trace.has_value());
+      EXPECT_EQ(trace->decode().scheduling_mode(), expected_mode);
+      ASSERT_TRUE(trace->decode().has_admission_cached_tokens());
+      EXPECT_EQ(trace->decode().admission_cached_tokens(), hits);
+    }
+  }
+}
+
+TEST(RequestPhaseOutputTest, SpeculativeSummaryUsesModeAndAllOutputRows) {
+  const auto collector = returned_trace_context();
+  auto request = make_request(2, false, false, "", collector);
+  BatchObservation batch;
+  collector->record_batch_participation(batch, 1, false);
+  for (InstanceRole role : {InstanceRole::DEFAULT, InstanceRole::DECODE}) {
+    const auto trace = request->snapshot_engine_trace(role);
+    ASSERT_TRUE(trace.has_value());
+    const auto& summary = role == InstanceRole::DECODE
+                              ? trace->decode().batch_summary()
+                              : trace->mix().batch_summary();
+    EXPECT_FALSE(summary.has_draft_accepted());
+    EXPECT_FALSE(summary.has_draft_proposed());
+  }
+  const auto empty = request->snapshot_engine_trace(InstanceRole::DECODE, true);
+  ASSERT_TRUE(empty.has_value());
+  const auto& zero = empty->decode().batch_summary();
+  EXPECT_TRUE(zero.has_draft_accepted());
+  EXPECT_TRUE(zero.has_draft_proposed());
+  EXPECT_EQ(zero.draft_accepted(), 0);
+  EXPECT_EQ(zero.draft_proposed(), 0);
+  auto& seq = *request->sequences().front();
+  seq.record_speculative_token_stats(1, {0, 3});
+  seq.record_speculative_token_stats(2, {2, 3});
+  const auto decode =
+      request->snapshot_engine_trace(InstanceRole::DECODE, true);
+  ASSERT_TRUE(decode.has_value());
+  EXPECT_EQ(decode->decode().batch_summary().draft_accepted(), 2);
+  EXPECT_EQ(decode->decode().batch_summary().draft_proposed(), 6);
+  const auto prefill =
+      request->snapshot_engine_trace(InstanceRole::PREFILL, true);
+  ASSERT_TRUE(prefill.has_value());
+  EXPECT_FALSE(prefill->prefill().batch_summary().has_draft_accepted());
+  EXPECT_FALSE(prefill->prefill().batch_summary().has_draft_proposed());
+}
+
+TEST(RequestPhaseOutputTest, PushTraceOmitsKvReadyInterval) {
+  auto decode = make_request(2, false, false, "", returned_trace_context());
+  decode->state().decode_handoff.emplace(RequestState::DecodeHandoffObservation{
+      at_ms(100), at_ms(102), "first-generation", "PUSH", at_ms(100)});
+  const auto trace = decode->snapshot_engine_trace(InstanceRole::DECODE);
+  ASSERT_TRUE(trace.has_value());
+  ASSERT_TRUE(trace->has_decode_handoff());
+  const auto& handoff = trace->decode_handoff();
+  EXPECT_EQ(handoff.transfer_mode(), "PUSH");
+  EXPECT_EQ(handoff.receive_to_enqueue_start_ms(), 2.0);
+  EXPECT_FALSE(handoff.has_receive_to_kv_ready_ms());
+  EXPECT_FALSE(handoff.has_receive_to_pull_start_ms());
+  EXPECT_FALSE(handoff.has_pull_call_ms());
+}
+
+TEST(RequestPhaseOutputTest, CompactRequestCountTracksBatchMembership) {
+  auto request = make_request(2, false, false, "", returned_trace_context());
+  auto& sequence = *request->sequences().front();
+  sequence.record_step(
+      {.batch_id = 1,
+       .batch_footprint = SequenceStepBatchFootprint{5, 5, 5, 0, 5, 0, 5}});
+  sequence.record_step(
+      {.batch_id = 2,
+       .batch_footprint = SequenceStepBatchFootprint{4, 4, 1, 0, 4, 0, 4}});
+  sequence.record_step({.batch_id = 3});
+
+  const auto trace = request->snapshot_engine_trace(InstanceRole::DEFAULT);
+  ASSERT_TRUE(trace.has_value());
+  ASSERT_EQ(trace->mix().sequences_size(), 1);
+  const auto& steps = trace->mix().sequences(0).steps();
+  ASSERT_EQ(steps.size(), 3);
+  EXPECT_EQ(steps[0].sequence_count(), 5);
+  EXPECT_FALSE(steps[0].has_request_count());
+  EXPECT_EQ(steps[1].sequence_count(), 4);
+  ASSERT_TRUE(steps[1].has_request_count());
+  EXPECT_EQ(steps[1].request_count(), 1);
+  EXPECT_FALSE(steps[2].has_sequence_count());
+  EXPECT_FALSE(steps[2].has_request_count());
+}
+
+TEST(RequestPhaseOutputTest, ClientTraceKeepsPdTimingBoundaries) {
+  auto prefill = make_request(2, false, false, "", returned_trace_context());
+  prefill->state().timing->mark_pd_local();
+  // Overflow the Prefill budget. The P/D wire must carry the truncation,
+  // explicit zero, divergent KV and reclaim outcomes with the original TTFT.
+  constexpr uint64_t kDispatchedSteps = SequenceStepHistory::kMaxRecords + 3;
+  auto& history = *prefill->sequences().front();
+  for (uint64_t batch_id = 1; batch_id <= kDispatchedSteps; ++batch_id) {
+    SequenceStepRecord step;
+    step.batch_id = batch_id;
+    step.tokens = 1;
+    step.device_kv_tokens = 2;
+    step.scheduler_kv_tokens = 2;
+    step.prefill = true;
+    step.scheduled_at_ns = static_cast<int64_t>(batch_id) * 1'000'000;
+    step.batch_footprint = SequenceStepBatchFootprint{9, 2, 2, 1, 1, 8, 1};
+    if (batch_id == kDispatchedSteps - 2) {
+      step.tokens = 0;
+      step.scheduler_kv_tokens = 5;
+    }
+    history.record_step(step);
+  }
+  history.record_step_reclaim(kDispatchedSteps - 1, true, 4'500'000);
+  history.record_step_reclaim(kDispatchedSteps - 2, false, 0);
+  history.record_step_reclaim(1, true);
+  commit_token(*prefill, /*token=*/65, /*milliseconds=*/30);
+  const auto upstream = prefill->snapshot_engine_trace(InstanceRole::PREFILL);
+  ASSERT_TRUE(upstream.has_value());
+  EXPECT_EQ(upstream->prefill().timing().ttft_ms(), 30.0);
+  EXPECT_FALSE(upstream->has_timing_summary());
+
+  auto decode = make_request(2, false, false, "", returned_trace_context());
+  auto& clock = *decode->state().timing;
+  clock.restore_pd(prefill->state().timing->snapshot());
+  decode->import_prefill_engine_trace(&*upstream);
+  decode->state().pd_reservation_id = "reservation-2";
+  decode->state().decode_handoff.emplace(
+      RequestState::DecodeHandoffObservation{at_ms(98),
+                                             at_ms(110),
+                                             "first-generation-2",
+                                             "PULL",
+                                             at_ms(107),
+                                             at_ms(103)});
+  auto& decode_sequence = *decode->sequences().front();
+  decode_sequence.record_step(
+      {.batch_id = 17,
+       .batch_footprint = SequenceStepBatchFootprint{2, 2, 2, 0, 2, 0, 2},
+       .receive_to_first_dispatch_ns = 30'000'000});
+  decode_sequence.record_step(
+      {.batch_id = 18,
+       .prefill = true,
+       .batch_footprint = SequenceStepBatchFootprint{9, 2, 2, 1, 1, 8, 1}});
+  decode_sequence.record_step(
+      {.batch_id = 19,
+       .prefill = true,
+       .batch_footprint = SequenceStepBatchFootprint{8, 1, 1, 1, 0, 8, 0}});
+  commit_token(*decode, /*token=*/65, /*milliseconds=*/100);
+  decode_sequence.mark_imported_output_tokens();
+  clock.record_pd_decode_start(1, at_ms(100));
+  const auto imported = decode->snapshot_engine_trace(InstanceRole::DECODE);
+  ASSERT_TRUE(imported.has_value());
+  ASSERT_TRUE(imported->decode().batch_summary().has_committed_output_tokens());
+  EXPECT_TRUE(imported->decode().batch_summary().has_scheduled_tokens());
+  EXPECT_EQ(imported->decode().batch_summary().scheduled_tokens(), 0u);
+  EXPECT_EQ(imported->decode().batch_summary().committed_output_tokens(), 0u);
+  EXPECT_FALSE(
+      imported->decode().timing().has_receive_to_first_decode_token_ms());
+  clock.record_queued(at_ms(110));
+  decode->mark_first_scheduled(at_ms(130));
+  commit_token(*decode, /*token=*/66, /*milliseconds=*/180);
+  ASSERT_TRUE(decode->finished());
+  decode->update_timing_after_execution(/*generation_terminal=*/true);
+
+  const auto returned = decode->snapshot_engine_trace(InstanceRole::DECODE);
+  ASSERT_TRUE(returned.has_value());
+  ASSERT_TRUE(returned->has_prefill());
+  EXPECT_EQ(returned->prefill().batch_summary().committed_output_tokens(), 1u);
+  EXPECT_EQ(returned->decode().batch_summary().committed_output_tokens(), 1u);
+  ASSERT_EQ(returned->prefill().sequences_size(), 1);
+  EXPECT_EQ(returned->prefill().batch_producer_id(),
+            upstream->prefill().batch_producer_id());
+  ASSERT_NE(batch_log_producer_id(), 0u);
+  EXPECT_EQ(returned->decode().batch_producer_id(),
+            std::to_string(batch_log_producer_id()));
+  ASSERT_TRUE(returned->has_decode_handoff());
+  EXPECT_EQ(returned->decode_handoff().rpc_attempt_id(), "first-generation-2");
+  EXPECT_EQ(returned->decode_handoff().reservation_id(), "reservation-2");
+  EXPECT_EQ(returned->decode_handoff().transfer_mode(), "PULL");
+  EXPECT_EQ(returned->decode_handoff().receive_to_kv_ready_ms(), 9.0);
+  EXPECT_EQ(returned->decode_handoff().receive_to_pull_start_ms(), 5.0);
+  EXPECT_EQ(returned->decode_handoff().pull_call_ms(), 4.0);
+  EXPECT_EQ(returned->decode_handoff().receive_to_enqueue_start_ms(), 12.0);
+  ASSERT_EQ(returned->decode().sequences_size(), 1);
+  ASSERT_EQ(returned->decode().sequences(0).steps_size(), 3);
+  EXPECT_EQ(returned->mode(), "pd-disagg");
+  EXPECT_FALSE(returned->has_mix());
+  const auto& decode_steps = returned->decode().sequences(0).steps();
+  EXPECT_TRUE(decode_steps[0].stage().empty());
+  EXPECT_FALSE(decode_steps[0].has_decode_tokens());
+  EXPECT_EQ(decode_steps[0].total_tokens(), 2);
+  EXPECT_EQ(decode_steps[1].stage(), "mixed");
+  EXPECT_TRUE(decode_steps[1].prefill());
+  EXPECT_EQ(decode_steps[1].prefill_tokens(), 8);
+  EXPECT_EQ(decode_steps[1].decode_tokens(), 1);
+  EXPECT_EQ(decode_steps[2].stage(), "prefill");
+  EXPECT_TRUE(decode_steps[2].has_decode_tokens());
+  EXPECT_EQ(decode_steps[2].decode_tokens(), 0);
+  EXPECT_EQ(returned->decode().sequences(0).steps(0).receive_to_first_dispatch_ms(),
+            30.0);
+  const auto& prefill_sequence = returned->prefill().sequences(0);
+  EXPECT_EQ(prefill_sequence.step_format(), "compact_v1");
+  EXPECT_EQ(prefill_sequence.step_defaults().tokens(), 1);
+  EXPECT_EQ(prefill_sequence.step_defaults().result(),
+            proto::EngineSequenceTraceStep::PROCESSED);
+  EXPECT_EQ(prefill_sequence.dropped_steps(),
+            kDispatchedSteps - SequenceStepHistory::kMaxRecords);
+  EXPECT_EQ(prefill_sequence.dropped_prefill_steps(),
+            prefill_sequence.dropped_steps());
+  EXPECT_EQ(prefill_sequence.dropped_exception_steps(), 0u);
+  const int32_t step_count = prefill_sequence.steps_size();
+  ASSERT_EQ(step_count, 128);
+  EXPECT_EQ(prefill_sequence.steps(0).batch_id(),
+            prefill_sequence.dropped_steps() + 1);
+  EXPECT_EQ(prefill_sequence.steps(0).dispatch_offset_ms(), 3.0);
+  const auto& missed = prefill_sequence.steps(step_count - 3);
+  EXPECT_EQ(missed.batch_id(), kDispatchedSteps - 2);
+  EXPECT_EQ(missed.result(), proto::EngineSequenceTraceStep::MISSED);
+  EXPECT_TRUE(missed.has_tokens());
+  EXPECT_EQ(missed.tokens(), 0);
+  EXPECT_FALSE(missed.has_prefill());
+  EXPECT_EQ(missed.device_kv_tokens(), 2);
+  EXPECT_EQ(missed.scheduler_kv_tokens(), 5);
+  EXPECT_EQ(missed.total_tokens(), 9);
+  EXPECT_TRUE(missed.stage().empty());
+  EXPECT_FALSE(missed.has_decode_sequences());
+  EXPECT_FALSE(missed.has_request_count());
+  EXPECT_EQ(missed.prefill_tokens(), 8);
+  EXPECT_FALSE(missed.has_decode_tokens());
+  EXPECT_EQ(missed.prefill_sequences(), 1);
+  EXPECT_EQ(missed.sequence_count(), 2);
+  EXPECT_TRUE(missed.has_elapsed_ms());
+  EXPECT_EQ(missed.elapsed_ms(), 0.0);
+  const auto& processed = prefill_sequence.steps(step_count - 2);
+  EXPECT_EQ(processed.result(),
+            proto::EngineSequenceTraceStep::RESULT_UNSPECIFIED);
+  EXPECT_FALSE(processed.has_tokens());
+  EXPECT_FALSE(processed.has_scheduler_kv_tokens());
+  EXPECT_EQ(processed.elapsed_ms(), 4.5);
+  const auto& pending = prefill_sequence.steps(step_count - 1);
+  EXPECT_EQ(pending.batch_id(), kDispatchedSteps);
+  EXPECT_EQ(pending.result(), proto::EngineSequenceTraceStep::PENDING);
+  EXPECT_EQ(pending.dispatch_offset_ms(), 130.0);
+  EXPECT_EQ(pending.total_tokens(), 9);
+  EXPECT_EQ(pending.sequence_count(), 2);
+  EXPECT_FALSE(pending.has_elapsed_ms());
+  EXPECT_EQ(returned->prefill().timing().ttft_ms(), 30.0);
+  EXPECT_EQ(returned->timing_summary().ttft_ms(), 30.0);
+  EXPECT_EQ(returned->timing_summary().ingress_queue_ms(), 10.0);
+  EXPECT_EQ(returned->decode().timing().queue_ms(), 20.0);
+  EXPECT_EQ(returned->timing_summary().decode_queue_ms(), 20.0);
+  EXPECT_EQ(returned->decode().timing().receive_to_first_decode_token_ms(),
+            82.0);
+  EXPECT_EQ(returned->timing_summary().tpot_ms(), 80.0);
 }
 
 void publish_concurrently(const std::shared_ptr<Request>& request,

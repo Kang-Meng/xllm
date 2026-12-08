@@ -28,15 +28,19 @@ namespace xllm {
 // Called exactly once by the owner of an inference API entry: the entry guard
 // before handoff, or Call at the end of its lifetime (not at SSE first write).
 // A released SSE controller may be nullptr; its Call must supply x_request_id.
+// Use the observation UID to join receipt and terminal events.
 void record_api_request_terminal(brpc::Controller* controller,
                                  bool response_complete,
                                  const Status* error_status = nullptr,
                                  bool stream_disconnected = false,
                                  const std::string& x_request_id = "",
-                                 bool controller_released = false);
+                                 bool controller_released = false,
+                                 const std::string& request_uid = "");
 
-inline void request_in_metric(void* /*context*/) {
-  COUNTER_INC(server_request_in_total);
+// Use a fixed RPC method name to bound metric label cardinality.
+inline void request_in_metric(const char* service) {
+  const char* label = service != nullptr ? service : "unknown";
+  MULTI_COUNTER_ADD(server_request_in_total, label, 1);
 }
 
 inline void request_out_metric(void* context) {

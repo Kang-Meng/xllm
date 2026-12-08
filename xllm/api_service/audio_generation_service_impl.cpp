@@ -83,7 +83,12 @@ void AudioGenerationServiceImpl::process_async_impl(
   const auto& rpc_request = call->request();
   const std::string& model = rpc_request.model();
   const Status admission_status = api_service_internal::admit_rpc_request(
-      model, models_, master_->get_rate_limiter());
+      model,
+      models_,
+      master_->get_rate_limiter(),
+      /*supports_lora=*/false,
+      /*num_requests=*/1,
+      call->observation_collector()->context().correlation().request_uid());
   if (!admission_status.ok()) {
     call->finish_with_error(admission_status);
     return;

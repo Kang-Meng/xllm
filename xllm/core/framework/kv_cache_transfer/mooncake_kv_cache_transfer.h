@@ -102,7 +102,8 @@ class MooncakeKVCacheTransferDefault final
 
   bool pull_kv_blocks(const uint64_t src_cluster_id,
                       const std::string& src_addr,
-                      const std::vector<KVTransferMapping>& mappings) override;
+                      const std::vector<KVTransferMapping>& mappings,
+                      const std::string& rpc_attempt_id = {}) override;
 
   std::vector<KVTransferTaskResult> push_kv_blocks(
       std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,

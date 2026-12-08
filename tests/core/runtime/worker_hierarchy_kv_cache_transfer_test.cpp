@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/kv_cache/kv_cache_capacity.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model_context.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
@@ -98,13 +99,21 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
                       const torch::Device& device,
                       const runtime::Options& options,
                       const ModelArgs& model_args)
-      : LLMWorkerImpl(parallel_args, device, options) {
+      : TestHierarchyWorker(
+            options,
+            ModelContext(
+                parallel_args,
+                model_args,
+                QuantArgs(),
+                torch::TensorOptions().dtype(torch::kFloat32).device(device))) {
+  }
+
+  TestHierarchyWorker(const runtime::Options& options, ModelContext context)
+      : LLMWorkerImpl(context.get_parallel_args(),
+                      context.get_tensor_options().device(),
+                      options) {
     dtype_ = torch::kFloat32;
-    context_ =
-        ModelContext(parallel_args,
-                     model_args,
-                     QuantArgs(),
-                     torch::TensorOptions().dtype(dtype_).device(device));
+    context_ = std::move(context);
   }
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape,
@@ -408,6 +417,13 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
   const KVCacheCreateOptions create_options =
       make_create_options(device_->unwrap());
   std::unique_ptr<Stream> stream = device_->current_stream();
+  // Simulated ranks share one device context. Each restore still creates
+  // fresh target and draft caches, Host arenas and Store clients.
+  const ModelContext model_context(
+      make_single_rank_parallel_args(),
+      model_args,
+      QuantArgs(),
+      torch::TensorOptions().dtype(torch::kFloat32).device(device_->unwrap()));
   constexpr bool canonical = true;
   if (canonical) {
     cases.emplace_back(SplitCase{1, false, {1, 1, 1, 1, 1, 1, 1, 1}, 2});
@@ -442,8 +458,8 @@ TEST_F(WorkerHierarchyKVCacheTransferTest,
           args.host_cache_local_world_size_ = node_width;
           runtime::Options rank_options = options;
           rank_options.node_rank(rank / node_width);
-          TestHierarchyWorker worker(
-              args, device_->unwrap(), rank_options, model_args);
+          TestHierarchyWorker worker(rank_options,
+                                     model_context.with_parallel_args(args));
           allocate_kv_caches(cache.target, shape, create_options);
           const bool losing_replica =
               canonical && (rank % node_width) % stripe_width != 0;

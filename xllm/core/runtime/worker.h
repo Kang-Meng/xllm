@@ -121,7 +121,8 @@ class Worker {
   virtual folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,
-      const std::vector<KVTransferMapping>& mappings);
+      const std::vector<KVTransferMapping>& mappings,
+      const std::string& rpc_attempt_id = {});
 
   virtual uint32_t transfer_kv_blocks(
       const uint64_t batch_id,

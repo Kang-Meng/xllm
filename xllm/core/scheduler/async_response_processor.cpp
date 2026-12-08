@@ -20,6 +20,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 #include "common/global_flags.h"
@@ -39,7 +40,8 @@ AsyncResponseProcessor::AsyncResponseProcessor(
     const std::optional<InstanceRole>& role,
     bool enable_service_routing,
     bool disable_log_stats,
-    std::function<void(std::shared_ptr<Request>)> cancel_request)
+    std::function<void(std::shared_ptr<Request>)> cancel_request,
+    bool speculative_enabled)
     : response_threadpool_(
           /*num_threads=*/::xllm::ServiceConfig::get_instance()
               .num_response_handling_threads(),
@@ -56,6 +58,7 @@ AsyncResponseProcessor::AsyncResponseProcessor(
       role_(role.value_or(InstanceRole::DEFAULT)),
       enable_batch_response_(enable_service_routing),
       disable_log_stats_(disable_log_stats),
+      speculative_enabled_(speculative_enabled),
       cancel_request_(std::move(cancel_request)) {}
 
 AsyncResponseProcessor::~AsyncResponseProcessor() { wait_completion(); }
@@ -89,6 +92,7 @@ bool AsyncResponseProcessor::claim_and_log_terminal(
 bool AsyncResponseProcessor::prepare_completed_output(
     Request& request,
     bool terminal,
+    std::optional<proto::EngineRequestTrace> trace,
     ThreadPool* generation_threadpool,
     RequestOutput* output) {
   if (terminal && request.has_terminal_outcome()) {
@@ -101,6 +105,16 @@ bool AsyncResponseProcessor::prepare_completed_output(
     return false;
   }
   output->terminal_status_recorded = terminal;
+  if (terminal && output->finished && output->status.has_value() &&
+      output->status->ok()) {
+    // Use the same sample printed by the Engine terminal log. This includes
+    // the upstream elapsed offset for Decode and is captured before delivery.
+    const double total_ms = end_2_end_latency_seconds * 1000.0;
+    if (trace.has_value() && std::isfinite(total_ms) && total_ms >= 0.0) {
+      trace->mutable_timing_summary()->set_total_ms(total_ms);
+    }
+    output->engine_trace = std::move(trace);
+  }
   if (!terminal && output->status.has_value() && output->status->ok()) {
     output->finished_on_prefill_instance = true;
     // Completing P is a phase boundary, even when max_tokens=1 made its
@@ -128,6 +142,9 @@ void AsyncResponseProcessor::process_failed_request(
     output.request_id = request->request_id();
     output.service_request_id = request->service_request_id();
     output.target_xservice_addr = request->source_xservice_addr();
+    // Preserve the originating attempt on errors just as generate_output()
+    // does on the regular delivery path.
+    output.observation_context = request->observation_context();
     output.status = status;
     output.terminal_status_recorded = true;
     auto send_output = [request, output = std::move(output)]() {
@@ -171,27 +188,36 @@ void AsyncResponseProcessor::process_completed_request(
   // to be destructed. To prevent the scenario where the request is recycled
   // before the response is fully returned to the xLLM service, the Output
   // object must be detached to avoid premature destruction.
-  auto runnable = [this, request, terminal]() mutable {
-    AUTO_COUNTER(responsing_latency_seconds_non_stream);
+  // History belongs to the scheduler. Transfer a value snapshot to the
+  // response thread, which may run while overlap reclaim is still progressing.
+  auto trace = terminal
+                   ? request->snapshot_engine_trace(role_, speculative_enabled_)
+                   : std::nullopt;
+  auto runnable =
+      [this, request, terminal, trace = std::move(trace)]() mutable {
+        AUTO_COUNTER(responsing_latency_seconds_non_stream);
 
-    RequestOutput req_output;
-    if (!prepare_completed_output(
-            *request, terminal, &generate_output_threadpool_, &req_output)) {
-      return;
-    }
-    auto send_output = [request, req_output = std::move(req_output)]() {
-      const bool submitted = request->state().output_func(req_output);
-      request->record_token_output(req_output, submitted);
-    };
-    if (enable_batch_response_ && !request->service_request_id().empty()) {
-      // A queued stream batch may already own the final token. Deliver the
-      // terminal response after it, or Service closes before that token
-      // arrives.
-      rpc_threadpool_.schedule(std::move(send_output));
-    } else {
-      send_output();
-    }
-  };
+        RequestOutput req_output;
+        if (!prepare_completed_output(*request,
+                                      terminal,
+                                      std::move(trace),
+                                      &generate_output_threadpool_,
+                                      &req_output)) {
+          return;
+        }
+        auto send_output = [request, req_output = std::move(req_output)]() {
+          const bool submitted = request->state().output_func(req_output);
+          request->record_token_output(req_output, submitted);
+        };
+        if (enable_batch_response_ && !request->service_request_id().empty()) {
+          // A queued stream batch may already own the final token. Deliver the
+          // terminal response after it, or Service closes before that token
+          // arrives.
+          rpc_threadpool_.schedule(std::move(send_output));
+        } else {
+          send_output();
+        }
+      };
   schedule_on_response_thread(*request, std::move(runnable));
 }
 
@@ -214,11 +240,15 @@ void AsyncResponseProcessor::batch_process_completed_requests(
                      this,
                      request = request,
                      terminal,
+                     trace = terminal ? request->snapshot_engine_trace(
+                                            role_, speculative_enabled_)
+                                      : std::nullopt,
                      valid_output = &valid_outputs[i],
                      request_output = &request_outputs[i]]() mutable {
       AUTO_COUNTER(responsing_latency_seconds_non_stream);
       if (prepare_completed_output(*request,
                                    terminal,
+                                   std::move(trace),
                                    /*generation_threadpool=*/nullptr,
                                    request_output)) {
         *valid_output = 1;
