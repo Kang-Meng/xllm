@@ -179,6 +179,10 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
     std::vector<KVCache>& kv_caches,
     const ModelInputParams& params) {
   torch::NoGradGuard no_grad;
+  PyCausalLM* previous_instance = PyCausalLM::active_instance();
+  auto restore_instance = folly::makeGuard([previous_instance] {
+    PyCausalLM::set_active_instance(previous_instance);
+  });
   PyCausalLM::set_active_instance(py_causal_lm_);
   py::gil_scoped_acquire gil;
   bind_kv_caches(kv_caches);

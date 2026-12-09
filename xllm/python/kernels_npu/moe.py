@@ -634,7 +634,31 @@ def grouped_moe_with_selected_experts(
     start_expert_id: int = 0,
     num_experts_per_rank: int = -1,
     swiglu_limit: float = 0.0,
+    *,
+    max_rows: int | None = None,
 ) -> torch.Tensor:
+    # Routing expands each token by top-k before quantization. Bound the
+    # temporary buffers when requested while preserving token order.
+    if max_rows is not None and hidden_states.shape[0] > max_rows:
+        output = torch.empty_like(hidden_states)
+        for start in range(0, hidden_states.shape[0], max_rows):
+            rows = slice(start, start + max_rows)
+            output[rows] = _grouped_moe_with_selected_experts_impl(
+                hidden_states[rows],
+                topk_weights[rows],
+                topk_ids[rows],
+                w13,
+                w2,
+                w13_scale,
+                w2_scale,
+                w13_offset,
+                w2_offset,
+                num_total_experts,
+                start_expert_id,
+                num_experts_per_rank,
+                swiglu_limit,
+            )
+        return output
     return _grouped_moe_with_selected_experts_impl(
         hidden_states,
         topk_weights,
@@ -705,9 +729,11 @@ def _grouped_moe_with_selected_experts_fake(
     start_expert_id: int = 0,
     num_experts_per_rank: int = -1,
     swiglu_limit: float = 0.0,
+    *,
+    max_rows: int | None = None,
 ) -> torch.Tensor:
     del topk_weights, topk_ids, w13, w2, w13_scale, w2_scale, w13_offset, w2_offset
-    del num_total_experts, start_expert_id, num_experts_per_rank, swiglu_limit
+    del num_total_experts, start_expert_id, num_experts_per_rank, swiglu_limit, max_rows
     return torch.empty_like(hidden_states)
 
 
@@ -1120,6 +1146,7 @@ def _ep_grouped_w8a8(
         glu_alpha=1.0,
         glu_bias=0.0,
     )
+    del gemm1_out
     expert_output = _group_gemm(
         x=act_i8,
         weight=w2,
@@ -1529,6 +1556,7 @@ def _ep_moe_w8a8_alltoall_impl(
             raise RuntimeError("dynamic_quant did not return a per-token scale")
         counts = counts[:num_experts].to(torch.int64).contiguous()
         packed = torch.cat((quantized, scales.contiguous().view(torch.int8).reshape(-1, 4)), dim=1)
+        del expanded, quantized, scales, _
     else:
         counts = torch.zeros(num_experts, dtype=torch.int64, device=flat.device)
         row_map = torch.empty(0, dtype=torch.int32, device=flat.device)
@@ -1544,6 +1572,7 @@ def _ep_moe_w8a8_alltoall_impl(
     recv_splits = host_counts[1].sum(1).tolist()
     recv_rows = sum(recv_splits)
     received = _alltoall_variable_rows(packed, send_splits, recv_splits, group)
+    del packed
 
     # AllToAll emits source-major/expert-minor blocks. Group them by expert for
     # the same GEMMs used by MC2, then undo this permutation before returning.
@@ -1554,6 +1583,7 @@ def _ep_moe_w8a8_alltoall_impl(
     order = torch.argsort(recv_experts, stable=True)
     received_i8 = received[:, :width].contiguous().index_select(0, order)
     received_scale = received[:, width:].contiguous().view(torch.float32).reshape(-1).index_select(0, order)
+    del received
     group_list = received_counts.reshape(ep_size, local_experts).sum(0)
     expert_output = _ep_grouped_w8a8(
         received_i8,

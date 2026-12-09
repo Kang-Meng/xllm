@@ -286,7 +286,8 @@ def test_v41_local_experts_match_unchanged_v4_path(
         weights, indices = scores.topk(2, dim=-1)
         return weights, indices, None
 
-    def experts(*args: object) -> torch.Tensor:
+    def experts(*args: object, max_rows: int | None = None) -> torch.Tensor:
+        assert max_rows is None
         expert_calls.append(args)
         hidden, weights = args[:2]
         return hidden * weights.sum(-1, keepdim=True).to(hidden.dtype)

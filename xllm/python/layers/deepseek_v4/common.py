@@ -18,6 +18,9 @@ from __future__ import annotations
 
 from typing import Protocol
 
+# Lower bound for the magnitude before the signed square root.
+ENGRAM_GATE_CLAMP = 1e-6
+
 
 class DeepseekV4LayerConfig(Protocol):
     """Configuration fields read by DeepSeek-V4 MXFP8 layers.

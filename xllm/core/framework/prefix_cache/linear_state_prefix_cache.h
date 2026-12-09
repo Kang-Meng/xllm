@@ -37,9 +37,8 @@ class LinearStatePrefixCache final : public PrefixCache {
 
   std::vector<uint8_t> probe(const Slice<XXH3Key>& hashes) const override;
 
-  // Walks the chain per block position: hit -> emplace + LRU-promote; miss
-  // -> emplace invalid placeholder. Trims trailing misses. Reach in tokens
-  // is `returned.size() * options_.block_size()`.
+  // Keeps sparse hits in their original positions and trims trailing misses.
+  // Only the deepest complete tail window is promoted in the LRU.
   std::vector<Block> match(const Slice<int32_t>& token_ids,
                            const Slice<Block>& existed_shared_blocks = {},
                            const MMData& mm_data = MMData(),

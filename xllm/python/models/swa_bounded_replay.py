@@ -33,6 +33,7 @@ from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import build_flashcomm1_layout
 from xllm.python.model_executor.dsa_cp import DsaCpContext, DsaCpRuntime, build_dsa_cp_context
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context, record_layer_event
+from xllm.python.model_executor.prefill_cp import PrefillCpRuntime
 
 if TYPE_CHECKING:
     from xllm.python.models.deepseek_v41 import CSA2LayerPlan, DeepseekV41Config, DeepseekV41Model
@@ -183,7 +184,89 @@ def run_swa_bounded_consumers(
         # can have fewer rows (e.g. ratio 2); consumers never rewrite them.
         slot_mappings=[[compact_slot_maps.get(id(slots), slots) for slots in layer] for layer in dsa.slot_mappings],
     )
-    shared = context.attention_backend._shared_runtime()
+    backend = context.attention_backend
+    pcp_shared_key = (type(backend._shared_runtime()), "pcp")
+    shared = context.layer_shared_cache.get(pcp_shared_key, backend._shared_runtime())
+    pcp_runtime = context.layer_shared_cache.get(PrefillCpRuntime)
+    if pcp_runtime is not None:
+        plan = pcp_runtime.plan
+        candidates = shared.candidates
+        local_widths = torch.tensor(
+            [
+                [
+                    -1 if shared.topk_idxs is None else shared.topk_idxs.size(-1),
+                    -1 if shared.candidate_blocks is None else shared.candidate_blocks.size(-1),
+                    -1 if candidates is None else max((p.size(-1) for p in candidates if p is not None), default=0),
+                ]
+            ],
+            dtype=torch.int64,
+            device=hidden.device,
+        )
+        topk_width, blocks_width, candidates_width = (
+            distributed.all_gather(local_widths, 0, plan.context.cp_size, "cp").amax(0).cpu().tolist()
+        )
+
+        # PCP index planes use virtual-request rows and local query offsets.
+        # Replay consumers run replicated global suffixes; restore the planes
+        # before applying the ordinary suffix compaction below.
+        def restore_plane(values: torch.Tensor, *, rebase: bool = False) -> torch.Tensor:
+            pieces = []
+            for seq, length in enumerate(plan.local_q_lens):
+                part = values[seq, :length]
+                if rebase:
+                    delta = plan.source_q_lens[plan.source_indices_host[seq]] - length
+                    part = torch.where(part >= 0, part + delta, part)
+                pieces.append(part)
+            packed = torch.cat(pieces, dim=0) if pieces else values.new_empty((0, *values.shape[2:]))
+            return plan.restore(packed)
+
+        if topk_width >= 0:
+            values = shared.topk_idxs
+            if values is None:
+                values = torch.full(
+                    (len(plan.local_q_lens), max(plan.local_q_lens, default=0), topk_width),
+                    -1,
+                    dtype=torch.int32,
+                    device=hidden.device,
+                )
+            else:
+                values = torch.nn.functional.pad(values, (0, topk_width - values.size(-1)), value=-1)
+            restored = restore_plane(values, rebase=True)
+            topk = restored.new_full((len(q_lens), max(q_lens, default=0), restored.size(-1)), -1)
+            offset = 0
+            for seq, length in enumerate(q_lens):
+                topk[seq, :length] = restored[offset : offset + length]
+                offset += length
+            shared.topk_idxs = topk
+        if blocks_width >= 0:
+            blocks = shared.candidate_blocks
+            if blocks is None:
+                blocks = torch.full(
+                    (sum(plan.local_q_lens), 1, blocks_width), -1, dtype=torch.int32, device=hidden.device
+                )
+            else:
+                blocks = torch.nn.functional.pad(blocks, (0, blocks_width - blocks.size(-1)), value=-1)
+            shared.candidate_blocks = plan.restore(blocks)
+        if candidates_width >= 0:
+            packed = hidden.new_zeros((sum(plan.local_q_lens), candidates_width), dtype=torch.bool)
+            offset = 0
+            for seq, length in enumerate(plan.local_q_lens):
+                picks = None if candidates is None else candidates[seq]
+                if picks is not None:
+                    packed[offset : offset + length, : picks.size(-1)] = picks
+                offset += length
+            shared.candidates = list(plan.restore(packed).split(q_lens))
+        source_shared = backend._shared_runtime()
+        for name in (
+            "topk_idxs",
+            "topk_layer",
+            "candidate_blocks",
+            "candidate_blocks_layer",
+            "candidates",
+            "candidates_layer",
+        ):
+            setattr(source_shared, name, getattr(shared, name))
+        shared = source_shared
     # The source forward still owns its old query partition at this boundary.
     # Consumer layers build a new partition from compact_dsa after cache reset.
     cp_runtime = context.layer_shared_cache.get(DsaCpRuntime)

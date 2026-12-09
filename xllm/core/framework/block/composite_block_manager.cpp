@@ -24,7 +24,6 @@ limitations under the License.
 
 #include "block_manager_impl.h"
 #include "concurrent_block_manager_impl.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "embedding_block_manager.h"
 #include "linear_state_block_manager.h"
@@ -33,6 +32,19 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+size_t sequence_prefix_token_limit(const Sequence& sequence) {
+  const size_t num_tokens = sequence.num_tokens();
+  size_t limit = num_tokens == 0 ? 0 : num_tokens - 1;
+  // Leave the final token to compute. Sampling also needs the hidden state
+  // immediately before each requested position, which a KV hit cannot supply.
+  for (const SampleSlot& slot : sequence.sample_slots()) {
+    const size_t source_position =
+        slot.token_position == 0 ? 0 : slot.token_position - 1;
+    limit = std::min(limit, source_position);
+  }
+  return limit;
+}
 
 // KV completion bounds the block contents. The hasher's lookahead token needs
 // no completed KV.
@@ -448,32 +460,54 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
     return probes;
   }
   probes.reserve(leaves.size());
+  const Slice<int32_t> tokens = seq->hash_tokens();
+  const auto match_leaf =
+      [&](BlockType type, const LeafEntry& entry, size_t token_limit) {
+        BlockManager& leaf = *entry.leaf;
+        const size_t block_size = leaf.block_size();
+        const size_t lookahead = leaf.options().num_lookahead_tokens();
+        const size_t match_tokens =
+            token_limit + std::min(tokens.size() - token_limit,
+                                   lookahead + (type == BlockType::LINEAR));
+        const Slice<XXH3Key> hashes =
+            seq->block_hashes(static_cast<uint32_t>(block_size), lookahead);
+        Slice<Block> existed;
+        if (type != BlockType::LINEAR) {
+          existed = existing_state.blocks(type).slice(
+              0, existing_state.shared_blocks_num(type));
+        }
+        probes.push_back(ProbeResult{
+            type,
+            &leaf,
+            leaf.allocate_shared(
+                tokens.slice(0, match_tokens), existed, seq->mm_data(), hashes),
+            block_size});
+      };
+
+  const auto kv = leaves.find(BlockType::KV);
+  if (kv == leaves.end() || !kv->second.supports_prefix_cache ||
+      kv->second.leaf == nullptr) {
+    return probes;
+  }
+  match_leaf(BlockType::KV, kv->second, tokens.size());
+  const size_t stateful_limit =
+      std::min({tokens.size(),
+                sequence_prefix_token_limit(*seq),
+                probes.front().blocks.size() * probes.front().block_size});
+  if (stateful_limit == 0 ||
+      seq->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE) {
+    return probes;
+  }
+
   for (const auto& [type, entry] : leaves) {
-    // LINEAR state is a rolling decode window. Decode/fused-decode must use
-    // the live slot selected by the recurrent kernel; only prefill probes the
-    // LINEAR prefix cache.
+    if (type == BlockType::KV || !entry.supports_prefix_cache ||
+        entry.leaf == nullptr) {
+      continue;
+    }
     if (type == BlockType::LINEAR && seq->stage() == SequenceStage::DECODE) {
       continue;
     }
-    if (!entry.supports_prefix_cache || entry.leaf == nullptr) {
-      continue;
-    }
-    BlockManager& leaf = *entry.leaf;
-    const Slice<XXH3Key> hashes =
-        seq->block_hashes(static_cast<uint32_t>(leaf.block_size()),
-                          leaf.options().num_lookahead_tokens());
-    Slice<Block> existed;
-    if (type != BlockType::LINEAR) {
-      existed = existing_state.blocks(type).slice(
-          0, existing_state.shared_blocks_num(type));
-    }
-    probes.emplace_back(
-        ProbeResult{/*type=*/type,
-                    /*leaf=*/&leaf,
-                    /*blocks=*/
-                    leaf.allocate_shared(
-                        seq->hash_tokens(), existed, seq->mm_data(), hashes),
-                    /*block_size=*/leaf.block_size()});
+    match_leaf(type, entry, stateful_limit);
   }
   return probes;
 }
@@ -492,19 +526,6 @@ std::optional<ProbeResult> take_probe(std::vector<ProbeResult>& probes,
     }
   }
   return std::nullopt;
-}
-
-size_t sequence_prefix_token_limit(const Sequence& sequence) {
-  const size_t num_tokens = sequence.num_tokens();
-  size_t limit = num_tokens == 0 ? 0 : num_tokens - 1;
-  // Leave the final token to compute. Sampling also needs the hidden state
-  // immediately before each requested position, which a KV hit cannot supply.
-  for (const SampleSlot& slot : sequence.sample_slots()) {
-    const size_t source_position =
-        slot.token_position == 0 ? 0 : slot.token_position - 1;
-    limit = std::min(limit, source_position);
-  }
-  return limit;
 }
 
 }  // namespace

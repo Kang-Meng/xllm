@@ -438,10 +438,12 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 #endif
   }
 #endif
+  double kv_push_wait_ms = 0;
   auto wait_kv_push = [&]() {
     if (kv_push_waited) {
       return;
     }
+    Timer push_timer;
     KvPushFailureIds failures =
         finalize_kv_push_failures(kv_transfers,
                                   input.transfer_kv_infos,
@@ -451,13 +453,27 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
                                   device_);
     failed_request_ids = std::move(failures.failed_request_ids);
     unsafe_request_ids = std::move(failures.unsafe_request_ids);
+    kv_push_wait_ms = push_timer.elapsed_milliseconds();
     kv_push_waited = true;
+  };
+  const auto log_prefill_timing = [&](double forward_return_ms,
+                                      double sync_ms) {
+    if (options_.instance_role() == InstanceRole::PREFILL) {
+      VLOG(1) << "PD prefill worker execution batch_id="
+              << input.input_params.meta.batch_id
+              << ", transfer_requests=" << canonical_request_ids.size()
+              << ", forward_return_ms=" << forward_return_ms
+              << ", sync_ms=" << sync_ms << ", push_wait_ms=" << kv_push_wait_ms
+              << ", total_ms=" << timer.elapsed_milliseconds();
+    }
   };
   if (eplb_executor_ != nullptr) {
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
+  Timer forward_timer;
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, *forward_params);
+  const double forward_return_ms = forward_timer.elapsed_milliseconds();
   if (prefill_params.has_value()) {
 #if defined(USE_NPU) || defined(USE_MLU)
     if (!model_output.hidden_states.defined() &&
@@ -641,6 +657,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 #endif
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
     wait_kv_push();
+    log_prefill_timing(forward_return_ms, 0);
     output.failed_request_ids = std::move(failed_request_ids);
     output.unsafe_request_ids = std::move(unsafe_request_ids);
     output.retained_inputs.emplace_back(std::make_shared<ForwardInput>(input));
@@ -649,11 +666,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     }
     return output;
   }
+  Timer sync_timer;
   if (should_sync_default_stream) {
     synchronize_eager_step(device_, *forward_params);
   }
 
+  const double sync_ms = sync_timer.elapsed_milliseconds();
   wait_kv_push();
+  log_prefill_timing(forward_return_ms, sync_ms);
   output.failed_request_ids = std::move(failed_request_ids);
   output.unsafe_request_ids = std::move(unsafe_request_ids);
 

@@ -241,7 +241,7 @@ TEST(CompositeBlockManagerTest,
   const auto free_before = pool.num_free_blocks();
   const auto used_before = pool.num_used_blocks();
   EXPECT_EQ(pool.prefix_hit_tokens_per_dp(consumer, {0, 1}),
-            (std::vector<size_t>{0, 6}));
+            (std::vector<PrefixCacheHit>{{}, {.device_tokens = 6}}));
   EXPECT_EQ(pool.num_free_blocks(), free_before);
   EXPECT_EQ(pool.num_used_blocks(), used_before);
   EXPECT_LT(consumer.dp_rank(), 0);
@@ -249,7 +249,7 @@ TEST(CompositeBlockManagerTest,
   Sequence other_adapter =
       MakeTestSequence(2, std::vector<int32_t>(8, 7), nullptr, nullptr, 42);
   EXPECT_EQ(pool.prefix_hit_tokens_per_dp(other_adapter, {0, 1}),
-            (std::vector<size_t>{0, 0}));
+            (std::vector<PrefixCacheHit>(2)));
   consumer.set_dp_rank(1);
   pool.allocate_shared(&consumer);
   EXPECT_EQ(consumer.kv_cache_tokens_num(), 6u);

@@ -46,6 +46,7 @@ class PrefixCache {
    public:
     PROPERTY(int32_t, block_size) = 128;
     PROPERTY(size_t, num_lookahead_tokens) = 0;
+    PROPERTY(size_t, tail_block_num) = 1;
     // Picks the concrete cache in create_prefix_cache: LINEAR / SWA build
     // LinearStatePrefixCache (gap-tolerant), everything else this base class.
     // block_size is this cache's only stride: the step used to chain hashes.

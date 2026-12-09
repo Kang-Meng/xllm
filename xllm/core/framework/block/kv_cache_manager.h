@@ -27,6 +27,16 @@ limitations under the License.
 
 namespace xllm {
 
+struct PrefixCacheHit {
+  size_t device_tokens = 0;
+  size_t host_tokens = 0;
+};
+
+inline bool operator==(const PrefixCacheHit& lhs, const PrefixCacheHit& rhs) {
+  return lhs.device_tokens == rhs.device_tokens &&
+         lhs.host_tokens == rhs.host_tokens;
+}
+
 class KVCacheManager {
  public:
   using PrefetchDoneCallback = std::function<void(std::shared_ptr<Request>)>;
@@ -54,14 +64,15 @@ class KVCacheManager {
   virtual void allocate_shared(Sequence* sequence) = 0;
 
   virtual size_t prefix_hit_tokens(const Sequence&, int32_t) const { return 0; }
-  virtual std::vector<size_t> prefix_hit_tokens_per_dp(
+  virtual std::vector<PrefixCacheHit> prefix_hit_tokens_per_dp(
       const Sequence& sequence,
       const std::vector<size_t>& ranks) const {
-    std::vector<size_t> hits;
+    std::vector<PrefixCacheHit> hits;
     hits.reserve(ranks.size());
     for (size_t rank : ranks) {
       hits.emplace_back(
-          prefix_hit_tokens(sequence, static_cast<int32_t>(rank)));
+          PrefixCacheHit{.device_tokens = prefix_hit_tokens(
+                             sequence, static_cast<int32_t>(rank))});
     }
     return hits;
   }

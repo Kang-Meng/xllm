@@ -16,6 +16,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -956,14 +957,26 @@ uint32_t HierarchyKVCacheTransfer::transfer_kv_blocks(
           };
         }
       }
-      auto load = [this, request = std::move(request), handle, callbacks]() {
-        if (!load_from_host(request, handle) && callbacks != nullptr) {
-          // Validation succeeded before registration. Execution may already
-          // have modified the shared Host pool or submitted draft copies.
-          callbacks->fail_restore();
-          LOG(FATAL) << "Failed to restore layerwise Prefill Host KV.";
-        }
-      };
+      auto load =
+          [this, batch_id, request = std::move(request), handle, callbacks]() {
+            const auto started = std::chrono::steady_clock::now();
+            const bool loaded = load_from_host(request, handle);
+            VLOG(1) << "Host KV restore batch_id=" << batch_id
+                    << ", device=" << device_.index()
+                    << ", target_mappings=" << request.target_mappings.size()
+                    << ", draft_mappings=" << request.draft_mappings.size()
+                    << ", load_ms="
+                    << std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - started)
+                           .count()
+                    << ", success=" << loaded;
+            if (!loaded && callbacks != nullptr) {
+              // Validation succeeded before registration. Execution may already
+              // have modified the shared Host pool or submitted draft copies.
+              callbacks->fail_restore();
+              LOG(FATAL) << "Failed to restore layerwise Prefill Host KV.";
+            }
+          };
       {
         std::lock_guard<std::mutex> lock(mutex_);
         auto existing = load_handles_.find(batch_id);

@@ -556,7 +556,7 @@ class _RowIndexRoundingGate(nn.Module):
 
 @pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41", "deepseek_v41_dspark"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("token_counts", [(3, 1, 0, 2), (0, 0, 0, 0)])
+@pytest.mark.parametrize("token_counts", [(3, 1, 0, 2), (0, 0, 0, 0), (3, 1, 1, 2)])
 @pytest.mark.parametrize("dp_rank", range(4))
 @pytest.mark.parametrize("with_norm", [False, True])
 def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
@@ -581,6 +581,9 @@ def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
     moe.routed_scaling = 1.0
     config_class = v4.DeepseekV4Config if model_type == "deepseek_v4" else dq.DeepseekV41Config
     moe.cfg = config_class(model_type=model_type, ep_size=2, tp_size=1, swiglu_limit=0.0)
+    compact = min(token_counts) > 0
+    if compact:
+        moe.cfg.cp_size = 4
     moe.moe_tp_size = 1
     moe.start_expert_id = 0
     moe.num_experts_per_rank = 2
@@ -637,6 +640,14 @@ def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
         gather_kinds.append(kind)
         return output.clone()
 
+    def compact_gather(tensor, counts, rank):
+        assert compact and tuple(counts) == token_counts and rank == dp_rank
+        kind = "hidden" if not gather_kinds else "logits"
+        inputs = normalized_inputs if kind == "hidden" else local_logits
+        torch.testing.assert_close(tensor, inputs[rank], rtol=0, atol=0)
+        gather_kinds.append(kind)
+        return torch.cat(inputs), sum(counts[:rank])
+
     def select_experts(**kwargs: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         torch.testing.assert_close(kwargs["x"], gathered_logits, rtol=0, atol=0)
         weights, indices = torch.sigmoid(kwargs["x"]).topk(1, dim=-1)
@@ -647,7 +658,9 @@ def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
         weights: torch.Tensor,
         indices: torch.Tensor,
         *args: object,
+        max_rows: int | None = None,
     ) -> torch.Tensor:
+        assert max_rows == (2048 if moe.cfg.cp_size > 1 else None)
         torch.testing.assert_close(hidden, gathered_hidden, rtol=0, atol=0)
         expected_weights, expected_indices = torch.sigmoid(gathered_logits).topk(1, dim=-1)
         torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
@@ -665,7 +678,13 @@ def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
     monkeypatch.setattr(moe, "_apply_post_norm", apply_norm)
     monkeypatch.setattr(moe, "_run_shared_experts", run_shared_experts)
     monkeypatch.setattr(gate, "forward", record_gate)
-    monkeypatch.setattr(v4, "distributed", SimpleNamespace(all_gather=all_gather, moe_ep_all_reduce=reduce_experts))
+    monkeypatch.setattr(
+        v4,
+        "distributed",
+        SimpleNamespace(
+            all_gather=all_gather, gather_dp_execution_tokens=compact_gather, moe_ep_all_reduce=reduce_experts
+        ),
+    )
     monkeypatch.setattr(
         v4,
         "get_forward_context",
@@ -690,6 +709,9 @@ def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
                 for logits, count in zip(local_logits, token_counts)
             ]
         )
+        if compact:
+            gathered_hidden = torch.cat(normalized_inputs)
+            gathered_logits = torch.cat(local_logits)
         norm_inputs.clear()
         gate_inputs.clear()
         gather_kinds.clear()
@@ -702,7 +724,7 @@ def test_moe_dp_gathers_locally_normalized_hidden_and_precomputed_logits(
         expected_weights = torch.sigmoid(gathered_logits).topk(1, dim=-1).values.to(gathered_hidden.dtype)
         expected_routed = (gathered_hidden * expected_weights).float().mul(2).to(gathered_hidden.dtype)
         expected = expected_routed + gathered_hidden * 0.5
-        start = dp_rank * padded_rows
+        start = sum(token_counts[:dp_rank]) if compact else dp_rank * padded_rows
         expected = expected[start : start + token_counts[dp_rank]]
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
         assert output.shape == (token_counts[dp_rank], raw_inputs[dp_rank].shape[1])

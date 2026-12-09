@@ -56,6 +56,9 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   bool try_allocate(Sequence* sequence) override;
 
   void allocate_shared(Sequence* sequence) override;
+  std::vector<PrefixCacheHit> prefix_hit_tokens_per_dp(
+      const Sequence& sequence,
+      const std::vector<size_t>& ranks) const override;
   bool needs_shared_reprobe(Sequence* sequence) const override {
     return should_probe_prefix_cache(sequence);
   }
@@ -75,6 +78,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
  private:
   friend class HierarchyPoolTestPeer;
 
+  CompositeBlockManager* host_manager_for_dp(size_t rank) const;
   void collect_load_block_transfer_infos(Sequence* sequence);
   void collect_offload_pairs(Sequence* sequence);
   bool should_probe_prefix_cache(Sequence* sequence) const;

@@ -110,10 +110,15 @@ class EagerRunner(BaseRunner):
         weight_stream_synchronizer: WeightStreamSynchronizer | None = None,
     ) -> ModelExecutionOutput:
         cp_context = None
-        is_mla = self.attention_backend is not None and self.attention_backend.is_mla
+        supports_cp_prefix = self.attention_backend is not None and (
+            self.attention_backend.is_mla or getattr(self.attention_backend, "supports_prefill_cp", False)
+        )
         is_empty_rank = bool(getattr(metadata, "is_dummy", False))
         is_mla_cp_prefill = (
-            not is_empty_rank and self.cp_size > 1 and is_mla and (metadata.is_prefill or metadata.is_chunked_prefill)
+            not is_empty_rank
+            and self.cp_size > 1
+            and supports_cp_prefix
+            and (metadata.is_prefill or metadata.is_chunked_prefill)
         )
         # B6 (research/b6-spec-verify-v3-cp-safety.md) confirmed the
         # model-level aux-hidden-buffer CP restore -- and, for glm5_next's
@@ -134,12 +139,12 @@ class EagerRunner(BaseRunner):
             self.attention_backend is not None
             and not is_empty_rank
             and self.cp_size > 1
-            and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
+            and (metadata.is_prefill or (supports_cp_prefix and metadata.is_chunked_prefill))
         )
         if use_cp_context:
             seq_lens = _per_seq_lens_from_metadata(
                 metadata,
-                include_prefix=is_mla,
+                include_prefix=supports_cp_prefix,
             )
             if seq_lens is None:
                 raise RuntimeError("Python Context-Parallel requires host query and KV sequence lengths")

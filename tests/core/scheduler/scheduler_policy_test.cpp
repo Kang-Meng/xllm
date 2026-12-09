@@ -543,10 +543,14 @@ class RoutingTestPool final : public BlockManagerPool {
     return usage;
   }
 
-  std::vector<size_t> prefix_hit_tokens_per_dp(
+  std::vector<PrefixCacheHit> prefix_hit_tokens_per_dp(
       const Sequence& sequence,
       const std::vector<size_t>& ranks) const override {
-    return KVCacheManager::prefix_hit_tokens_per_dp(sequence, ranks);
+    auto result = KVCacheManager::prefix_hit_tokens_per_dp(sequence, ranks);
+    for (size_t i = 0; i < ranks.size(); ++i) {
+      result[i].host_tokens = host_hits.at(ranks[i]);
+    }
+    return result;
   }
 
   size_t prefix_hit_tokens(const Sequence&, int32_t rank) const override {
@@ -554,6 +558,7 @@ class RoutingTestPool final : public BlockManagerPool {
     return hits.at(rank);
   }
   std::vector<size_t> hits{0, 0};
+  std::vector<size_t> host_hits{0, 0};
   mutable size_t probe_calls = 0;
   std::vector<double> usage{0.0, 0.0};
   bool host_restore = false;
@@ -1028,6 +1033,72 @@ TEST_F(LoadAwareRoutingTest, PrefillScheduleUsesRoutingBeforeAllocation) {
   EXPECT_EQ(second->sequences().front()->dp_rank(), 1);
   EXPECT_TRUE(first->sequences().front()->has_any_blocks());
   EXPECT_TRUE(second->sequences().front()->has_any_blocks());
+}
+
+class DisaggregatedPrefixAffinityTest
+    : public CacheAwareRoutingTest,
+      public ::testing::WithParamInterface<std::tuple<int32_t, bool, bool>> {};
+
+TEST_P(DisaggregatedPrefixAffinityTest, UsesRestorablePrefixAcrossCpSizes) {
+  options_.enable_disagg_pd(true).instance_role(InstanceRole::PREFILL);
+  const auto [cp_size, chunked, has_device_hit] = GetParam();
+  options_.cp_size(cp_size);
+  model_args_.model_type("deepseek_v41");
+  pool_.hits = {0, has_device_hit ? 24u : 0u};
+  pool_.host_hits = {has_device_hit ? 24u : 0u, has_device_hit ? 0u : 24u};
+
+  // Rank 0 has more headroom. Rank 1 wins with either an equal Device
+  // hit in the first case or the only Host hit in the second case.
+  auto occupying_request =
+      generate_request({32}, {8}, std::nullopt, std::nullopt, 10000).front();
+  auto* occupying_sequence = occupying_request->sequences().front().get();
+  occupying_sequence->set_dp_rank(1);
+  ASSERT_TRUE(pool_.allocate(occupying_sequence, /*num_tokens=*/16));
+  auto request = add_request();
+  ScheduleBudget budget{
+      .remaining_token_budget = 1024,
+      .remaining_seq_budget = 16,
+      .latency_budget = std::numeric_limits<double>::max(),
+      .estimate_latency = 0,
+      .num_preempted_requests = 0,
+  };
+  std::vector<std::shared_ptr<Request>> finished;
+  RoutingTestPolicy policy(BatchMode{.enable_chunked_prefill = chunked},
+                           options_);
+  policy.schedule(state_, budget, finished);
+  ASSERT_EQ(running_.size(), 1u);
+  EXPECT_EQ(request->sequences().front()->dp_rank(), 1);
+  pool_.deallocate(occupying_sequence);
+}
+
+INSTANTIATE_TEST_SUITE_P(CpSize,
+                         DisaggregatedPrefixAffinityTest,
+                         ::testing::Values(std::make_tuple(1, true, true),
+                                           std::make_tuple(4, true, true),
+                                           std::make_tuple(1, false, false)));
+
+TEST_F(LoadAwareRoutingTest, PdPrefillWaitsWhenEveryDpGroupIsAtCapacity) {
+  options_.enable_disagg_pd(true).instance_role(InstanceRole::PREFILL);
+  options_.cp_size(4);
+  model_args_.model_type("deepseek_v41");
+  auto request = add_request();
+  ScheduleBudget budget{
+      .remaining_token_budget = 1024,
+      .remaining_seq_budget = 16,
+      .latency_budget = std::numeric_limits<double>::max(),
+      .estimate_latency = 0,
+      .num_preempted_requests = 0,
+      .dp_group_token_caps = {32, 32},
+      .dp_group_token_used = {32, 32},
+  };
+  std::vector<std::shared_ptr<Request>> finished;
+  RoutingTestPolicy policy(BatchMode{.enable_chunked_prefill = true}, options_);
+  policy.schedule(state_, budget, finished);
+
+  EXPECT_TRUE(running_.empty());
+  EXPECT_FALSE(request->sequences().front()->has_any_blocks());
+  ASSERT_FALSE(prefill_.empty());
+  EXPECT_EQ(prefill_.top(), request);
 }
 
 TEST_F(CacheAwareRoutingTest, DisaggregatedPrefillRoutesBeforeAllocation) {

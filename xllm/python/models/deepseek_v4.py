@@ -1601,30 +1601,43 @@ class DeepseekV4MoE(nn.Module):
                 else:
                     gate_input = hidden.to(torch.float32)
                 logits = self._gate_logits(gate_input, None)
-            # Python uses a dense padded all-gather so empty DP ranks remain
-            # collectives-symmetric. Empty ranks are normalized from 0 to one
-            # fake row (make_moe_dp_token_nums) and each rank slices its own
-            # dense block after the expert/EP reduce. C++ instead uses compact
-            # variable gather, so its slice offsets are prefix sums.
-            padded_tokens = max(1, max(token_counts))
-            pad_size = padded_tokens - local_tokens
-            if pad_size > 0:
-                hidden = torch.nn.functional.pad(hidden, (0, 0, 0, pad_size))
-            hidden = distributed.all_gather(
-                hidden,
-                dim=0,
-                world_size=self.dp_size,
-                group_name="dp",
+            # PCP restores the same source rows on each expert shard. Compact
+            # idle DP replicas before the grouped expert kernels and EP reduction.
+            compact_dp = (
+                getattr(self.cfg, "cp_size", 1) > 1
+                and not self.hash_layer
+                and min(token_counts) > 0
+                and min(token_counts) != max(token_counts)
             )
-            if logits is not None:
+            if compact_dp:
+                hidden, output_offset = distributed.gather_dp_execution_tokens(hidden, token_counts, self.dp_rank)
+                logits, _ = distributed.gather_dp_execution_tokens(logits, token_counts, self.dp_rank)
+            else:
+                # Python uses a dense padded all-gather so empty DP ranks remain
+                # collectives-symmetric. Empty ranks are normalized from 0 to one
+                # fake row (make_moe_dp_token_nums) and each rank slices its own
+                # dense block after the expert/EP reduce. C++ instead uses compact
+                # variable gather, so its slice offsets are prefix sums.
+                padded_tokens = max(1, max(token_counts))
+                pad_size = padded_tokens - local_tokens
                 if pad_size > 0:
-                    logits = torch.nn.functional.pad(logits, (0, 0, 0, pad_size))
-                logits = distributed.all_gather(
-                    logits,
+                    hidden = torch.nn.functional.pad(hidden, (0, 0, 0, pad_size))
+                hidden = distributed.all_gather(
+                    hidden,
                     dim=0,
                     world_size=self.dp_size,
                     group_name="dp",
                 )
+                if logits is not None:
+                    if pad_size > 0:
+                        logits = torch.nn.functional.pad(logits, (0, 0, 0, pad_size))
+                    logits = distributed.all_gather(
+                        logits,
+                        dim=0,
+                        world_size=self.dp_size,
+                        group_name="dp",
+                    )
+                output_offset = self.dp_rank * padded_tokens
             need_slice = True
 
         # Prepare input_ids: reshape to 1D + move to hidden's device (C++ :202-216).
@@ -1815,6 +1828,7 @@ class DeepseekV4MoE(nn.Module):
                 self.start_expert_id,
                 self.num_experts_per_rank,
                 self.cfg.swiglu_limit,
+                max_rows=2048 if getattr(self.cfg, "cp_size", 1) > 1 else None,
             )
         # 4) Shared experts + C++-ordered TP/EP reductions.
         if shared_overlap_state is not None:
@@ -1824,13 +1838,7 @@ class DeepseekV4MoE(nn.Module):
 
         output = self._reduce_moe_outputs(routed_out, shared_out)
         if need_slice:
-            # ``all_gather`` uses a dense rank-major layout: each rank owns
-            # ``padded_tokens`` rows, including its fake row for an empty DP
-            # rank.  Select this rank's block first, then drop the fake row.
-            # This differs from C++'s compact variable gather, whose offset is
-            # the prefix sum of normalized counts.
-            start = self.dp_rank * padded_tokens
-            output = output.narrow(0, start, token_counts[self.dp_rank])
+            output = output.narrow(0, output_offset, token_counts[self.dp_rank])
         return output
 
     def _run_gated_shared_experts(self, normalized: torch.Tensor) -> torch.Tensor:

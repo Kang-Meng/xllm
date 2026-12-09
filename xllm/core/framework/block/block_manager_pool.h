@@ -51,7 +51,7 @@ class BlockManagerPool : public KVCacheManager {
   void deallocate(std::vector<Sequence*>& sequences) override;
   void deallocate(Sequence* sequence) override;
 
-  std::vector<size_t> prefix_hit_tokens_per_dp(
+  std::vector<PrefixCacheHit> prefix_hit_tokens_per_dp(
       const Sequence& sequence,
       const std::vector<size_t>& ranks) const override;
   void allocate_shared(Sequence* sequence) override;
@@ -88,6 +88,11 @@ class BlockManagerPool : public KVCacheManager {
   const Options& options() const { return options_; }
 
  protected:
+  std::vector<PrefixCacheHit> prefix_hit_tokens_per_dp(
+      const Sequence& sequence,
+      const std::vector<size_t>& ranks,
+      CompositeBlockManager::PrefixHashCache& hashes) const;
+
   // Select the DP rank with the most effective headroom. Prefix-cache-only
   // blocks count as available because they can be evicted during allocation;
   // equal candidates are selected round-robin.

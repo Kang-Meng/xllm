@@ -92,6 +92,12 @@ ParallelArgs get_cp_independent_tp_parallel_args(
   CHECK_GT(parallel_args.world_size(), 0);
   CHECK_EQ(parallel_args.world_size() % parallel_args.dp_size(), 0);
   ProcessGroup* tp_cp_group = parallel_args.tp_cp_group_;
+  if (tp_cp_group == nullptr && parallel_args.cp_size() > 1 &&
+      parallel_args.cp_group_ != nullptr) {
+    // NPU creates a dedicated CP group even when TP=1; that group is the
+    // complete per-DP rank set for a CP-independent draft TP.
+    tp_cp_group = parallel_args.cp_group_;
+  }
   CHECK(tp_cp_group != nullptr)
       << "CP-independent tensor parallelism requires a TP x CP group.";
   const int32_t tp_size = parallel_args.world_size() / parallel_args.dp_size();

@@ -271,6 +271,9 @@ KVCacheShape DraftModelSpecWorkerImpl::build_draft_kv_cache_shape(
   if (allocating_profiled_cache_ && profiled_draft_capacity_.has_value() &&
       target_kv_cache_shape.has_grouped_cache_layout()) {
     KVCacheCapacity capacity = *profiled_draft_capacity_;
+    CHECK_GE(capacity.swa_count(),
+             target_kv_cache_shape.key_cache_shape().at(0))
+        << "Draft SWA cache must cover the target's physical block IDs";
     capacity.n_blocks(target_kv_cache_shape.key_cache_shape().at(1));
     return draft_impl_->make_cache_shape(capacity);
   }
@@ -312,6 +315,7 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
     target_options.draft_options = &draft_options;
   }
   KVCacheCapacity target = impl_->estimate_model_cache_capacity(target_options);
+  draft_options.min_swa_blocks = target.swa_count();
   KVCacheCapacity draft =
       ::xllm::estimate_kv_cache_capacity(draft_args, draft_options);
   if (target_options.prefill_layerwise_num_buffers > 0) {

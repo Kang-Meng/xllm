@@ -182,8 +182,10 @@ def test_compaction_preserves_source_cache_and_final_output_slot(
     assert metadata.dp_execution_token_counts == (1024, 1)
 
 
-@pytest.mark.parametrize("persistent", [False, True])
-def test_multiple_requests_keep_each_final_row_and_aux_capture(persistent: bool) -> None:
+@pytest.mark.parametrize("persistent,pcp", [(False, False), (True, False), (False, True)])
+def test_multiple_requests_keep_each_final_row_and_aux_capture(
+    persistent: bool, pcp: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 
     lengths = [200, 3, 180]
@@ -198,6 +200,38 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(persistent: bool)
         topk[seq, :length] = 128 + length + 9
     shared = SimpleNamespace(topk_idxs=topk, candidate_blocks=positions, candidates=[torch.arange(n) for n in lengths])
     context = ForwardContext(SimpleNamespace(_shared_runtime=lambda: shared), torch.device("cpu"), metadata, [])
+    if pcp:
+        from xllm.python.model_executor.prefill_cp import PrefillCpRuntime
+        from xllm.python.models import swa_bounded_replay
+
+        # Simulate the peer contributing the middle request, which has no
+        # local queries on this owner.
+        def restore(values: torch.Tensor) -> torch.Tensor:
+            peer = topk[1, :3] if values.ndim == 2 else positions[200:203].view(-1, 1, 1)
+            return torch.cat((values[:200], peer, values[200:]))
+
+        plan = SimpleNamespace(
+            context=SimpleNamespace(cp_size=2),
+            local_q_lens=(200, 0, 180),
+            source_q_lens=tuple(lengths),
+            source_indices_host=(0, 1, 2),
+            restore=restore,
+        )
+        context.layer_shared_cache[(type(shared), "pcp")] = SimpleNamespace(
+            topk_idxs=topk,
+            candidate_blocks=torch.cat((positions[:200], positions[203:])).view(-1, 1, 1),
+            candidates=None,
+            topk_layer=20,
+            candidate_blocks_layer=20,
+            candidates_layer=None,
+        )
+        context.layer_shared_cache[PrefillCpRuntime] = PrefillCpRuntime(plan, torch.tensor(lengths))
+
+        def gather_widths(value: torch.Tensor, dim: int, size: int, group: str) -> torch.Tensor:
+            assert (dim, size, group) == (0, 2, "cp")
+            return torch.cat((value, value), dim=0)
+
+        monkeypatch.setattr(swa_bounded_replay.distributed, "all_gather", gather_widths, raising=False)
     capture = AuxHiddenCapture((37, 38, 39), persistent_buffer=persistent)
     hidden = positions.float().view(-1, 1, 1)
     aux_buffer = capture.create_buffer(hidden.mean(1))
@@ -211,6 +245,9 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(persistent: bool)
             assert active.dsa_metadata.seq_lens_q.tolist() == [128, 3, 128]
             for seq, keep in enumerate([128, 3, 128]):
                 assert torch.all(shared.topk_idxs[seq, :keep] == 128 + keep + 9)
+            if pcp:
+                assert shared.topk_layer == shared.candidate_blocks_layer == 20
+                torch.testing.assert_close(shared.candidate_blocks.flatten(), kept)
             return args[0] + 1, args[4]
 
     model = SimpleNamespace(
@@ -221,9 +258,9 @@ def test_multiple_requests_keep_each_final_row_and_aux_capture(persistent: bool)
         norm=lambda value: value,
         aux_hidden_capture=capture,
     )
+    kept = torch.cat((torch.arange(72, 200), torch.arange(200, 203), torch.arange(255, 383)))
     result = run_swa_bounded_consumers(model, context, hidden, torch.ones(total, 1), positions, positions, aux_buffer)
     output, aux = (result, capture.buffer) if persistent else result
-    kept = torch.cat((torch.arange(72, 200), torch.arange(200, 203), torch.arange(255, 383)))
     torch.testing.assert_close(output[kept, 0], kept.float() + 19, rtol=0, atol=0)
     # Capture takes the stream entering each layer, so layers 37/38/39 see 16/17/18
     # increments while the output has all 19.

@@ -252,19 +252,27 @@ size_t BlockManagerPool::prefix_hit_tokens(const Sequence& sequence,
   return block_managers_[rank]->prefix_hit_tokens(sequence);
 }
 
-std::vector<size_t> BlockManagerPool::prefix_hit_tokens_per_dp(
+std::vector<PrefixCacheHit> BlockManagerPool::prefix_hit_tokens_per_dp(
     const Sequence& sequence,
     const std::vector<size_t>& ranks) const {
   CompositeBlockManager::PrefixHashCache hashes;
-  std::vector<size_t> hits;
+  return prefix_hit_tokens_per_dp(sequence, ranks, hashes);
+}
+
+std::vector<PrefixCacheHit> BlockManagerPool::prefix_hit_tokens_per_dp(
+    const Sequence& sequence,
+    const std::vector<size_t>& ranks,
+    CompositeBlockManager::PrefixHashCache& hashes) const {
+  std::vector<PrefixCacheHit> hits;
   hits.reserve(ranks.size());
   for (size_t rank : ranks) {
     if (!options_.enable_prefix_cache() || rank >= block_managers_.size()) {
-      hits.emplace_back(0);
+      hits.emplace_back();
       continue;
     }
-    hits.emplace_back(
-        block_managers_[rank]->prefix_hit_tokens(sequence, hashes));
+    hits.emplace_back(PrefixCacheHit{
+        .device_tokens =
+            block_managers_[rank]->prefix_hit_tokens(sequence, hashes)});
   }
   return hits;
 }

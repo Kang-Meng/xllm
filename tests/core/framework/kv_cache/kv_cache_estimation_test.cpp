@@ -1381,6 +1381,9 @@ TEST(KVCacheEstimationTest,
   target_options.max_tokens_per_batch = 2176;
   KVCacheEstimateOptions draft_options = target_options;
   draft_options.is_draft_engine = true;
+  draft_options.max_tokens_per_batch = 128;
+  EXPECT_LT(estimate_kv_cache_capacity(draft_args, draft_options).swa_count(),
+            35);
 
   const KVCacheCapacity target_only_capacity =
       estimate_kv_cache_capacity(target_args, target_options);
@@ -1397,6 +1400,10 @@ TEST(KVCacheEstimationTest,
   EXPECT_EQ(capacity.n_blocks(), 2);
   EXPECT_EQ(capacity.swa_count(), target_only_capacity.swa_count());
   EXPECT_LT(capacity.n_blocks(), target_only_capacity.n_blocks());
+
+  draft_options.min_swa_blocks = capacity.swa_count();
+  EXPECT_EQ(estimate_kv_cache_capacity(draft_args, draft_options).swa_count(),
+            capacity.swa_count());
 }
 
 TEST_P(DcpIndexerEstimationTest, IncludesAllIndexerBytes) {

@@ -60,6 +60,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python.attention.dsa_metadata import last_ring_writes
+from xllm.python.layers.deepseek_v4.common import ENGRAM_GATE_CLAMP
 from xllm.python.model_executor.forward_context import in_acl_graph
 from xllm.python.models.engram_shared_memory import SharedHostEngramStorage
 
@@ -69,9 +70,6 @@ ENGRAM_DEAD_ID = -1
 ENGRAM_IMAGE_SENTINEL_BASE_ID = 129264
 ENGRAM_IMAGE_PAD_ID = 129265
 
-
-# Signed-sqrt clamp of the gate input (reference kernel clamp_value).
-_ENGRAM_GATE_CLAMP = 1e-6
 
 _WHITESPACE_RE = re.compile(r"[ \t\r\n]+")
 # Private-use char so a token that is exactly one space survives Strip().
@@ -1740,6 +1738,15 @@ class Engram(nn.Module):
         dp_group: Any = None,
     ) -> None:
         super().__init__()
+        if gate_unrotate is not None:
+            if (
+                gate_unrotate.ndim != 2
+                or gate_unrotate.shape[0] == 0
+                or gate_unrotate.shape[0] != gate_unrotate.shape[1]
+            ):
+                raise ValueError("Engram gate_unrotate must be a nonempty square matrix")
+            if hidden_size % gate_unrotate.shape[0] != 0:
+                raise ValueError("Engram hidden size must be divisible by the gate_unrotate width")
         self.layer_hash_index = layer_hash_index
         self.dim = hidden_size
         self.hc_mult = hc_mult
@@ -1943,6 +1950,8 @@ class Engram(nn.Module):
         hidden_states: torch.Tensor,
         hash_ids: torch.Tensor | None,
         token_mask: torch.Tensor | None = None,
+        *,
+        use_fused_gate: bool = False,
     ) -> torch.Tensor:
         """Gated residual injection into the full mHC stream.
 
@@ -1957,6 +1966,25 @@ class Engram(nn.Module):
         """
         rows = self.embed(hash_ids, num_tokens=hidden_states.shape[0]).to(self.wkv.weight.dtype)
         kv = self.wkv(rows.flatten(-2))
+        if use_fused_gate and hidden_states.device.type == "npu":
+            from xllm.python.kernels_npu.triton.engram_gate import fused_engram_gate
+
+            gate_hidden = None
+            if self.gate_unrotate is not None:
+                rotation_width = self.gate_unrotate.shape[0]
+                gate_hidden = (hidden_states.float().reshape(-1, rotation_width) @ self.gate_unrotate).reshape_as(
+                    hidden_states
+                )
+            return fused_engram_gate(
+                hidden_states,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                self.eps,
+                clamp=ENGRAM_GATE_CLAMP,
+                gate_hidden=gate_hidden,
+            )
         num_tokens, hc_mult, dim = hidden_states.shape
         keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
         value = kv[:, hc_mult * dim :].float()
@@ -1973,7 +2001,7 @@ class Engram(nn.Module):
         key_rms = torch.rsqrt(keys.square().mean(-1) + self.eps)
         dot = (gate_hidden * self.q_weight.float() * self.k_weight.float() * keys).sum(-1)
         dot = dot * hidden_rms * key_rms * float(dim) ** -0.5
-        gate_input = dot.abs().clamp_min(_ENGRAM_GATE_CLAMP).sqrt()
+        gate_input = dot.abs().clamp_min(ENGRAM_GATE_CLAMP).sqrt()
         gate_input = torch.where(dot < 0.0, -gate_input, gate_input)
         gate = torch.sigmoid(gate_input)
         if token_mask is not None:

@@ -795,6 +795,23 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
   policy_->schedule(state, budget, finished);
   schedule_rerank_group(budget);
   policy_->publish_decode_load(state);
+  if (VLOG_IS_ON(1) && !budget.dp_group_token_caps.empty() &&
+      !running_sequences_.empty()) {
+    std::string group_usage;
+    for (size_t rank = 0; rank < budget.dp_group_token_caps.size(); ++rank) {
+      if (rank != 0) {
+        group_usage += ',';
+      }
+      group_usage += std::to_string(budget.dp_group_token_used[rank]);
+      group_usage += '/';
+      group_usage += std::to_string(budget.dp_group_token_caps[rank]);
+    }
+    VLOG(1) << "PD prefill round groups=" << group_usage
+            << ", fresh_waiting=" << state.prefill_queue.size()
+            << ", chunk_waiting=" << state.chunk_queue.size()
+            << ", running_sequences=" << running_sequences_.size()
+            << ", schedule_ms=" << timer.elapsed_milliseconds();
+  }
 
   // Finalize
   if (!finished.empty()) {

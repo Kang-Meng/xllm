@@ -63,6 +63,7 @@ from xllm.python.attention.dsa_metadata import (
 from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.dsa_cp import DsaCpContext, get_current_dsa_cp_runtime
 from xllm.python.model_executor.forward_context import get_forward_context, get_forward_context_or_none
+from xllm.python.model_executor.prefill_cp import PrefillCpPlan, get_current_prefill_cp_runtime
 from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
     V41_QUANT_NONE,
@@ -164,6 +165,9 @@ class Csa2LayerContext:
     cos_sin_cache: torch.Tensor
     qr_scale: torch.Tensor | None = None
     attn_sink: torch.Tensor | None = None
+    # PCP model execution passes real local query rows. Cache producers gather
+    # their own inputs; non-PCP and the standalone adapter keep global rows.
+    pcp_local_queries: bool = False
 
 
 @dataclass(frozen=True)
@@ -1202,6 +1206,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     admission; :attr:`acl_graph_enabled` gates the startup capacity check.
     """
 
+    # CSA2 has a cached-prefix PCP contract without advertising the generic
+    # MLA execution API used by other attention and graph backends.
+    supports_prefill_cp: bool = True
+
     @classmethod
     def from_model_config(
         cls,
@@ -1667,9 +1675,54 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
         shared = self._shared_runtime()
         shared.query_layout = query_layout
+        pcp_runtime = get_current_prefill_cp_runtime()
+        if pcp_runtime is not None and (cp_runtime is not None or shared_window):
+            raise RuntimeError("PCP cannot be combined with TP-based DSA CP or block attention")
         # 2) Compressor: only kv-source (Full) layers produce the shared main KV.
         if mode.is_full:
-            self._run_compressor(layer, ctx, dsa, layer_cache, mapping, q_lens, ctx_lens, shared)
+            producer_ctx = ctx
+            if pcp_runtime is not None and ctx.pcp_local_queries:
+                if ctx.qr_scale is not None:
+                    raise ValueError("PCP compressor requires unquantized q-lora activations")
+                # Correctness-first C2 boundary: every source rank compresses
+                # the same globally ordered input and updates its own cache.
+                packed = pcp_runtime.plan.restore(torch.cat((ctx.x, ctx.qr), dim=-1))
+                global_x, global_qr = packed.split((ctx.x.size(-1), ctx.qr.size(-1)), dim=-1)
+                producer_ctx = replace(
+                    ctx, x=global_x, qr=global_qr, positions=dsa.input_positions, pcp_local_queries=False
+                )
+            self._run_compressor(layer, producer_ctx, dsa, layer_cache, mapping, q_lens, ctx_lens, shared)
+        query_dsa = dsa
+        attention_dsa = dsa
+        if pcp_runtime is not None:
+            plan = pcp_runtime.plan
+            # The virtual query rows and their block tables are shared by all layers.
+            metadata_key = (CSA2SharedRuntime, "pcp_query_metadata")
+            cached = context.layer_shared_cache.get(metadata_key)
+            if cached is None or cached[0] is not dsa or cached[1] is not pcp_runtime:
+                attention_dsa = plan.query_metadata(dsa)
+                query_dsa = replace(attention_dsa, seq_lens=pcp_runtime.local_context_lengths)
+                cached = (dsa, pcp_runtime, attention_dsa, query_dsa)
+                context.layer_shared_cache[metadata_key] = cached
+            _, _, attention_dsa, query_dsa = cached
+            local_key = (CSA2SharedRuntime, "pcp")
+            local_shared = context.layer_shared_cache.get(local_key)
+            if local_shared is None:
+                local_shared = CSA2SharedRuntime()
+                context.layer_shared_cache[local_key] = local_shared
+            # Cache producers keep source-request order. Query readers see
+            # duplicate references to those same pages, never duplicate writes.
+            for name in ("key_cache", "index_cache", "index_scale", "compress_ratio"):
+                setattr(local_shared, name, getattr(shared, name))
+            for name in ("key_block_table", "index_block_table"):
+                table = getattr(shared, name)
+                setattr(local_shared, name, None if table is None else plan.expand_requests(table))
+            shared = local_shared
+            q_lens = list(plan.local_q_lens)
+            ctx_lens = pcp_runtime.local_context_lengths
+            if not ctx.pcp_local_queries:
+                ctx = replace(ctx, x=plan.shard(ctx.x), qr=plan.shard(ctx.qr), positions=plan.shard(ctx.positions))
+            cp_context = plan
         # Cache producers own the complete token stream. Query/indexer work
         # owns a contiguous query token interval, including decode graph rows.
         if cp_runtime is not None:
@@ -1686,7 +1739,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # 3) Indexer: Full/Reindex layers compute a fresh top-k; Reuse layers
         #    consume the tensor object their group source published.
         if mode.is_full or mode.is_reindex:
-            topk = self._run_indexer(layer, ctx, dsa, q_lens, ctx_lens, shared)
+            topk = self._run_indexer(layer, ctx, query_dsa, q_lens, ctx_lens, shared)
         elif mode.is_reuse:
             topk = shared.topk_idxs
             if topk is None and dsa.block_tables:
@@ -1700,7 +1753,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             topk = None
         layer._csa2_used_topk = topk
         # 4) Sparse attention over [window rows ; top-k compressed rows].
-        output = self._csa2_attention(q, kv, layer, dsa, q_lens, ctx_lens, topk, shared, cp_context)
+        output = self._csa2_attention(q, kv, layer, attention_dsa, q_lens, ctx_lens, topk, shared, cp_context)
         if defer_swa_write and layer_cache.swa is not None and swa_slot is not None:
             # Captured blocks keep fixed row counts; eager chunks may wrap
             # the ring and must select the latest write for each slot.
@@ -2838,7 +2891,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         ctx_lens: torch.Tensor,
         topk: torch.Tensor | None,
         shared: CSA2SharedRuntime,
-        cp_context: DsaCpContext | None = None,
+        cp_context: DsaCpContext | PrefillCpPlan | None = None,
     ) -> torch.Tensor:
         """Gather ``[window rows ; top-k compressed rows]`` and run the sink softmax.
 
@@ -2909,7 +2962,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         for seq, q_len in enumerate(q_lens):
             global_q_len = global_q_lens[seq]
             global_prev_ctx = global_ctx_lens[seq] - global_q_len
-            kv_seq = kv[global_token_offset : global_token_offset + global_q_len]
+            kv_offset = (
+                cp_context.global_query_offsets[seq] if isinstance(cp_context, PrefillCpPlan) else global_token_offset
+            )
+            kv_seq = kv[kv_offset : kv_offset + global_q_len]
             global_token_offset += global_q_len
             if q_len == 0:
                 continue

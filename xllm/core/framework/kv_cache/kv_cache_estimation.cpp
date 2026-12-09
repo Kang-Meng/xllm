@@ -501,8 +501,10 @@ Dsv4KVCacheEstimateCost estimate_dsv4_family_kv_cache_cost(
       }
     }
   }
-  cache_cost.swa_count = dsv4_swa_block_count(
-      model_args, options, cache_cost.token_unit_bytes > 0);
+  cache_cost.swa_count =
+      std::max(dsv4_swa_block_count(
+                   model_args, options, cache_cost.token_unit_bytes > 0),
+               options.min_swa_blocks);
   cache_cost.constant_swa_bytes =
       cache_cost.swa_count * cache_cost.swa_bytes_per_block;
   return cache_cost;
@@ -529,9 +531,13 @@ void init_dsv4_counts(const ModelArgs& model_args,
         util::is_deepseek_v4_model_type(options.draft_model_args->model_type()))
         << "DSV4 speculative kv cache estimation only supports DeepSeek V4 "
            "draft";
+    // The draft writes to physical SWA slots from the target's block table.
+    KVCacheEstimateOptions draft_options = *options.draft_options;
+    draft_options.min_swa_blocks =
+        std::max(draft_options.min_swa_blocks, cache_cost.swa_count);
     const Dsv4KVCacheEstimateCost draft_cost =
         estimate_dsv4_family_kv_cache_cost(*options.draft_model_args,
-                                           *options.draft_options);
+                                           draft_options);
     const int64_t constant_bytes =
         cache_cost.constant_swa_bytes + draft_cost.constant_swa_bytes;
     CHECK_GE(kv_cache_cap->cache_size_in_bytes(), constant_bytes)

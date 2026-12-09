@@ -248,3 +248,70 @@ def test_source_rows_are_dispatched_once_and_shared_expert_is_not_reduced(
         output = module._forward_eplv2(source if fc1 else hidden, _Norm(), layout if fc1 else None)
     assert len(calls) == 1
     torch.testing.assert_close(output, sp_shard(expected, layout) if fc1 else expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [0, 1, 5, 2051])
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("rank", range(2))
+@pytest.mark.parametrize("fused", [False, True])
+def test_cp_expert_dispatch_returns_only_owned_rows(
+    rows: int, native: bool, rank: int, fused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xllm.python.models import deepseek_v41 as v41
+
+    cfg = replace(_config(rank), tp_size=1, tp_rank=0, cp_size=2, cp_rank=rank)
+    _validate_eplv2(cfg, "ascend")
+    full = torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 3)
+    hidden = full[rank::2] if native else full
+    module = DeepseekV41W8A8MoE.__new__(DeepseekV41W8A8MoE)
+    nn.Module.__init__(module)
+    module.cfg = cfg
+    module.num_total_experts = 4
+    module._eplv2_ffn_combine_enabled = fused
+    for name in ("experts_w13", "experts_w2", "experts_w13_scale", "experts_w2_scale"):
+        setattr(module, name, None)
+    monkeypatch.setattr(v41, "get_current_prefill_cp_runtime", lambda: object() if native else None)
+    monkeypatch.setattr(module, "_w8a8_bias_topk", lambda h, norm: (h, h[:, :1], h[:, :1].int()))
+    monkeypatch.setattr(module, "_run_gated_shared_experts", lambda h: h)
+
+    def dispatch(h: torch.Tensor, *args: object, x_active_mask: torch.Tensor, **kwargs: object) -> torch.Tensor:
+        if native:
+            expected = hidden
+        else:
+            width = max(1, (rows + 1) // 2)
+            expected = full[rank * width : (rank + 1) * width]
+        torch.testing.assert_close(h[x_active_mask], expected)
+        return h * 2
+
+    monkeypatch.setattr(kernels, "ep_moe_w8a8_alltoall", dispatch, raising=False)
+    monkeypatch.setattr(distributed, "moe_ep_group", lambda device: object(), raising=False)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda value, **kwargs: value.fill_(max(1, (rows + 1) // 2)))
+    fused_rows = []
+
+    def fixed(
+        value: torch.Tensor,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        mask: torch.Tensor,
+        capacity: int,
+        use_ffn: bool,
+    ) -> torch.Tensor:
+        assert use_ffn and 0 < capacity <= 1024
+        fused_rows.append(capacity)
+        return value * 2
+
+    monkeypatch.setattr(module, "_fixed_expert_dispatch", fixed)
+
+    def gather(value: torch.Tensor, dim: int, size: int, group: str) -> torch.Tensor:
+        assert not native and (dim, size, group) == (0, 2, "cp")
+        width = value.shape[0]
+        torch.testing.assert_close(
+            value[: max(0, min(width, rows - rank * width))], full[rank * width : (rank + 1) * width] * 3
+        )
+        return full * 3
+
+    monkeypatch.setattr(distributed, "all_gather", gather, raising=False)
+    with forward_context(_context((rows, 0), (0, 1))):
+        torch.testing.assert_close(module._forward_cp_experts(hidden, None), hidden * 3)
+    if fused:
+        assert sum(fused_rows) == max(1, (rows + 1) // 2)

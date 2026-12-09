@@ -682,7 +682,7 @@ void HierarchyBlockManagerPool::deallocate(Sequence* sequence) {
 
 void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const int32_t dp_rank = sequence->dp_rank();
-  auto* host_manager = host_block_managers_[dp_rank].get();
+  auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
 
   const KVCacheState& hbm_state = sequence->kv_state();
@@ -801,7 +801,7 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
 
   auto* composite = block_managers_[dp_rank].get();
   KVCacheState& host_state = sequence->host_kv_state();
-  auto* host_manager = host_block_managers_[dp_rank].get();
+  auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
 
   collect_offload_pairs(sequence);
@@ -828,7 +828,7 @@ bool HierarchyBlockManagerPool::allocate(Sequence* sequence,
 void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
     Sequence* sequence) {
   const int32_t dp_rank = sequence->dp_rank();
-  const auto* host_manager = host_block_managers_[dp_rank].get();
+  const auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
   KVCacheState& host_state = sequence->host_kv_state();
   KVCacheState& hbm_state = sequence->kv_state();
@@ -933,6 +933,36 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
   hbm_state.set_kv_cache_tokens_num(host_cached_tokens);
 }
 
+CompositeBlockManager* HierarchyBlockManagerPool::host_manager_for_dp(
+    size_t rank) const {
+  // Each DP entry resolves to the Host owner selected by the engine.
+  if (rank >= host_block_managers_.size()) {
+    return nullptr;
+  }
+  return host_block_managers_[rank].get();
+}
+
+std::vector<PrefixCacheHit> HierarchyBlockManagerPool::prefix_hit_tokens_per_dp(
+    const Sequence& sequence,
+    const std::vector<size_t>& ranks) const {
+  CompositeBlockManager::PrefixHashCache hashes;
+  auto hits =
+      BlockManagerPool::prefix_hit_tokens_per_dp(sequence, ranks, hashes);
+  if (!options_.enable_disagg_pd() || options_.instance_is_decode() ||
+      !options_.enable_prefix_cache()) {
+    return hits;
+  }
+
+  for (size_t i = 0; i < ranks.size(); ++i) {
+    const size_t rank = ranks[i];
+    const CompositeBlockManager* host_manager = host_manager_for_dp(rank);
+    if (host_manager != nullptr) {
+      hits[i].host_tokens = host_manager->prefix_hit_tokens(sequence, hashes);
+    }
+  }
+  return hits;
+}
+
 void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
   CHECK(sequence != nullptr);
   if (!should_probe_prefix_cache(sequence)) {
@@ -948,7 +978,7 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
 
   KVCacheState& host_state = sequence->host_kv_state();
   if (!host_state.prefix_cache_matched()) {
-    auto* host_manager = host_block_managers_[dp_rank].get();
+    auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
     CHECK(host_manager);
     host_manager->allocate_shared_for_sequence(sequence, host_state);
     host_state.set_prefix_cache_matched();
@@ -982,7 +1012,7 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
 
 BlockManager* HierarchyBlockManagerPool::leaf_of(BlockType type,
                                                  int32_t dp_rank) const {
-  const auto* host_manager = host_block_managers_[dp_rank].get();
+  const auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
   const auto& leaves = host_manager->leaf_entries();
   const auto leaf = leaves.find(type);
@@ -1008,7 +1038,7 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
       << "Mooncake prefetch admission requires an empty Sequence state.";
 
   const int32_t dp_rank = BlockManagerPool::get_dp_rank(sequence);
-  auto* host_manager = host_block_managers_[dp_rank].get();
+  auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
   if (!host_manager->prefix_cache_enabled()) {
     done(std::move(request));
@@ -1096,8 +1126,10 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
                              summary);
       }
     }
-    finalize_prefetch(
-        sequence, host_block_managers_[dp_rank].get(), final_tokens, publish);
+    finalize_prefetch(sequence,
+                      host_manager_for_dp(static_cast<size_t>(dp_rank)),
+                      final_tokens,
+                      publish);
     done(std::move(request));
     const size_t previous =
         prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);

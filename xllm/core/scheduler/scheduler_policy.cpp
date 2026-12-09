@@ -16,11 +16,13 @@ limitations under the License.
 #include "scheduler/scheduler_policy.h"
 
 #include <absl/time/clock.h>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 #include "async_response_processor.h"
@@ -429,7 +431,7 @@ int32_t SchedulerPolicy::choose_prefill_dp_rank(
           sequence, candidates);
       for (size_t index = 0; index < candidates.size(); ++index) {
         const size_t rank = candidates[index];
-        const size_t hit = index < hits.size() ? hits[index] : 0;
+        const size_t hit = index < hits.size() ? hits[index].device_tokens : 0;
         if (hit > best_hit ||
             (hit > 0 && hit == best_hit && dp_load[rank] < hit_load)) {
           best_hit = hit;
@@ -714,6 +716,10 @@ void SchedulerPolicy::schedule_prefill_from_queue(
   bool budget_exhausted = false;
   bool blocks_exhausted = false;
   std::vector<std::shared_ptr<Request>> skipped;
+  const bool use_pd_prefill_routing =
+      options_.enable_disagg_pd() && options_.dp_size() > 1 &&
+      options_.instance_role() == InstanceRole::PREFILL &&
+      util::is_deepseek_v41_model_type(state.model_args.model_type());
 
   while (!queue->empty() && budget.remaining_seq_budget > 0 &&
          budget.remaining_token_budget > 0 &&
@@ -736,7 +742,8 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     const bool check_footprint =
         batch_mode_.enable_chunked_prefill &&
         request->sequences()[0]->kv_state().kv_cache_tokens_num() == 0;
-    if (!bind_prefill_dp(request,
+    if (!use_pd_prefill_routing &&
+        !bind_prefill_dp(request,
                          state,
                          check_footprint ? reserved_full_footprint
                                          : std::vector<size_t>{})) {
@@ -758,9 +765,10 @@ void SchedulerPolicy::schedule_prefill_from_queue(
 
     // Full-footprint admission (fresh requests only): check that the system
     // has enough capacity for this request's full KV plus all already-reserved
-    // blocks. In-flight chunked requests are always allowed to continue.
-    if (batch_mode_.enable_chunked_prefill &&
-        request->sequences()[0]->kv_state().kv_cache_tokens_num() == 0) {
+    // blocks. In-flight chunked requests retain their assigned DP group.
+    // Fresh PD prefill requests also need a rank for non-chunked routing.
+    if (check_footprint || (use_pd_prefill_routing && num_sequences == 1 &&
+                            !request->sequences()[0]->has_any_blocks())) {
       const size_t block_size =
           static_cast<size_t>(state.kv_cache_manager->block_size());
       const size_t total_blocks =
@@ -773,13 +781,78 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       Sequence* sequence = request->sequences()[0].get();
       int32_t dp_rank = sequence->dp_rank();
       if (!sequence->has_any_blocks() && !sequence->dp_rank_pinned() &&
-          (!supports_load_aware_routing(state) ||
+          (use_pd_prefill_routing || !supports_load_aware_routing(state) ||
            request->sequences().size() != 1 || request->check_beam_search() ||
            request->best_of() != 1 || dp_rank < 0)) {
         dp_rank = state.kv_cache_manager->select_dp_rank();
+        const bool needs_budget_fallback =
+            use_pd_prefill_routing && !budget.dp_group_token_caps.empty() &&
+            budget.dp_group_token_used[dp_rank] >=
+                budget.dp_group_token_caps[dp_rank];
+        const bool use_prefix_affinity =
+            use_pd_prefill_routing && state.enable_prefix_cache &&
+            num_sequences == 1 && !request->check_beam_search() &&
+            request->best_of() == 1;
+        const auto available =
+            needs_budget_fallback || use_prefix_affinity
+                ? state.kv_cache_manager->num_available_blocks()
+                : std::vector<size_t>{};
+        if (needs_budget_fallback) {
+          size_t best_available = 0;
+          for (size_t rank = 0; rank < reserved_full_footprint.size(); ++rank) {
+            if (budget.dp_group_token_used[rank] <
+                    budget.dp_group_token_caps[rank] &&
+                reserved_full_footprint[rank] + full_footprint <=
+                    total_blocks &&
+                available[rank] > best_available) {
+              dp_rank = static_cast<int32_t>(rank);
+              best_available = available[rank];
+            }
+          }
+        }
+        if (use_prefix_affinity) {
+          std::vector<size_t> candidates;
+          candidates.reserve(reserved_full_footprint.size());
+          for (size_t rank = 0; rank < reserved_full_footprint.size(); ++rank) {
+            const bool has_budget = budget.dp_group_token_caps.empty() ||
+                                    budget.dp_group_token_used[rank] <
+                                        budget.dp_group_token_caps[rank];
+            if (has_budget && available[rank] > 0 &&
+                reserved_full_footprint[rank] + full_footprint <=
+                    total_blocks) {
+              candidates.push_back(rank);
+            }
+          }
+          const auto hits = state.kv_cache_manager->prefix_hit_tokens_per_dp(
+              *sequence, candidates);
+          const double min_hit =
+              sequence->num_tokens() *
+              SchedulerConfig::get_instance().dp_cache_threshold();
+          std::tuple<bool, size_t, size_t, size_t> best_score{};
+          for (size_t i = 0; i < hits.size(); ++i) {
+            const auto& hit = hits[i];
+            const size_t total_hit =
+                std::max(hit.device_tokens, hit.host_tokens);
+            if (total_hit <= min_hit) {
+              continue;
+            }
+            // A sufficient device hit can be reused without a Host restore.
+            const bool has_device_hit = hit.device_tokens > min_hit;
+            const auto score =
+                std::make_tuple(has_device_hit,
+                                has_device_hit ? hit.device_tokens : total_hit,
+                                hit.device_tokens,
+                                available[candidates[i]]);
+            if (score > best_score) {
+              best_score = score;
+              dp_rank = static_cast<int32_t>(candidates[i]);
+            }
+          }
+        }
         sequence->set_dp_rank(dp_rank);
       }
-      if (reserved_full_footprint[dp_rank] + full_footprint > total_blocks) {
+      if (check_footprint &&
+          reserved_full_footprint[dp_rank] + full_footprint > total_blocks) {
         blocks_exhausted = true;
         break;
       }
@@ -924,6 +997,13 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     state.running_requests.emplace_back(request);
     mark_dp_running(request, state);
     request->record_num_prefix_cache_tokens();
+    if (VLOG_IS_ON(1) && check_footprint && state.enable_prefix_cache &&
+        use_pd_prefill_routing) {
+      const auto& sequence = *request->sequences().front();
+      VLOG(1) << "PD prefill prefix request_id=" << request->request_id()
+              << ", selected_rank=" << sequence.dp_rank()
+              << ", mounted_tokens=" << request->num_prefix_cache_tokens();
+    }
     state.running_sequences.insert(state.running_sequences.end(),
                                    prefill_sequences.begin(),
                                    prefill_sequences.end());

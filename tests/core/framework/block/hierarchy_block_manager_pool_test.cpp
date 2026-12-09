@@ -1317,7 +1317,7 @@ TEST(HierarchyBlockManagerPoolTest, D2hUsesSequenceDpRank) {
 
 TEST(HierarchyBlockManagerPoolTest, ReusesHostPrefixAcrossNonAdjacentLocalDps) {
   auto options = make_flat_kv_options();
-  options.kv_block_size(32).enable_kvcache_store(true);
+  options.kv_block_size(32).enable_disagg_pd(true).enable_kvcache_store(true);
   FakePrefetchEngine engine(2);
   options.host_owner_by_dp({0, 1, 0});
   HierarchyBlockManagerPool pool(options.dp_size(3), &engine);
@@ -1329,6 +1329,11 @@ TEST(HierarchyBlockManagerPoolTest, ReusesHostPrefixAcrossNonAdjacentLocalDps) {
 
   auto request = make_test_request(tokens);
   Sequence* sequence = request->sequences().front().get();
+  const auto hits = pool.prefix_hit_tokens_per_dp(*sequence, {0, 1, 2});
+  ASSERT_EQ(hits.size(), 3u);
+  EXPECT_EQ(hits[0].host_tokens, 128u);
+  EXPECT_EQ(hits[1].host_tokens, 0u);
+  EXPECT_EQ(hits[2].host_tokens, 128u);
   sequence->set_dp_rank(2);
   bool completed = false;
   pool.prefetch_from_storage(

@@ -111,9 +111,11 @@ std::vector<Block> PrefixCache::match_prefix_blocks(
                 existed_shared_blocks.begin() + start_block);
 
   DNodeList node_list;
+  std::vector<Node*> matched_nodes;
   [[maybe_unused]] size_t keep = start_block;
   [[maybe_unused]] size_t valid_hits = start_block;
   if constexpr (allow_sparse_hits) {
+    matched_nodes.resize(n_blocks, nullptr);
     valid_hits = std::count_if(blocks.begin(),
                                blocks.end(),
                                [](const Block& b) { return b.is_valid(); });
@@ -131,11 +133,13 @@ std::vector<Block> PrefixCache::match_prefix_blocks(
       release_evictable_slot();
     }
     blocks.emplace_back(node->block);
-    lru_lst_.remove_node(node);
-    node_list.push_front(node);
     if constexpr (allow_sparse_hits) {
       keep = blocks.size();
+      matched_nodes[keep - 1] = node;
       ++valid_hits;
+    } else {
+      lru_lst_.remove_node(node);
+      node_list.push_front(node);
     }
     return true;
   };
@@ -168,6 +172,24 @@ std::vector<Block> PrefixCache::match_prefix_blocks(
   }
   if constexpr (allow_sparse_hits) {
     blocks.resize(keep);
+    const size_t tail = std::max<size_t>(1, options_.tail_block_num());
+    size_t end = keep;
+    size_t contiguous = 0;
+    for (size_t i = keep; i > 0; --i) {
+      if (!blocks[i - 1].is_valid()) {
+        end = i - 1;
+        contiguous = 0;
+        continue;
+      }
+      if (++contiguous == std::min(end, tail)) {
+        for (size_t j = end - contiguous; j < end; ++j) {
+          if (matched_nodes[j] != nullptr) {
+            lru_lst_.move_back(matched_nodes[j]);
+          }
+        }
+        break;
+      }
+    }
     matched_blocks_.fetch_add(valid_hits);
   } else {
     matched_blocks_.fetch_add(blocks.size());

@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/block/block_manager_impl.h"
+#include "framework/prefix_cache/linear_state_prefix_cache.h"
 #include "util/hash_util.h"
 
 namespace xllm {
@@ -186,6 +187,36 @@ TEST(PrefixCacheTest, EvictOperation) {
   EXPECT_TRUE(cache.allocate_shared(tokens).empty());
   pressure.clear();
   EXPECT_EQ(cache.num_free_blocks(), cache.num_total_blocks());
+}
+
+TEST(PrefixCacheTest, SparseMatchPromotesOnlyTheDeepestCompleteWindow) {
+  constexpr size_t kBlockSize = 4;
+  BlockManagerImpl manager(cache_options(6, kBlockSize));
+  PrefixCache::Options options;
+  options.block_size(kBlockSize).tail_block_num(2);
+  LinearStatePrefixCache cache(options);
+  const std::vector<int32_t> tokens = make_tokens(6 * kBlockSize);
+  std::vector<XXH3Key> hashes;
+  extend_prefix_hashes(MMData(), tokens, kBlockSize, hashes);
+
+  auto blocks = manager.allocate(5);
+  ASSERT_EQ(blocks.size(), 5u);
+  blocks.insert(blocks.begin() + 4, Block{});
+  cache.insert(tokens, blocks);
+  blocks.clear();
+  {
+    const auto matches = cache.match(tokens, {}, MMData(), hashes);
+    ASSERT_EQ(matches.size(), 6u);
+    EXPECT_FALSE(matches[4].is_valid());
+    EXPECT_TRUE(matches[5].is_valid());
+  }
+  ASSERT_EQ(cache.evict(3), 3u);
+  const auto matches = cache.match(tokens);
+  ASSERT_EQ(matches.size(), 4u);
+  EXPECT_FALSE(matches[0].is_valid());
+  EXPECT_FALSE(matches[1].is_valid());
+  EXPECT_TRUE(matches[2].is_valid());
+  EXPECT_TRUE(matches[3].is_valid());
 }
 
 TEST(PrefixCacheTest, PrecomputedHashMatchesComputedMatch) {

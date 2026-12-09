@@ -544,20 +544,22 @@ TEST(CacheLayoutBuilderTest, SharedKvCountMatchesActualDraftAllocation) {
     estimate.cache_size_in_bytes = 4 * 1024 * 1024;
     estimate.max_seqs_per_batch = 2;
     estimate.max_tokens_per_batch = 256;
-    const KVCacheEstimateOptions draft_estimate = estimate;
+    KVCacheEstimateOptions draft_estimate = estimate;
     estimate.draft_model_args = &draft_args;
     estimate.draft_options = &draft_estimate;
     const KVCacheCapacity target =
         estimate_kv_cache_capacity(target_args, estimate);
     const KVCacheCapacity original_draft =
         estimate_kv_cache_capacity(draft_args, draft_estimate);
-    KVCacheCapacity draft = original_draft;
-    draft.n_blocks() = target.n_blocks();
+    ASSERT_LT(original_draft.swa_count(), target.swa_count());
+    draft_estimate.min_swa_blocks = target.swa_count();
+    KVCacheCapacity draft =
+        estimate_kv_cache_capacity(draft_args, draft_estimate);
+    draft.n_blocks(target.n_blocks());
     ASSERT_GT(target.n_blocks(), 1);
     EXPECT_EQ(draft.n_blocks(), target.n_blocks());
     EXPECT_EQ(draft.has_kv_cache(), draft_has_kv);
-    EXPECT_EQ(draft.swa_count(), original_draft.swa_count());
-    EXPECT_NE(target.swa_count(), draft.swa_count());
+    EXPECT_EQ(draft.swa_count(), target.swa_count());
     int64_t allocated_bytes = 0;
     int64_t block_bytes = 0;
     auto allocate = [&](const KVCacheCapacity& capacity,

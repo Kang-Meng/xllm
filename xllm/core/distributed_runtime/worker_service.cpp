@@ -542,18 +542,21 @@ void WorkerService::AllocateKVCache(
     const proto::AllocateKVCacheRequest* request,
     proto::AllocateKVCacheResponse* response,
     ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  CacheBlockCounts hbm;
-  if (!cache_block_counts_from_proto(request->hbm(), &hbm) || hbm.empty()) {
-    response->set_ok(false);
-    return;
-  }
-  const CacheAllocation allocation = worker_->allocate_kv_cache(hbm);
-  response->set_ok(allocation.ok);
-  if (allocation.ok) {
-    cache_block_counts_to_proto(allocation.hbm, response->mutable_hbm());
-    cache_block_counts_to_proto(allocation.host, response->mutable_host());
-  }
+  // KV transfer initialization needs the native worker thread stack.
+  threadpool_->schedule([this, request, response, done]() {
+    brpc::ClosureGuard done_guard(done);
+    CacheBlockCounts hbm;
+    if (!cache_block_counts_from_proto(request->hbm(), &hbm) || hbm.empty()) {
+      response->set_ok(false);
+      return;
+    }
+    const CacheAllocation allocation = worker_->allocate_kv_cache(hbm);
+    response->set_ok(allocation.ok);
+    if (allocation.ok) {
+      cache_block_counts_to_proto(allocation.hbm, response->mutable_hbm());
+      cache_block_counts_to_proto(allocation.host, response->mutable_host());
+    }
+  });
 }
 
 void WorkerService::SetSpeculativeValidateTimePredictor(

@@ -87,6 +87,9 @@ void BlockManagerImpl::init_prefix_cache() {
   prefix_cache_options.block_size(block_size_)
       .num_lookahead_tokens(options_.num_lookahead_tokens())
       .block_type(options_.block_type());
+  if (block_type() == BlockType::SWA) {
+    prefix_cache_options.tail_block_num(options_.swa_blocks_per_seq());
+  }
   prefix_cache_ = create_prefix_cache(prefix_cache_options);
 }
 

@@ -42,7 +42,7 @@ from xllm.python.models.deepseek_v41 import DeepseekV41SharedMLP
 
 _LIMIT = 10.0
 _HIDDEN = 8
-_INTER = 8
+_INTER = 32
 # ON/OFF numeric relationship. Both paths feed the SAME INT8 down projection
 # (per-token dynamic quant of the activation); the only difference is the value
 # being quantized: OFF narrows the gate-up GEMM output and the activation to
@@ -546,3 +546,12 @@ def test_guard_falls_back_to_eager(
 
     assert w8a8.dequant_calls == []
     assert torch.equal(out, shared(hidden))
+
+
+def test_grouped_activation_rejects_moe_tp16_width() -> None:
+    """2304/16 shared channels produce a 288-wide gate-up, rejected by CANN."""
+    shared = _make_mlp()
+    shared.gate_up_proj.out_features = 288
+    shared.gate_up_proj.weight_scale = torch.ones(288, dtype=torch.float32)
+    shared.down_proj.in_features = 144
+    assert not v41._fused_shared_act_grouped_supported(shared)

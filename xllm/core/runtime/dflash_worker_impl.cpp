@@ -106,7 +106,13 @@ DraftWorkerConfig resolve_draft_worker_config(
     bool enable_dflash_xfia) {
   DraftWorkerConfig config{target_parallel_args,
                            draft_options(options, enable_dflash_xfia)};
-  if (Platform::uses_cp_independent_tp_for_block_diffusion_draft()) {
+  const bool npu_v41_dspark_cp_independent =
+      Platform::is_npu() && target_parallel_args.cp_size() > 1 &&
+      SpeculativeConfig::is_dspark_algorithm(options.speculative_algorithm()) &&
+      util::is_deepseek_v41_family_model_type(
+          util::get_model_type(options.model_path(), options.backend()));
+  if (Platform::uses_cp_independent_tp_for_block_diffusion_draft() ||
+      npu_v41_dspark_cp_independent) {
     if (target_parallel_args.cp_size() > 1) {
       config.parallel_args =
           parallel_state::get_cp_independent_tp_parallel_args(

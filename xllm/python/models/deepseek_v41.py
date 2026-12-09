@@ -63,6 +63,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from itertools import accumulate
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
 
 import torch
@@ -92,6 +93,10 @@ from xllm.python.model_executor.forward_context import (
     in_acl_graph,
     record_layer_event,
     wait_for_layer_load,
+)
+from xllm.python.model_executor.prefill_cp import (
+    get_current_prefill_cp_runtime,
+    prepare_prefill_cp_runtime,
 )
 from xllm.python.model_executor.runners.base import GraphInputPreparation
 from xllm.python.model_loader.module_loaders import (
@@ -793,7 +798,7 @@ def _fused_shared_act_grouped_supported(shared: nn.Module) -> bool:
     # projection consumes -- because ``[1, 2H]`` means one scale row per gate|up
     # pair. A merely even (or non-empty) length would pass a parity check and only
     # be rejected by the operator's shape check on device.
-    return weight_scale.numel() == gate_up_width == 2 * down_in
+    return weight_scale.numel() == gate_up_width == 2 * down_in and gate_up_width % 64 == 0
 
 
 def _fused_shared_act_supported(x: torch.Tensor, shared: nn.Module, limit: float) -> bool:
@@ -1532,7 +1537,7 @@ class DeepseekV41Attention(Attention):
     ) -> None:
         tp = cfg.tp_size
         if cfg.enable_dsa_cp and cfg.cp_size > 1:
-            # V4.1's separate PCP path is also unsupported by Model.forward.
+            # TP-based DSA CP and independent PCP have different query owners.
             raise ValueError("enable_dsa_cp cannot be combined with cp_size > 1")
         self.enable_dsa_cp = cfg.enable_dsa_cp and tp > 1
         if self.enable_dsa_cp and cfg.n_heads % tp:
@@ -1676,6 +1681,7 @@ class DeepseekV41Attention(Attention):
         if not callable(execute_csa2):
             raise RuntimeError("DeepSeek-V4.1 requires the CSA2 attention backend")
         num_tokens = hidden.size(0)
+        pcp_runtime = get_current_prefill_cp_runtime()
         cp_context = None
         query_positions = positions
         # Captured decode has one query per request row. Keep heads sharded
@@ -1698,7 +1704,10 @@ class DeepseekV41Attention(Attention):
         # quant; saves 40 dynamic_quant calls per prefill step, each over
         # [tokens, hidden]).
         kv_stream = None
-        if (
+        if pcp_runtime is not None and num_tokens == 0:
+            q_a = hidden.new_empty((0, self.cfg.q_lora_rank))
+            kv = hidden.new_empty((0, self.head_dim))
+        elif (
             isinstance(self.q_a_proj, W8A8DynamicLinear)
             and isinstance(self.kv_proj, W8A8DynamicLinear)
             and _merged_attn_quant_supported(hidden)
@@ -1741,12 +1750,17 @@ class DeepseekV41Attention(Attention):
             kv.record_stream(current_stream)
         # RoPE's gathered rows are shared by Q and KV on the caller stream.
         kv = apply_interleaved_rope(kv, positions, cos_sin_cache)
+        if pcp_runtime is not None:
+            # Query/head ownership stays local. SWA needs the complete current
+            # chunk in source-request order before any ring slots are updated.
+            kv = pcp_runtime.plan.restore(kv)
         self._csa2_ctx = Csa2LayerContext(
             x=hidden,
             qr=qr,
             positions=positions,
             cos_sin_cache=cos_sin_cache,
             qr_scale=qr_scale,
+            pcp_local_queries=pcp_runtime is not None,
             attn_sink=(
                 self.attn_sink.narrow(0, self.cfg.tp_rank * query_heads, query_heads)
                 if head_parallel
@@ -1766,8 +1780,13 @@ class DeepseekV41Attention(Attention):
             # tokens/local heads before the output projection selects FC1's
             # token owners; MoE and EPLv2 never consume the CP query layout.
             attn_out = cp_context.restore_tp_heads(attn_out)
+        if pcp_runtime is not None and num_tokens == 0:
+            # The rank participated in every cache-production collective.
+            # Do not send zero-row inputs into quantized output kernels.
+            return hidden.new_empty((0, self.cfg.hidden_size))
         # O path: grouped LoRA projection (model.py:783-789).
-        out = attn_out.view(num_tokens, self.n_local_groups, -1)
+        group_width = attn_out.size(1) * attn_out.size(2) // self.n_local_groups
+        out = attn_out.view(num_tokens, self.n_local_groups, group_width)
         if self._o_a_bmm_weight_prepared and num_tokens > 0:
             o_low = kernels.batch_matmul_transpose(out, self.o_a_proj.weight)
         elif self._o_a_bmm_weight_prepared:
@@ -1775,7 +1794,7 @@ class DeepseekV41Attention(Attention):
         else:
             wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
             o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
-        projection_input = o_low.reshape(num_tokens, -1)
+        projection_input = o_low.reshape(num_tokens, self.n_local_groups * self.o_lora_rank)
         if sp_metadata is not None:
             return sp_row_parallel_projection(self.o_b_proj, projection_input, sp_metadata)
         o = self.o_b_proj(projection_input)
@@ -2339,6 +2358,8 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         whole ``moe_ep`` group.
         """
         if self.cfg.expert_parallel_degree == 2 and _eplv2_prefill_step(self.cfg):
+            if self.cfg.cp_size > 1:
+                return self._forward_cp_experts(hidden, post_norm)
             return self._forward_eplv2(hidden, post_norm, sp_metadata)
         if sp_metadata is not None:
             if self.enable_fused_mc2 and in_acl_graph() and self._mc2_guard_reason(hidden) is None:
@@ -2362,6 +2383,149 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             else:
                 _log_moe_mc2_fallback(reason, self.enable_fused_mc2)
         return super().forward(hidden, input_ids, post_norm)
+
+    def _bounded_ffn_dispatch(
+        self,
+        normalized: torch.Tensor,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        mask: torch.Tensor,
+        dispatch_rows: int,
+    ) -> torch.Tensor:
+        # This fused kernel reserves workspace proportional to source extent
+        # on every expert peer. All peers submit the same number of tiles.
+        pieces = []
+        for start in range(0, dispatch_rows, 1024):
+            stop = min(start + 1024, dispatch_rows)
+            piece = self._fixed_expert_dispatch(
+                normalized[start:stop],
+                indices[start:stop],
+                weights[start:stop],
+                mask[start:stop],
+                stop - start,
+                True,
+            )
+            pieces.append(piece)
+        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
+
+    def _fixed_expert_dispatch(
+        self,
+        normalized: torch.Tensor,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        mask: torch.Tensor,
+        dispatch_rows: int,
+        use_ffn_combine: bool,
+    ) -> torch.Tensor:
+        # Fixed-capacity dispatch requires identical source extents on
+        # every EP peer. Idle DP replicas retain a false-masked dummy row.
+        padding = dispatch_rows - normalized.shape[0]
+        dispatch_hidden = F.pad(normalized, (0, 0, 0, padding)) if padding else normalized
+        dispatch_indices = F.pad(indices, (0, 0, 0, padding)) if padding else indices
+        dispatch_weights = F.pad(weights, (0, 0, 0, padding)) if padding else weights
+        dispatch_mask = F.pad(mask, (0, padding)) if padding else mask
+        if use_ffn_combine:
+            from xllm.python import distributed as _distributed
+
+            group = _distributed.moe_ep_comm_name(normalized.device)
+            if group is None:
+                raise RuntimeError("DispatchFFNCombine requires the native EP communicator")
+            routed = kernels.dispatch_ffn_combine(
+                dispatch_hidden.contiguous(),
+                dispatch_indices,
+                dispatch_weights.float(),
+                self.experts_w13,
+                self.experts_w2,
+                self.ffn_combine_w13_scale,
+                self.ffn_combine_w2_scale,
+                dispatch_mask,
+                group,
+                dispatch_rows * self.topk * self.cfg.ep_size,
+                self.cfg.swiglu_limit,
+            )
+        else:
+            routed = kernels.mega_moe(
+                self.mega_moe_context,
+                dispatch_hidden.contiguous(),
+                dispatch_indices,
+                dispatch_weights.float(),
+                self.experts_w13,
+                self.experts_w2,
+                self.mega_moe_w13_scale,
+                self.mega_moe_w2_scale,
+                self.num_total_experts,
+                self.cfg.ep_size,
+                self._mega_moe_ccl_buffer_size,
+                self._mega_moe_num_max_tokens_per_rank,
+                x_active_mask=dispatch_mask,
+                swiglu_limit=self.cfg.swiglu_limit,
+            )
+        return routed[: normalized.shape[0]]
+
+    def _forward_cp_experts(self, hidden: torch.Tensor, post_norm: nn.Module | None) -> torch.Tensor:
+        """Route CP-owned rows to their experts, including uneven and empty owners."""
+        from xllm.python import distributed
+
+        cfg = self.cfg
+        metadata = get_forward_context().metadata
+        runtime = get_current_prefill_cp_runtime()
+        # SWA suffix replay works on replicated rows. Partition them in CP
+        # order and restore them after dispatch; native PCP already owns rows.
+        full_rows = hidden.shape[0]
+        if runtime is None:
+            layout = SpMetadata.from_execution_rows(full_rows, cfg.cp_size, cfg.cp_rank)
+            hidden = sp_shard(hidden, layout)
+            active = layout.valid_rows
+        else:
+            active = hidden.shape[0]
+            if not active:
+                hidden = hidden.new_zeros((1, hidden.shape[-1]))
+        if not metadata.raw_dp_execution_token_counts[cfg.dp_rank]:
+            active = 0
+        normalized, weights, indices = self._w8a8_bias_topk(hidden, post_norm)
+        mask = torch.arange(hidden.shape[0], device=hidden.device) < active
+        if self._eplv2_ffn_combine_enabled:
+            # PCP head/tail ownership can differ between requests and DP ranks.
+            # All layers in a forward reuse the same global source extent.
+            cache = get_forward_context().layer_shared_cache
+            key = ("cp_ffn_dispatch_rows", id(metadata), cfg.cp_size, cfg.ep_size)
+            if key not in cache:
+                group = distributed.moe_ep_group(hidden.device)
+                if group is None:
+                    raise RuntimeError("PCP fused experts require the native EP group")
+                extent = torch.tensor([hidden.shape[0]], dtype=torch.int32, device=hidden.device)
+                torch.distributed.all_reduce(extent, op=torch.distributed.ReduceOp.MAX, group=group)
+                cache[key] = int(extent.item())
+            routed = self._bounded_ffn_dispatch(normalized, indices.int(), weights, mask, cache[key])
+        else:
+            routed = kernels.ep_moe_w8a8_alltoall(
+                normalized,
+                weights,
+                indices.to(torch.int32),
+                self.experts_w13,
+                self.experts_w2,
+                self.experts_w13_scale,
+                self.experts_w2_scale,
+                ep_size=cfg.ep_size,
+                ep_rank=cfg.ep_rank,
+                num_experts=self.num_total_experts,
+                x_active_mask=mask,
+                swiglu_limit=cfg.swiglu_limit,
+                swiglu_mode=1,
+            )
+        if not getattr(self, "_cp_dispatch_logged", False):
+            logger.info(
+                "EPLV2_PCP_ACTIVE ep_rank=%d cp_rank=%d source_rows=%d backend=%s",
+                cfg.ep_rank,
+                cfg.cp_rank,
+                hidden.shape[0],
+                "dispatch_ffn_combine" if self._eplv2_ffn_combine_enabled else "alltoallv",
+            )
+            self._cp_dispatch_logged = True
+        output = (routed + self._run_gated_shared_experts(normalized)).masked_fill(~mask[:, None], 0)
+        if runtime is None:
+            return distributed.all_gather(output, 0, cfg.cp_size, "cp")[:full_rows]
+        return output[:full_rows]
 
     def _forward_flashcomm1(
         self,
@@ -2493,50 +2657,7 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         use_mega_moe = self._eplv2_mega_moe_enabled and dispatch_rows <= self._mega_moe_num_max_tokens_per_rank
         use_ffn_combine = self._eplv2_ffn_combine_enabled
         if use_mega_moe or use_ffn_combine:
-            # Fixed-capacity dispatch requires identical source extents on
-            # every EP peer. Idle DP replicas retain a false-masked dummy row.
-            padding = dispatch_rows - normalized.shape[0]
-            dispatch_hidden = F.pad(normalized, (0, 0, 0, padding)) if padding else normalized
-            dispatch_indices = F.pad(indices, (0, 0, 0, padding)) if padding else indices
-            dispatch_weights = F.pad(weights, (0, 0, 0, padding)) if padding else weights
-            dispatch_mask = F.pad(mask, (0, padding)) if padding else mask
-            if use_ffn_combine:
-                from xllm.python import distributed as _distributed
-
-                group = _distributed.moe_ep_comm_name(hidden.device)
-                if group is None:
-                    raise RuntimeError("DispatchFFNCombine requires the native EP communicator")
-                routed = kernels.dispatch_ffn_combine(
-                    dispatch_hidden.contiguous(),
-                    dispatch_indices,
-                    dispatch_weights.float(),
-                    self.experts_w13,
-                    self.experts_w2,
-                    self.ffn_combine_w13_scale,
-                    self.ffn_combine_w2_scale,
-                    dispatch_mask,
-                    group,
-                    dispatch_rows * self.topk * self.cfg.ep_size,
-                    self.cfg.swiglu_limit,
-                )
-            else:
-                routed = kernels.mega_moe(
-                    self.mega_moe_context,
-                    dispatch_hidden.contiguous(),
-                    dispatch_indices,
-                    dispatch_weights.float(),
-                    self.experts_w13,
-                    self.experts_w2,
-                    self.mega_moe_w13_scale,
-                    self.mega_moe_w2_scale,
-                    self.num_total_experts,
-                    self.cfg.ep_size,
-                    self._mega_moe_ccl_buffer_size,
-                    self._mega_moe_num_max_tokens_per_rank,
-                    x_active_mask=dispatch_mask,
-                    swiglu_limit=self.cfg.swiglu_limit,
-                )
-            routed = routed[: normalized.shape[0]]
+            routed = self._fixed_expert_dispatch(normalized, indices, weights, mask, dispatch_rows, use_ffn_combine)
         else:
             routed = kernels.ep_moe_w8a8_alltoall(
                 normalized,
@@ -2988,15 +3109,40 @@ class DeepseekV41DecoderLayer(nn.Module):
         # the rows were staged by the pre-graph host pass and only the gate
         # mask is computed in-graph (engram.embed(None) reads the staged rows).
         if self.engram is not None and (engram_hashes is not None or engram_mask is not None):
+            pcp_runtime = get_current_prefill_cp_runtime()
+            local_engram = (
+                pcp_runtime is not None and self.engram.embed_tokens.tp_size == 1 and engram_hashes is not None
+            )
+            if pcp_runtime is not None and not local_engram:
+                hidden = pcp_runtime.plan.restore(hidden)
             if sp_metadata is not None:
                 hidden = sp_all_gather(hidden, sp_metadata)
-            hidden = self.engram(
-                hidden,
-                None if engram_hashes is None else engram_hashes[:, self.engram.layer_hash_index],
-                engram_mask,
-            )
+            if not local_engram or hidden.shape[0]:
+                hidden = self.engram(
+                    hidden,
+                    None if engram_hashes is None else engram_hashes[:, self.engram.layer_hash_index],
+                    engram_mask,
+                    use_fused_gate=pcp_runtime is not None,
+                )
             if sp_metadata is not None:
                 hidden = sp_shard(hidden, sp_metadata)
+            if pcp_runtime is not None and not local_engram:
+                hidden = pcp_runtime.plan.shard(hidden)
+        if hidden.size(0) == 0 and get_current_prefill_cp_runtime() is not None:
+            # Empty owners still produce replicated caches with their peers,
+            # but mHC, normalization and expert kernels have no local work.
+            self.self_attn(hidden.new_empty((0, hidden.size(-1))), positions, cos_sin_cache)
+            if isinstance(self.mlp, DeepseekV41W8A8MoE) and (
+                self.mlp.cfg.ep_size > 1 or self.mlp.moe_tp_size > self.self_attn.cfg.tp_size
+            ):
+                # MoE TP spans CP owners, including owners without query rows.
+                runtime = get_current_prefill_cp_runtime()
+                full_x = hidden.new_empty((0, hidden.size(-1)))
+                if not (self.mlp.cfg.expert_parallel_degree == 2 and _eplv2_prefill_step(self.mlp.cfg)):
+                    full_x = runtime.plan.restore(full_x)
+                # V4.1 W8A8 rejects hash routing and its gate ignores IDs.
+                self.mlp(full_x, None, post_norm=self.post_attention_layernorm)
+            return hidden, pre_mix
         residual = hidden
         if self.hc._hc_pre_mode == _HC_PRE_MODE_FUSED:
             # One op call replaces the hc_mixes + hc_pre collapse pair; the op
@@ -3031,7 +3177,26 @@ class DeepseekV41DecoderLayer(nn.Module):
         if sp_metadata is not None:
             x = self.mlp(x, post_norm=post_norm, sp_metadata=sp_metadata)
         elif isinstance(self.mlp, (DeepseekV41MoE, DeepseekV41W8A8MoE)):
-            x = self.mlp(x, input_ids, post_norm=post_norm)
+            runtime = get_current_prefill_cp_runtime()
+            global_moe_rows = (
+                runtime is not None
+                and isinstance(self.mlp, DeepseekV41W8A8MoE)
+                and (self.mlp.cfg.ep_size > 1 or self.mlp.moe_tp_size > self.self_attn.cfg.tp_size)
+                and not (self.mlp.cfg.expert_parallel_degree == 2 and _eplv2_prefill_step(self.mlp.cfg))
+            )
+            moe_ids = input_ids
+            if global_moe_rows:
+                # Restore this DP replica's rows before the existing MoE DP
+                # gather. Its padded DP-major layout then matches on every EP
+                # rank, including the replicated CP owners. MoE slices back
+                # to this DP replica before the model shards over CP again.
+                x = runtime.plan.restore(x)
+                # The W8A8 gate explicitly ignores IDs; avoid one additional
+                # CP collective per layer, including on empty owners.
+                moe_ids = None
+            x = self.mlp(x, moe_ids, post_norm=post_norm)
+            if global_moe_rows:
+                x = runtime.plan.shard(x)
         else:
             # Dense FFN keeps the eager RMSNorm and its single-argument MLP.
             x = post_norm(x)
@@ -3062,17 +3227,17 @@ def _validate_eplv2(cfg: DeepseekV41Config, quant_mode: str, enable_eplb: bool =
         return
     if (
         quant_mode != V41_QUANT_ASCEND
-        or cfg.cp_size != 1
+        or (cfg.cp_size > 1 and (cfg.tp_size != 1 or cfg.enable_mega_moe))
         or cfg.moe_tp_size != 1
         or cfg.ep_size <= 1
-        or cfg.ep_size != cfg.tp_size * cfg.dp_size
-        or cfg.ep_rank != cfg.dp_rank * cfg.tp_size + cfg.tp_rank
+        or cfg.ep_size != cfg.tp_size * cfg.cp_size * cfg.dp_size
+        or cfg.ep_rank != (cfg.dp_rank * cfg.cp_size + cfg.cp_rank) * cfg.tp_size + cfg.tp_rank
         or cfg.n_routed_experts % cfg.ep_size
         or enable_eplb
     ):
         raise ValueError(
-            "V4.1 EPLv2 requires Ascend W8A8, CP=1, MoE TP=1, "
-            "DP-major EP=DP*TP>1, evenly partitioned experts and EPLB off"
+            "V4.1 EPLv2 requires Ascend W8A8, CP=1 or CP with attention TP1 and MegaMoE off, MoE TP=1, "
+            "DP-major EP=DP*CP*TP>1, evenly partitioned experts and EPLB off"
         )
 
 
@@ -3812,11 +3977,21 @@ class DeepseekV41Model(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self.cfg.cp_size > 1:
-            raise NotImplementedError(
-                "DeepSeek-V4.1 context parallelism is scheduled with the Phase-6 distributed work"
-            )
         context = get_forward_context()
+        trace_prefill = self.cfg.cp_size > 1 and os.getenv("XLLM_PCP_PHASE_TIMING") == "1"
+        started = perf_counter() if trace_prefill else 0.0
+        if self.cfg.cp_size > 1:
+            # Portable EP consumes replicated rows; EPLv2 dispatches token owners directly.
+            if self.cfg.expert_parallel_degree not in (0, 2):
+                raise NotImplementedError("V4.1 PCP requires expert_parallel_degree 0 or 2")
+            if self.cfg.ep_size > 1 and self.quant_mode != V41_QUANT_ASCEND:
+                raise NotImplementedError("V4.1 PCP with EP currently requires Ascend W8A8 weights")
+            if self.cfg.enable_dsa_cp or self.cfg.enable_mega_moe:
+                raise NotImplementedError("V4.1 PCP does not yet support DSA CP or MegaMoE")
+            if context.cp_context is None and (context.metadata.is_prefill or context.metadata.is_chunked_prefill):
+                if not bool(getattr(context.metadata, "is_dummy", False)):
+                    raise ValueError("V4.1 PCP prefill requires a native CpContext from the eager runner")
+        pcp_runtime = prepare_prefill_cp_runtime() if self.cfg.cp_size > 1 else None
         backend = context.attention_backend
         metadata = context.metadata
         draft_to_target_overlap = bool(getattr(backend, "supports_draft_to_target_overlap", False))
@@ -3854,7 +4029,16 @@ class DeepseekV41Model(nn.Module):
                 engram_mask = self._engram_capture_mask(input_ids)
             else:
                 engram_hashes, engram_mask = self._compute_engram_hashes(backend, metadata, input_ids, positions)
-                if engram_hashes is not None:
+                if (
+                    engram_hashes is not None
+                    and pcp_runtime is not None
+                    and self.layers[self.cfg.engram_layer_ids[0]].engram.embed_tokens.tp_size == 1
+                ):
+                    # Hash the contiguous request before selecting this owner's head/tail rows.
+                    engram_hashes = pcp_runtime.plan.shard(engram_hashes)
+                    if engram_mask is not None:
+                        engram_mask = pcp_runtime.plan.shard(engram_mask)
+                if engram_hashes is not None and engram_hashes.shape[0]:
                     # Any pass under the graph runner (warmup before capture
                     # included, i.e. ``in_acl_graph()``) must stage into the
                     # address-stable graph block, because the captured graph
@@ -3894,6 +4078,19 @@ class DeepseekV41Model(nn.Module):
         # skipped entirely off the speculative path.
         aux_capture = self.aux_hidden_capture
         aux_hidden_buffer = aux_capture.create_buffer(hidden.mean(dim=1)) if aux_capture.enabled else None
+        if pcp_runtime is not None:
+            plan = pcp_runtime.plan
+            hidden = plan.shard(hidden)
+            pre_mix = plan.shard(pre_mix)
+            positions = plan.shard(positions)
+            input_ids = plan.shard(input_ids)
+            if not getattr(self, "_pcp_logged", False):
+                logger.info(
+                    f"V41_PCP_ACTIVE cp={plan.context.cp_size} rank={plan.context.cp_rank} "
+                    f"global_rows={sum(plan.source_q_lens)} local_rows={sum(plan.local_q_lens)} "
+                    "cache_writes=replicated compressor_inputs=global"
+                )
+                self._pcp_logged = True
         sp_metadata = build_flashcomm1_layout(self.cfg, context, hidden.size(0))
         if sp_metadata is not None:
             hidden = sp_shard(hidden, sp_metadata)
@@ -3904,6 +4101,7 @@ class DeepseekV41Model(nn.Module):
                     f"tp={sp_metadata.tp_size} ep_dispatch={sp_metadata.ep_layout.dispatch_counts}"
                 )
                 self._flashcomm1_logged = True
+        layers_started = perf_counter() if trace_prefill else 0.0
         for layer_id, layer in enumerate(self.layers):
             if (
                 draft_to_target_overlap
@@ -3916,14 +4114,38 @@ class DeepseekV41Model(nn.Module):
             if layer_id == SWA_BOUNDED_FIRST_CONSUMER and should_run_swa_bounded_replay(
                 self.cfg.enable_swa_bounded_replay, context
             ):
+                source_finished = perf_counter() if trace_prefill else 0.0
+                if pcp_runtime is not None:
+                    hidden = pcp_runtime.plan.restore(hidden)
+                    pre_mix = pcp_runtime.plan.restore(pre_mix)
+                    positions = pcp_runtime.plan.restore(positions)
+                    input_ids = pcp_runtime.plan.restore(input_ids)
                 if sp_metadata is not None:
                     hidden = sp_all_gather(hidden, sp_metadata)
                     pre_mix = sp_all_gather(pre_mix, sp_metadata)
-                return run_swa_bounded_consumers(
+                consumers_started = perf_counter() if trace_prefill else 0.0
+                result = run_swa_bounded_consumers(
                     self, context, hidden, pre_mix, positions, input_ids, aux_hidden_buffer
                 )
+                elapsed = perf_counter() - started if trace_prefill else 0.0
+                if elapsed >= 0.5:
+                    logger.info(
+                        "PCP model phase timing dp=%d cp=%d rows=%s prep_ms=%.1f "
+                        "source_ms=%.1f restore_submit_ms=%.1f consumers_ms=%.1f wall_ms=%.1f",
+                        self.cfg.dp_rank,
+                        self.cfg.cp_rank,
+                        metadata.dp_execution_token_counts,
+                        (layers_started - started) * 1000,
+                        (source_finished - layers_started) * 1000,
+                        (consumers_started - source_finished) * 1000,
+                        (started + elapsed - consumers_started) * 1000,
+                        elapsed * 1000,
+                    )
+                return result
             if aux_hidden_buffer is not None and aux_capture.should_capture(layer_id):
                 captured = hidden.mean(dim=1)
+                if pcp_runtime is not None:
+                    captured = pcp_runtime.plan.restore(captured)
                 if sp_metadata is not None:
                     captured = sp_all_gather(captured, sp_metadata)
                 aux_capture.capture_layer(layer_id, captured, None, aux_hidden_buffer)
@@ -3942,6 +4164,8 @@ class DeepseekV41Model(nn.Module):
         # Final merge: the learned weighted sum with the LAST block's ffn_pre.
         merged = self.layers[-1].hc.hc_pre(hidden, pre_mix)
         result = self.norm(merged)
+        if pcp_runtime is not None:
+            result = pcp_runtime.plan.restore(result)
         if sp_metadata is not None:
             result = sp_all_gather(result, sp_metadata)
         return aux_capture.finalize(result, aux_hidden_buffer)

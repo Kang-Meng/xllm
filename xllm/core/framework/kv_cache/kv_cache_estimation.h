@@ -64,6 +64,7 @@ struct KVCacheEstimateOptions {
   // max_tokens_per_batch / dp_size tokens per scheduling round.
   int64_t dp_size = 1;
   bool enable_dp_fair_token_budget = false;
+  int64_t min_swa_blocks = 0;
   const ModelArgs* draft_model_args = nullptr;
   const KVCacheEstimateOptions* draft_options = nullptr;
 };

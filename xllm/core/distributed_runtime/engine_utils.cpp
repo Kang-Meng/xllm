@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/distributed_runtime/dist_manager.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/platform/platform.h"

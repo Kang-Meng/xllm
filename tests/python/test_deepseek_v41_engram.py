@@ -29,6 +29,7 @@ import pytest
 import torch
 
 from tests.python._engram_reference import _reference_engram_lookup
+from xllm.python.layers.deepseek_v4.common import ENGRAM_GATE_CLAMP
 from xllm.python.models.deepseek_v41 import DeepseekV41Config
 from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
@@ -1474,3 +1475,68 @@ def test_1017_hash_state_builder_preserves_special_tokens_and_mark_aliases(tmp_p
     assert sidecar is not None
     assert sidecar["token_map"].tolist() == [0, 1, 1, 2, 2, 3, 4]
     assert torch.equal(sidecar["multipliers"], compute_hash_multipliers([1], 3, 5))
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+@pytest.mark.parametrize("tokens,dtype", [(8192, torch.bfloat16), (1, torch.float32)])
+def test_fused_engram_gate_matches_reference(rotated: bool, tokens: int, dtype: torch.dtype) -> None:
+    """Compare against FP32 math and check peak memory for long prefill."""
+    pytest.importorskip("torch_npu")
+    from xllm.python.kernels_npu.triton.engram_gate import fused_engram_gate
+
+    if not torch.npu.is_available():
+        pytest.skip("NPU required")
+    torch.manual_seed(1128)
+    hc, dim = (4, 5120) if tokens == 8192 else (2, 96)
+    hidden = torch.randn(tokens, hc, dim, dtype=dtype, device="npu")
+    kv = torch.randn(tokens, (hc + 1) * dim, dtype=dtype, device="npu")
+    q = torch.randn(hc, dim, dtype=dtype, device="npu")
+    k = torch.randn_like(q)
+    mask = torch.arange(tokens, device="npu") % 3 != 0 if rotated and tokens > 1 else None
+    rotation = torch.linalg.qr(torch.randn(32, 32))[0].to("npu") if rotated else None
+    torch.npu.synchronize()
+    torch.npu.reset_peak_memory_stats()
+    baseline = torch.npu.memory_allocated()
+    score = None if rotation is None else (hidden.float().reshape(-1, 32) @ rotation).reshape_as(hidden)
+    actual = fused_engram_gate(hidden, kv, q, k, mask, 1e-20, gate_hidden=score)
+    torch.npu.synchronize()
+    if tokens == 8192:
+        assert torch.npu.max_memory_allocated() - baseline < 2 * 1024**3
+    del score
+    # Reference in small slices so validation does not itself reproduce the OOM.
+    for start in range(0, tokens, 128):
+        h = hidden[start : start + 128].float()
+        keys = kv[start : start + 128, : hc * dim].reshape(-1, hc, dim).float()
+        value = kv[start : start + 128, hc * dim :].float()
+        score = h if rotation is None else (h.reshape(-1, 32) @ rotation).reshape_as(h)
+        hrms = torch.rsqrt(score.square().mean(-1) + 1e-20)
+        krms = torch.rsqrt(keys.square().mean(-1) + 1e-20)
+        dot = (score * q.float() * k.float() * keys).sum(-1)
+        dot = dot * hrms * krms * dim**-0.5
+        magnitude = dot.abs().clamp_min(ENGRAM_GATE_CLAMP).sqrt()
+        gate = torch.sigmoid(torch.where(dot < 0, -magnitude, magnitude))
+        if mask is not None:
+            gate = torch.where(mask[start : start + 128, None], gate, 0.0)
+        expected = (h + gate.unsqueeze(-1) * value.unsqueeze(1)).to(dtype)
+        atol, rtol = (0.03125, 0.008) if dtype == torch.bfloat16 else (2e-5, 2e-5)
+        torch.testing.assert_close(actual[start : start + 128], expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "rotation_shape,error",
+    [((4, 2), "nonempty square"), ((0, 0), "nonempty square"), ((3, 3), "divisible")],
+)
+def test_engram_rejects_invalid_gate_rotation(rotation_shape: tuple[int, int], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        Engram(
+            _tiny_engram_hash_state().layout,
+            layer_hash_index=0,
+            hidden_size=8,
+            hc_mult=2,
+            rms_norm_eps=1e-6,
+            tp_size=1,
+            tp_rank=0,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            gate_unrotate=torch.empty(rotation_shape),
+        )

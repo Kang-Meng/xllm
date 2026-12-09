@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "core/common/instance_role_util.h"
 #include "core/common/options.h"
+#include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -211,12 +212,14 @@ std::optional<std::string> validate_model_cp(const Options& options,
           "qwen3_vl",
           "glm_moe_dsa",
           "glm5_next",
+          "deepseek_v41",
       };
       if (kPythonCpCapableModels.find(model_type) ==
           kPythonCpCapableModels.end()) {
         return "Python model-side CP does not support model_type=" +
                model_type +
-               "; supported models are qwen3, qwen3_vl, glm_moe_dsa, and "
+               "; supported models are qwen3, qwen3_vl, glm_moe_dsa, "
+               "deepseek_v41, and "
                "glm5_next.";
       }
       // Consume the shared glm5_next+DFlash2 pairing predicate (like the
@@ -237,7 +240,8 @@ std::optional<std::string> validate_model_cp(const Options& options,
         return "Python model-side CP does not support MTP speculative "
                "verification; run MTP on a cp_size=1 Decode instance";
       }
-      if (options.dp_size() != 1 && model_type != "glm5_next") {
+      if (options.dp_size() != 1 && model_type != "glm5_next" &&
+          model_type != "deepseek_v41") {
         return "Python CP requires dp_size == 1";
       }
       const uint64_t parallel_width = static_cast<uint64_t>(options.dp_size()) *
@@ -250,6 +254,31 @@ std::optional<std::string> validate_model_cp(const Options& options,
           static_cast<uint64_t>(global_world_size) / parallel_width);
       const int32_t kv_split =
           ParallelConfig::get_instance().kv_split_size_effective();
+      if (model_type == "deepseek_v41") {
+        if (attn_tp_size != 1 ||
+            (options.enable_disagg_pd() && !is_pd_prefill_role(options))) {
+          return "Python V4.1 PCP requires attention TP1 and the PREFILL role "
+                 "under PD.";
+        }
+        const int32_t degree = options.expert_parallel_degree().value_or(0);
+        if (options.ep_size() <= 0 ||
+            global_world_size % options.ep_size() != 0 ||
+            (degree != 0 && degree != 2)) {
+          return "Python V4.1 PCP requires EP to divide world_size and "
+                 "expert_parallel_degree 0 or 2.";
+        }
+        if (degree == 2 && (options.ep_size() != global_world_size ||
+                            KernelConfig::get_instance().enable_mega_moe())) {
+          return "Python V4.1 PCP EPLv2 requires world-wide EP and MegaMoE off";
+        }
+        if (kv_split != 1 || options.enable_graph() ||
+            options.enable_prefill_piecewise_graph() ||
+            KernelConfig::get_instance().enable_dsa_cp() ||
+            KernelConfig::get_instance().enable_flashcomm1()) {
+          return "Python V4.1 PCP requires replicated KV and disables graph, "
+                 "DSA CP and FlashComm1";
+        }
+      }
       if (model_type == "glm5_next") {
         if (options.ep_size() == 0 ||
             global_world_size % options.ep_size() != 0) {
