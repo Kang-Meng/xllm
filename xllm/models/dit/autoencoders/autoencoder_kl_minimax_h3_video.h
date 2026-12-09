@@ -46,7 +46,7 @@ limitations under the License.
 #else
 #include "models/dit/transformers/transformer_minimax_h3.h"
 #endif
-#include "models/dit/utils/minimax_h3_vae_tile_window.h"
+#include "models/dit/utils/minimax_h3_vae_tile.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -1166,7 +1166,7 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
           append_decoded_clip(
               clip, frames_packed, frame_selection, decoded_chunks, overlap);
         };
-    const bool global_tiles_decoded = run_global_decode_tiles(
+    const bool global_tiles_decoded = try_decode_clip_windows(
         padded, num_chunks, frame_selection, decode_options_, consume_clip);
     if (!global_tiles_decoded) {
       for (int64_t chunk_index = 0; chunk_index < num_chunks; ++chunk_index) {
@@ -1228,6 +1228,9 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
   int64_t token_drop() const { return token_drop_; }
 
  private:
+  static constexpr int64_t kEncodeTileBatchSize = 2;
+  static constexpr int64_t kDecodeTileBatchSize = 2;
+
   void prepare_normalization_tensors(const torch::Device& device) {
     if (pixel_mean_tensor_.defined() && pixel_mean_tensor_.device() == device) {
       return;
@@ -1253,12 +1256,6 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
             torch::TensorOptions().dtype(torch::kFloat32).device(device))
             .view({1, -1, 1, 1, 1});
   }
-
-  struct TileLayout {
-    std::vector<int64_t> starts;
-    std::vector<int64_t> lengths;
-    std::vector<int64_t> overlaps;
-  };
 
   torch::Tensor encode_moments(const torch::Tensor& pixels) {
     if (pixels.size(2) == 1) {
@@ -1293,23 +1290,33 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
     if (height <= tile_sample_height_ && width <= tile_sample_width_) {
       return quant_conv_->forward(encoder_->forward(pixels));
     }
-    TileLayout height_layout =
-        split_tiles(height, tile_sample_height_, tile_sample_overlap_height_);
-    TileLayout width_layout =
-        split_tiles(width, tile_sample_width_, tile_sample_overlap_width_);
-    std::vector<std::vector<torch::Tensor>> tiles =
-        run_tiles(height_layout, width_layout, [&](size_t row, size_t column) {
-          torch::Tensor tile =
-              pixels
-                  .slice(3,
+    const auto height_layout =
+        minimax_h3_vae_tile::plan_tile_axis_layout(height,
+                                                   tile_sample_height_,
+                                                   tile_sample_overlap_height_,
+                                                   spatial_ratio_);
+    const auto width_layout = minimax_h3_vae_tile::plan_tile_axis_layout(
+        width, tile_sample_width_, tile_sample_overlap_width_, spatial_ratio_);
+    const minimax_h3_vae_tile::TileGrid tiles =
+        minimax_h3_vae_tile::forward_tile_grid(
+            height_layout.starts.size(),
+            width_layout.starts.size(),
+            {.tile_batch_size = kEncodeTileBatchSize},
+            vae_group_,
+            [&](size_t row, size_t column) {
+              return pixels
+                  .slice(/*dim=*/3,
                          height_layout.starts[row],
                          height_layout.starts[row] + height_layout.lengths[row])
-                  .slice(4,
-                         width_layout.starts[column],
-                         width_layout.starts[column] +
-                             width_layout.lengths[column]);
-          return quant_conv_->forward(encoder_->forward(tile));
-        });
+                  .slice(
+                      /*dim=*/4,
+                      width_layout.starts[column],
+                      width_layout.starts[column] +
+                          width_layout.lengths[column]);
+            },
+            [this](const torch::Tensor& batch) {
+              return quant_conv_->forward(encoder_->forward(batch));
+            });
     std::vector<int64_t> latent_height_overlaps;
     latent_height_overlaps.reserve(height_layout.overlaps.size());
     for (int64_t overlap : height_layout.overlaps) {
@@ -1320,14 +1327,16 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
     for (int64_t overlap : width_layout.overlaps) {
       latent_width_overlaps.emplace_back(overlap / spatial_ratio_);
     }
-    return stitch_tiles(tiles, latent_height_overlaps, latent_width_overlaps);
+    return minimax_h3_vae_tile::stitch_spatial_tiles(
+        tiles, latent_height_overlaps, latent_width_overlaps);
   }
 
-  torch::Tensor slice_latent_tile(const torch::Tensor& latent,
-                                  const TileLayout& height_layout,
-                                  const TileLayout& width_layout,
-                                  size_t row,
-                                  size_t column) const {
+  torch::Tensor slice_decode_tile(
+      const torch::Tensor& latent,
+      const minimax_h3_vae_tile::TileAxisLayout& height_layout,
+      const minimax_h3_vae_tile::TileAxisLayout& width_layout,
+      size_t row,
+      size_t column) const {
     const int64_t y_start = height_layout.starts[row] / spatial_ratio_;
     const int64_t y_length = height_layout.lengths[row] / spatial_ratio_;
     const int64_t x_start = width_layout.starts[column] / spatial_ratio_;
@@ -1341,32 +1350,37 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
     const int64_t sample_width = latent.size(4) * spatial_ratio_;
     if (sample_height <= tile_sample_height_ &&
         sample_width <= tile_sample_width_) {
-      torch::Tensor post_quant = post_quant_conv_->forward(latent);
-      return decoder_->forward(post_quant);
+      return decode_latent_batch(latent);
     }
-    TileLayout height_layout = split_tiles(
-        sample_height, tile_sample_height_, tile_sample_overlap_height_);
-    TileLayout width_layout = split_tiles(
-        sample_width, tile_sample_width_, tile_sample_overlap_width_);
-    std::vector<std::vector<torch::Tensor>> tiles =
-        run_tiles(height_layout, width_layout, [&](size_t row, size_t column) {
-          return decode_latent_tile(
-              latent, height_layout, width_layout, row, column);
-        });
-    torch::Tensor decoded =
-        stitch_tiles(tiles, height_layout.overlaps, width_layout.overlaps);
-    return decoded;
+    const auto height_layout =
+        minimax_h3_vae_tile::plan_tile_axis_layout(sample_height,
+                                                   tile_sample_height_,
+                                                   tile_sample_overlap_height_,
+                                                   spatial_ratio_);
+    const auto width_layout =
+        minimax_h3_vae_tile::plan_tile_axis_layout(sample_width,
+                                                   tile_sample_width_,
+                                                   tile_sample_overlap_width_,
+                                                   spatial_ratio_);
+    const minimax_h3_vae_tile::TileGrid tiles =
+        minimax_h3_vae_tile::forward_tile_grid(
+            height_layout.starts.size(),
+            width_layout.starts.size(),
+            {.tile_batch_size = kDecodeTileBatchSize},
+            vae_group_,
+            [&](size_t row, size_t column) {
+              return slice_decode_tile(
+                  latent, height_layout, width_layout, row, column);
+            },
+            [this](const torch::Tensor& batch) {
+              return decode_latent_batch(batch);
+            });
+    return minimax_h3_vae_tile::stitch_spatial_tiles(
+        tiles, height_layout.overlaps, width_layout.overlaps);
   }
 
-  torch::Tensor decode_latent_tile(const torch::Tensor& latent,
-                                   const TileLayout& height_layout,
-                                   const TileLayout& width_layout,
-                                   size_t row,
-                                   size_t column) {
-    torch::Tensor tile =
-        slice_latent_tile(latent, height_layout, width_layout, row, column);
-    torch::Tensor post_quant = post_quant_conv_->forward(tile);
-    return decoder_->forward(post_quant);
+  torch::Tensor decode_latent_batch(const torch::Tensor& latent) {
+    return decoder_->forward(post_quant_conv_->forward(latent));
   }
 
   // The full and packed paths share the original temporal assembly order.
@@ -1391,7 +1405,8 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
       }
       if (section == 0) {
         if (overlap.defined()) {
-          chunk = blend(overlap, chunk, frame_overlap_, /*dimension=*/2);
+          chunk = minimax_h3_vae_tile::blend_overlap(
+              overlap, chunk, frame_overlap_, /*dimension=*/2);
         }
         decoded_chunks.emplace_back(chunk);
       } else {
@@ -1401,7 +1416,7 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
   }
 
   template <typename ConsumeClip>
-  bool run_global_decode_tiles(
+  bool try_decode_clip_windows(
       const torch::Tensor& padded_latent,
       int64_t clip_count,
       const minimax_h3_video::FrameSelection& frame_selection,
@@ -1418,33 +1433,35 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
         padded_latent.size(/*dim=*/2)) {
       return false;
     }
-    const TileLayout heights =
-        split_tiles(padded_latent.size(/*dim=*/3) * spatial_ratio_,
-                    tile_sample_height_,
-                    tile_sample_overlap_height_);
-    const TileLayout widths =
-        split_tiles(padded_latent.size(/*dim=*/4) * spatial_ratio_,
-                    tile_sample_width_,
-                    tile_sample_overlap_width_);
+    const auto heights = minimax_h3_vae_tile::plan_tile_axis_layout(
+        padded_latent.size(/*dim=*/3) * spatial_ratio_,
+        tile_sample_height_,
+        tile_sample_overlap_height_,
+        spatial_ratio_);
+    const auto widths = minimax_h3_vae_tile::plan_tile_axis_layout(
+        padded_latent.size(/*dim=*/4) * spatial_ratio_,
+        tile_sample_width_,
+        tile_sample_overlap_width_,
+        spatial_ratio_);
     const int64_t column_count = static_cast<int64_t>(widths.starts.size());
     const int64_t tiles_per_clip =
         static_cast<int64_t>(heights.starts.size()) * column_count;
     if (tiles_per_clip < world_size) {
       return false;
     }
-    const auto decode_tile = [this,
-                              &padded_latent,
-                              &heights,
-                              &widths,
-                              column_count,
-                              tokens_per_clip](int64_t clip_index,
-                                               int64_t tile_index) {
+    const auto get_tile = [this,
+                           &padded_latent,
+                           &heights,
+                           &widths,
+                           column_count,
+                           tokens_per_clip](int64_t clip_index,
+                                            int64_t tile_index) {
       const size_t row = static_cast<size_t>(tile_index / column_count);
       const size_t column = static_cast<size_t>(tile_index % column_count);
       const int64_t first_token_index = clip_index * tokens_chunk_size_;
       torch::Tensor clip_latent =
           padded_latent.narrow(/*dim=*/2, first_token_index, tokens_per_clip);
-      return decode_latent_tile(clip_latent, heights, widths, row, column);
+      return slice_decode_tile(clip_latent, heights, widths, row, column);
     };
     const auto gather_tiles = [this](const torch::Tensor& local_tiles) {
       return vae_group_->allgather_base_sync(local_tiles);
@@ -1453,7 +1470,7 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
         [&heights, &widths, &consume_clip, column_count, tiles_per_clip](
             int64_t /*clip_index*/,
             const std::vector<torch::Tensor>& tiles_in_order) {
-          std::vector<std::vector<torch::Tensor>> tiles(heights.starts.size());
+          minimax_h3_vae_tile::TileGrid tiles(heights.starts.size());
           for (std::vector<torch::Tensor>& tile_row : tiles) {
             tile_row.resize(widths.starts.size());
           }
@@ -1463,165 +1480,24 @@ class AutoencoderKLMiniMaxH3Impl final : public torch::nn::Module {
                  [static_cast<size_t>(tile_index % column_count)] =
                      tiles_in_order[static_cast<size_t>(tile_index)];
           }
-          consume_clip(stitch_tiles(tiles, heights.overlaps, widths.overlaps),
+          consume_clip(minimax_h3_vae_tile::stitch_spatial_tiles(
+                           tiles, heights.overlaps, widths.overlaps),
                        /*frames_packed=*/true);
         };
-    minimax_h3_video::visit_global_tile_windows(clip_count,
-                                                tiles_per_clip,
-                                                world_size,
-                                                rank,
-                                                frame_selection,
-                                                options,
-                                                decode_tile,
-                                                gather_tiles,
-                                                assemble_clip);
+    minimax_h3_video::decode_tile_windows(clip_count,
+                                          tiles_per_clip,
+                                          world_size,
+                                          rank,
+                                          frame_selection,
+                                          options,
+                                          get_tile,
+                                          gather_tiles,
+                                          assemble_clip,
+                                          kDecodeTileBatchSize,
+                                          [this](const torch::Tensor& batch) {
+                                            return decode_latent_batch(batch);
+                                          });
     return true;
-  }
-
-  template <typename TileFunction>
-  std::vector<std::vector<torch::Tensor>> run_tiles(
-      const TileLayout& height_layout,
-      const TileLayout& width_layout,
-      const TileFunction& tile_fn) const {
-    const size_t column_count = width_layout.starts.size();
-    const size_t tile_count = height_layout.starts.size() * column_count;
-    std::vector<std::vector<torch::Tensor>> tiles(height_layout.starts.size());
-    for (std::vector<torch::Tensor>& row : tiles) {
-      row.resize(column_count);
-    }
-
-    if (vae_group_ == nullptr || vae_group_->world_size() == 1 ||
-        tile_count < static_cast<size_t>(vae_group_->world_size())) {
-      for (size_t tile_index = 0; tile_index < tile_count; ++tile_index) {
-        const size_t row = tile_index / column_count;
-        const size_t column = tile_index % column_count;
-        tiles[row][column] = tile_fn(row, column);
-      }
-      return tiles;
-    }
-
-    const int64_t world_size = static_cast<int64_t>(vae_group_->world_size());
-    const int64_t rank = static_cast<int64_t>(vae_group_->rank());
-    const int64_t task_count = static_cast<int64_t>(tile_count);
-    const int64_t local_tile_capacity =
-        minimax_h3_video::rank_major_tile_capacity(task_count, world_size);
-    const auto produce_tile = [&](int64_t task_index) {
-      const size_t tile_index = static_cast<size_t>(task_index);
-      return tile_fn(tile_index / column_count, tile_index % column_count);
-    };
-    const auto select_frames = [](const torch::Tensor& tile) {
-      return minimax_h3_video::FrameSelection{.first_count =
-                                                  tile.size(/*dim=*/2)};
-    };
-    const auto gather_tiles = [this](const torch::Tensor& local_tiles) {
-      return vae_group_->allgather_base_sync(local_tiles);
-    };
-    torch::Tensor gathered =
-        minimax_h3_video::gather_rank_major_tiles(task_count,
-                                                  local_tile_capacity,
-                                                  world_size,
-                                                  rank,
-                                                  produce_tile,
-                                                  select_frames,
-                                                  gather_tiles);
-    for (size_t tile_index = 0; tile_index < tile_count; ++tile_index) {
-      const size_t row = tile_index / column_count;
-      const size_t column = tile_index % column_count;
-      tiles[row][column] = minimax_h3_video::rank_major_tile(
-          gathered, static_cast<int64_t>(tile_index));
-    }
-    return tiles;
-  }
-
-  TileLayout split_tiles(int64_t length,
-                         int64_t tile_size,
-                         int64_t minimum_overlap) {
-    if (tile_size >= length) {
-      return {{0}, {length}, {}};
-    }
-    int64_t tile_count = (length + tile_size - 1) / tile_size;
-    while (tile_size * tile_count - minimum_overlap * (tile_count - 1) -
-               length <
-           0) {
-      ++tile_count;
-    }
-    std::vector<int64_t> overlaps(static_cast<size_t>(tile_count - 1),
-                                  minimum_overlap);
-    const int64_t remaining =
-        tile_size * tile_count - minimum_overlap * (tile_count - 1) - length;
-    for (int64_t unit = 0; unit < remaining / spatial_ratio_; ++unit) {
-      overlaps[static_cast<size_t>(unit % (tile_count - 1))] += spatial_ratio_;
-    }
-    std::vector<int64_t> starts;
-    starts.reserve(static_cast<size_t>(tile_count));
-    starts.emplace_back(0);
-    for (int64_t tile = 0; tile < tile_count - 1; ++tile) {
-      starts.emplace_back(starts.back() + tile_size -
-                          overlaps[static_cast<size_t>(tile)]);
-    }
-    return {std::move(starts),
-            std::vector<int64_t>(static_cast<size_t>(tile_count), tile_size),
-            std::move(overlaps)};
-  }
-
-  static torch::Tensor stitch_tiles(
-      std::vector<std::vector<torch::Tensor>>& tiles,
-      const std::vector<int64_t>& height_overlaps,
-      const std::vector<int64_t>& width_overlaps) {
-    std::vector<torch::Tensor> result_rows;
-    result_rows.reserve(tiles.size());
-    for (size_t row = 0; row < tiles.size(); ++row) {
-      std::vector<torch::Tensor> result_row;
-      result_row.reserve(tiles[row].size());
-      for (size_t column = 0; column < tiles[row].size(); ++column) {
-        torch::Tensor tile = tiles[row][column];
-        if (row > 0) {
-          tile = blend(tiles[row - 1][column],
-                       tile,
-                       height_overlaps[row - 1],
-                       /*dimension=*/3);
-        }
-        if (column > 0) {
-          tile = blend(tiles[row][column - 1],
-                       tile,
-                       width_overlaps[column - 1],
-                       /*dimension=*/4);
-        }
-        if (row + 1 < tiles.size()) {
-          tile = tile.slice(3, 0, tile.size(3) - height_overlaps[row]);
-        }
-        if (column + 1 < tiles[row].size()) {
-          tile = tile.slice(4, 0, tile.size(4) - width_overlaps[column]);
-        }
-        result_row.emplace_back(tile);
-      }
-      result_rows.emplace_back(torch::cat(result_row, 4));
-    }
-    return torch::cat(result_rows, 3);
-  }
-
-  static torch::Tensor blend(const torch::Tensor& left,
-                             const torch::Tensor& right,
-                             int64_t extent,
-                             int64_t dimension) {
-    const int64_t blend_extent =
-        std::min({left.size(dimension), right.size(dimension), extent});
-    torch::Tensor positions = torch::arange(blend_extent, right.options());
-    std::vector<int64_t> shape(static_cast<size_t>(right.dim()), 1);
-    shape[static_cast<size_t>(dimension)] = blend_extent;
-    torch::Tensor left_weight =
-        (1.0 - positions / static_cast<double>(blend_extent)).view(shape);
-    torch::Tensor right_weight =
-        (positions / static_cast<double>(blend_extent)).view(shape);
-    torch::Tensor left_tail =
-        left.slice(dimension, left.size(dimension) - blend_extent);
-    torch::Tensor right_head = right.slice(dimension, 0, blend_extent);
-    torch::Tensor blended = left_tail * left_weight + right_head * right_weight;
-    if (blend_extent == right.size(dimension)) {
-      return blended;
-    }
-    return torch::cat({blended, right.slice(dimension, blend_extent)},
-                      dimension);
   }
 
   void load_config(const std::string& path) {

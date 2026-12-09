@@ -13,14 +13,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "models/dit/utils/minimax_h3_vae_tile_window.h"
-
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
+
+#include "models/dit/utils/minimax_h3_vae_tile.h"
 
 namespace xllm::minimax_h3_video {
 namespace {
@@ -136,15 +137,15 @@ TEST(MinimaxH3VaeTileWindowTest, RemainingClipsUseEqualRankCapacity) {
       }
       ++next_clip_index;
     };
-    visit_global_tile_windows(kClipCount,
-                              kTilesPerClip,
-                              kWorldSize,
-                              rank,
-                              selection,
-                              options,
-                              decode_tile,
-                              gather_tiles,
-                              assemble_clip);
+    decode_tile_windows(kClipCount,
+                        kTilesPerClip,
+                        kWorldSize,
+                        rank,
+                        selection,
+                        options,
+                        decode_tile,
+                        gather_tiles,
+                        assemble_clip);
     EXPECT_EQ(window_index, window_clip_counts.size());
     EXPECT_EQ(next_clip_index, kClipCount);
     EXPECT_TRUE(decoded_tasks.empty());
@@ -182,9 +183,6 @@ TEST(MinimaxH3VaeTileWindowTest, FullTilesPreserveContentsAndPadding) {
       produced_tasks.emplace_back(task_index);
       return source[task_index];
     };
-    const auto select_frames = [](const torch::Tensor& tile) {
-      return FrameSelection{.first_count = tile.size(/*dim=*/2)};
-    };
     const auto gather_tiles = [&](const torch::Tensor& local_tiles) {
       EXPECT_EQ(produced_tasks, rank_tasks[static_cast<size_t>(rank)]);
       EXPECT_TRUE(torch::equal(local_tiles, expected_gathered[rank]));
@@ -193,15 +191,19 @@ TEST(MinimaxH3VaeTileWindowTest, FullTilesPreserveContentsAndPadding) {
     std::vector<torch::Tensor> restored_tiles;
     restored_tiles.reserve(kTaskCount);
     {
-      const torch::Tensor gathered = gather_rank_major_tiles(kTaskCount,
-                                                             kCapacity,
-                                                             kWorldSize,
-                                                             rank,
-                                                             produce_tile,
-                                                             select_frames,
-                                                             gather_tiles);
+      const torch::Tensor gathered =
+          minimax_h3_vae_tile::forward_and_allgather_tiles(
+              kTaskCount,
+              kCapacity,
+              kWorldSize,
+              rank,
+              produce_tile,
+              std::identity{},
+              /*tile_batch_size=*/1,
+              gather_tiles);
       for (int64_t task_index = 0; task_index < kTaskCount; ++task_index) {
-        restored_tiles.emplace_back(rank_major_tile(gathered, task_index));
+        restored_tiles.emplace_back(
+            minimax_h3_vae_tile::get_gathered_tile(gathered, task_index));
       }
     }
     // Views must retain the receive storage after the collector goes out of
