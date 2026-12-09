@@ -27,16 +27,28 @@ namespace xllm::api_service {
 // This is shared between Chat API and Anthropic API implementations
 using SendFunc = std::function<bool(const std::string&, int)>;
 
+inline function_call::BaseFormatDetector* get_tool_call_detector(
+    StreamOutputParser* stream_parser,
+    size_t index) {
+  if (stream_parser == nullptr) {
+    return nullptr;
+  }
+  auto* parser = stream_parser->get_tool_call_parser(index);
+  return parser == nullptr ? nullptr : parser->get_detector();
+}
+
+inline std::string take_pending_tool_parser_text(
+    StreamOutputParser* stream_parser,
+    size_t index) {
+  auto* detector = get_tool_call_detector(stream_parser, index);
+  return detector == nullptr ? "" : detector->finish_pending_text();
+}
+
 inline bool check_for_unstreamed_tool_args(
     std::shared_ptr<StreamOutputParser> stream_parser,
     size_t index,
     SendFunc send_func) {
-  auto* parser = stream_parser->get_tool_call_parser(index);
-  if (!parser) {
-    return true;
-  }
-
-  auto* detector = parser->get_detector();
+  auto* detector = get_tool_call_detector(stream_parser.get(), index);
   if (!detector) {
     return true;
   }
@@ -65,6 +77,27 @@ inline bool check_for_unstreamed_tool_args(
   }
 
   return true;
+}
+
+// Emit the finish-branch output in protocol order: unstreamed tool arguments
+// first, then any text the detector still holds, so a trailing tool delta can
+// never be overtaken by a normal text chunk.
+inline bool flush_tool_output_before_pending_text(
+    const std::shared_ptr<StreamOutputParser>& stream_parser,
+    size_t index,
+    const SendFunc& send_tool_args,
+    const SendFunc& send_text) {
+  if (stream_parser && stream_parser->get_has_tool_call(index) &&
+      !check_for_unstreamed_tool_args(stream_parser, index, send_tool_args)) {
+    return false;
+  }
+
+  const std::string pending_text =
+      take_pending_tool_parser_text(stream_parser.get(), index);
+  if (pending_text.empty()) {
+    return true;
+  }
+  return send_text(pending_text, static_cast<int>(index));
 }
 
 }  // namespace xllm::api_service

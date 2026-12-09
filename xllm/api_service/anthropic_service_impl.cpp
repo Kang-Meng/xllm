@@ -576,25 +576,31 @@ bool send_delta_to_client(
     }
     seq_output.token_submission_confirmed = true;
     if (seq_output.finish_reason.has_value()) {
-      // Check for unstreamed tool args before sending finish reason
-      if (stream_parser && stream_parser->get_has_tool_call(index)) {
-        auto send_func = [&](const std::string& arguments,
-                             int tool_index) -> bool {
-          ContentBlockInfo content_block_info;
-          content_block_info.function_calls.push_back(FunctionCallInfo{
-              .arguments = arguments,
-          });
-          return send_content_block_delta(call,
-                                          last_content_block_type,
-                                          "tool_use",
-                                          "tool_use_delta",
-                                          content_block_info,
-                                          content_block_index);
-        };
-        if (!api_service::check_for_unstreamed_tool_args(
-                stream_parser, index, send_func)) {
-          return false;
-        }
+      auto send_tool_args = [&](const std::string& arguments, int) -> bool {
+        ContentBlockInfo content_block_info;
+        content_block_info.function_calls.push_back(FunctionCallInfo{
+            .arguments = arguments,
+        });
+        return send_content_block_delta(call,
+                                        last_content_block_type,
+                                        "tool_use",
+                                        "tool_use_delta",
+                                        content_block_info,
+                                        content_block_index);
+      };
+      auto send_text = [&](const std::string& text, int) -> bool {
+        ContentBlockInfo content_block_info;
+        content_block_info.normal_text = text;
+        return send_content_block_delta(call,
+                                        last_content_block_type,
+                                        "text",
+                                        "text_delta",
+                                        content_block_info,
+                                        content_block_index);
+      };
+      if (!api_service::flush_tool_output_before_pending_text(
+              stream_parser, index, send_tool_args, send_text)) {
+        return false;
       }
 
       finish_reason = seq_output.finish_reason.value();

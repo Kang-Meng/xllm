@@ -393,5 +393,76 @@ TEST_F(Qwen25StreamingTest, MultipleToolCallsStreaming) {
             nlohmann::json({{"expression", "2 + 3"}}));
 }
 
+TEST_F(Qwen25DetectorTest, FinishPendingTextReleasesPossibleEndTokenSuffix) {
+  Qwen25Detector detector;
+  const StreamingParseResult result =
+      detector.parse_streaming_increment("tail </tool_", {});
+  EXPECT_EQ(result.normal_text, "tail ");
+  EXPECT_TRUE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "</tool_");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextReleasesPartialBotTokenPrefix) {
+  Qwen25Detector detector;
+  const StreamingParseResult result =
+      detector.parse_streaming_increment("tail <tool_ca", {});
+  EXPECT_TRUE(result.normal_text.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "tail <tool_ca");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextKeepsOpenToolCallBuffered) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "<tool_call>\n{\"name\": \"get_current_weather\", "
+      "\"arguments\": {\"location\": \"Bos",
+      tools_);
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+// Trailing prose after an unclosed <tool_call> is not separable from partial
+// tool JSON, so only the text before the opening token is released.
+TEST_F(Qwen25DetectorTest, FinishPendingTextDropsProseAfterUnclosedToolCall) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "before <tool_call>\n{\"name\": \"get_current_weather\" "
+      "the weather is nice",
+      tools_);
+  EXPECT_EQ(detector.finish_pending_text(), "before ");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextWithoutBufferIsEmpty) {
+  Qwen25Detector detector;
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+// The base leaves the whole closed tool call block in buffer_ when its closing
+// token arrives in the same increment as the JSON tail, so only the text around
+// the block may be released.
+TEST_F(Qwen25DetectorTest, FinishPendingTextReleasesTextAfterClosedToolCall) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "<tool_call>\n{\"name\": \"get_current_weather\", "
+      "\"arguments\": {\"location\": \"Bos",
+      tools_);
+  const StreamingParseResult result = detector.parse_streaming_increment(
+      "ton\"}}\n</tool_call> done", tools_);
+  EXPECT_FALSE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), " done");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen25DetectorTest, FinishPendingTextAfterToolCallWithoutTailIsEmpty) {
+  Qwen25Detector detector;
+  detector.parse_streaming_increment(
+      "<tool_call>\n{\"name\": \"get_current_weather\", "
+      "\"arguments\": {\"location\": \"Bos",
+      tools_);
+  detector.parse_streaming_increment("ton\"}}\n</tool_call>", tools_);
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
 }  // namespace function_call
 }  // namespace xllm

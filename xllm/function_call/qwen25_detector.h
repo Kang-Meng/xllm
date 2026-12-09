@@ -52,6 +52,10 @@ class Qwen25Detector : public BaseFormatDetector {
   StreamingParseResult parse_streaming_increment(
       const std::string& new_text,
       const std::vector<JsonTool>& tools) override;
+
+  // Releases text held back for a possible "<tool_call>"/"</tool_call>"
+  // boundary once the stream is known to be over.
+  std::string finish_pending_text() override;
 };
 
 }  // namespace function_call

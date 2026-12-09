@@ -769,5 +769,82 @@ TEST_F(Qwen3CoderDetectorTest, DetectIsolatedParameterIsNotAToolCall) {
   EXPECT_TRUE(result.calls.empty());
 }
 
+TEST_F(Qwen3CoderDetectorTest, FinishPendingTextReleasesPossibleTagSuffix) {
+  Qwen3CoderDetector detector;
+  auto result = detector.parse_streaming_increment("tail \074fun", {});
+  EXPECT_EQ(result.normal_text, "tail ");
+  EXPECT_TRUE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "\074fun");
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest, FinishPendingTextKeepsOpenToolCallBuffered) {
+  Qwen3CoderDetector detector;
+  detector.parse_streaming_increment(
+      "\074tool_call\076\074function=get_current_weather\076"
+      "\074parameter=location\076Bos",
+      tools_);
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest, FinishPendingTextWithoutBufferIsEmpty) {
+  Qwen3CoderDetector detector;
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest,
+       FinishPendingTextAfterCompletedToolCallReleasesOnlyResidualText) {
+  Qwen3CoderDetector detector;
+  auto result = detector.parse_streaming_increment(
+      "\074tool_call\076\074function=get_current_weather\076"
+      "\074parameter=location\076Boston\074/parameter\076"
+      "\074/function\076\074/tool_call\076 tail \074fun",
+      tools_);
+  EXPECT_EQ(result.normal_text, " tail ");
+  EXPECT_FALSE(result.calls.empty());
+  EXPECT_EQ(detector.finish_pending_text(), "\074fun");
+}
+
+// A flush hands the held tag prefix to the client, so the detector must keep
+// working from a clean state instead of gluing later increments onto a stale
+// partial tag or leaking tool-call bookkeeping.
+TEST_F(Qwen3CoderDetectorTest, PlainIncrementAfterFlushIsUnchanged) {
+  Qwen3CoderDetector detector;
+  detector.parse_streaming_increment("tail \074fun", tools_);
+  EXPECT_EQ(detector.finish_pending_text(), "\074fun");
+
+  const StreamingParseResult resumed =
+      detector.parse_streaming_increment("ction=x", tools_);
+  EXPECT_EQ(resumed.normal_text, "ction=x");
+  EXPECT_TRUE(resumed.calls.empty());
+  EXPECT_TRUE(detector.finish_pending_text().empty());
+}
+
+TEST_F(Qwen3CoderDetectorTest, ToolCallAfterFlushIsStillDetected) {
+  Qwen3CoderDetector detector;
+  detector.parse_streaming_increment("tail \074fun", tools_);
+  EXPECT_EQ(detector.finish_pending_text(), "\074fun");
+
+  const std::string text =
+      "\074tool_call\076\074function=get_current_weather\076"
+      "\074parameter=location\076Boston\074/parameter\076"
+      "\074/function\076\074/tool_call\076";
+  std::string normal_text;
+  std::vector<StreamCallAccumulator> calls;
+  for (size_t offset = 0; offset < text.size(); ++offset) {
+    merge_stream_result(
+        detector.parse_streaming_increment(text.substr(offset, 1), tools_),
+        normal_text,
+        calls);
+  }
+  normal_text += detector.finish_pending_text();
+
+  EXPECT_TRUE(normal_text.empty());
+  ASSERT_EQ(calls.size(), 1);
+  EXPECT_EQ(calls[0].name, "get_current_weather");
+  EXPECT_EQ(nlohmann::json::parse(calls[0].parameters),
+            nlohmann::json({{"location", "Boston"}}));
+}
+
 }  // namespace function_call
 }  // namespace xllm

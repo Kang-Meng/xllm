@@ -53,6 +53,8 @@ class BaseFormatDetector {
   // Some formats wrap ordinary responses even when no tool call is present.
   virtual bool parses_response_envelope() const { return false; }
 
+  virtual std::string finish_pending_text() { return ""; }
+
   virtual StreamingParseResult parse_streaming_increment(
       const std::string& new_text,
       const std::vector<JsonTool>& tools);

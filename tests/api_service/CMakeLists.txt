@@ -183,3 +183,12 @@ cc_test(
   SRCS kimi_k3_output_protocol_test.cpp
   DEPS api_service GTest::gtest_main nlohmann_json::nlohmann_json
 )
+
+cc_test(
+  NAME pending_text_flush_test
+  CPU_ONLY
+  SRCS pending_text_flush_test.cpp
+  DEPS api_service GTest::gtest_main nlohmann_json::nlohmann_json
+  ENVIRONMENT
+    "${_api_json_test_env}"
+)
