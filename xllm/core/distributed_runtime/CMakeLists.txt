@@ -16,6 +16,7 @@ cc_library(
     engine_utils.h
     master.h
     dit_engine.h
+    dit_rpc_body_limit.h
     dit_master.h
     llm_engine.h
     llm_master.h

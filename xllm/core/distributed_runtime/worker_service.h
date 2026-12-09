@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -247,6 +248,7 @@ class WorkerService : public proto::DistributeWorker {
 
   std::unique_ptr<Worker> worker_;
 
+  std::atomic<bool> stop_polling_{false};
   std::unique_ptr<std::thread> polling_thread_;
 
   std::mutex prefetch_mutex_;

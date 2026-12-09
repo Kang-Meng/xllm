@@ -1,12 +1,20 @@
 add_subdirectory(utils)
 
-# QwenImage21 is registered only by the NPU model backend. CPU_ONLY keeps
+include(cc_test)
+if(USE_MLU)
+  cc_test(
+    NAME qwen_image_21_mlu_test
+    SRCS qwen_image_21_mlu_test.cpp
+    DEPS :mlu_kernels torch torch_mlu glog::glog proto::xllm_proto GTest::gtest_main
+  )
+endif()
+
+# The following targets exercise the NPU implementation. CPU_ONLY keeps
 # backend macros, so these tests still require that backend's shared layers.
 if(NOT USE_NPU)
   return()
 endif()
 
-include(cc_test)
 # CPU_ONLY skips device bootstrap; retain backend macros to match the
 # ProcessGroup and ModelContext libraries used by VaeParallelMixin.
 cc_test(

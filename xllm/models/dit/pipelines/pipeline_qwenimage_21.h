@@ -15,6 +15,7 @@ limitations under the License.
 #pragma once
 
 #include <ATen/CPUGeneratorImpl.h>
+#include <c10/core/Event.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
@@ -23,6 +24,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -36,11 +38,12 @@ limitations under the License.
 #include "core/framework/dit_model_loader.h"
 #include "core/framework/kv_cache/kv_cache.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/parallel_state/mapping_npu.h"
 #include "core/framework/request/dit_request_state.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/layers/common/rotary_embedding_util.h"
+#include "core/platform/device.h"
 #include "core/runtime/dit_forward_params.h"
+#include "core/util/env_var.h"
 #include "core/util/tensor_helper.h"
 #include "models/dit/autoencoders/autoencoder_kl_qwenimage21.h"
 #include "models/dit/schedulers/flowmatch_euler_discrete_scheduler.h"
@@ -49,11 +52,23 @@ limitations under the License.
 #include "models/dit/utils/lanczos_resample.h"
 #include "models/dit/utils/util.h"
 #include "models/model_registry.h"
+#if defined(USE_NPU)
+#include "core/framework/parallel_state/mapping_npu.h"
 #include "models/vlm/npu/qwen3_vl.h"
+#else
+#include "core/framework/multimodal/mm_visitor.h"
+#include "models/vlm/qwen3_vl.h"
+#endif
 #include "processors/qwen2_vl_image_processor.h"
 #include "processors/qwen3_vl_prompt_processor.h"
 
 namespace xllm {
+
+#if defined(USE_NPU)
+using QwenImage21TextEncoder = npu::model::Qwen3_VLForConditionalGeneration;
+#else
+using QwenImage21TextEncoder = Qwen3_VLForConditionalGeneration;
+#endif
 
 // Prompt types, image geometry and tokenization.
 
@@ -468,6 +483,11 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     CHECK(cfg_size_ == 1 || cfg_size_ == 2)
         << "QwenImage21 supports cfg_size=1 or 2";
     CHECK_EQ(parallel.tp_size(), 1);
+#if defined(USE_MLU)
+    CHECK_EQ(cfg_size_, 1)
+        << "QwenImage21 MLU supports sequence parallelism with cfg_size=1";
+    CHECK_EQ(parallel.vae_size(), 1) << "QwenImage21 MLU requires vae_size=1";
+#endif
     sp_size_ = parallel.sp_size();
     qwen_image_21::validate_ulysses_head_partition(
         context.get_model_args("transformer").n_heads(), sp_size_);
@@ -560,6 +580,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       CHECK_EQ(text_encoder_args_.mm_spatial_merge_size(), 2);
       CHECK_EQ(text_encoder_processor_args_.mm_image_patch_size(), 16);
       CHECK_EQ(text_encoder_processor_args_.mm_image_merge_size(), 2);
+      // DiT stores processor metadata separately from the Qwen3-VL weights.
+      // The vision encoder needs this stride to split per-image embeddings.
+      text_encoder_args_.mm_image_merge_size() =
+          text_encoder_processor_args_.mm_image_merge_size();
       text_encoder_args_.layers_to_capture() = {
           static_cast<int32_t>(text_encoder_args_.n_layers() - 1)};
       text_encoder_args_.encoder_embedding_mode() = false;
@@ -571,6 +595,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       ParallelArgs local(/*rank=*/0, /*world_size=*/1, group);
       local.tp_group_ = group;
       local.dp_local_process_group_ = group;
+#if defined(USE_NPU)
       // Reuse xLLM's ATB mapping builder, but keep the encoder's world strictly
       // local (TP=1), independent of the DiT CFG/SP communicator.
       MappingNPU::Options mapping_options;
@@ -588,13 +613,14 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       local.mapping().ParseParam(local.mapping_data());
       local.mapping().InitGlobalCommDomain(
           ParallelConfig::get_instance().communication_backend());
-      text_encoder_ = register_module(
-          "text_encoder",
-          npu::model::Qwen3_VLForConditionalGeneration(
-              ModelContext(local,
-                           text_encoder_args_,
-                           context.get_quant_args("text_encoder"),
-                           text_encoder_options_)));
+#endif
+      text_encoder_ =
+          register_module("text_encoder",
+                          QwenImage21TextEncoder(ModelContext(
+                              local,
+                              text_encoder_args_,
+                              context.get_quant_args("text_encoder"),
+                              text_encoder_options_)));
     }
     const auto& scheduler_args = scheduler_context_.get_model_args();
     CHECK_EQ(scheduler_args.num_train_timesteps(), 1000);
@@ -690,7 +716,22 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     }
     shapes.emplace_back(qwen_image_21::ImageShape{1, height / 16, width / 16});
     QwenImage21PromptInput positive, negative;
+    const auto timing_stream = stage_timing_ && !options_.device().is_cpu()
+                                   ? Device(options_.device()).current_stream()
+                                   : nullptr;
+    auto record_event = [&timing_stream]() -> std::optional<c10::Event> {
+      if (!timing_stream) {
+        return std::nullopt;
+      }
+      const auto stream = timing_stream->get_stream()->unwrap();
+      // torch.Event(enable_timing=True) selects the backend's timing flag.
+      c10::Event event(stream.device_type(), c10::EventFlag::BACKEND_DEFAULT);
+      event.record(stream);
+      return event;
+    };
+    std::optional<c10::Event> encoder_begin, encoder_end;
     if (internal_prompt) {
+      encoder_begin = record_event();
       CHECK(text_encoder_)
           << "QwenImage21 requests without external prompt embeddings require "
              "--dit_enable_text_encoder=true";
@@ -709,6 +750,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         negative = encode_prompt(
             input, conditions_u8, sizes, /*encode_negative=*/true);
       }
+      encoder_end = record_event();
     }
     const auto prompt_source =
         input.tensor_sources.get_named_tensor("prompt_embed");
@@ -744,13 +786,23 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             taylorseer_options_, params.num_inference_steps);
       }
     }
+    bool allow_piecewise = false;
+#if defined(USE_MLU)
+    const auto dtype = options_.dtype().toScalarType();
+    allow_piecewise = sp_size_ == 1 &&
+                      options_.device().type() == torch::kPrivateUse1 &&
+                      (dtype == torch::kBFloat16 || dtype == torch::kFloat16);
+#endif
     qwen_image_21::SequenceLayout positive_layout, negative_layout;
     if (plan.positive()) {
       if (!internal_prompt) {
         positive = read_branch(input.tensor_sources, "prompt_embed", sizes);
       }
-      positive_layout = transformer_->prepare_layout(
-          positive.image_mask, positive.valid_mask, shapes, options_.device());
+      positive_layout = transformer_->prepare_layout(positive.image_mask,
+                                                     positive.valid_mask,
+                                                     shapes,
+                                                     options_.device(),
+                                                     allow_piecewise);
     }
     if (plan.negative()) {
       if (!internal_prompt) {
@@ -758,10 +810,14 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             read_branch(input.tensor_sources, "negative_prompt_embed", sizes);
       }
       CHECK(negative.embeddings.defined());
-      negative_layout = transformer_->prepare_layout(
-          negative.image_mask, negative.valid_mask, shapes, options_.device());
+      negative_layout = transformer_->prepare_layout(negative.image_mask,
+                                                     negative.valid_mask,
+                                                     shapes,
+                                                     options_.device(),
+                                                     allow_piecewise);
     }
     std::unique_ptr<qwen_image_21::UlyssesContext> positive_sp, negative_sp;
+#if defined(USE_NPU) || defined(USE_MLU)
     if (sp_size_ > 1) {
       if (plan.positive()) {
         positive_sp = std::make_unique<qwen_image_21::UlyssesContext>(
@@ -772,6 +828,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
             negative_layout, sp_group_);
       }
     }
+#endif
     auto conditions = encode_condition_images(conditions_u8);
     auto latents = prepare_initial_latents(
         input.tensor_sources, height, width, params.seed);
@@ -799,6 +856,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         params.num_inference_steps, options_.device(), sigmas, mu);
     scheduler->set_begin_index(0);
     const auto& timesteps = scheduler->timesteps();
+    const auto dit_begin = record_event();
     for (int64_t i = 0; i < timesteps.size(0); ++i) {
       const auto* local_cache =
           plan.positive() ? positive_cache.get() : negative_cache.get();
@@ -830,6 +888,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       // The 2.1 reference explicitly disables CFG norm renormalization.
       latents = scheduler->step(noise, timesteps[i], latents).to(options_);
     }
+    const auto dit_end = record_event();
     // Do not retain several GiB of K/V during FP32 VAE decoding, and never
     // persist it on the shared model between requests.
     auto report_taylorseer = [&](const char* branch, const auto& state) {
@@ -850,7 +909,23 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     negative_ts.reset();
     positive_cache.reset();
     negative_cache.reset();
-    return finish_vae_output(latents, height, width);
+    auto unpacked =
+        qwen_image_21::unpack_latents(latents, height / 16, width / 16)
+            .to(vae_dtype_);
+    const auto decoder_begin = record_event();
+    auto decoded = vae_->decode(vae_->denormalize_latents(unpacked)).squeeze(2);
+    const auto decoder_end = record_event();
+    if (decoder_end) {
+      decoder_end->synchronize();
+      const double encoder_ms =
+          encoder_begin ? encoder_begin->elapsedTime(*encoder_end) : 0.0;
+      LOG(INFO) << "QWEN21_STAGE seed=" << params.seed
+                << " sp_rank=" << sp_rank_ << " encoder_ms=" << encoder_ms
+                << " dit_ms=" << dit_begin->elapsedTime(*dit_end)
+                << " decoder_ms=" << decoder_begin->elapsedTime(*decoder_end)
+                << " timing=device_event";
+    }
+    return finish_vae_output(decoded);
   }
 
  private:
@@ -927,12 +1002,17 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     params.meta.q_max_seq_len = length;
     params.meta.kv_max_seq_len = length;
     params.prefill_without_cache = false;
+#if defined(USE_NPU)
     params.attention.host.q_seq_lens = {length};
-    params.attention.host.kv_seq_lens = {length};
-    params.attention.host.q_cu_seq_lens = {length};
+#else
+    params.attention.host.q_seq_lens = {0, length};
+#endif
+    params.attention.host.kv_seq_lens = params.attention.host.q_seq_lens;
+    params.attention.host.q_cu_seq_lens = params.attention.host.q_seq_lens;
     params.attention.host.kv_cache_tokens_nums = {0};
     const auto sequence_lengths =
-        torch::tensor({length}, torch::kInt).to(text_encoder_options_.device());
+        torch::tensor(params.attention.host.q_seq_lens, torch::kInt)
+            .to(text_encoder_options_.device());
     params.attention.device.q_seq_lens = sequence_lengths;
     params.attention.device.kv_seq_lens = sequence_lengths;
     params.attention.device.q_cu_seq_lens = sequence_lengths;
@@ -943,9 +1023,14 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       Qwen3VLPromptProcessor prompt_processor(text_encoder_args_);
       CHECK(prompt_processor.find_mm_spans(ids, mm_data));
       ModelInputParams vision_params;
+      MMBatchData batch(std::vector<MMData>{mm_data});
+#if defined(USE_MLU)
+      EncoderInputGatherVisitor gather;
+      batch.foreach (gather);
+      CHECK(gather.finish(batch));
+#endif
       vision_params.multimodal.mm_data =
-          MMBatchData::to(MMBatchData(std::vector<MMData>{mm_data}),
-                          text_encoder_options_.device());
+          MMBatchData::to(batch, text_encoder_options_.device());
       const auto visual =
           text_encoder_->get_multimodal_embeddings(vision_params);
       const auto found = visual.find("image|embedding");
@@ -964,7 +1049,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     }
     params.embedding.input_embedding =
         text_encoder_->get_input_embeddings(tokens, params);
-    // The existing ATB component uses paged K/V even for a complete prefill.
+    std::vector<KVCache> caches;
+    // Both backends populate paged K/V even for a complete prefill.
     // Allocate only this request's blocks, never a scheduler/global cache pool.
     const int64_t block_size = KVCacheConfig::get_instance().block_size();
     CHECK_GT(block_size, 0);
@@ -976,7 +1062,6 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
         tables.to(text_encoder_options_.device());
     params.attention.device.new_cache_slots =
         torch::arange(length, torch::kInt).to(text_encoder_options_.device());
-    std::vector<KVCache> caches;
     caches.reserve(static_cast<size_t>(text_encoder_args_.n_layers()));
     KVCacheCapacity cache_capacity;
     cache_capacity.n_blocks(block_count).block_size(block_size);
@@ -1014,15 +1099,9 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     return result;
   }
 
-  DiTForwardOutput finish_vae_output(const torch::Tensor& latents,
-                                     int64_t height,
-                                     int64_t width) {
+  DiTForwardOutput finish_vae_output(const torch::Tensor& decoded) {
     // All VAE groups decode their own final latents; only the driver returns
     // an image to the caller.
-    auto unpacked =
-        qwen_image_21::unpack_latents(latents, height / 16, width / 16)
-            .to(vae_dtype_);
-    auto decoded = vae_->decode(vae_->denormalize_latents(unpacked)).squeeze(2);
     if (!is_driver_) {
       return {};
     }
@@ -1097,6 +1176,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
   }
 
   int32_t vae_size_ = 1;
+  const bool stage_timing_ =
+      util::get_bool_env("XLLM_QWEN21_STAGE_TIMING", false);
   int32_t sp_size_ = 1;
   int32_t sp_rank_ = 0;
   bool is_driver_ = true;
@@ -1111,7 +1192,7 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
   torch::TensorOptions text_encoder_options_;
   int64_t text_encoder_token_capacity_ = 0;
   std::unique_ptr<Tokenizer> prompt_tokenizer_;
-  npu::model::Qwen3_VLForConditionalGeneration text_encoder_{nullptr};
+  QwenImage21TextEncoder text_encoder_{nullptr};
   QwenImage21Transformer2DModel transformer_{nullptr};
   AutoencoderKLQwenImage21 vae_{nullptr};
   bool use_taylorseer_ = false;

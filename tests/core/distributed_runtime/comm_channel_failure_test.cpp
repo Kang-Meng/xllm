@@ -24,15 +24,21 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <memory>
 #include <string>
 
 #include "core/common/health_check_manager.h"
 #include "core/distributed_runtime/comm_channel.h"
+#include "core/distributed_runtime/dit_rpc_body_limit.h"
 #include "core/distributed_runtime/shm_channel.h"
+#include "core/distributed_runtime/worker_service.h"
 #include "core/framework/config/execution_config.h"
+#include "core/platform/platform.h"
 
 namespace xllm {
 namespace {
@@ -78,6 +84,49 @@ TEST(CommChannelFailureTest,
   EXPECT_FALSE(std::move(future).get().has_value());
   EXPECT_FALSE(HealthCheckManager::instance().is_healthy());
   HealthCheckManager::instance().set_healthy();
+}
+
+TEST(CommChannelFailureTest, QwenImageRpcDefaultOnlyAppliesWhileInUse) {
+  gflags::FlagSaver restore_flags;
+  const auto flag = [] {
+    return gflags::GetCommandLineFlagInfoOrDie("max_body_size");
+  };
+  if (!flag().is_default) {
+    GTEST_SKIP() << "Requires the BRPC default";
+  }
+  const auto original = flag().default_value;
+  const auto qwen_default = Platform::is_mlu()
+                                ? std::to_string(std::max(std::stoull(original),
+                                                          128ULL * 1024 * 1024))
+                                : original;
+  {
+    DiTRpcBodyLimit flux("FluxPipeline");
+    EXPECT_EQ(flag().current_value, original);
+  }
+  {
+    DiTRpcBodyLimit first("QwenImage21Pipeline");
+    {
+      DiTRpcBodyLimit second("QwenImage21Pipeline");
+      EXPECT_EQ(flag().current_value, qwen_default);
+    }
+    EXPECT_EQ(flag().current_value, qwen_default);
+  }
+  EXPECT_EQ(flag().current_value, original);
+  EXPECT_EQ(flag().default_value, original);
+  EXPECT_TRUE(flag().is_default);
+}
+
+TEST(CommChannelFailureTest, QwenImageRpcDefaultPreservesExplicitLimit) {
+  gflags::FlagSaver restore_flags;
+  ASSERT_FALSE(gflags::SetCommandLineOption("max_body_size", "4096").empty());
+  {
+    DiTRpcBodyLimit qwen("QwenImage21Pipeline");
+    EXPECT_EQ(
+        gflags::GetCommandLineFlagInfoOrDie("max_body_size").current_value,
+        "4096");
+  }
+  EXPECT_EQ(gflags::GetCommandLineFlagInfoOrDie("max_body_size").current_value,
+            "4096");
 }
 
 TEST(CommChannelFailureTest, RpcCapacityIsCapturedAtChannelInitialization) {
@@ -173,6 +222,37 @@ TEST(CommChannelFailureTest, ShmWriteFailureCancelsGroupWithoutRpcFallback) {
   EXPECT_TRUE(peer.cancelled());
   EXPECT_FALSE(HealthCheckManager::instance().is_healthy());
   HealthCheckManager::instance().set_healthy();
+}
+
+TEST(CommChannelFailureTest, IdleWorkerShutdownLeavesShmGroupActive) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      {
+        const std::string prefix =
+            "xllm_idle_worker_" + std::to_string(getpid());
+        bool creator = false;
+        {
+          ForwardSharedMemoryManager peer(
+              prefix + "_input", 4096, creator, ForwardType::RAW_INPUT);
+          {
+            WorkerService service(runtime::Options{},
+                                  torch::Device(Platform::type_torch(), 0));
+            service.create_polling_shm_thread(
+                std::make_unique<ForwardSharedMemoryManager>(
+                    prefix + "_input", 4096, creator, ForwardType::RAW_INPUT),
+                std::make_unique<ForwardSharedMemoryManager>(
+                    prefix + "_output",
+                    4096,
+                    creator,
+                    ForwardType::RAW_OUTPUT));
+            alarm(/*seconds=*/10);
+          }
+          ASSERT_FALSE(peer.cancelled());
+        }
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
 }
 
 }  // namespace

@@ -3598,9 +3598,11 @@ bool ForwardSharedMemoryManager::input_write(const ForwardInput& input) {
 bool ForwardSharedMemoryManager::input_read(
     ForwardInput& input,
     const torch::Device& device,
-    InputDeviceMaterializationPolicy policy) {
+    InputDeviceMaterializationPolicy policy,
+    const std::atomic<bool>* stop_requested) {
   while (true) {
-    if (cancelled()) {
+    if (cancelled() ||
+        (stop_requested && stop_requested->load(std::memory_order_relaxed))) {
       return false;
     }
     if (control_ptr_->version != last_version_) {

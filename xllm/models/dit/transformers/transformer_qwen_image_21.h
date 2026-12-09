@@ -19,8 +19,15 @@ limitations under the License.
 #if defined(USE_NPU)
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 
-#include "core/framework/parallel_state/parallel_state.h"
 #include "core/kernels/npu/npu_ops_api.h"
+#endif
+
+#if defined(USE_NPU) || defined(USE_MLU)
+#include "core/framework/parallel_state/parallel_state.h"
+#endif
+
+#if defined(USE_MLU)
+#include "core/kernels/mlu/mlu_ops_api.h"
 #endif
 
 #include <algorithm>
@@ -64,6 +71,7 @@ struct SequenceLayout {
   int64_t attention_query_offset = 0;
   torch::Tensor rope_cos_interleaved;  // FP32 [1,L,1,head_dim]
   torch::Tensor rope_sin_interleaved;
+  bool piecewise_prefill = false;
 };
 
 // Each adjacent even/odd pair shares one frequency. Prepare full-width caches
@@ -87,7 +95,8 @@ inline SequenceLayout prepare_sequence_layout(
     const std::vector<ImageShape>& image_shapes,
     const std::vector<int64_t>& axes_dims,
     const torch::Device& device,
-    bool causal_block = true) {
+    bool causal_block = true,
+    bool allow_piecewise = false) {
   CHECK_EQ(image_pad_mask.dim(), 2);
   CHECK_EQ(image_pad_mask.size(0), 1)
       << "QwenImage21 initially supports batch=1";
@@ -196,17 +205,26 @@ inline SequenceLayout prepare_sequence_layout(
       torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU);
   auto image_ids = torch::tensor(ids, cpu_long).to(device);
   auto indices = torch::arange(joint_tokens, cpu_long).to(device);
-  auto same_image = image_ids.unsqueeze(1).eq(image_ids.unsqueeze(0)) &
-                    image_ids.unsqueeze(1).ge(0);
-  auto allowed =
-      causal_block
-          ? (indices.unsqueeze(1).ge(indices.unsqueeze(0)) | same_image)
-          : torch::ones({joint_tokens, joint_tokens},
-                        image_ids.options().dtype(torch::kBool));
-  auto key_mask =
-      torch::tensor(key_valid, torch::TensorOptions().dtype(torch::kUInt8))
-          .to(device, torch::kBool);
-  allowed = allowed & key_mask.unsqueeze(0);
+  // Text-to-image prefill has one causal prefix followed by one full image
+  // span.
+  const bool piecewise =
+      allow_piecewise && causal_block && !seen_padding && condition_tokens == 0;
+  torch::Tensor allowed;
+  if (!piecewise) {
+    auto same_image = image_ids.unsqueeze(1).eq(image_ids.unsqueeze(0)) &
+                      image_ids.unsqueeze(1).ge(0);
+    allowed = causal_block
+                  ? (indices.unsqueeze(1).ge(indices.unsqueeze(0)) | same_image)
+                  : torch::ones({joint_tokens, joint_tokens},
+                                image_ids.options().dtype(torch::kBool));
+    auto key_mask =
+        torch::tensor(key_valid, torch::TensorOptions().dtype(torch::kUInt8))
+            .to(device, torch::kBool);
+    allowed = (allowed & key_mask.unsqueeze(0))
+                  .unsqueeze(0)
+                  .unsqueeze(0)
+                  .contiguous();
+  }
   std::vector<torch::Tensor> cos_parts, sin_parts;
   cos_parts.reserve(3);
   sin_parts.reserve(3);
@@ -229,13 +247,14 @@ inline SequenceLayout prepare_sequence_layout(
                         torch::tensor(positions, cpu_long).to(device),
                         image_ids,
                         indices.ge(joint_tokens - target_tokens),
-                        allowed.unsqueeze(0).unsqueeze(0).contiguous(),
+                        allowed,
                         torch::cat(cos_parts, -1).to(device),
                         torch::cat(sin_parts, -1).to(device),
                         target_tokens,
                         joint_tokens - target_tokens,
                         prompt_tokens,
                         seen_padding};
+  layout.piecewise_prefill = piecewise;
   prepare_interleaved_rope_cache(layout);
   return layout;
 }
@@ -255,7 +274,26 @@ inline torch::Tensor apply_rotary(const torch::Tensor& input,
              layout.rope_sin_interleaved,
              /*rotary_mode=*/"interleave")
       .to(input.scalar_type());
-#else
+#elif defined(USE_MLU)
+  if (input.device().type() == torch::kPrivateUse1 && input.size(0) == 1 &&
+      input.size(3) == 128 && input.scalar_type() == torch::kBFloat16) {
+    // vLLM-Omni rotates adjacent pairs in an owned FP32 buffer.
+    auto work = input.to(torch::kFloat32).contiguous();
+    const auto sin = layout.rope_sin_interleaved.view({input.size(1), -1});
+    const auto cos = layout.rope_cos_interleaved.view({input.size(1), -1});
+    tmo::torch_api::apply_rotary(work,
+                                 work,
+                                 sin,
+                                 cos,
+                                 /*position_ids=*/std::nullopt,
+                                 /*cu_seqlens=*/std::nullopt,
+                                 /*interleaved=*/true,
+                                 /*discrete=*/false,
+                                 /*dynamic_ntk=*/false,
+                                 /*max_seqlen=*/input.size(1));
+    return work.to(input.scalar_type());
+  }
+#endif
   auto pairs =
       input.to(torch::kFloat32)
           .reshape({input.size(0), input.size(1), input.size(2), -1, 2});
@@ -267,7 +305,6 @@ inline torch::Tensor apply_rotary(const torch::Tensor& input,
                       -1)
       .flatten(-2)
       .to(input.scalar_type());
-#endif
 }
 
 // Exact request-local prefix KV cache.
@@ -489,7 +526,7 @@ class SpSequenceLayout final {
 
 class UlyssesContext final {
  public:
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
   UlyssesContext(const SequenceLayout& full, ProcessGroup* group)
       : layout_(full, group->rank(), group->world_size()), group_(group) {}
 #else
@@ -500,7 +537,7 @@ class UlyssesContext final {
 
   // BNSD local-sequence/full-head -> BNSD global-sequence/local-head.
   torch::Tensor to_head_shard(const torch::Tensor& input) const {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
     return parallel_state::all_to_all_4D(input.transpose(1, 2).contiguous(),
                                          /*scatter_idx=*/2,
                                          /*gather_idx=*/1,
@@ -508,12 +545,12 @@ class UlyssesContext final {
                                          group_)()
         .transpose(1, 2);
 #else
-    LOG(FATAL) << "Ulysses communication requires an NPU build";
+    LOG(FATAL) << "Ulysses communication requires an NPU or MLU build";
     return {};
 #endif
   }
   torch::Tensor to_sequence_shard(const torch::Tensor& input) const {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
     return parallel_state::all_to_all_4D(input.transpose(1, 2).contiguous(),
                                          /*scatter_idx=*/1,
                                          /*gather_idx=*/2,
@@ -521,32 +558,32 @@ class UlyssesContext final {
                                          group_)()
         .transpose(1, 2);
 #else
-    LOG(FATAL) << "Ulysses communication requires an NPU build";
+    LOG(FATAL) << "Ulysses communication requires an NPU or MLU build";
     return {};
 #endif
   }
   torch::Tensor gather_prefix_heads(const torch::Tensor& input) const {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
     return parallel_state::gather(input.contiguous(), group_, /*dim=*/1);
 #else
-    LOG(FATAL) << "Ulysses communication requires an NPU build";
+    LOG(FATAL) << "Ulysses communication requires an NPU or MLU build";
     return {};
 #endif
   }
   torch::Tensor gather_target(const torch::Tensor& input) const {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
     return parallel_state::gather(input.contiguous(), group_, /*dim=*/1)
         .slice(1, 0, layout_.target_tokens())
         .contiguous();
 #else
-    LOG(FATAL) << "Ulysses communication requires an NPU build";
+    LOG(FATAL) << "Ulysses communication requires an NPU or MLU build";
     return {};
 #endif
   }
 
  private:
   SpSequenceLayout layout_;
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
   ProcessGroup* group_;  // Non-owning; communicator outlives the request.
 #endif
 };
@@ -737,13 +774,37 @@ class RmsNormImpl final : public torch::nn::Module {
       return std::get<0>(
           at_npu::native::custom_ops::npu_rms_norm(x, weight_, eps_));
     }
+#elif defined(USE_MLU)
+    if (!zero_centered_ && input.device().type() == torch::kPrivateUse1 &&
+        input.scalar_type() == torch::kBFloat16 &&
+        weight_.scalar_type() == torch::kBFloat16 && input.dim() == 4 &&
+        input.size(0) == 1 && input.size(3) == 128 && input.stride(3) == 1 &&
+        input.stride(2) == input.size(3)) {
+      auto normalized = torch::empty(input.sizes(), input.options());
+      kernel::mlu::fused_layernorm(input,
+                                   normalized,
+                                   /*residual=*/std::nullopt,
+                                   /*weight=*/std::nullopt,
+                                   /*beta=*/std::nullopt,
+                                   /*bias=*/std::nullopt,
+                                   /*quant_scale=*/std::nullopt,
+                                   /*residual_out=*/std::nullopt,
+                                   /*smooth_quant_scale=*/std::nullopt,
+                                   /*normed_out=*/std::nullopt,
+                                   /*mode=*/"rmsnorm",
+                                   eps_,
+                                   /*store_output_before_norm=*/false,
+                                   /*store_output_after_norm=*/false,
+                                   /*dynamic_quant=*/false);
+      // Q/K normalization rounds to BF16 before applying the learned scale.
+      return normalized * weight_;
+    }
 #endif
     auto x = input.to(torch::kFloat32);
     x = x * torch::rsqrt(x.square().mean(-1, /*keepdim=*/true) + eps_);
     if (zero_centered_) {
       return (x * (weight_.to(torch::kFloat32) + 1)).to(input.scalar_type());
     }
-    // Retain the non-NPU Q/K reference path.
     return x.to(input.scalar_type()) * weight_;
   }
 
@@ -862,11 +923,66 @@ class TimeProjectionImpl final : public torch::nn::Module {
 };
 TORCH_MODULE(TimeProjection);
 
+#if defined(USE_MLU)
+// Q/K/V arrive in BHSD; return dense BSHD for concatenation and projection.
+inline torch::Tensor mlu_flash_attention(const torch::Tensor& q,
+                                         const torch::Tensor& k,
+                                         const torch::Tensor& v,
+                                         double scale,
+                                         bool is_causal) {
+  // TMO accepts dense [B,S,H,D] tensors with separate Q and KV lengths.
+  auto query = q.transpose(1, 2).contiguous();
+  auto key = k.transpose(1, 2).contiguous();
+  auto value = v.transpose(1, 2).contiguous();
+  auto output = torch::empty_like(query);
+  std::optional<torch::Tensor> lse;
+  kernel::mlu::batch_prefill(query,
+                             key,
+                             value,
+                             output,
+                             lse,
+                             /*q_cu_seq_lens=*/std::nullopt,
+                             /*kv_cu_seq_lens=*/std::nullopt,
+                             /*alibi_slope=*/std::nullopt,
+                             /*attn_bias=*/std::nullopt,
+                             /*q_quant_scale=*/std::nullopt,
+                             /*k_quant_scale=*/std::nullopt,
+                             /*v_quant_scale=*/std::nullopt,
+                             /*out_quant_scale=*/std::nullopt,
+                             /*block_table=*/std::nullopt,
+                             query.size(1),
+                             key.size(1),
+                             scale,
+                             is_causal,
+                             /*window_size_left=*/-1,
+                             /*window_size_right=*/-1,
+                             /*compute_dtype=*/"half",
+                             /*return_lse=*/false);
+  return output;
+}
+
+inline torch::Tensor piecewise_attn(const torch::Tensor& q,
+                                    const torch::Tensor& k,
+                                    const torch::Tensor& v,
+                                    int64_t prefix_tokens,
+                                    double scale) {
+  auto prefix = mlu_flash_attention(q.slice(2, 0, prefix_tokens),
+                                    k.slice(2, 0, prefix_tokens),
+                                    v.slice(2, 0, prefix_tokens),
+                                    scale,
+                                    /*is_causal=*/true);
+  auto image = mlu_flash_attention(
+      q.slice(2, prefix_tokens), k, v, scale, /*is_causal=*/false);
+  return torch::cat({prefix, image}, /*dim=*/1).transpose(1, 2);
+}
+#endif
+
 inline torch::Tensor transformer_attention(const torch::Tensor& q,
                                            const torch::Tensor& k,
                                            const torch::Tensor& v,
                                            const torch::Tensor& allowed,
-                                           int64_t query_offset = 0) {
+                                           int64_t query_offset = 0,
+                                           int64_t causal_prefix_tokens = 0) {
   const double scale = 1.0 / std::sqrt(static_cast<double>(q.size(-1)));
 #if defined(USE_NPU)
   CHECK(q.scalar_type() == torch::kBFloat16 ||
@@ -914,6 +1030,18 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
       /*next_tockens=*/2147483647);
   return std::get<0>(result).slice(2, query_padding);
 
+#elif defined(USE_MLU)
+  if (!allowed.defined() && (q.scalar_type() == torch::kBFloat16 ||
+                             q.scalar_type() == torch::kFloat16)) {
+    if (causal_prefix_tokens > 0) {
+      return piecewise_attn(q, k, v, causal_prefix_tokens, scale);
+    }
+    return mlu_flash_attention(q, k, v, scale, /*is_causal=*/false)
+        .transpose(1, 2);
+  }
+  const auto mask =
+      allowed.defined() ? std::optional<torch::Tensor>(allowed) : std::nullopt;
+  return at::scaled_dot_product_attention(q, k, v, mask);
 #else
   auto scores = torch::matmul(q.to(torch::kFloat32),
                               k.to(torch::kFloat32).transpose(-1, -2)) *
@@ -924,6 +1052,18 @@ inline torch::Tensor transformer_attention(const torch::Tensor& q,
   }
   return torch::matmul(torch::softmax(scores, -1), v.to(torch::kFloat32))
       .to(q.scalar_type());
+#endif
+}
+
+inline torch::Tensor project_tokens(layer::ColumnParallelLinear& linear,
+                                    const torch::Tensor& tokens) {
+#if defined(USE_MLU)
+  // MLU matmul requires the activation and the unbatched weight to have
+  // matching ranks. Project all batch/sequence rows in one GEMM.
+  return linear->forward(tokens.flatten(0, 1))
+      .reshape({tokens.size(0), tokens.size(1), -1});
+#else
+  return linear->forward(tokens);
 #endif
 }
 
@@ -957,7 +1097,7 @@ class AttentionImpl final : public torch::nn::Module {
                         const UlyssesContext* sp = nullptr) {
     const std::vector<int64_t> shape{
         input.size(0), input.size(1), heads_, head_dim_};
-    auto qkv = qkv_->forward(input).chunk(/*chunks=*/3, /*dim=*/-1);
+    auto qkv = project_tokens(qkv_, input).chunk(/*chunks=*/3, /*dim=*/-1);
     auto q = qkv[0].reshape(shape);
     auto k = qkv[1].reshape(shape);
     auto v = qkv[2].reshape(shape);
@@ -1021,7 +1161,12 @@ class AttentionImpl final : public torch::nn::Module {
         v = torch::cat({cache->value, v}, 2);
       }
       result = transformer_attention(
-          q, k, v, layout.allowed_attention, layout.attention_query_offset);
+          q,
+          k,
+          v,
+          layout.allowed_attention,
+          layout.attention_query_offset,
+          layout.piecewise_prefill ? layout.prefix_tokens : 0);
     }
     return output_->forward(result.transpose(1, 2).reshape(input.sizes()));
   }
@@ -1071,14 +1216,29 @@ class SwiGluImpl final : public torch::nn::Module {
         "out", layer::AddMatmul(hidden, dim, /*with_bias=*/false, options));
   }
   torch::Tensor forward(const torch::Tensor& input) {
-    auto projected = gate_up_->forward(input);
+    auto projected = project_tokens(gate_up_, input);
 #if defined(USE_NPU)
     return output_->forward(
         kernel::npu::active(projected, /*act_mode=*/"swiglu"));
-#else
+#elif defined(USE_MLU)
+    if (projected.device().type() == torch::kPrivateUse1 &&
+        projected.scalar_type() == torch::kBFloat16) {
+      auto shape = projected.sizes().vec();
+      shape.back() /= 2;
+      auto activated = torch::empty(shape, projected.options());
+      kernel::mlu::active(projected.contiguous(),
+                          activated,
+                          /*bias=*/std::nullopt,
+                          /*cusum_token_count=*/std::nullopt,
+                          /*act_mode=*/"silu",
+                          /*is_gated=*/true,
+                          /*start_expert_id=*/0,
+                          /*expert_size=*/0);
+      return output_->forward(activated);
+    }
+#endif
     auto parts = projected.chunk(/*chunks=*/2, /*dim=*/-1);
     return output_->forward(torch::silu(parts[0]) * parts[1]);
-#endif
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -1320,13 +1480,15 @@ class QwenImage21Transformer2DModelImpl final : public torch::nn::Module {
       const torch::Tensor& image_pad_mask,
       const torch::Tensor& prompt_mask,
       const std::vector<qwen_image_21::ImageShape>& shapes,
-      const torch::Device& device) const {
+      const torch::Device& device,
+      bool allow_piecewise = false) const {
     return qwen_image_21::prepare_sequence_layout(image_pad_mask,
                                                   prompt_mask,
                                                   shapes,
                                                   config_.axes_dims_rope,
                                                   device,
-                                                  config_.causal_block);
+                                                  config_.causal_block,
+                                                  allow_piecewise);
   }
 
   // Prefill/uncached: hidden is [condition latents, target latents]. Cached

@@ -16,12 +16,12 @@ limitations under the License.
 
 #pragma once
 
-#include <gflags/gflags.h>
-
 #include <memory>
+#include <optional>
 
 #include "common/macros.h"
 #include "dist_manager.h"
+#include "dit_rpc_body_limit.h"
 #include "engine.h"
 #include "framework/batch/dit_batch.h"
 #include "framework/parallel_state/process_group.h"
@@ -55,6 +55,10 @@ class DiTEngine : public Engine {
   }
 
   void update_last_step_result(std::vector<Batch>& batch) override { return; }
+
+ private:
+  // Keep the receive limit in effect until the worker channels are destroyed.
+  std::optional<DiTRpcBodyLimit> rpc_body_limit_;
 
  protected:
   // worker client which is used for call worker

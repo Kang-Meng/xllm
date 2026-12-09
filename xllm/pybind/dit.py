@@ -41,6 +41,7 @@ from xllm.pybind.utils import get_free_port
 
 # The model also fixes the output modality.
 _REQUEST_KINDS = {
+    "QwenImage21Pipeline": DiTRequestKind.IMAGE,
     "QwenImageEditPlusPipeline": DiTRequestKind.IMAGE,
     "MiniMaxH3ModularPipeline": DiTRequestKind.VIDEO,
     "MiniMaxH3ImagePipeline": DiTRequestKind.IMAGE,

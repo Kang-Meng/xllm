@@ -20,6 +20,7 @@ limitations under the License.
 #include <sys/sysinfo.h>
 
 #include <stdexcept>
+#include <string>
 
 #include "common/device_monitor.h"
 #include "core/common/global_flags.h"
@@ -73,6 +74,9 @@ DiTEngine::DiTEngine(const runtime::Options& options,
 #endif
   }
 
+  args_.model_type() = util::get_model_type(options_.model_path(), "dit");
+  rpc_body_limit_.emplace(args_.model_type());
+
   // setup all workers and create worker clients in nnode_rank=0 engine side.
   setup_workers(options);
   worker_clients_num_ = worker_clients_.size();
@@ -108,9 +112,6 @@ bool DiTEngine::init_model() {
         LoRARuntime::instance().registry());
   }
   const std::string& model_path = options_.model_path();
-  // The engine only stores the top-level pipeline identity. Component args
-  // remain in each worker's DiTModelContext.
-  args_.model_type() = util::get_model_type(model_path, "dit");
 
   // init model for each worker in parallel
   // multiple workers, call async init
