@@ -75,14 +75,21 @@ class HierarchyPoolTestPeer final {
       const HierarchyBlockManagerPool& pool) {
     std::vector<BlockTransferInfo> infos;
     for (const auto& per_dp : pool.load_block_transfer_infos_) {
-      infos.insert(infos.end(), per_dp.begin(), per_dp.end());
+      const auto flat = per_dp.flatten();
+      infos.insert(infos.end(), flat.begin(), flat.end());
     }
     return infos;
   }
 
-  static const std::vector<BlockTransferInfo>& pending_load_infos(
+  static std::vector<BlockTransferInfo> pending_load_infos(
       const HierarchyBlockManagerPool& pool,
       int32_t dp_rank) {
+    return pool.load_block_transfer_infos_.at(dp_rank).flatten();
+  }
+
+  static const RoutedTransferBatch& pending_routed_load_batch(
+      const HierarchyBlockManagerPool& pool,
+      int32_t dp_rank = 0) {
     return pool.load_block_transfer_infos_.at(dp_rank);
   }
 
@@ -93,7 +100,7 @@ class HierarchyPoolTestPeer final {
 
   static void dispatch_pending_h2d(HierarchyBlockManagerPool& pool) {
     for (auto& per_dp : pool.load_block_transfer_infos_) {
-      per_dp.clear();
+      per_dp = {};
     }
   }
 
@@ -221,7 +228,8 @@ class HostOffloadStoreResultEngine final : public Engine {
 
   HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
-      const std::vector<BlockTransferInfo>& infos) override {
+      const RoutedTransferBatch& batch) override {
+    const std::vector<BlockTransferInfo> infos = batch.flatten();
     uint32_t completed = 0;
     for (const BlockTransferInfo& info : infos) {
       const bool put = info.transfer_type == TransferType::H2G;
@@ -267,6 +275,47 @@ class FakePrefetchEngine final : public Engine {
     return {0};
   }
 
+  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      uint32_t dp_rank,
+      const std::vector<BlockTransferInfo>& blocks) override {
+    probe_dp_rank_ = dp_rank;
+    ++probe_count_;
+    probed_blocks_ = blocks;
+    if (defer_probe_) {
+      probe_promise_ = folly::Promise<std::vector<uint8_t>>();
+      return probe_promise_->getSemiFuture();
+    }
+    if (probe_hits_override_.has_value()) {
+      return folly::makeSemiFuture(*probe_hits_override_);
+    }
+    return folly::makeSemiFuture(std::vector<uint8_t>(blocks.size(), 1));
+  }
+
+  void set_probe_hits(std::vector<uint8_t> hits) {
+    probe_hits_override_ = std::move(hits);
+  }
+
+  void set_defer_probe(bool defer) { defer_probe_ = defer; }
+
+  void complete_probe(std::vector<uint8_t> hits) {
+    CHECK(probe_promise_.has_value());
+    auto p = std::move(*probe_promise_);
+    probe_promise_.reset();
+    p.setValue(std::move(hits));
+  }
+
+  void fail_probe(const std::string& error) {
+    CHECK(probe_promise_.has_value());
+    auto p = std::move(*probe_promise_);
+    probe_promise_.reset();
+    p.setException(std::runtime_error(error));
+  }
+
+  size_t probe_count() const { return probe_count_; }
+  const std::vector<BlockTransferInfo>& probed_blocks() const {
+    return probed_blocks_;
+  }
+
   void prefetch_from_storage(
       uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,
@@ -294,18 +343,18 @@ class FakePrefetchEngine final : public Engine {
   size_t request_count() const { return request_count_; }
 
   void finish_worker(size_t worker_index,
-                     size_t hit_units,
+                     size_t hit_blocks,
                      bool worker_ok = true) {
     CHECK(result_ != nullptr);
     const size_t batch_size = result_->batch_wire_size();
-    size_t remaining_hits = hit_units;
+    size_t remaining_hits = hit_blocks;
     for (size_t batch_index = 0;
          batch_index < request_->batch_count(batch_size);
          ++batch_index) {
-      const size_t batch_units =
-          request_->batch_unit_count(batch_index, batch_size);
+      const size_t batch_blocks =
+          request_->batch_block_count(batch_index, batch_size);
       const uint8_t batch_hits =
-          static_cast<uint8_t>(std::min(remaining_hits, batch_units));
+          static_cast<uint8_t>(std::min(remaining_hits, batch_blocks));
       const std::optional<PrefetchControl> control =
           result_->record_batch_result(worker_index, batch_hits);
       CHECK(control.has_value());
@@ -315,86 +364,44 @@ class FakePrefetchEngine final : public Engine {
       }
     }
     CHECK_EQ(remaining_hits, 0u);
+    auto current_result = result_;
     workers_ended_.at(worker_index) = true;
-    result_->mark_worker_ended(worker_index, worker_ok);
-  }
-
-  void finish_worker_with_logical_hits(size_t worker_index,
-                                       const std::vector<uint8_t>& logical_hits,
-                                       bool worker_ok = true) {
-    CHECK(result_ != nullptr);
-    const size_t batch_size = result_->batch_wire_size();
-    size_t logical_index = 0;
-    for (size_t batch_index = 0;
-         batch_index < request_->batch_count(batch_size);
-         ++batch_index) {
-      const size_t unit_begin =
-          request_->batch_unit_begin(batch_index, batch_size);
-      const size_t unit_count =
-          request_->batch_unit_count(batch_index, batch_size);
-      std::vector<uint8_t> gated(batch_size, 0);
-      std::vector<uint8_t> non_gated(batch_size, 0);
-      for (size_t local = 0; local < unit_count; ++local) {
-        const PrefetchUnit& unit = request_->units[unit_begin + local];
-        bool gated_hit = true;
-        for (size_t i = 0; i < unit.gated_blocks.size(); ++i) {
-          CHECK_LT(logical_index, logical_hits.size());
-          gated_hit = gated_hit && logical_hits[logical_index++] != 0;
-        }
-        bool non_gated_hit = !unit.has_non_gated;
-        if (unit.has_non_gated) {
-          non_gated_hit = !unit.non_gated_blocks.empty();
-          for (size_t i = 0; i < unit.non_gated_blocks.size(); ++i) {
-            CHECK_LT(logical_index, logical_hits.size());
-            non_gated_hit = non_gated_hit && logical_hits[logical_index++] != 0;
-          }
-        }
-        gated[local] = gated_hit ? 1 : 0;
-        non_gated[local] = non_gated_hit ? 1 : 0;
-      }
-      const std::optional<PrefetchControl> control =
-          result_->record_batch_result(worker_index, gated, non_gated);
-      CHECK(control.has_value());
-      if (*control == PrefetchControl::STOP) {
-        break;
-      }
-    }
-    CHECK_EQ(logical_index, logical_hits.size());
-    workers_ended_.at(worker_index) = true;
-    result_->mark_worker_ended(worker_index, worker_ok);
+    current_result->mark_worker_ended(worker_index, worker_ok);
   }
 
   void drain_workers() {
-    if (result_ == nullptr) {
-      return;
+    if (probe_promise_.has_value()) {
+      auto p = std::move(*probe_promise_);
+      probe_promise_.reset();
+      p.setValue(std::vector<uint8_t>{});
     }
-    for (size_t index = 0; index < worker_count_; ++index) {
-      if (!workers_ended_[index]) {
-        workers_ended_[index] = true;
-        // The fake only executes batches through the explicit finish methods.
-        result_->mark_worker_ended(
-            index, /*worker_ok=*/false, /*may_have_started=*/false);
+    while (result_ != nullptr) {
+      auto current = std::move(result_);
+      auto ended = workers_ended_;
+      for (size_t index = 0; index < worker_count_; ++index) {
+        if (!ended[index]) {
+          ended[index] = true;
+          current->mark_worker_ended(
+              index, /*worker_ok=*/false, /*may_have_started=*/false);
+        }
       }
     }
-    // Transport completion also releases its stop predicate's Request alias.
-    // Otherwise a fixture would keep Host blocks pinned after all workers end.
-    result_.reset();
   }
 
-  void transfer_kv_blocks(
-      uint32_t dp_rank,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& infos) override {
+  void transfer_kv_blocks(uint32_t dp_rank,
+                          uint64_t batch_id,
+                          const RoutedTransferBatch& batch) override {
     CapturedTransfer capture;
     capture.dp_rank = dp_rank;
     capture.batch_id = batch_id;
-    capture.infos = infos;
+    capture.infos = batch.flatten();
     loads_.emplace_back(std::move(capture));
   }
 
   HostTransferDispatch transfer_kv_blocks(
       uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& infos) override {
+      const RoutedTransferBatch& batch) override {
+    const std::vector<BlockTransferInfo> infos = batch.flatten();
     CHECK(!infos.empty());
     const bool put = infos.front().transfer_type == TransferType::H2G;
     auto& captures = put ? puts_ : offloads_;
@@ -478,6 +485,12 @@ class FakePrefetchEngine final : public Engine {
   bool hold_puts_ = false;
   std::optional<size_t> offload_result_count_;
   size_t worker_count_ = 0;
+  uint32_t probe_dp_rank_ = 0;
+  size_t probe_count_ = 0;
+  std::vector<BlockTransferInfo> probed_blocks_;
+  std::optional<std::vector<uint8_t>> probe_hits_override_;
+  bool defer_probe_ = false;
+  std::optional<folly::Promise<std::vector<uint8_t>>> probe_promise_;
   int64_t timeout_ms_ = -1;
   size_t batch_size_ = 2;
   uint32_t dp_rank_ = 0;
@@ -595,8 +608,6 @@ size_t count_valid_blocks(const Slice<Block>& blocks) {
       }));
 }
 
-Block linear_block(int32_t id) { return Block(id, nullptr); }
-
 void shutdown_pool(HierarchyBlockManagerPool& pool,
                    FakePrefetchEngine& engine) {
   engine.drain_workers();
@@ -618,9 +629,9 @@ void publish_host_prefix(HierarchyBlockManagerPool& pool,
   bool completed = false;
   pool.prefetch_from_storage(
       request, [&completed](std::shared_ptr<Request>) { completed = true; });
-  if (!completed) {
+  while (!completed) {
     ASSERT_NE(engine.result(), nullptr);
-    const size_t units = engine.request().units.size();
+    const size_t units = engine.request().blocks.size();
     for (size_t worker = 0; worker < worker_count; ++worker) {
       engine.finish_worker(worker, units);
     }
@@ -1649,7 +1660,7 @@ TEST(HierarchyBlockManagerPoolTest,
       request, [&done](std::shared_ptr<Request>) { done = true; });
   auto drain = folly::makeGuard([&engine]() { engine.drain_workers(); });
   ASSERT_NE(engine.result(), nullptr);
-  ASSERT_EQ(engine.request().units.size(), 4u);
+  ASSERT_EQ(engine.request().blocks.size(), 4u);
   request->set_cancel();
   engine.finish_worker(0, 2);
   EXPECT_FALSE(done);
@@ -1706,7 +1717,7 @@ TEST(HierarchyBlockManagerPoolTest,
       request, [&done](std::shared_ptr<Request>) { done = true; });
   auto drain = folly::makeGuard([&engine]() { engine.drain_workers(); });
   ASSERT_EQ(engine.request_count(), 1u);
-  const size_t units = engine.request().units.size();
+  const size_t units = engine.request().blocks.size();
   engine.finish_worker(0, units);
   engine.finish_worker(1, units);
   ASSERT_TRUE(done);
@@ -1920,15 +1931,21 @@ TEST(HierarchyBlockManagerPoolTest, V41StorePrefetchGatesBothTokenGroups) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  ASSERT_EQ(engine.request().units.size(), 2u);
-  for (const auto& unit : engine.request().units) {
-    ASSERT_EQ(unit.gated_blocks.size(), 1u);
-    EXPECT_EQ(unit.gated_blocks.front().block_type, BlockType::KV);
-    EXPECT_TRUE(unit.has_non_gated);
+  // Phase 1 streams KV-only units while probing all candidate SWA blocks.
+  EXPECT_EQ(engine.probe_count(), 1u);
+  EXPECT_EQ(engine.probed_blocks().size(), 2u);
+  ASSERT_EQ(engine.request().blocks.size(), 2u);
+  for (const auto& info : engine.request().blocks) {
+    EXPECT_EQ(info.block_type, BlockType::KV);
   }
-  EXPECT_EQ(engine.request().units[0].non_gated_blocks.size(), 1u);
-  EXPECT_EQ(engine.request().units[1].non_gated_blocks.size(), 2u);
-  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/2);
+  // Phase 2 fetches only the 2 trailing SWA window blocks.
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 2u);
+  for (const auto& info : engine.request().blocks) {
+    EXPECT_EQ(info.block_type, BlockType::SWA);
+  }
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/2);
   EXPECT_TRUE(completed);
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 512u);
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 512u);
@@ -1961,17 +1978,15 @@ TEST(HierarchyBlockManagerPoolTest, V41StorePrefetchFitsCheckpointSwaCapacity) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  EXPECT_EQ(engine.request().units.size(), 2u);
-  for (const auto& unit : engine.request().units) {
-    EXPECT_EQ(unit.gated_blocks.size(), 1u);
-    EXPECT_EQ(unit.non_gated_blocks.size(), 1u);
-  }
-  // A one-block SWA window keeps only each checkpoint tail.
-  const Slice<Block> swa = sequence->host_kv_state().blocks(BlockType::SWA);
-  ASSERT_EQ(swa.size(), 2u);
-  EXPECT_TRUE(swa[0].is_valid());
-  EXPECT_TRUE(swa[1].is_valid());
-  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  // Phase 1 streams KV-only without pre-allocating SWA blocks.
+  EXPECT_EQ(engine.request().blocks.size(), 2u);
+  EXPECT_TRUE(sequence->host_kv_state().blocks(BlockType::SWA).empty());
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/2);
+  // Phase 2 allocates and fetches only the single trailing SWA window block.
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  EXPECT_EQ(engine.request().blocks.front().block_type, BlockType::SWA);
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/1);
   EXPECT_TRUE(completed);
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 512u);
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 512u);
@@ -2006,23 +2021,15 @@ TEST(HierarchyBlockManagerPoolTest,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
   const size_t window_blocks = kWindowTokens / swa_block_size;
-  const size_t unit_blocks = unit_tokens / swa_block_size;
-  ASSERT_EQ(engine.request().units.size(),
-            (kWindowTokens + unit_tokens) / unit_tokens);
-  const PrefetchUnit& last_unit = engine.request().units.back();
-  EXPECT_EQ(last_unit.non_gated_blocks.size(), window_blocks);
-  const Slice<Block> swa_blocks =
-      sequence->host_kv_state().blocks(BlockType::SWA);
-  const size_t last_unit_end = kWindowTokens / swa_block_size + unit_blocks;
-  for (size_t index = last_unit_end - window_blocks; index < last_unit_end;
-       ++index) {
-    EXPECT_TRUE(swa_blocks[index].is_valid()) << index;
-  }
-  engine.finish_worker_with_logical_hits(
-      /*worker_index=*/0,
-      std::vector<uint8_t>(engine.request().batch_transfer_count(
-                               0, engine.request().units.size()),
-                           1));
+  const size_t expected_kv_units = (kWindowTokens + unit_tokens) / unit_tokens;
+  ASSERT_EQ(engine.request().blocks.size(), expected_kv_units);
+  // Phase 1 fetches KV only (zero SWA pre-allocation).
+  EXPECT_TRUE(sequence->host_kv_state().blocks(BlockType::SWA).empty());
+  engine.finish_worker(/*worker_index=*/0, expected_kv_units);
+  // Phase 2 fetches only the trailing window_blocks SWA blocks.
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), window_blocks);
+  engine.finish_worker(/*worker_index=*/0, window_blocks);
   EXPECT_TRUE(completed);
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(),
             kWindowTokens + unit_tokens);
@@ -2059,29 +2066,29 @@ TEST(HierarchyBlockManagerPoolTest, Dsv4PrefetchClampsWindowToCheckpoint) {
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
-  ASSERT_EQ(engine.request().units.size(), 2u);
-  EXPECT_EQ(sequence->host_kv_state().num_blocks(BlockType::SWA),
-            unit_tokens * 2 / swa_block_size);
+  ASSERT_EQ(engine.request().blocks.size(), 2u);
+  EXPECT_EQ(sequence->host_kv_state().num_blocks(BlockType::SWA), 0u);
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/2);
+  ASSERT_FALSE(completed);
+  const size_t expected_swa_blocks = unit_tokens * 2 / swa_block_size;
+  ASSERT_EQ(engine.request().blocks.size(), expected_swa_blocks);
+  engine.finish_worker(/*worker_index=*/0, expected_swa_blocks);
+  EXPECT_TRUE(completed);
   EXPECT_EQ(
       count_valid_blocks(sequence->host_kv_state().blocks(BlockType::SWA)),
       unit_tokens * 2 / swa_block_size);
-  engine.finish_worker_with_logical_hits(
-      0, std::vector<uint8_t>(engine.request().batch_transfer_count(0, 2), 1));
-  EXPECT_TRUE(completed);
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), unit_tokens * 2);
 }
 
-TEST(PrefetchResultTest, UsesMinimumContiguousUnitPrefixAcrossWorkers) {
-  size_t common_hit_units = std::numeric_limits<size_t>::max();
+TEST(PrefetchResultTest, UsesMinimumContiguousBlockPrefixAcrossWorkers) {
+  size_t common_hit_blocks = std::numeric_limits<size_t>::max();
   StoragePrefetchRequest request;
-  for (size_t unit_index = 0; unit_index < 5; ++unit_index) {
-    PrefetchUnit unit;
+  for (size_t block_index = 0; block_index < 5; ++block_index) {
     BlockTransferInfo info(/*src_block_id=*/-1,
-                           /*dst_block_id=*/static_cast<int32_t>(unit_index));
+                           /*dst_block_id=*/static_cast<int32_t>(block_index));
     info.transfer_type = TransferType::G2H;
     info.block_type = BlockType::KV;
-    unit.gated_blocks.emplace_back(info);
-    request.units.emplace_back(std::move(unit));
+    request.blocks.emplace_back(info);
   }
   PrefetchResult result(
       /*worker_count=*/2,
@@ -2089,11 +2096,11 @@ TEST(PrefetchResultTest, UsesMinimumContiguousUnitPrefixAcrossWorkers) {
       /*batch_size=*/2,
       /*timeout_ms=*/-1,
       [] { return false; },
-      [&common_hit_units](PrefetchSummary summary) {
-        common_hit_units = 0;
-        while (common_hit_units < summary.gated_hits.size() &&
-               summary.gated_hits[common_hit_units] == summary.rank_count) {
-          ++common_hit_units;
+      [&common_hit_blocks](PrefetchSummary summary) {
+        common_hit_blocks = 0;
+        while (common_hit_blocks < summary.hits.size() &&
+               summary.hits[common_hit_blocks] != 0) {
+          ++common_hit_blocks;
         }
       });
 
@@ -2111,7 +2118,7 @@ TEST(PrefetchResultTest, UsesMinimumContiguousUnitPrefixAcrossWorkers) {
   ASSERT_TRUE(control.has_value());
   EXPECT_EQ(*control, PrefetchControl::STOP);
   result.mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
-  EXPECT_EQ(common_hit_units, std::numeric_limits<size_t>::max());
+  EXPECT_EQ(common_hit_blocks, std::numeric_limits<size_t>::max());
 
   control =
       result.record_batch_result(/*worker_index=*/1, /*prefix_hit_units=*/2);
@@ -2121,19 +2128,17 @@ TEST(PrefetchResultTest, UsesMinimumContiguousUnitPrefixAcrossWorkers) {
   EXPECT_EQ(*control, PrefetchControl::STOP);
   result.mark_worker_ended(/*worker_index=*/1, /*worker_ok=*/true);
 
-  EXPECT_EQ(common_hit_units, 3u);
+  EXPECT_EQ(common_hit_blocks, 3u);
 }
 
 TEST(PrefetchResultTest, WorkersAdvanceIndependently) {
   StoragePrefetchRequest request;
-  for (size_t unit_index = 0; unit_index < 4; ++unit_index) {
-    PrefetchUnit unit;
+  for (size_t block_index = 0; block_index < 4; ++block_index) {
     BlockTransferInfo info(/*src_block_id=*/-1,
-                           /*dst_block_id=*/static_cast<int32_t>(unit_index));
+                           /*dst_block_id=*/static_cast<int32_t>(block_index));
     info.transfer_type = TransferType::G2H;
     info.block_type = BlockType::KV;
-    unit.gated_blocks.emplace_back(info);
-    request.units.emplace_back(std::move(unit));
+    request.blocks.emplace_back(info);
   }
   PrefetchResult result(
       /*worker_count=*/2,
@@ -2145,107 +2150,21 @@ TEST(PrefetchResultTest, WorkersAdvanceIndependently) {
   const std::vector<uint8_t> hits = {1, 1};
 
   std::optional<PrefetchControl> control =
-      result.record_batch_result(/*worker_index=*/0, hits, hits);
+      result.record_batch_result(/*worker_index=*/0, hits);
   ASSERT_TRUE(control.has_value());
   EXPECT_EQ(*control, PrefetchControl::CONTINUE);
-  control = result.record_batch_result(/*worker_index=*/0, hits, hits);
+  control = result.record_batch_result(/*worker_index=*/0, hits);
   ASSERT_TRUE(control.has_value());
   EXPECT_EQ(*control, PrefetchControl::STOP);
 
-  control = result.record_batch_result(/*worker_index=*/1, hits, hits);
+  control = result.record_batch_result(/*worker_index=*/1, hits);
   ASSERT_TRUE(control.has_value());
   EXPECT_EQ(*control, PrefetchControl::CONTINUE);
-  control = result.record_batch_result(/*worker_index=*/1, hits, hits);
+  control = result.record_batch_result(/*worker_index=*/1, hits);
   ASSERT_TRUE(control.has_value());
   EXPECT_EQ(*control, PrefetchControl::STOP);
   result.mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
   result.mark_worker_ended(/*worker_index=*/1, /*worker_ok=*/true);
-}
-
-TEST(PrefetchResultTest, OptionalMissDoesNotStopGatePrefix) {
-  StoragePrefetchRequest request;
-  for (size_t unit_index = 0; unit_index < 2; ++unit_index) {
-    PrefetchUnit unit;
-    BlockTransferInfo gated(/*src_block_id=*/-1,
-                            /*dst_block_id=*/static_cast<int32_t>(unit_index));
-    gated.transfer_type = TransferType::G2H;
-    gated.block_type = BlockType::KV;
-    unit.gated_blocks.emplace_back(gated);
-    BlockTransferInfo non_gated(
-        /*src_block_id=*/-1,
-        /*dst_block_id=*/static_cast<int32_t>(unit_index + 2));
-    non_gated.transfer_type = TransferType::G2H;
-    non_gated.block_type = BlockType::LINEAR;
-    unit.non_gated_blocks.emplace_back(non_gated);
-    unit.has_non_gated = true;
-    request.units.emplace_back(std::move(unit));
-  }
-
-  PrefetchSummary summary;
-  PrefetchResult result(
-      /*worker_count=*/1,
-      request,
-      /*batch_size=*/2,
-      /*timeout_ms=*/-1,
-      [] { return false; },
-      [&summary](PrefetchSummary value) { summary = std::move(value); });
-  const std::optional<PrefetchControl> control = result.record_batch_result(
-      /*worker_index=*/0,
-      /*gated_hits=*/std::vector<uint8_t>{1, 1},
-      /*non_gated_hits=*/std::vector<uint8_t>{0, 0});
-  ASSERT_TRUE(control.has_value());
-  EXPECT_EQ(*control, PrefetchControl::STOP);
-  result.mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
-
-  EXPECT_EQ(summary.rank_count, 1u);
-  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1, 1}));
-  EXPECT_EQ(summary.non_gated_hits, (std::vector<uint8_t>{0, 0}));
-}
-
-TEST(PrefetchResultTest, IntersectsReplicaHitsAndTracksPartialWrites) {
-  StoragePrefetchRequest request;
-  for (size_t unit_index = 0; unit_index < 2; ++unit_index) {
-    PrefetchUnit unit;
-    BlockTransferInfo gated(/*src_block_id=*/-1,
-                            /*dst_block_id=*/static_cast<int32_t>(unit_index));
-    gated.transfer_type = TransferType::G2H;
-    gated.block_type = BlockType::KV;
-    unit.gated_blocks.emplace_back(gated);
-    BlockTransferInfo non_gated(
-        /*src_block_id=*/-1,
-        /*dst_block_id=*/static_cast<int32_t>(unit_index + 2));
-    non_gated.transfer_type = TransferType::G2H;
-    non_gated.block_type = BlockType::LINEAR;
-    unit.non_gated_blocks.emplace_back(non_gated);
-    unit.has_non_gated = true;
-    request.units.emplace_back(std::move(unit));
-  }
-
-  PrefetchSummary summary;
-  PrefetchResult result(
-      /*worker_count=*/2,
-      request,
-      /*batch_size=*/2,
-      /*timeout_ms=*/-1,
-      [] { return false; },
-      [&summary](PrefetchSummary value) { summary = std::move(value); });
-  const std::vector<uint8_t> worker_zero_gated = {1, 1};
-  const std::vector<uint8_t> worker_zero_non_gated = {0, 1};
-  const std::vector<uint8_t> worker_one_gated = {1, 1};
-  const std::vector<uint8_t> worker_one_non_gated = {1, 0};
-  ASSERT_TRUE(
-      result.record_batch_result(0, worker_zero_gated, worker_zero_non_gated)
-          .has_value());
-  result.mark_worker_ended(0, /*worker_ok=*/true);
-  ASSERT_TRUE(
-      result.record_batch_result(1, worker_one_gated, worker_one_non_gated)
-          .has_value());
-  result.mark_worker_ended(1, /*worker_ok=*/true);
-
-  EXPECT_EQ(summary.rank_count, 1u);
-  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1, 1}));
-  EXPECT_EQ(summary.non_gated_hits, (std::vector<uint8_t>{0, 0}));
-  EXPECT_EQ(summary.non_gated_writes, (std::vector<uint8_t>{1, 1}));
 }
 
 TEST(PrefetchResultTest, FailureAfterFinalBatchRetainsConfirmedHit) {
@@ -2253,9 +2172,7 @@ TEST(PrefetchResultTest, FailureAfterFinalBatchRetainsConfirmedHit) {
   BlockTransferInfo info(/*src_block_id=*/-1, /*dst_block_id=*/0);
   info.transfer_type = TransferType::G2H;
   info.block_type = BlockType::KV;
-  PrefetchUnit unit;
-  unit.gated_blocks.emplace_back(info);
-  request.units.emplace_back(std::move(unit));
+  request.blocks.emplace_back(info);
 
   PrefetchSummary summary;
   PrefetchResult result(
@@ -2265,23 +2182,19 @@ TEST(PrefetchResultTest, FailureAfterFinalBatchRetainsConfirmedHit) {
       /*timeout_ms=*/-1,
       [] { return false; },
       [&summary](PrefetchSummary value) { summary = std::move(value); });
-  ASSERT_TRUE(result
-                  .record_batch_result(
-                      0, std::vector<uint8_t>{1}, std::vector<uint8_t>{1})
-                  .has_value());
+  ASSERT_TRUE(
+      result.record_batch_result(0, std::vector<uint8_t>{1}).has_value());
   result.mark_worker_ended(0, /*worker_ok=*/false);
 
   EXPECT_EQ(summary.stop_reason, PrefetchStopReason::WORKER_FAILED);
-  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1}));
+  EXPECT_EQ(summary.hits, (std::vector<uint8_t>{1}));
   EXPECT_FALSE(summary.unconfirmed_writes);
 }
 
 TEST(PrefetchResultTest, CloseDuringNextBatchReportsUnconfirmedWrites) {
   StoragePrefetchRequest request;
   for (int32_t slot : {1, 2}) {
-    PrefetchUnit unit;
-    unit.gated_blocks.emplace_back(/*src_block_id=*/-1, slot);
-    request.units.emplace_back(std::move(unit));
+    request.blocks.emplace_back(/*src_block_id=*/-1, slot);
   }
   PrefetchSummary summary;
   PrefetchResult result(
@@ -2291,64 +2204,24 @@ TEST(PrefetchResultTest, CloseDuringNextBatchReportsUnconfirmedWrites) {
       /*timeout_ms=*/-1,
       [] { return false; },
       [&summary](PrefetchSummary value) { summary = std::move(value); });
-  EXPECT_EQ(result.record_batch_result(0, {1}, {1}), PrefetchControl::CONTINUE);
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1}),
+            PrefetchControl::CONTINUE);
   result.mark_worker_ended(0);
   EXPECT_EQ(summary.stop_reason, PrefetchStopReason::WORKER_FAILED);
-  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1, 0}));
+  EXPECT_EQ(summary.hits, (std::vector<uint8_t>{1, 0}));
   EXPECT_TRUE(summary.unconfirmed_writes);
-}
-
-TEST(StoragePrefetchRequestTest, SwaMissPreservesCompressedGatePrefix) {
-  const std::array<uint8_t, XXH3_128BITS_HASH_VALUE_LEN> hash = {};
-  StoragePrefetchRequest request;
-  for (size_t unit_index = 0; unit_index < 2; ++unit_index) {
-    PrefetchUnit unit;
-    for (BlockType block_type : {BlockType::SWA, BlockType::KV}) {
-      BlockTransferInfo info(-1,
-                             static_cast<int32_t>(unit_index),
-                             hash.data(),
-                             TransferType::G2H,
-                             block_type);
-      if (block_type == BlockType::SWA) {
-        unit.non_gated_blocks.emplace_back(std::move(info));
-        unit.has_non_gated = true;
-      } else {
-        unit.gated_blocks.emplace_back(std::move(info));
-      }
-    }
-    request.units.emplace_back(std::move(unit));
-  }
-  ASSERT_TRUE(request.valid());
-  PrefetchSummary summary;
-  PrefetchResult result(
-      1,
-      request,
-      2,
-      -1,
-      [] { return false; },
-      [&summary](PrefetchSummary value) { summary = std::move(value); });
-  ASSERT_TRUE(result
-                  .record_batch_result(
-                      0, std::vector<uint8_t>{1, 1}, std::vector<uint8_t>{0, 0})
-                  .has_value());
-  result.mark_worker_ended(0, true);
-  EXPECT_EQ(summary.rank_count, 1u);
-  EXPECT_EQ(summary.gated_hits, (std::vector<uint8_t>{1, 1}));
-  EXPECT_EQ(summary.non_gated_hits, (std::vector<uint8_t>{0, 0}));
 }
 
 TEST(PrefetchResultTest, StopsAfterCancellationOrTimeout) {
   bool cancelled = false;
   size_t common_hit_units = 0;
   StoragePrefetchRequest request;
-  for (size_t unit_index = 0; unit_index < 4; ++unit_index) {
-    PrefetchUnit unit;
+  for (size_t block_index = 0; block_index < 4; ++block_index) {
     BlockTransferInfo info(/*src_block_id=*/-1,
-                           /*dst_block_id=*/static_cast<int32_t>(unit_index));
+                           /*dst_block_id=*/static_cast<int32_t>(block_index));
     info.transfer_type = TransferType::G2H;
     info.block_type = BlockType::KV;
-    unit.gated_blocks.emplace_back(info);
-    request.units.emplace_back(std::move(unit));
+    request.blocks.emplace_back(info);
   }
   PrefetchResult cancelled_result(
       /*worker_count=*/1,
@@ -2358,8 +2231,8 @@ TEST(PrefetchResultTest, StopsAfterCancellationOrTimeout) {
       [&cancelled] { return cancelled; },
       [&common_hit_units](PrefetchSummary summary) {
         common_hit_units = 0;
-        while (common_hit_units < summary.gated_hits.size() &&
-               summary.gated_hits[common_hit_units] == summary.rank_count) {
+        while (common_hit_units < summary.hits.size() &&
+               summary.hits[common_hit_units] != 0) {
           ++common_hit_units;
         }
       });
@@ -2410,7 +2283,7 @@ TEST(HierarchyBlockManagerPoolTest,
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
-  EXPECT_EQ(engine.request().units.size(), 8u);
+  EXPECT_EQ(engine.request().blocks.size(), 8u);
   EXPECT_EQ(engine.request().batch_count(2), 4u);
   EXPECT_TRUE(sequence->host_kv_state().has_any_blocks());
   // Host admission marks the state matched when it reserves the prefix.
@@ -2467,7 +2340,7 @@ TEST(HierarchyBlockManagerPoolTest,
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
   ASSERT_EQ(engine.dp_rank(), 0u);
-  ASSERT_EQ(engine.request().units.size(), 8u);
+  ASSERT_EQ(engine.request().blocks.size(), 8u);
   ASSERT_NE(engine.result(), nullptr);
   EXPECT_FALSE(sequence->kv_state().has_any_blocks());
   EXPECT_TRUE(sequence->host_kv_state().has_any_blocks());
@@ -2525,9 +2398,14 @@ TEST(HierarchyBlockManagerPoolTest,
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
-  EXPECT_EQ(engine.request().units.size(), 1u);
-  EXPECT_EQ(engine.request().batch_transfer_count(0, 2), 2u);
+  EXPECT_EQ(engine.request().blocks.size(), 1u);
 
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/1);
+  EXPECT_FALSE(completed);
+  engine.finish_worker(/*worker_index=*/1, /*hit_blocks=*/1);
+  ASSERT_FALSE(completed);
+  // Phase 2 fetches the single trailing SWA block.
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
   engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
   EXPECT_FALSE(completed);
   engine.finish_worker(/*worker_index=*/1, /*hit_units=*/1);
@@ -2568,8 +2446,7 @@ TEST(HierarchyBlockManagerPoolTest,
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
-  ASSERT_EQ(engine.request().units.size(), 2u);
-  EXPECT_EQ(engine.request().batch_transfer_count(0, 2), 4u);
+  ASSERT_EQ(engine.request().blocks.size(), 2u);
 
   engine.finish_worker(/*worker_index=*/0, /*hit_units=*/0);
   EXPECT_FALSE(completed);
@@ -2607,6 +2484,10 @@ TEST(HierarchyBlockManagerPoolTest,
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
                             /*batch_size=*/8);
+  const size_t expected_units = kCachedTokens / kKvBlockSize;
+  // Simulate Store having zero LINEAR checkpoints while KV streaming is in
+  // flight.
+  engine.set_defer_probe(true);
   HierarchyBlockManagerPool pool(options, &engine);
   auto shutdown =
       folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
@@ -2624,52 +2505,69 @@ TEST(HierarchyBlockManagerPoolTest,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
 
   ASSERT_NE(engine.result(), nullptr);
-  bool prefetch_finished = false;
-  auto finish_prefetch = folly::makeGuard([&engine, &prefetch_finished]() {
-    if (prefetch_finished || engine.result() == nullptr ||
-        engine.request().units.empty()) {
-      return;
-    }
-    size_t transfer_count = 0;
-    for (const PrefetchUnit& unit : engine.request().units) {
-      transfer_count += unit.gated_blocks.size();
-      transfer_count += unit.non_gated_blocks.size();
-    }
-    std::vector<uint8_t> hits(transfer_count, 1);
-    size_t cursor = 0;
-    for (const PrefetchUnit& unit : engine.request().units) {
-      cursor += unit.gated_blocks.size();
-      for (size_t i = 0; i < unit.non_gated_blocks.size(); ++i) {
-        hits[cursor++] = 0;
-      }
-    }
-    engine.finish_worker_with_logical_hits(/*worker_index=*/0, hits);
-  });
-
-  const size_t expected_units = kCachedTokens / kKvBlockSize;
-  ASSERT_EQ(engine.request().units.size(), expected_units);
-  for (const PrefetchUnit& unit : engine.request().units) {
-    EXPECT_EQ(unit.gated_blocks.size(), 1u);
-    EXPECT_EQ(unit.non_gated_blocks.size(), 1u);
-    EXPECT_TRUE(unit.has_non_gated);
+  ASSERT_EQ(engine.request().blocks.size(), expected_units);
+  EXPECT_EQ(engine.result()->batch_wire_size(), 8u);
+  EXPECT_EQ(engine.probed_blocks().size(), expected_units);
+  for (const BlockTransferInfo& info : engine.request().blocks) {
+    EXPECT_EQ(info.block_type, BlockType::KV);
   }
 
-  size_t transfer_count = 0;
-  std::vector<uint8_t> hits;
-  hits.reserve(expected_units * 2);
-  for (const PrefetchUnit& unit : engine.request().units) {
-    transfer_count += unit.gated_blocks.size();
-    transfer_count += unit.non_gated_blocks.size();
-    hits.push_back(1);
-    hits.insert(hits.end(), unit.non_gated_blocks.size(), 0);
-  }
-  ASSERT_EQ(hits.size(), transfer_count);
-  engine.finish_worker_with_logical_hits(/*worker_index=*/0, hits);
-  prefetch_finished = true;
+  // Probe returns all-miss mid-flight -> caps max_useful_blocks to 0 so KV
+  // stops right after batch 0 (instead of fetching all remaining batches).
+  engine.complete_probe(std::vector<uint8_t>(expected_units, 0));
+  const auto control = engine.result()->record_batch_result(/*worker_index=*/0,
+                                                            /*prefix_hit=*/8);
+  ASSERT_TRUE(control.has_value());
+  EXPECT_EQ(*control, PrefetchControl::STOP);
+  engine.result()->mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
 
   ASSERT_TRUE(completed);
+  // Zero Phase 2 LINEAR requests dispatched.
+  EXPECT_EQ(engine.request_count(), 1u);
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 0u);
   EXPECT_EQ(sequence->host_kv_state().shared_blocks_num(BlockType::KV), 0u);
+  pool.deallocate(sequence);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     ProbeFailureIncrementsMetricAndDegradesSafely) {
+  constexpr int32_t kKvBlockSize = 128;
+  constexpr size_t kPromptTokens = 2052;
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kKvBlockSize)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}})
+      .enable_kvcache_store(true);
+  options.block_pools()[BlockType::KV] = options.num_blocks();
+  options.block_pools()[BlockType::LINEAR] = 64;
+
+  FakePrefetchEngine engine(/*worker_count=*/1,
+                            /*timeout_ms=*/-1,
+                            /*batch_size=*/8);
+  engine.set_defer_probe(true);
+  HierarchyBlockManagerPool pool(options, &engine);
+  std::shared_ptr<Request> request =
+      make_test_request(std::vector<int32_t>(kPromptTokens, 41));
+  Sequence* sequence = request->sequences().front().get();
+
+  const double failed_before = COUNTER_VALUE(store_prefetch_probe_failed_total);
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request,
+      [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
+  ASSERT_EQ(engine.request_count(), 1u);
+
+  engine.fail_probe("simulated probe timeout");
+  const auto control = engine.result()->record_batch_result(/*worker_index=*/0,
+                                                            /*prefix_hit=*/8);
+  ASSERT_TRUE(control.has_value());
+  EXPECT_EQ(*control, PrefetchControl::STOP);
+  engine.result()->mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
+
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(COUNTER_VALUE(store_prefetch_probe_failed_total),
+            failed_before + 1.0);
+  EXPECT_EQ(engine.request_count(), 1u);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 0u);
   pool.deallocate(sequence);
 }
 
@@ -2701,7 +2599,7 @@ TEST(HierarchyBlockManagerPoolTest, PrefetchLogsHostHitBeforeStoreGet) {
   EXPECT_NE(logged.find(expected), std::string::npos) << logged;
   ASSERT_NE(engine.result(), nullptr);
   const size_t expected_units = kCachedTokens / kKvBlockSize;
-  ASSERT_EQ(engine.request().units.size(), expected_units);
+  ASSERT_EQ(engine.request().blocks.size(), expected_units);
   engine.finish_worker(/*worker_index=*/0, expected_units);
   ASSERT_TRUE(completed);
   EXPECT_EQ(sequence->kv_state().kv_cache_tokens_num(), 0u);
@@ -2780,11 +2678,17 @@ TEST(HierarchyBlockManagerPoolTest,
   pool.prefetch_from_storage(
       request, [&completed](std::shared_ptr<Request>) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
-  ASSERT_EQ(engine.request().units.size(), 2u);
+  ASSERT_EQ(engine.request().blocks.size(), 2u);
 
-  // Another request may publish the same checkpoint while Store is reading.
-  // In that case the existing cache entry keeps its slot and this restore
-  // consumes the private slot allocated for the read.
+  // Finish Phase 1 KV streaming so Phase 2 LINEAR G2H is now in flight.
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  EXPECT_EQ(engine.request().blocks.front().block_type, BlockType::LINEAR);
+
+  // Another request publishes the same checkpoint while Phase 2 is reading.
+  // The existing cache entry keeps its slot and this restore consumes the
+  // private slot allocated for the Phase 2 read.
   BlockManager& linear =
       *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::LINEAR).leaf;
   {
@@ -2794,8 +2698,7 @@ TEST(HierarchyBlockManagerPoolTest,
         sequence->block_hashes(options.kv_block_size()).back().data);
     linear.cache(published);
   }
-  engine.finish_worker_with_logical_hits(
-      /*worker_index=*/0, /*logical_hits=*/{1, 1, 1, 1});
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
   ASSERT_TRUE(completed);
   ASSERT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), prefix_tokens);
   const Slice<Block> restored_linear =
@@ -2874,16 +2777,17 @@ TEST(HierarchyBlockManagerPoolTest,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
 
   ASSERT_NE(engine.result(), nullptr);
-  EXPECT_EQ(engine.result()->batch_wire_size(), 1u);
-  ASSERT_EQ(engine.request().units.size(), 1u);
-  EXPECT_EQ(engine.request().units.front().gated_blocks.size() * kKvBlockSize,
+  // Batched KV streaming is no longer forced to batch_size=1.
+  EXPECT_EQ(engine.result()->batch_wire_size(), 2u);
+  ASSERT_EQ(engine.request().blocks.size() * kKvBlockSize,
             kTargetTailTokens - kMatchedTailTokens);
-  ASSERT_EQ(engine.request().units.front().non_gated_blocks.size(), 1u);
+  EXPECT_EQ(engine.probed_blocks().size(), 1u);
 
-  const size_t transfer_count =
-      engine.request().batch_transfer_count(0, engine.request().units.size());
-  engine.finish_worker_with_logical_hits(
-      /*worker_index=*/0, std::vector<uint8_t>(transfer_count, 1));
+  engine.finish_worker(/*worker_index=*/0, engine.request().blocks.size());
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  EXPECT_EQ(engine.request().blocks.front().block_type, BlockType::LINEAR);
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
 
   ASSERT_TRUE(completed);
   EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), kTargetTailTokens);
@@ -3085,11 +2989,22 @@ TEST(HierarchyBlockManagerPoolTest,
     HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
   });
 
-  // LINEAR and KV can evict independently. Seed only the already published
-  // LINEAR checkpoint, so Store will fetch a second physical copy of the key.
   const XXH3Key key = sequence->block_hashes(kBlockSize).front();
   BlockManager& host_linear =
       *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::LINEAR).leaf;
+
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  ASSERT_NE(engine.result(), nullptr);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  // Finish Phase 1 KV -> Phase 2 LINEAR G2H is now in flight.
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+
+  // Another request publishes the same LINEAR key while Phase 2 is reading, so
+  // Store writes a second physical copy of the key.
   std::vector<Block> published = host_linear.allocate(/*num_blocks=*/1);
   ASSERT_EQ(published.size(), 1u);
   const int32_t published_id = published.front().id();
@@ -3097,11 +3012,6 @@ TEST(HierarchyBlockManagerPoolTest,
   host_linear.cache(published);
   published.clear();
 
-  bool completed = false;
-  pool.prefetch_from_storage(
-      request, [&completed](std::shared_ptr<Request>) { completed = true; });
-  ASSERT_NE(engine.result(), nullptr);
-  ASSERT_EQ(engine.request().units.size(), 1u);
   engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
   ASSERT_TRUE(completed);
   pool.allocate_shared(sequence);
@@ -3832,144 +3742,6 @@ TEST(HierarchyBlockManagerPoolTest,
       kAcceptedLength - 1);
 }
 
-TEST(LinearPrefetchSelectionTest, KeepsLatestUnwrittenFullHit) {
-  std::vector<Block> blocks = {linear_block(1),
-                               linear_block(2),
-                               linear_block(3),
-                               linear_block(4),
-                               linear_block(1),
-                               linear_block(2)};
-  const std::vector<uint8_t> hits = {2, 2, 2, 2, 0, 2};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/4, hits, 2),
-            4u);
-}
-
-TEST(LinearPrefetchSelectionTest, CompletedNextGroupOverwritesEarlierAlias) {
-  std::vector<Block> blocks(4);
-  blocks[0] = linear_block(1);
-  blocks[1] = linear_block(2);
-  blocks[2] = linear_block(1);
-  blocks[3] = linear_block(2);
-  const std::vector<uint8_t> hits = {2, 2, 2, 2};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/4, hits, 2),
-            4u);
-  // The second batch rewrites both pages and sits past the KV prefix.
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/2, hits, 2),
-            0u);
-}
-
-TEST(LinearPrefetchSelectionTest, HitPastKvPrefixOverwritesEarlierAlias) {
-  std::vector<Block> blocks(2, linear_block(1));
-  const std::vector<uint8_t> hits = {2, 2};
-  // The second batch rewrites the only page and sits past the KV prefix.
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/1, hits, 2),
-            0u);
-}
-
-TEST(LinearPrefetchSelectionTest, HostPrefixIsNotAPrefetchHit) {
-  std::vector<Block> blocks = {linear_block(7), linear_block(1)};
-  const std::vector<uint8_t> hits = {0};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/1, /*kv_common_blocks=*/1, hits, 2),
-            1u);
-}
-
-TEST(LinearPrefetchSelectionTest, HostPrefixIsNotInspected) {
-  std::vector<Block> blocks = {
-      linear_block(1), linear_block(9), linear_block(1)};
-  const std::vector<uint8_t> hits = {2, 2};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/1, /*kv_common_blocks=*/2, hits, 2),
-            2u);
-}
-
-TEST(LinearPrefetchSelectionTest, PartialGroupReuseKeepsEarlierBatch) {
-  std::vector<Block> blocks(16);
-  blocks[3] = linear_block(1);
-  blocks[7] = linear_block(2);
-  blocks[11] = linear_block(1);
-  blocks[15] = linear_block(3);
-  std::vector<uint8_t> hits(16, 2);
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/16, hits, 2),
-            16u);
-}
-
-TEST(LinearPrefetchSelectionTest, TailCheckpointInsidePrefixIsKept) {
-  std::vector<Block> blocks(15);
-  blocks[3] = linear_block(1);
-  blocks[7] = linear_block(2);
-  blocks[11] = linear_block(3);
-  blocks[14] = linear_block(1);
-  std::vector<uint8_t> hits(15, 2);
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/15, hits, 2),
-            15u);
-}
-
-TEST(LinearPrefetchSelectionTest, KeepsDeepestFullHitInsideKvPrefix) {
-  std::vector<Block> blocks(15);
-  blocks[3] = linear_block(1);
-  blocks[7] = linear_block(2);
-  blocks[11] = linear_block(1);
-  std::vector<uint8_t> hits(15, 2);
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/15, hits, 2),
-            12u);
-}
-
-TEST(LinearPrefetchSelectionTest, PartialHitInsidePrefixOverwritesSharedPage) {
-  std::vector<Block> blocks = {linear_block(1),
-                               linear_block(2),
-                               linear_block(3),
-                               linear_block(4),
-                               linear_block(1),
-                               linear_block(2),
-                               linear_block(3),
-                               linear_block(4)};
-  const std::vector<uint8_t> hits = {4, 4, 4, 4, 0, 0, 0, 1};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/8, hits, 4),
-            3u);
-}
-
-TEST(LinearPrefetchSelectionTest, PartialHitInsidePrefixDropsDirtyPage) {
-  std::vector<Block> blocks(8);
-  blocks[3] = linear_block(4);
-  blocks[7] = linear_block(4);
-  const std::vector<uint8_t> hits = {0, 0, 0, 4, 0, 0, 0, 1};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/8, hits, 4),
-            0u);
-}
-
-TEST(LinearPrefetchSelectionTest, MissPastKvPrefixDoesNotOverwrite) {
-  std::vector<Block> blocks(6);
-  blocks[0] = linear_block(1);
-  blocks[1] = linear_block(2);
-  blocks[4] = linear_block(1);
-  const std::vector<uint8_t> hits = {2, 2, 0, 0, 2, 0};
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/5, hits, 2),
-            5u);
-}
-
-TEST(LinearPrefetchSelectionTest, InvalidPastKvPrefixDoesNotOverwrite) {
-  std::vector<Block> blocks(20);
-  blocks[3] = linear_block(1);
-  blocks[7] = linear_block(2);
-  blocks[11] = linear_block(1);
-  // Positions 16-19 stay default-invalid.
-  std::vector<uint8_t> hits(20, 2);
-  EXPECT_EQ(last_reusable_linear_checkpoint(
-                blocks, /*base_blocks=*/0, /*kv_common_blocks=*/17, hits, 2),
-            12u);
-}
-
 TEST(HierarchyBlockManagerPoolTest,
      DecodeLinearOffloadUsesCanonicalMtpCheckpointHash) {
   // Decode checkpoints on a chunk boundary, keyed by its final KV block.
@@ -4368,6 +4140,507 @@ TEST(HierarchyBlockManagerPoolTest, ExistingHostBlocksSkipPrefixRematch) {
   EXPECT_EQ(source.kv_state().kv_cache_tokens_num(), 0u);
   pool.deallocate(&source);
   pool.transfer_blocks();
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     KvSplitUsesPhysicalBlockSizeForHostOffloadLoadAndLinearHash) {
+  // Folded HBM kv_block_size=16, kv_split_size=4 => physical block_size=4.
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .kv_block_size(16)
+      .kv_split_size(4)
+      .block_pools({{BlockType::KV, 16}, {BlockType::LINEAR, 8}})
+      .host_num_blocks_by_type({{BlockType::KV, 32}, {BlockType::LINEAR, 8}})
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .enable_kvcache_store(false);
+
+  class RecordingRoutedEngine final : public Engine {
+   public:
+    HostTransferDispatch transfer_kv_blocks(
+        const uint32_t,
+        const RoutedTransferBatch& batch) override {
+      offload_batches.push_back(batch);
+      std::vector<folly::SemiFuture<uint32_t>> replies;
+      std::vector<size_t> expected;
+      for (const auto& stripe : batch.kv_by_stripe) {
+        const size_t n = stripe.size() + batch.shared_transfers.size();
+        replies.emplace_back(
+            folly::makeSemiFuture<uint32_t>(static_cast<uint32_t>(n)));
+        expected.push_back(n);
+      }
+      return {replies.size(), std::move(replies), std::move(expected)};
+    }
+    ForwardOutput step(std::vector<Batch>&) override { return {}; }
+    void update_last_step_result(std::vector<Batch>&) override {}
+    std::vector<int64_t> get_active_activation_memory() const override {
+      return {};
+    }
+    std::vector<RoutedTransferBatch> offload_batches;
+  };
+
+  RecordingRoutedEngine engine;
+  HierarchyBlockManagerPool pool(options, &engine);
+
+  // Verify Host KV leaf uses physical block_size=4, and Host LINEAR leaf keeps
+  // stride=16 while hashing on physical block_size=4.
+  const auto& leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  EXPECT_EQ(leaves.at(BlockType::KV).leaf->block_size(), 4u);
+  EXPECT_EQ(leaves.at(BlockType::LINEAR).leaf->block_size(), 16u);
+  EXPECT_EQ(leaves.at(BlockType::LINEAR).leaf->options().hash_block_size(), 4);
+
+  // Run a 17-token prompt so one full 16-token HBM block is produced.
+  std::vector<int32_t> tokens(17);
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<int32_t>(100 + i);
+  }
+  Sequence producer = make_test_sequence(1, tokens);
+  ASSERT_TRUE(pool.allocate(&producer, 17));
+  producer.kv_state().set_kv_cache_tokens_num(16);
+  HierarchyPoolTestPeer::collect_offload_pairs(pool, &producer);
+  pool.transfer_blocks();
+  pool.deallocate(&producer);
+
+  // Offload must split the 1 HBM block into 4 per-stripe 4-token KV transfers
+  // sharing the same src HBM block id with distinct dst Host block ids and
+  // distinct 4-token chained hashes, plus 1 LINEAR checkpoint carrying H_4[3].
+  ASSERT_EQ(engine.offload_batches.size(), 1u);
+  const RoutedTransferBatch& d2h = engine.offload_batches.front();
+  ASSERT_EQ(d2h.kv_by_stripe.size(), 4u);
+  ASSERT_EQ(d2h.shared_transfers.size(), 1u);
+  const Slice<XXH3Key> expected_phys_hashes = producer.block_hashes(4, 0);
+  ASSERT_GE(expected_phys_hashes.size(), 4u);
+  const int32_t expected_hbm_kv_id = d2h.kv_by_stripe[0].front().src_block_id;
+  std::unordered_set<int32_t> host_ids;
+  for (size_t s = 0; s < 4; ++s) {
+    ASSERT_EQ(d2h.kv_by_stripe[s].size(), 1u);
+    const BlockTransferInfo& info = d2h.kv_by_stripe[s].front();
+    EXPECT_EQ(info.src_block_id, expected_hbm_kv_id);
+    EXPECT_TRUE(host_ids.insert(info.dst_block_id).second);
+    EXPECT_EQ(std::memcmp(info.hash_key,
+                          expected_phys_hashes[s].data,
+                          XXH3_128BITS_HASH_VALUE_LEN),
+              0);
+  }
+  // LINEAR checkpoint hash must equal H_4[3], matching kv_split_size == 1.
+  EXPECT_EQ(d2h.shared_transfers.front().block_type, BlockType::LINEAR);
+  EXPECT_EQ(std::memcmp(d2h.shared_transfers.front().hash_key,
+                        expected_phys_hashes[3].data,
+                        XXH3_128BITS_HASH_VALUE_LEN),
+            0);
+
+  // A new sequence with the same prefix hits Host at physical granularity and
+  // produces a routed H2D batch with 4 distinct stripes targeting 1 HBM block.
+  Sequence consumer = make_test_sequence(2, tokens);
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.host_kv_state().kv_cache_tokens_num(), 16u);
+  EXPECT_EQ(consumer.host_kv_state().num_blocks(BlockType::KV), 4u);
+  ASSERT_TRUE(pool.allocate(&consumer, 17));
+  EXPECT_EQ(consumer.kv_state().kv_cache_tokens_num(), 16u);
+  const RoutedTransferBatch& h2d =
+      HierarchyPoolTestPeer::pending_routed_load_batch(pool, 0);
+  ASSERT_EQ(h2d.kv_by_stripe.size(), 4u);
+  ASSERT_EQ(h2d.shared_transfers.size(), 1u);
+  const int32_t consumer_hbm_kv_id = h2d.kv_by_stripe[0].front().dst_block_id;
+  for (size_t s = 0; s < 4; ++s) {
+    ASSERT_EQ(h2d.kv_by_stripe[s].size(), 1u);
+    EXPECT_EQ(h2d.kv_by_stripe[s].front().dst_block_id, consumer_hbm_kv_id);
+    EXPECT_EQ(h2d.kv_by_stripe[s].front().src_block_id,
+              d2h.kv_by_stripe[s].front().dst_block_id);
+  }
+  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  pool.deallocate(&consumer);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     KvSplitAlignsUnalignedHostHitDownToHbmBlockSize) {
+  // Folded HBM kv_block_size=16, kv_split_size=4 => physical block_size=4.
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .kv_block_size(16)
+      .kv_split_size(4)
+      .block_pools({{BlockType::KV, 16}})
+      .host_num_blocks_by_type({{BlockType::KV, 32}})
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .enable_kvcache_store(false);
+  FakePrefetchEngine engine(1);
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+
+  // Manually publish 6 physical 4-token blocks (= 24 tokens, unaligned to 16)
+  // into Host KV leaf, simulating a prefix written by a kv_split_size=1 peer.
+  std::vector<int32_t> tokens(25);
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<int32_t>(200 + i);
+  }
+  Sequence seed = make_test_sequence(10, tokens);
+  const Slice<XXH3Key> phys_hashes = seed.block_hashes(4, 0);
+  ASSERT_GE(phys_hashes.size(), 6u);
+  auto& host_mgr = *HierarchyPoolTestPeer::host_block_managers(pool).front();
+  std::vector<Block> host_blocks = host_mgr.allocate_blocks(BlockType::KV, 6);
+  ASSERT_EQ(host_blocks.size(), 6u);
+  for (size_t i = 0; i < 6; ++i) {
+    host_blocks[i].set_hash_value(phys_hashes[i].data);
+  }
+  host_mgr.cache_blocks(BlockType::KV, host_blocks);
+
+  // Consumer matches 24 tokens in Host, but H2D restore must align down to 16.
+  Sequence consumer = make_test_sequence(11, tokens);
+  pool.allocate_shared(&consumer);
+  EXPECT_EQ(consumer.host_kv_state().kv_cache_tokens_num(), 24u);
+  ASSERT_TRUE(pool.allocate(&consumer, 25));
+  EXPECT_EQ(consumer.kv_state().kv_cache_tokens_num(), 16u);
+  const RoutedTransferBatch& h2d =
+      HierarchyPoolTestPeer::pending_routed_load_batch(pool, 0);
+  EXPECT_EQ(h2d.total_blocks(), 4u);
+  HierarchyPoolTestPeer::dispatch_pending_h2d(pool);
+  pool.deallocate(&consumer);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     LinearCheckpointAlignSizeOverridesPromptTailAlignment) {
+  auto& sched_cfg = SchedulerConfig::get_instance();
+  const int32_t saved_align = sched_cfg.linear_checkpoint_align_size();
+  auto restore_align = folly::makeGuard([&sched_cfg, saved_align]() {
+    sched_cfg.linear_checkpoint_align_size(saved_align);
+  });
+
+  // 0 defaults to local folded kv_block_size.
+  sched_cfg.linear_checkpoint_align_size(0);
+  EXPECT_EQ(sched_cfg.resolve_linear_checkpoint_align_size(16), 16u);
+
+  // Non-zero must be >= folded kv_block_size and a multiple of it.
+  sched_cfg.linear_checkpoint_align_size(32);
+  EXPECT_EQ(sched_cfg.resolve_linear_checkpoint_align_size(16), 32u);
+
+  // Verify offload places prompt-tail LINEAR checkpoint at 32 (not 48) for a
+  // 50-token prompt when local kv_block_size=16 and align_size=32.
+  BlockManagerPool::Options options;
+  options.num_blocks(16)
+      .kv_block_size(16)
+      .kv_split_size(4)
+      .block_pools({{BlockType::KV, 16}, {BlockType::LINEAR, 8}})
+      .host_num_blocks_by_type({{BlockType::KV, 64}, {BlockType::LINEAR, 8}})
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .enable_kvcache_store(false);
+  FakePrefetchEngine engine(1);
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+
+  std::vector<int32_t> tokens(50);
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<int32_t>(300 + i);
+  }
+  Sequence seq = make_test_sequence(21, tokens);
+  ASSERT_TRUE(pool.allocate(&seq, 50));
+  // At 32 tokens (matching tail_align=32): LINEAR offload triggers.
+  seq.kv_state().set_kv_cache_tokens_num(32);
+  HierarchyPoolTestPeer::collect_offload_pairs(pool, &seq);
+  pool.transfer_blocks();
+  bool saw_linear_at_32 = false;
+  for (const auto& capture : engine.offloads_) {
+    for (const auto& info : capture.infos) {
+      if (info.block_type == BlockType::LINEAR) {
+        saw_linear_at_32 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_linear_at_32);
+
+  // At 48 tokens (aligned to local 16, but not to align_size=32): no extra
+  // LINEAR offload is emitted.
+  const size_t offloads_before = engine.offloads_.size();
+  seq.kv_state().set_kv_cache_tokens_num(48);
+  HierarchyPoolTestPeer::collect_offload_pairs(pool, &seq);
+  pool.transfer_blocks();
+  for (size_t i = offloads_before; i < engine.offloads_.size(); ++i) {
+    for (const auto& info : engine.offloads_[i].infos) {
+      EXPECT_NE(info.block_type, BlockType::LINEAR);
+    }
+  }
+  pool.deallocate(&seq);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     ParallelLinearProbeCapsKvStreamingAndFetchesSingleCheckpoint) {
+  constexpr int32_t kKvBlockSize = 128;
+  // 8 units (1024 tokens), batch_size = 2 -> 4 KV batches.
+  constexpr size_t kUnits = 8;
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kKvBlockSize)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 8}})
+      .enable_kvcache_store(true);
+  options.block_pools()[BlockType::KV] = options.num_blocks();
+  options.block_pools()[BlockType::LINEAR] = 8;
+
+  FakePrefetchEngine engine(/*worker_count=*/1,
+                            /*timeout_ms=*/-1,
+                            /*batch_size=*/2);
+  engine.set_defer_probe(true);
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  auto request =
+      make_test_request(std::vector<int32_t>(kUnits * kKvBlockSize + 1, 31));
+  Sequence* sequence = request->sequences().front().get();
+  const auto cleanup = folly::makeGuard([&pool, &engine, sequence]() {
+    engine.drain_workers();
+    pool.deallocate(sequence);
+  });
+
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  ASSERT_NE(engine.result(), nullptr);
+  ASSERT_EQ(engine.request().blocks.size(), kUnits);
+  ASSERT_EQ(engine.probe_count(), 1u);
+  ASSERT_EQ(engine.probed_blocks().size(), kUnits);
+  // Zero LINEAR Host blocks allocated during Phase 1.
+  EXPECT_TRUE(sequence->host_kv_state().blocks(BlockType::LINEAR).empty());
+
+  // Probe completes while batch 0 is running: only unit 3 (index 2) has LINEAR.
+  std::vector<uint8_t> probe_hits(kUnits, 0);
+  probe_hits[2] = 1;
+  engine.complete_probe(std::move(probe_hits));
+
+  // Batch 0 covers units [0, 2) -> next_unit_begin = 2 < cap(3) -> CONTINUE.
+  auto c0 = engine.result()->record_batch_result(/*worker_index=*/0, 2);
+  ASSERT_TRUE(c0.has_value());
+  EXPECT_EQ(*c0, PrefetchControl::CONTINUE);
+  // Batch 1 covers units [2, 4) -> next_unit_begin = 4 >= cap(3) -> STOP!
+  // Batches 2 & 3 (units [4, 8)) are never fetched.
+  auto c1 = engine.result()->record_batch_result(/*worker_index=*/0, 2);
+  ASSERT_TRUE(c1.has_value());
+  EXPECT_EQ(*c1, PrefetchControl::STOP);
+  engine.result()->mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
+
+  // Phase 2 dispatches ONLY 1 LINEAR block for unit 3 (no second probe!).
+  ASSERT_FALSE(completed);
+  EXPECT_EQ(engine.probe_count(), 1u);
+  ASSERT_EQ(engine.request_count(), 2u);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  const BlockTransferInfo& linear_info = engine.request().blocks.front();
+  EXPECT_EQ(linear_info.block_type, BlockType::LINEAR);
+  EXPECT_TRUE(XXH3Key(linear_info.hash_key) ==
+              sequence->block_hashes(kKvBlockSize)[2]);
+
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 3u * kKvBlockSize);
+  EXPECT_EQ(sequence->host_kv_state().blocks(BlockType::LINEAR).size(), 1u);
+  // Unit 4's KV block fetched in batch 1 was still published to Host KV cache.
+  BlockManager& host_kv =
+      *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  EXPECT_EQ(
+      host_kv
+          .probe_prefix_hits(sequence->block_hashes(kKvBlockSize).slice(0, 4))
+          .size(),
+      4u);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     KvDisconnectBeforeDeepestLinearPicksDeepestInsideKvPrefixWithoutReprobe) {
+  constexpr int32_t kKvBlockSize = 128;
+  constexpr size_t kUnits = 6;
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kKvBlockSize)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 8}})
+      .enable_kvcache_store(true);
+  options.block_pools()[BlockType::KV] = options.num_blocks();
+  options.block_pools()[BlockType::LINEAR] = 8;
+
+  FakePrefetchEngine engine(/*worker_count=*/1,
+                            /*timeout_ms=*/-1,
+                            /*batch_size=*/2);
+  // LINEAR exists at unit 2 (index 1) and unit 6 (index 5).
+  engine.set_probe_hits({0, 1, 0, 0, 0, 1});
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  auto request =
+      make_test_request(std::vector<int32_t>(kUnits * kKvBlockSize + 1, 41));
+  Sequence* sequence = request->sequences().front().get();
+  const auto cleanup = folly::makeGuard([&pool, &engine, sequence]() {
+    engine.drain_workers();
+    pool.deallocate(sequence);
+  });
+
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  ASSERT_NE(engine.result(), nullptr);
+  EXPECT_EQ(engine.probe_count(), 1u);
+  // KV hits only 3 units (misses at unit 4).
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/3);
+
+  // Without re-probing, Master selects unit 2 (deepest LINEAR <= 3).
+  ASSERT_FALSE(completed);
+  EXPECT_EQ(engine.probe_count(), 1u);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  EXPECT_TRUE(XXH3Key(engine.request().blocks.front().hash_key) ==
+              sequence->block_hashes(kKvBlockSize)[1]);
+
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 2u * kKvBlockSize);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     ParallelSwaProbeCapsKvToDeepestCompleteWindowAndFetchesMissingTailOnly) {
+  constexpr int32_t kBlockSize = 256;
+  BlockManagerPool::Options options = make_typed_cache_options();
+  options.kv_block_size(kBlockSize)
+      .num_blocks(64)
+      .enable_kvcache_store(true)
+      .host_num_blocks_by_type({{BlockType::SWA, 16}, {BlockType::KV, 128}});
+  options.swa_block_size(kBlockSize)
+      .sliding_window_size(kBlockSize * 2)
+      .swa_blocks_per_seq(2);
+  options.block_pools().at(BlockType::KV) = 64;
+
+  FakePrefetchEngine engine(/*worker_count=*/1,
+                            /*timeout_ms=*/-1,
+                            /*batch_size=*/2);
+  // 6 units total; SWA blocks 0,1,2 exist, block 3 misses, blocks 4,5 miss.
+  // Deepest complete 2-block window is unit 3 ([1, 3)).
+  engine.set_defer_probe(true);
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  auto request =
+      make_test_request(std::vector<int32_t>(6 * kBlockSize + 1, 53));
+  Sequence* sequence = request->sequences().front().get();
+  const auto cleanup = folly::makeGuard([&pool, &engine, sequence]() {
+    engine.drain_workers();
+    pool.deallocate(sequence);
+  });
+
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  ASSERT_NE(engine.result(), nullptr);
+  ASSERT_EQ(engine.probed_blocks().size(), 6u);
+  engine.complete_probe({1, 1, 1, 0, 0, 0});
+
+  // Batch 0 [0..2) -> CONTINUE; Batch 1 [2..4) -> next_unit_begin=4 >= cap(3)
+  // -> STOP!
+  auto c0 = engine.result()->record_batch_result(/*worker_index=*/0, 2);
+  ASSERT_TRUE(c0.has_value());
+  EXPECT_EQ(*c0, PrefetchControl::CONTINUE);
+  auto c1 = engine.result()->record_batch_result(/*worker_index=*/0, 2);
+  ASSERT_TRUE(c1.has_value());
+  EXPECT_EQ(*c1, PrefetchControl::STOP);
+  engine.result()->mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
+
+  // Phase 2 fetches only the 2 SWA blocks for [1, 3) (indices 1 and 2).
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 2u);
+  const auto swa_hashes = sequence->block_hashes(kBlockSize);
+  EXPECT_TRUE(XXH3Key(engine.request().blocks[0].hash_key) == swa_hashes[1]);
+  EXPECT_TRUE(XXH3Key(engine.request().blocks[1].hash_key) == swa_hashes[2]);
+
+  engine.finish_worker(/*worker_index=*/0, /*hit_blocks=*/2);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 3u * kBlockSize);
+  EXPECT_EQ(
+      count_valid_blocks(sequence->host_kv_state().blocks(BlockType::SWA)), 2u);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     Phase2LinearEvictionFallsBackCleanlyAndPublishesKvPrefix) {
+  constexpr int32_t kKvBlockSize = 128;
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kKvBlockSize)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 8}})
+      .enable_kvcache_store(true);
+  options.block_pools()[BlockType::KV] = options.num_blocks();
+  options.block_pools()[BlockType::LINEAR] = 8;
+
+  FakePrefetchEngine engine(/*worker_count=*/1);
+  engine.set_probe_hits({1, 1});
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  auto request =
+      make_test_request(std::vector<int32_t>(2 * kKvBlockSize + 1, 61));
+  Sequence* sequence = request->sequences().front().get();
+  const auto cleanup = folly::makeGuard([&pool, &engine, sequence]() {
+    engine.drain_workers();
+    pool.deallocate(sequence);
+  });
+
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/2);
+  ASSERT_FALSE(completed);
+  // Phase 2 LINEAR G2H misses (e.g. unexpected eviction / node failure).
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/0);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 0u);
+  EXPECT_TRUE(sequence->host_kv_state().blocks(BlockType::LINEAR).empty());
+  // Already fetched KV prefix stays cached in Host KV prefix cache.
+  BlockManager& host_kv =
+      *HierarchyPoolTestPeer::host_leaves(pool).at(BlockType::KV).leaf;
+  EXPECT_EQ(
+      host_kv
+          .probe_prefix_hits(sequence->block_hashes(kKvBlockSize).slice(0, 2))
+          .size(),
+      2u);
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     ParallelLinearProbeRespectsLinearCheckpointAlignSize) {
+  constexpr int32_t kKvBlockSize = 128;
+  const int32_t saved_align =
+      SchedulerConfig::get_instance().linear_checkpoint_align_size();
+  auto restore_align = folly::makeGuard([saved_align]() {
+    SchedulerConfig::get_instance().linear_checkpoint_align_size() =
+        saved_align;
+  });
+  SchedulerConfig::get_instance().linear_checkpoint_align_size() = 256;
+
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kKvBlockSize)
+      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 8}})
+      .enable_kvcache_store(true);
+  options.block_pools()[BlockType::KV] = options.num_blocks();
+  options.block_pools()[BlockType::LINEAR] = 8;
+
+  FakePrefetchEngine engine(/*worker_count=*/1);
+  // 5 units = 640 tokens; aligned multiples of 256 are 256 (unit 2) and 512
+  // (unit 4).
+  engine.set_probe_hits({1, 1});
+  HierarchyBlockManagerPool pool(options, &engine);
+  auto shutdown =
+      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+  auto request =
+      make_test_request(std::vector<int32_t>(5 * kKvBlockSize + 1, 71));
+  Sequence* sequence = request->sequences().front().get();
+  const auto cleanup = folly::makeGuard([&pool, &engine, sequence]() {
+    engine.drain_workers();
+    pool.deallocate(sequence);
+  });
+
+  bool completed = false;
+  pool.prefetch_from_storage(
+      request, [&completed](std::shared_ptr<Request>) { completed = true; });
+  // Only the 2 aligned candidates (256, 512) are probed, and KV is capped to 4
+  // units.
+  ASSERT_EQ(engine.probed_blocks().size(), 2u);
+  ASSERT_EQ(engine.request().blocks.size(), 4u);
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/4);
+  ASSERT_FALSE(completed);
+  ASSERT_EQ(engine.request().blocks.size(), 1u);
+  EXPECT_TRUE(XXH3Key(engine.request().blocks.front().hash_key) ==
+              sequence->block_hashes(kKvBlockSize)[3]);
+  engine.finish_worker(/*worker_index=*/0, /*hit_units=*/1);
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(sequence->host_kv_state().kv_cache_tokens_num(), 512u);
 }
 
 }  // namespace

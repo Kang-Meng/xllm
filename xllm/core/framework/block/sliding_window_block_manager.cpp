@@ -99,64 +99,53 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
 
 bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
                                                       size_t num_tokens) {
-  if (seq == nullptr) {
+  if (seq == nullptr || block_size() == 0) {
     return false;
   }
   const size_t block_size = this->block_size();
-  CHECK_GT(block_size, 0u);
   const size_t target_blocks = num_tokens / block_size;
-  const size_t cached_blocks =
-      seq->host_kv_state().num_cached_blocks(BlockType::SWA);
-  CHECK_LT(cached_blocks, target_blocks);
-
-  CHECK_GT(options_.kv_block_size(), 0);
-  const size_t kv_block_size = static_cast<size_t>(options_.kv_block_size());
-  CHECK_EQ(kv_block_size % block_size, 0u);
-  const size_t blocks_per_unit = kv_block_size / block_size;
-  const size_t valid_per_unit =
-      swa_tail_blocks(blocks_per_unit, options_.swa_blocks_per_seq());
-  const size_t placeholders_per_unit = blocks_per_unit - valid_per_unit;
-  // Host admission ends on a KV checkpoint boundary, and the prefetch target
-  // does too, so the tail is a whole number of units.
-  CHECK_EQ(cached_blocks % blocks_per_unit, 0u);
-  CHECK_EQ(target_blocks % blocks_per_unit, 0u);
-  const size_t units = (target_blocks - cached_blocks) / blocks_per_unit;
-  const size_t needed = units * valid_per_unit;
-
-  std::vector<Block> allocated = block_allocator()->allocate(needed);
-  if (allocated.empty()) {
-    allocated =
-        block_allocator()->allocate(std::min(needed, num_free_blocks()));
-  }
-
   KVCacheState& host_state = seq->host_kv_state();
-  std::vector<Block> blocks = host_state.take_blocks(BlockType::SWA);
-  CHECK_EQ(blocks.size(), cached_blocks);
-  blocks.reserve(cached_blocks + units * blocks_per_unit);
-  size_t used = 0;
-  for (size_t unit = 0; unit < units && used < allocated.size(); ++unit) {
-    blocks.resize(blocks.size() + placeholders_per_unit);
-    const size_t take = std::min(valid_per_unit, allocated.size() - used);
-    for (size_t index = 0; index < take; ++index) {
-      blocks.emplace_back(std::move(allocated[used + index]));
-    }
-    used += take;
+  const size_t cached_blocks = host_state.num_cached_blocks(BlockType::SWA);
+  if (target_blocks <= cached_blocks) {
+    return false;
   }
 
+  const size_t window_begin =
+      target_blocks -
+      swa_tail_blocks(target_blocks, options_.swa_blocks_per_seq());
   const Slice<XXH3Key> hashes = seq->block_hashes(
       static_cast<uint32_t>(block_size), options_.num_lookahead_tokens());
-  CHECK_GE(hashes.size(), blocks.size());
-  for (size_t index = cached_blocks; index < blocks.size(); ++index) {
-    if (!blocks[index].is_valid()) {
-      continue;
+  CHECK_GE(hashes.size(), target_blocks);
+
+  const Slice<Block> existing = host_state.blocks(BlockType::SWA);
+  std::vector<size_t> missing_indices;
+  missing_indices.reserve(target_blocks - window_begin);
+  for (size_t index = window_begin; index < target_blocks; ++index) {
+    if (index >= existing.size() || !existing[index].is_valid()) {
+      missing_indices.push_back(index);
     }
-    blocks[index].set_hash_value(hashes[index].data);
   }
-  if (!blocks.empty()) {
-    host_state.replace_composite_blocks(
-        BlockType::SWA, std::move(blocks), cached_blocks, cached_blocks);
+
+  std::vector<Block> allocated;
+  if (!missing_indices.empty()) {
+    allocated = allocate(missing_indices.size());
+    if (allocated.size() != missing_indices.size()) {
+      return false;
+    }
   }
-  return used == needed;
+
+  std::vector<Block> blocks = host_state.take_blocks(BlockType::SWA);
+  if (blocks.size() < target_blocks) {
+    blocks.resize(target_blocks);
+  }
+  for (size_t i = 0; i < missing_indices.size(); ++i) {
+    const size_t index = missing_indices[i];
+    allocated[i].set_hash_value(hashes[index].data);
+    blocks[index] = std::move(allocated[i]);
+  }
+  host_state.replace_composite_blocks(
+      BlockType::SWA, std::move(blocks), cached_blocks, cached_blocks);
+  return true;
 }
 
 void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence* seq,

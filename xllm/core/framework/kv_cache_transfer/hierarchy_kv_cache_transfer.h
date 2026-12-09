@@ -139,6 +139,7 @@ class HierarchyKVCacheTransfer final {
     std::vector<int64_t> single_block_shape;
     torch::ScalarType dtype = torch::kUInt8;
     size_t bytes_per_block = 0;
+    size_t local_stripe = 0;
     bool local_writer = false;
   };
 
@@ -153,6 +154,7 @@ class HierarchyKVCacheTransfer final {
     CacheTensorLayoutContext tensor_layout;
     HostCachePlan host_plan;
     std::map<int32_t, BlockType> group_resources;
+    std::map<int32_t, int32_t> group_replicated_page_strides;
     std::map<int32_t, std::map<KVCacheTensorRole::Value, HostPlanePlan>>
         canonical_planes;
     std::shared_ptr<const HostKVLayout> host_layout;
@@ -185,6 +187,7 @@ class HierarchyKVCacheTransfer final {
 
   std::shared_ptr<HostCacheSharedArena> host_cache_arena_;
   std::vector<CacheDomain> cache_domains_;
+  int32_t my_token_stripe_ = 0;
   bool registration_finalized_ = false;
   bool shutdown_ = false;
 

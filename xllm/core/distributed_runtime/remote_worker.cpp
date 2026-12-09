@@ -253,6 +253,18 @@ void RemoteWorker::prefetch_from_storage(
       });
 }
 
+folly::SemiFuture<std::vector<uint8_t>> RemoteWorker::probe_from_storage(
+    const std::vector<BlockTransferInfo>& blocks,
+    uint32_t timeout_ms) {
+  folly::Promise<std::vector<uint8_t>> promise;
+  auto future = promise.getSemiFuture();
+  probe_threadpool_.schedule(
+      [this, blocks, timeout_ms, promise = std::move(promise)]() mutable {
+        channel_->probe_from_storage(blocks, promise, timeout_ms);
+      });
+  return future;
+}
+
 const torch::Device& RemoteWorker::device() const {
   NOT_IMPLEMENTED();
   return device_;

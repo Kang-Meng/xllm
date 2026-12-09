@@ -89,7 +89,9 @@ BlockManagerOptions make_device_leaf_options(
       const int32_t stride = pool_options.linear_checkpoint_stride() > 0
                                  ? pool_options.linear_checkpoint_stride()
                                  : default_stride;
-      opts.num_blocks(num_blocks).linear_checkpoint_stride(stride);
+      opts.num_blocks(num_blocks)
+          .linear_checkpoint_stride(stride)
+          .hash_block_size(pool_options.physical_kv_block_size());
       return opts;
     }
     default:
@@ -104,8 +106,7 @@ BlockManagerOptions make_host_leaf_options(
     const BlockManagerOptions& pool_options,
     BlockType type,
     uint32_t num_blocks,
-    bool has_state_checkpoint,
-    uint32_t prefetch_batch_size) {
+    bool has_state_checkpoint) {
   BlockManagerOptions host_options = device_leaf_options;
   host_options.num_blocks(num_blocks).block_type(type);
   if (!has_state_checkpoint) {
@@ -124,12 +125,17 @@ BlockManagerOptions make_host_leaf_options(
     host_options.enable_prefix_cache(true);
   }
 
+  if (type == BlockType::KV) {
+    // Host/Store KV operates at physical block_size (unfolded from kv_split).
+    host_options.kv_block_size(pool_options.physical_kv_block_size());
+  }
+
   if (type == BlockType::LINEAR) {
-    // Try the LINEAR key at every KV block, including a partial final chunk.
-    // The flat KV + LINEAR Store request uses this same width.
+    // Keep LINEAR checkpoint stride on the folded HBM block grid while
+    // deriving prefix hashes from the physical KV block chain so Store keys
+    // match kv_split_size == 1 instances.
     host_options.linear_checkpoint_stride(pool_options.kv_block_size())
-        .prefetch_batch_size(prefetch_batch_size)
-        .prefetch_valid_blocks_per_batch(prefetch_batch_size)
+        .hash_block_size(pool_options.physical_kv_block_size())
         .num_speculative_tokens(pool_options.num_speculative_tokens());
   }
   return host_options;

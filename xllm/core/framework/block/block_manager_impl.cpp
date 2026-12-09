@@ -361,7 +361,7 @@ void BlockManagerImpl::trim_prefetch_blocks(Sequence* seq,
   }
 
   // Store prefetch owns newly materialized Host blocks until this point. Once
-  // the gate boundary is known, publish exactly the retained range and make
+  // the accepted boundary is known, publish exactly the retained range and make
   // both state cursors describe that published logical range.
   cache(seq->hash_tokens(),
         blocks,
@@ -371,6 +371,35 @@ void BlockManagerImpl::trim_prefetch_blocks(Sequence* seq,
                           options_.num_lookahead_tokens()));
   host_state.replace_composite_blocks(
       block_type(), std::move(blocks), keep, keep);
+}
+
+LeafBlockHashes compute_leaf_block_hashes(Sequence& seq,
+                                          const BlockManager& leaf) {
+  const size_t stride = leaf.block_size();
+  if (stride == 0) {
+    return {};
+  }
+  const size_t lookahead = leaf.options().num_lookahead_tokens();
+  const int32_t hash_bs_i32 = leaf.options().hash_block_size();
+  const size_t hash_bs =
+      hash_bs_i32 > 0 ? static_cast<size_t>(hash_bs_i32) : stride;
+  if (hash_bs == stride) {
+    return LeafBlockHashes(
+        seq.block_hashes(static_cast<uint32_t>(stride), lookahead));
+  }
+  CHECK_EQ(stride % hash_bs, 0u)
+      << "Leaf block_size=" << stride
+      << " must be a multiple of hash_block_size=" << hash_bs;
+  const size_t ratio = stride / hash_bs;
+  const Slice<XXH3Key> fine =
+      seq.block_hashes(static_cast<uint32_t>(hash_bs), lookahead);
+  const size_t coarse_count = fine.size() / ratio;
+  std::vector<XXH3Key> result;
+  result.reserve(coarse_count);
+  for (size_t i = 0; i < coarse_count; ++i) {
+    result.emplace_back(fine[(i + 1) * ratio - 1]);
+  }
+  return LeafBlockHashes(std::move(result));
 }
 
 }  // namespace xllm

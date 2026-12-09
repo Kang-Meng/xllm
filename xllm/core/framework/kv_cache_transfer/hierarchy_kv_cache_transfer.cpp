@@ -273,6 +273,8 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     CHECK_EQ(options_.host_cache_token_stripe_by_rank().size(),
              static_cast<size_t>(dp_width))
         << "Canonical Host cache requires host_cache_token_stripe_by_rank.";
+    my_token_stripe_ = options_.host_cache_token_stripe_by_rank().at(
+        options_.store_worker_id() % dp_width);
     CHECK(!options_.host_cache_instance_key().empty())
         << "Canonical Host cache requires host_cache_instance_key.";
     if (use_budget) {
@@ -311,8 +313,12 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       domain_plans.emplace_back(plan_host_kv_groups(&domain, &next_group_id));
       for (auto& [type, count] : domain.host_plan.block_counts) {
         if (use_budget) {
-          CHECK_LE(count, std::numeric_limits<int32_t>::max() / local_dp_count);
-          count *= local_dp_count;
+          const int64_t stripe_factor =
+              type == BlockType::KV ? options_.kv_split_size() : 1;
+          CHECK_LE(count,
+                   std::numeric_limits<int32_t>::max() /
+                       (local_dp_count * stripe_factor));
+          count *= local_dp_count * stripe_factor;
         } else {
           // A window-only draft uses the target KV slot IDs when there is
           // no SWA leaf in the target.
@@ -343,8 +349,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
       if (use_budget) {
         CHECK(target_plan != nullptr);
         CHECK(target_plan->block_counts.contains(BlockType::KV));
-        const int64_t kv_width =
-            target_plan->block_size * options_.kv_split_size();
+        const int64_t kv_width = target_plan->block_size;
         ratios = host_cache_block_ratios(
             *target_plan,
             kv_width,
@@ -582,13 +587,12 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     store_config.metadata_server = options_.store_metadata_server();
     store_config.master_server_address = options_.store_master_server_address();
     store_config.model_id = options_.store_namespace();
-    store_config.kv_split_size = options_.kv_split_size();
     LOG(INFO) << "[Mooncake][StoreEngine] initialize, endpoint="
               << store_local_hostname << ", protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
               << ", kv_split_full_domain_size="
               << options_.kv_split_full_domain_size()
-              << ", kv_split_size=" << store_config.kv_split_size;
+              << ", kv_split_size=" << options_.kv_split_size();
     kv_cache_store_ = std::make_unique<KVCacheStore>();
     CHECK(kv_cache_store_->init(store_config, std::move(store_index)))
         << "Failed to initialize Mooncake Store.";
@@ -601,7 +605,7 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
               << ", worker_rank=" << options_.store_worker_id()
               << ", kv_split_full_domain_size="
               << options_.kv_split_full_domain_size()
-              << ", kv_split_size=" << store_config.kv_split_size;
+              << ", kv_split_size=" << options_.kv_split_size();
   }
   for (CacheDomain& domain : cache_domains_) {
     domain.canonical_planes.clear();
@@ -653,35 +657,81 @@ std::vector<HostKVGroupLayout> HierarchyKVCacheTransfer::plan_host_kv_groups(
       if (tensors.empty()) {
         continue;
       }
+      std::vector<std::pair<BlockTypeTensorMap, int32_t>> tensor_splits;
       if (!domain->kv_cache_shape.has_grouped_cache_layout()) {
-        for (auto& [role, tensor] : tensors) {
-          tensor = fold_tensor_rows_for_transfer(
-              tensor, role, domain->kv_cache_shape.replicated_block_pages());
+        if (options_.kv_split_size() > 1 && resource == BlockType::KV) {
+          BlockTypeTensorMap regular_tensors;
+          BlockTypeTensorMap replicated_tensors;
+          const int64_t replicated_pages =
+              domain->kv_cache_shape.replicated_block_pages();
+          const int64_t index_pages = indexer_pages_per_block();
+          for (auto& [role, tensor] : tensors) {
+            const bool is_indexer = role == KVCacheTensorRole::INDEX ||
+                                    role == KVCacheTensorRole::INDEX_SCALE;
+            if (is_indexer && index_pages == options_.kv_split_size()) {
+              replicated_tensors.emplace(role, tensor);
+            } else if (!is_indexer &&
+                       replicated_pages == options_.kv_split_size()) {
+              replicated_tensors.emplace(role, tensor);
+            } else {
+              regular_tensors.emplace(role,
+                                      fold_tensor_rows_for_transfer(
+                                          tensor, role, replicated_pages));
+            }
+          }
+          if (!regular_tensors.empty()) {
+            tensor_splits.emplace_back(std::move(regular_tensors), 1);
+          }
+          if (!replicated_tensors.empty()) {
+            tensor_splits.emplace_back(std::move(replicated_tensors),
+                                       options_.kv_split_size());
+          }
+        } else {
+          for (auto& [role, tensor] : tensors) {
+            tensor = fold_tensor_rows_for_transfer(
+                tensor, role, domain->kv_cache_shape.replicated_block_pages());
+          }
+          tensor_splits.emplace_back(std::move(tensors), 1);
         }
-      }
-      std::vector<size_t>& candidates = resource_groups[resource];
-      const auto compatible =
-          std::find_if(candidates.begin(), candidates.end(), [&](size_t index) {
-            return same_copy_layout(groups[index].layers.front().device_roles,
-                                    tensors);
-          });
-      size_t index = 0;
-      if (compatible == candidates.end()) {
-        CHECK_LT(*next_group_id, std::numeric_limits<int32_t>::max());
-        index = groups.size();
-        groups.emplace_back(HostKVGroupLayout{(*next_group_id)++});
-        candidates.emplace_back(index);
-        domain->group_resources.emplace(groups.back().group_id, resource);
       } else {
-        index = *compatible;
+        tensor_splits.emplace_back(std::move(tensors), 1);
       }
-      HostKVGroupLayout& group = groups[index];
-      group.layers.emplace_back(
-          HostKVLayerLayout{layer_id,
-                            static_cast<int64_t>(group.layers.size()),
-                            std::move(tensors),
-                            &cache,
-                            resource});
+      for (auto& [split_tensors, page_stride] : tensor_splits) {
+        std::vector<size_t>& candidates = resource_groups[resource];
+        const auto compatible = std::find_if(
+            candidates.begin(), candidates.end(), [&](size_t index) {
+              const auto stride_it = domain->group_replicated_page_strides.find(
+                  groups[index].group_id);
+              const int32_t existing_stride =
+                  stride_it == domain->group_replicated_page_strides.end()
+                      ? 1
+                      : stride_it->second;
+              return existing_stride == page_stride &&
+                     same_copy_layout(groups[index].layers.front().device_roles,
+                                      split_tensors);
+            });
+        size_t index = 0;
+        if (compatible == candidates.end()) {
+          CHECK_LT(*next_group_id, std::numeric_limits<int32_t>::max());
+          index = groups.size();
+          groups.emplace_back(HostKVGroupLayout{(*next_group_id)++});
+          candidates.emplace_back(index);
+          domain->group_resources.emplace(groups.back().group_id, resource);
+          if (page_stride > 1) {
+            domain->group_replicated_page_strides.emplace(
+                groups.back().group_id, page_stride);
+          }
+        } else {
+          index = *compatible;
+        }
+        HostKVGroupLayout& group = groups[index];
+        group.layers.emplace_back(
+            HostKVLayerLayout{layer_id,
+                              static_cast<int64_t>(group.layers.size()),
+                              std::move(split_tensors),
+                              &cache,
+                              resource});
+      }
     }
   }
   return groups;
@@ -710,10 +760,20 @@ void HierarchyKVCacheTransfer::plan_canonical_host_kv_groups(
           domain->kv_cache_shape.replicated_block_pages() <= 1;
       torch::Tensor descriptor_tensor = raw.at(role);
       CacheTensorLayoutContext context = domain->tensor_layout;
+      const auto group_stride_it =
+          domain->group_replicated_page_strides.find(group.group_id);
+      const int32_t group_page_stride =
+          group_stride_it == domain->group_replicated_page_strides.end()
+              ? 1
+              : group_stride_it->second;
       if (indexer) {
         CHECK_EQ(descriptor_tensor.size(0) % tensor.size(0), 0);
         context.index_pages_per_resource =
-            descriptor_tensor.size(0) / tensor.size(0);
+            group_page_stride > 1 ? 1
+                                  : descriptor_tensor.size(0) / tensor.size(0);
+      }
+      if (group_page_stride > 1) {
+        context.replicated_block_pages = 1;
       }
       if (resource == BlockType::LINEAR) {
         descriptor_tensor = descriptor_tensor.narrow(0, 0, 1);
@@ -755,60 +815,138 @@ void HierarchyKVCacheTransfer::plan_canonical_host_kv_groups(
                                split_tokens ? token_stripes[rank] : 0,
                                std::move(descriptor)});
       }
-      const int32_t token_count = split_tokens ? options_.kv_split_size() : 1;
+      const bool replicated_draft_plane =
+          domain->role == CacheRole::DRAFT && group_page_stride > 1;
+      const bool physical_split_plane =
+          options_.kv_split_size() > 1 &&
+          (split_tokens || (group_page_stride > 1 && !replicated_draft_plane));
       HostPlanePlan plane;
       const size_t packed_rows =
           role == KVCacheTensorRole::CONV ? tensor.size(1) : 1;
-      plane.layout = plan_host_cache_plane(
-          ranks, tensor[0].nbytes(), token_count, indexer, packed_rows);
       const size_t dp_width = ranks.size();
       const size_t global_rank = options_.store_worker_id();
-      if (options_.max_host_memory_utilization() > 0.0) {
-        // Startup registration verified every DP fits on one machine.
-        const size_t rank = global_rank % dp_width;
-        const size_t stripe = plane.layout.stripe_by_rank.at(rank);
-        plane.local_writer = plane.layout.writer_by_stripe.at(stripe) == rank;
-      } else {
-        // Every participating DP must provide this plane's full logical block
-        // on the machine. The uniform rank shapes produce either equivalent
-        // stripes or disjoint head/token ranges for each supported role.
-        const size_t node_width = options_.host_cache_local_world_size();
-        const size_t node_begin = global_rank / node_width * node_width;
-        const size_t node_end = node_begin + node_width;
-        for (size_t dp_begin = node_begin / dp_width * dp_width;
-             dp_begin < node_end;
-             dp_begin += dp_width) {
-          const size_t first = std::max(node_begin, dp_begin) - dp_begin;
-          const size_t end = std::min(node_end, dp_begin + dp_width) - dp_begin;
-          auto writers =
-              select_host_cache_plane_writers(plane.layout, first, end);
-          for (size_t stripe = 0; stripe < writers.size(); ++stripe) {
-            if (writers[stripe] != dp_width) {
+      const size_t dp_local_rank = global_rank % dp_width;
+      if (physical_split_plane) {
+        // Host and Store operate at physical block_size granularity (one token
+        // stripe per canonical Host block). Validate every stripe on this node
+        // has a complete head layout and adopt this rank's stripe plan.
+        std::vector<HostCacheLogicalComponent> reference_components;
+        std::vector<size_t> reference_stripe_by_rank;
+        std::vector<size_t> reference_writer_by_stripe;
+        bool matched_my_stripe = false;
+        for (int32_t target_stripe = 0;
+             target_stripe < options_.kv_split_size();
+             ++target_stripe) {
+          std::vector<HostCacheRankPlane> stripe_ranks;
+          std::vector<size_t> stripe_global_ranks;
+          for (size_t rank = 0; rank < dp_width; ++rank) {
+            if (token_stripes[rank] != target_stripe) {
               continue;
             }
-            const HostCacheRankPlane& missing =
-                ranks[plane.layout.writer_by_stripe[stripe]];
-            const LogicalSpan& span = missing.descriptor.spans.front();
-            LOG(FATAL) << "Host cache node " << node_begin / node_width
-                       << " lacks a complete block for DP "
-                       << dp_begin / dp_width << ", cache group "
-                       << group.group_id << ", role "
-                       << KVCacheTensorRole(role).to_string()
-                       << ", token stripe " << missing.token_stripe
-                       << ", logical range starting at "
-                       << span.logical_offset_bytes << " in "
-                       << span.logical_tensor;
+            HostCacheRankPlane rank_plane = ranks[rank];
+            rank_plane.token_stripe = 0;
+            stripe_ranks.emplace_back(std::move(rank_plane));
+            stripe_global_ranks.emplace_back(rank);
           }
-          if (dp_begin <= global_rank && global_rank < dp_begin + dp_width) {
-            const size_t rank = global_rank - dp_begin;
-            const size_t stripe = plane.layout.stripe_by_rank.at(rank);
-            plane.local_writer = writers[stripe] == rank;
+          CHECK(!stripe_ranks.empty())
+              << "Missing ranks for token stripe " << target_stripe;
+          HostCachePlaneLayout stripe_layout =
+              plan_host_cache_plane(stripe_ranks,
+                                    tensor[0].nbytes(),
+                                    /*token_stripe_count=*/1,
+                                    /*replicated_indexer=*/false,
+                                    packed_rows);
+          if (target_stripe == 0) {
+            reference_components = stripe_layout.components;
+            reference_stripe_by_rank = stripe_layout.stripe_by_rank;
+            reference_writer_by_stripe = stripe_layout.writer_by_stripe;
+          } else {
+            CHECK_EQ(stripe_layout.components.size(),
+                     reference_components.size());
+            for (size_t idx = 0; idx < reference_components.size(); ++idx) {
+              CHECK_EQ(stripe_layout.components[idx].name,
+                       reference_components[idx].name);
+              CHECK_EQ(stripe_layout.components[idx].bytes,
+                       reference_components[idx].bytes);
+            }
+            CHECK(stripe_layout.stripe_by_rank == reference_stripe_by_rank)
+                << "Asymmetric stripe_by_rank across token stripes.";
+            CHECK(stripe_layout.writer_by_stripe == reference_writer_by_stripe)
+                << "Asymmetric writer_by_stripe across token stripes.";
+          }
+          if (target_stripe == my_token_stripe_) {
+            const auto pos_it = std::find(stripe_global_ranks.begin(),
+                                          stripe_global_ranks.end(),
+                                          dp_local_rank);
+            CHECK(pos_it != stripe_global_ranks.end());
+            const size_t rank_in_stripe =
+                static_cast<size_t>(pos_it - stripe_global_ranks.begin());
+            const size_t local_stripe =
+                stripe_layout.stripe_by_rank.at(rank_in_stripe);
+            plane.local_stripe = local_stripe;
+            plane.local_writer = stripe_layout.writer_by_stripe.at(
+                                     local_stripe) == rank_in_stripe;
+            plane.layout = std::move(stripe_layout);
+            matched_my_stripe = true;
+          }
+        }
+        CHECK(matched_my_stripe);
+      } else {
+        plane.layout = plan_host_cache_plane(ranks,
+                                             tensor[0].nbytes(),
+                                             /*token_stripe_count=*/1,
+                                             indexer,
+                                             packed_rows);
+        if (options_.max_host_memory_utilization() > 0.0) {
+          // Startup registration verified every DP fits on one machine.
+          const size_t stripe = plane.layout.stripe_by_rank.at(dp_local_rank);
+          plane.local_stripe = stripe;
+          plane.local_writer =
+              plane.layout.writer_by_stripe.at(stripe) == dp_local_rank;
+        } else {
+          // Every participating DP must provide this plane's full logical block
+          // on the machine. The uniform rank shapes produce either equivalent
+          // stripes or disjoint head/token ranges for each supported role.
+          const size_t node_width = options_.host_cache_local_world_size();
+          const size_t node_begin = global_rank / node_width * node_width;
+          const size_t node_end = node_begin + node_width;
+          for (size_t dp_begin = node_begin / dp_width * dp_width;
+               dp_begin < node_end;
+               dp_begin += dp_width) {
+            const size_t first = std::max(node_begin, dp_begin) - dp_begin;
+            const size_t end =
+                std::min(node_end, dp_begin + dp_width) - dp_begin;
+            auto writers =
+                select_host_cache_plane_writers(plane.layout, first, end);
+            for (size_t stripe = 0; stripe < writers.size(); ++stripe) {
+              if (writers[stripe] != dp_width) {
+                continue;
+              }
+              const HostCacheRankPlane& missing =
+                  ranks[plane.layout.writer_by_stripe[stripe]];
+              const LogicalSpan& span = missing.descriptor.spans.front();
+              LOG(FATAL) << "Host cache node " << node_begin / node_width
+                         << " lacks a complete block for DP "
+                         << dp_begin / dp_width << ", cache group "
+                         << group.group_id << ", role "
+                         << KVCacheTensorRole(role).to_string()
+                         << ", token stripe " << missing.token_stripe
+                         << ", logical range starting at "
+                         << span.logical_offset_bytes << " in "
+                         << span.logical_tensor;
+            }
+            if (dp_begin <= global_rank && global_rank < dp_begin + dp_width) {
+              const size_t rank = global_rank - dp_begin;
+              const size_t stripe = plane.layout.stripe_by_rank.at(rank);
+              plane.local_stripe = stripe;
+              plane.local_writer = writers[stripe] == rank;
+            }
           }
         }
       }
       plane.single_block_shape = full_host_role_shape(
           canonical_role_shape(
-              tensor, role, context, plane.layout, token_count),
+              tensor, role, context, plane.layout, /*token_count=*/1),
           /*blocks=*/1,
           group.layers.size());
       plane.dtype = tensor.scalar_type();
@@ -824,8 +962,6 @@ void HierarchyKVCacheTransfer::allocate_host_kv_groups(
     std::vector<HostKVGroupLayout>* groups) {
   CHECK(host_cache_arena_ != nullptr)
       << "Canonical Host cache arena is not initialized.";
-  const size_t rank =
-      options_.store_worker_id() % options_.kv_split_full_domain_size();
   for (HostKVGroupLayout& group : *groups) {
     const BlockType resource = domain->group_resources.at(group.group_id);
     const int64_t blocks = domain->host_plan.block_counts.at(resource);
@@ -839,7 +975,7 @@ void HierarchyKVCacheTransfer::allocate_host_kv_groups(
       const HostPlanePlan& plane =
           domain->canonical_planes.at(group.group_id).at(role);
       const HostCachePlaneLayout& plan = plane.layout;
-      const size_t local_stripe = plan.stripe_by_rank.at(rank);
+      const size_t local_stripe = plane.local_stripe;
       std::vector<int64_t> shape = plane.single_block_shape;
       shape.front() = blocks;
       torch::Tensor host_tensor =
@@ -895,11 +1031,23 @@ HostKVRequest HierarchyKVCacheTransfer::make_request(
         std::vector<HostKVMapping>& mappings = domain.role == CacheRole::DRAFT
                                                    ? request.draft_mappings
                                                    : request.target_mappings;
+        int64_t device_block_id =
+            is_load ? info.dst_block_id : info.src_block_id;
+        const auto stride_it =
+            domain.group_replicated_page_strides.find(group_id);
+        const int32_t page_stride =
+            stride_it == domain.group_replicated_page_strides.end()
+                ? 1
+                : stride_it->second;
+        if (page_stride > 1) {
+          device_block_id = device_block_id * page_stride + my_token_stripe_;
+        }
+        const size_t effective_row = info.checkpoint_row;
         mappings.emplace_back(
             HostKVMapping{group_id,
                           is_load ? info.src_block_id : info.dst_block_id,
-                          is_load ? info.dst_block_id : info.src_block_id,
-                          info.checkpoint_row});
+                          device_block_id,
+                          effective_row});
       }
     }
     CHECK(has_participating_domain)

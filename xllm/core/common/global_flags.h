@@ -89,6 +89,7 @@ DECLARE_int32(max_tokens_per_batch);
 DECLARE_int32(max_seqs_per_batch);
 
 DECLARE_int32(max_tokens_per_chunk_for_prefill);
+DECLARE_int32(linear_checkpoint_align_size);
 
 // --- speculative inference config ---
 DECLARE_string(draft_model);
@@ -254,8 +255,6 @@ DECLARE_bool(enable_starve_prevent);
 DECLARE_uint32(prefetch_timeout);
 
 DECLARE_uint32(prefetch_batch_size);
-
-DECLARE_uint32(prefetch_valid_blocks_per_batch);
 
 DECLARE_uint32(layers_wise_copy_batchs);
 

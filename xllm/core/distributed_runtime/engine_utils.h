@@ -20,9 +20,11 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "framework/block/block_manager_pool.h"
+#include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/model_args.h"
@@ -99,13 +101,18 @@ std::vector<uint32_t> storage_worker_indices(
     size_t worker_count,
     std::span<const uint32_t> store_worker_by_dp);
 
+bool uses_adjacent_dcp_token_stripes(int32_t cp_size,
+                                     int32_t kv_split_size,
+                                     std::string_view model_type);
+
 HostTransferDispatch dispatch_host_transfer(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     uint32_t dp_rank,
     uint32_t dp_size,
     uint32_t dp_width,
     std::span<const uint32_t> store_worker_by_dp,
-    const std::vector<BlockTransferInfo>& transfers);
+    std::span<const int32_t> token_stripe_by_local_rank,
+    const RoutedTransferBatch& batch);
 
 // Shares request validation, timeout (0 means no deadline), result aggregation,
 // and local worker ordinals between text and multimodal engines.
@@ -117,6 +124,12 @@ void dispatch_storage_prefetch(
     uint32_t configured_timeout_ms,
     PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done);
+
+folly::SemiFuture<std::vector<uint8_t>> dispatch_storage_probe(
+    const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
+    const std::vector<uint32_t>& worker_indices,
+    const std::vector<BlockTransferInfo>& blocks,
+    uint32_t timeout_ms = 0);
 
 // Logical block-manager width for kv-split caches; tensor allocation keeps
 // its physical width. Shared by text and multimodal engine setup.

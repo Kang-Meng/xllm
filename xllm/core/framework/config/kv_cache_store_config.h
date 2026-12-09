@@ -43,7 +43,6 @@ class KVCacheStoreConfig final {
         "KV CACHE STORE OPTIONS",
         {"prefetch_timeout",
          "prefetch_batch_size",
-         "prefetch_valid_blocks_per_batch",
          "layers_wise_copy_batchs",
          "max_host_memory_utilization",
          "store_memory_utilization",
@@ -60,11 +59,6 @@ class KVCacheStoreConfig final {
 
   // initialize() stores max(1, value).
   PROPERTY(uint32_t, prefetch_batch_size) = 2;
-
-  // Valid LINEAR blocks placed in one prefetch batch. initialize() stores
-  // max(min(prefetch_batch_size, value), 1) rounded down to a divisor of
-  // prefetch_batch_size.
-  PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
 
   // Eager mode copies this many layers per H2D event. initialize() stores 1
   // when graph execution is enabled.

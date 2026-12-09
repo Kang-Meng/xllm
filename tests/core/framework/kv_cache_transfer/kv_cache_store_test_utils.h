@@ -49,11 +49,9 @@ inline HostCacheStoreGroup canonical_store_group(
 }
 
 inline KVCacheStoreInitConfig make_store_config(
-    std::string model_id = "target-model",
-    int32_t kv_split_size = 1) {
+    std::string model_id = "target-model") {
   KVCacheStoreInitConfig config;
   config.model_id = std::move(model_id);
-  config.kv_split_size = kv_split_size;
   return config;
 }
 

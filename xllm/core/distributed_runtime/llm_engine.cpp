@@ -187,6 +187,15 @@ void LLMEngine::init_worker_topology() {
   dp_local_size_ = worker_clients_num_ / dp_size_;
   store_worker_by_dp_ = build_store_worker_by_dp(
       options_, worker_clients_num_, dist_manager_.get());
+  {
+    const int32_t kv_split =
+        ParallelConfig::get_instance().kv_split_size_effective();
+    token_stripe_by_local_rank_ = build_token_stripe_by_local_rank(
+        dp_local_size_,
+        kv_split,
+        uses_adjacent_dcp_token_stripes(
+            options_.cp_size(), kv_split, args_.model_type()));
+  }
   // MLU and NPU model-side CP both use orthogonal CP x attention-TP, so the
   // DP-local TP width is divided by CP.
   CHECK_EQ(dp_local_size_ % cp_size_, 0U);
@@ -362,9 +371,18 @@ bool LLMEngine::initialize_kv_cache() {
 
   const int32_t kv_split =
       ParallelConfig::get_instance().kv_split_size_effective();
+  token_stripe_by_local_rank_ = build_token_stripe_by_local_rank(
+      dp_local_size_,
+      kv_split,
+      uses_adjacent_dcp_token_stripes(
+          options_.cp_size(), kv_split, args_.model_type()));
+  const int32_t folded_kv_block_size =
+      fold_kv_cache_block_size(options_.block_size(), kv_split);
+  SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
+      static_cast<size_t>(folded_kv_block_size));
   BlockManagerPool::Options block_options;
-  block_options
-      .kv_block_size(fold_kv_cache_block_size(options_.block_size(), kv_split))
+  block_options.kv_block_size(folded_kv_block_size)
+      .kv_split_size(kv_split)
       .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
           options_.num_speculative_tokens(),
           options_.speculative_algorithm(),
@@ -420,25 +438,26 @@ bool LLMEngine::pull_kv_blocks(const int32_t src_dp_size,
 
 HostTransferDispatch LLMEngine::transfer_kv_blocks(
     const uint32_t dp_rank,
-    const std::vector<BlockTransferInfo>& block_transfer_info) {
+    const RoutedTransferBatch& batch) {
   return dispatch_host_transfer(worker_clients_,
                                 dp_rank,
                                 dp_size_,
                                 dp_local_size_,
                                 store_worker_by_dp_,
-                                block_transfer_info);
+                                token_stripe_by_local_rank_,
+                                batch);
 }
 
-void LLMEngine::transfer_kv_blocks(
-    const uint32_t dp_rank,
-    const uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& block_transfer_info) {
+void LLMEngine::transfer_kv_blocks(const uint32_t dp_rank,
+                                   const uint64_t batch_id,
+                                   const RoutedTransferBatch& batch) {
   register_host_restore(worker_clients_,
                         dp_rank,
                         dp_size_,
                         dp_local_size_,
                         batch_id,
-                        block_transfer_info);
+                        batch,
+                        token_stripe_by_local_rank_);
 }
 
 void LLMEngine::prefetch_from_storage(
@@ -455,6 +474,15 @@ void LLMEngine::prefetch_from_storage(
                             options_.prefetch_timeout(),
                             std::move(stop_requested),
                             std::move(done));
+}
+
+folly::SemiFuture<std::vector<uint8_t>> LLMEngine::probe_from_storage(
+    const uint32_t dp_rank,
+    const std::vector<BlockTransferInfo>& blocks) {
+  const auto worker_indices = storage_worker_indices(
+      dp_rank, worker_clients_.size(), store_worker_by_dp_);
+  return dispatch_storage_probe(
+      worker_clients_, worker_indices, blocks, options_.prefetch_timeout());
 }
 
 void LLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,

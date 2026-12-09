@@ -99,6 +99,11 @@ class WorkerService : public proto::DistributeWorker {
                            proto::Status* resp,
                            google::protobuf::Closure* done) override;
 
+  void ProbeStorage(google::protobuf::RpcController* controller,
+                    const proto::BlockTransferInfos* req,
+                    proto::ProbeStorageResponse* resp,
+                    google::protobuf::Closure* done) override;
+
   void GetCacheInfo(::google::protobuf::RpcController* controller,
                     const proto::Empty* req,
                     proto::CacheInfo* resp,
@@ -261,6 +266,10 @@ class WorkerService : public proto::DistributeWorker {
       /*num_threads=*/5,
       /*cpu_binding=*/false,
       /*pool_name=*/"WorkerService.copy");
+  std::unique_ptr<ThreadPool> probe_threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/8,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"WorkerService.probe");
   std::unique_ptr<ThreadPool> threadpool_;
 };
 

@@ -188,6 +188,7 @@ WorkerService::~WorkerService() {
   }
   threadpool_.reset();
   copy_threadpool_.reset();
+  probe_threadpool_.reset();
   prefetch_stats_threadpool_.reset();
 }
 
@@ -693,6 +694,40 @@ void WorkerService::PrefetchFromStorage(
     response_done->Run();
   }
   session->start(stream_id);
+}
+
+void WorkerService::ProbeStorage(
+    google::protobuf::RpcController* /*controller*/,
+    const proto::BlockTransferInfos* req,
+    proto::ProbeStorageResponse* resp,
+    google::protobuf::Closure* done) {
+  probe_threadpool_->schedule([this, req, resp, done]() mutable {
+    brpc::ClosureGuard done_guard(done);
+    if (req == nullptr || resp == nullptr || worker_ == nullptr) {
+      if (resp != nullptr) {
+        resp->set_ok(false);
+      }
+      return;
+    }
+    for (int i = 0; i < req->transfer_infos_size(); ++i) {
+      if (req->transfer_infos(i).hash_key().size() !=
+          XXH3_128BITS_HASH_VALUE_LEN) {
+        LOG(ERROR) << "Invalid ProbeStorage hash_key length.";
+        resp->set_ok(false);
+        return;
+      }
+    }
+    std::vector<BlockTransferInfo> blocks;
+    proto_to_block_transfer_info(*req, blocks);
+    Slice<BlockTransferInfo> slice(blocks);
+    const std::vector<uint8_t> hits = worker_->probe_kv_blocks(slice);
+    if (hits.size() != blocks.size()) {
+      resp->set_ok(false);
+      return;
+    }
+    resp->set_hits(reinterpret_cast<const char*>(hits.data()), hits.size());
+    resp->set_ok(true);
+  });
 }
 
 void WorkerService::LinkCluster(::google::protobuf::RpcController* controller,

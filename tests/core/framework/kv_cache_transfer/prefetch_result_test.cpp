@@ -28,15 +28,13 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-StoragePrefetchRequest make_request(size_t unit_count) {
+StoragePrefetchRequest make_request(size_t block_count) {
   StoragePrefetchRequest request;
   request.request_id = "prefetch-result-test";
-  request.units.reserve(unit_count);
-  for (size_t unit = 0; unit < unit_count; ++unit) {
-    PrefetchUnit prefetch_unit;
-    prefetch_unit.gated_blocks.emplace_back(
-        /*src_block_id=*/-1, /*dst_block_id=*/static_cast<int32_t>(unit));
-    request.units.emplace_back(std::move(prefetch_unit));
+  request.blocks.reserve(block_count);
+  for (size_t block = 0; block < block_count; ++block) {
+    request.blocks.emplace_back(
+        /*src_block_id=*/-1, /*dst_block_id=*/static_cast<int32_t>(block));
   }
   return request;
 }
@@ -44,11 +42,11 @@ StoragePrefetchRequest make_request(size_t unit_count) {
 class PrefetchResultHarness final {
  public:
   PrefetchResultHarness(size_t worker_count,
-                        size_t unit_count,
+                        size_t block_count,
                         size_t batch_size,
                         int64_t timeout_ms = -1,
                         bool stop_requested = false)
-      : request_(make_request(unit_count)),
+      : request_(make_request(block_count)),
         result_(std::make_shared<PrefetchResult>(
             worker_count,
             request_,
@@ -70,12 +68,12 @@ class PrefetchResultHarness final {
 
 TEST(PrefetchResultTest, CompleteRunReportsComplete) {
   PrefetchResultHarness harness(
-      /*worker_count=*/2, /*unit_count=*/3, /*batch_size=*/2);
+      /*worker_count=*/2, /*block_count=*/3, /*batch_size=*/2);
   PrefetchResult& result = harness.result();
   for (size_t worker = 0; worker < 2; ++worker) {
-    EXPECT_EQ(result.record_batch_result(worker, {1, 1}, {1, 1}),
+    EXPECT_EQ(result.record_batch_result(worker, std::vector<uint8_t>{1, 1}),
               PrefetchControl::CONTINUE);
-    EXPECT_EQ(result.record_batch_result(worker, {1, 0}, {1, 0}),
+    EXPECT_EQ(result.record_batch_result(worker, std::vector<uint8_t>{1, 0}),
               PrefetchControl::STOP);
     result.mark_worker_ended(worker);
   }
@@ -83,33 +81,32 @@ TEST(PrefetchResultTest, CompleteRunReportsComplete) {
   ASSERT_TRUE(harness.summary().has_value());
   const PrefetchSummary& summary = *harness.summary();
   EXPECT_EQ(summary.stop_reason, PrefetchStopReason::COMPLETE);
-  EXPECT_EQ(summary.rank_count, 1u);
-  EXPECT_EQ(summary.gated_hits, std::vector<uint8_t>({1, 1, 1}));
+  EXPECT_EQ(summary.hits, std::vector<uint8_t>({1, 1, 1}));
   EXPECT_GE(summary.latency_ms, 0.0);
 }
 
-TEST(PrefetchResultTest, GatedMissIsReported) {
+TEST(PrefetchResultTest, BlockMissIsReported) {
   PrefetchResultHarness harness(
-      /*worker_count=*/1, /*unit_count=*/4, /*batch_size=*/2);
+      /*worker_count=*/1, /*block_count=*/4, /*batch_size=*/2);
   PrefetchResult& result = harness.result();
-  EXPECT_EQ(result.record_batch_result(/*worker_index=*/0, {1, 0}, {1, 1}),
+  EXPECT_EQ(result.record_batch_result(/*worker_index=*/0,
+                                       std::vector<uint8_t>{1, 0}),
             PrefetchControl::STOP);
   result.mark_worker_ended(/*worker_index=*/0);
 
   ASSERT_TRUE(harness.summary().has_value());
   EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::MISS);
-  EXPECT_EQ(harness.summary()->rank_count, 1u);
-  EXPECT_EQ(harness.summary()->gated_hits, std::vector<uint8_t>({1, 0, 0, 0}));
+  EXPECT_EQ(harness.summary()->hits, std::vector<uint8_t>({1, 0, 0, 0}));
 }
 
 TEST(PrefetchResultTest, TimeoutOnLastBatchIsComplete) {
   PrefetchResultHarness harness(/*worker_count=*/1,
-                                /*unit_count=*/2,
+                                /*block_count=*/2,
                                 /*batch_size=*/2,
                                 /*timeout_ms=*/1);
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   PrefetchResult& result = harness.result();
-  EXPECT_EQ(result.record_batch_result(0, {1, 1}, {1, 1}),
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 1}),
             PrefetchControl::STOP);
   result.mark_worker_ended(0);
 
@@ -119,12 +116,12 @@ TEST(PrefetchResultTest, TimeoutOnLastBatchIsComplete) {
 
 TEST(PrefetchResultTest, TimeoutWithRemainingBatchesIsReported) {
   PrefetchResultHarness harness(/*worker_count=*/1,
-                                /*unit_count=*/4,
+                                /*block_count=*/4,
                                 /*batch_size=*/2,
                                 /*timeout_ms=*/1);
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   PrefetchResult& result = harness.result();
-  EXPECT_EQ(result.record_batch_result(0, {1, 1}, {1, 1}),
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 1}),
             PrefetchControl::STOP);
   result.mark_worker_ended(0);
 
@@ -134,12 +131,12 @@ TEST(PrefetchResultTest, TimeoutWithRemainingBatchesIsReported) {
 
 TEST(PrefetchResultTest, CancelledRequestWithRemainingBatchesIsReported) {
   PrefetchResultHarness harness(/*worker_count=*/1,
-                                /*unit_count=*/4,
+                                /*block_count=*/4,
                                 /*batch_size=*/2,
                                 /*timeout_ms=*/-1,
                                 /*stop_requested=*/true);
   PrefetchResult& result = harness.result();
-  EXPECT_EQ(result.record_batch_result(0, {1, 1}, {1, 1}),
+  EXPECT_EQ(result.record_batch_result(0, std::vector<uint8_t>{1, 1}),
             PrefetchControl::STOP);
   result.mark_worker_ended(0);
 
@@ -147,15 +144,35 @@ TEST(PrefetchResultTest, CancelledRequestWithRemainingBatchesIsReported) {
   EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::CANCELLED);
 }
 
-TEST(PrefetchResultTest, FailedWorkerMarksUnconfirmedUnitsAsMisses) {
+TEST(PrefetchResultTest, FailedWorkerMarksUnconfirmedBlocksAsMisses) {
   PrefetchResultHarness harness(
-      /*worker_count=*/1, /*unit_count=*/2, /*batch_size=*/2);
+      /*worker_count=*/1, /*block_count=*/2, /*batch_size=*/2);
   PrefetchResult& result = harness.result();
   result.mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/false);
 
   ASSERT_TRUE(harness.summary().has_value());
   EXPECT_EQ(harness.summary()->stop_reason, PrefetchStopReason::WORKER_FAILED);
-  EXPECT_EQ(harness.summary()->gated_hits, (std::vector<uint8_t>{0, 0}));
+  EXPECT_EQ(harness.summary()->hits, (std::vector<uint8_t>{0, 0}));
+}
+
+TEST(PrefetchResultTest, CappedByMaxUsefulBlocksIsReported) {
+  StoragePrefetchRequest request = make_request(/*block_count=*/6);
+  request.max_useful_blocks = std::make_shared<std::atomic<size_t>>(2);
+  std::optional<PrefetchSummary> summary;
+  auto result = std::make_shared<PrefetchResult>(
+      /*worker_count=*/1,
+      request,
+      /*batch_size=*/2,
+      /*timeout_ms=*/-1,
+      [] { return false; },
+      [&summary](PrefetchSummary value) { summary = std::move(value); });
+  EXPECT_EQ(result->record_batch_result(0, std::vector<uint8_t>{1, 1}),
+            PrefetchControl::STOP);
+  result->mark_worker_ended(0);
+
+  ASSERT_TRUE(summary.has_value());
+  EXPECT_EQ(summary->stop_reason, PrefetchStopReason::CAPPED);
+  EXPECT_STREQ(prefetch_stop_reason_name(summary->stop_reason), "capped");
 }
 
 }  // namespace

@@ -79,7 +79,6 @@ class CompositeBlockManager final {
   void cache_for_sequence(Sequence* seq, size_t num_tokens);
   void cache_full_blocks_for_sequence(Sequence* seq);
   void cache_blocks(BlockType type, const std::vector<Block>& blocks);
-  void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens);
 
   const LeafMap& leaf_entries() const { return leaves_; }
 

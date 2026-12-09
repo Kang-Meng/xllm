@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,8 @@ class WorkerClient;
 struct HostTransferDispatch {
   size_t target_count = 0;
   std::vector<folly::SemiFuture<uint32_t>> replies;
+  // Optional per-worker expected completion counts for stripe-routed transfers.
+  std::vector<size_t> expected_counts{};
 };
 
 class Engine {
@@ -149,15 +152,14 @@ class Engine {
 
   virtual HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& block_transfer_info) {
+      const RoutedTransferBatch& batch) {
     NOT_IMPLEMENTED();
     return {};
   };
 
-  virtual void transfer_kv_blocks(
-      const uint32_t dp_rank,
-      const uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& block_transfer_info) {
+  virtual void transfer_kv_blocks(const uint32_t dp_rank,
+                                  const uint64_t batch_id,
+                                  const RoutedTransferBatch& batch) {
     NOT_IMPLEMENTED();
   };
 
@@ -168,6 +170,14 @@ class Engine {
       PrefetchResult::DoneCallback done) {
     NOT_IMPLEMENTED();
   };
+
+  virtual folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      const uint32_t dp_rank,
+      const std::vector<BlockTransferInfo>& blocks) {
+    (void)dp_rank;
+    (void)blocks;
+    return folly::makeSemiFuture(std::vector<uint8_t>{});
+  }
 
   virtual void get_cache_info(std::vector<uint64_t>& cluster_ids,
                               std::vector<std::string>& addrs,
@@ -249,7 +259,8 @@ class Engine {
       uint32_t dp_size,
       uint32_t dp_width,
       uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& block_transfer_info);
+      const RoutedTransferBatch& batch,
+      std::span<const int32_t> token_stripe_by_local_rank);
 
   void configure_prefix_cache(runtime::Options& options) const {
     if (!options.is_draft_engine()) {

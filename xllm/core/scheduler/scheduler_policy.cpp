@@ -197,14 +197,14 @@ size_t maybe_cap_linear_state_prefill_chunk(size_t current_tokens,
   // Handle tail checkpoint (unaligned prompt end)
   // If prompt length is not aligned to checkpoint_stride and exceeds one block,
   // we need to stop at the last block-aligned position before the prompt end.
-  const size_t block_aligned_tail =
-      (prompt_tokens / static_cast<size_t>(block_size)) *
-      static_cast<size_t>(block_size);
+  const size_t tail_align =
+      SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
+          static_cast<size_t>(block_size));
+  const size_t block_aligned_tail = (prompt_tokens / tail_align) * tail_align;
 
-  const bool has_unaligned_tail =
-      (prompt_tokens > static_cast<size_t>(block_size)) &&
-      (block_aligned_tail != prompt_tokens) &&
-      (block_aligned_tail % stride != 0);
+  const bool has_unaligned_tail = (prompt_tokens > tail_align) &&
+                                  (block_aligned_tail != prompt_tokens) &&
+                                  (block_aligned_tail % stride != 0);
 
   if (has_unaligned_tail && block_aligned_tail > current_tokens) {
     tokens_to_next_checkpoint = std::min(tokens_to_next_checkpoint,

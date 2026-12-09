@@ -282,60 +282,31 @@ TEST(LinearStatePrefixCacheTest, ReleasedPinAllowsCheckpointReclaim) {
   EXPECT_TRUE(block_test::contains(&cache, h2));
 }
 
-// batch 8, V 2, stride 4, two groups. Valid slots sit at the end of each
-// stride and batch n reuses batch n-2. A short tail that cannot fill one
-// stride stays invalid.
-TEST(LinearStatePrefixCacheTest, PrefetchCyclesTwoGroupsPastTheFirstPair) {
+// Two-phase prefetch allocates only the single winning tail LINEAR block.
+TEST(LinearStatePrefixCacheTest, PrefetchAllocatesSingleTailCheckpointOnly) {
   BlockManagerOptions options =
-      linear_options(/*num_slots=*/8, /*block_size=*/128);
+      linear_options(/*num_slots=*/4, /*block_size=*/128);
   options.enable_prefix_cache(true);
-  options.prefetch_batch_size(8).prefetch_valid_blocks_per_batch(2);
   LinearStateBlockManager cache(options);
   Sequence sequence = make_prefetch_sequence(/*num_tokens=*/20 * 128);
 
   ASSERT_TRUE(cache.allocate_for_prefetch(&sequence, /*num_tokens=*/20 * 128));
   const std::vector<int32_t> ids = placed_ids(sequence, /*target_blocks=*/20);
   ASSERT_EQ(ids.size(), 20u);
-
-  std::vector<int32_t> group0;
-  std::vector<int32_t> group1;
-  group0.reserve(2);
-  group1.reserve(2);
-  for (size_t index = 0; index < ids.size(); ++index) {
-    const bool slot_end = (index + 1) % 4 == 0;
-    if (!slot_end) {
-      EXPECT_EQ(ids[index], -1) << "index " << index;
-      continue;
-    }
-    EXPECT_GE(ids[index], 1) << "index " << index;
-    const size_t batch = index / 8;
-    if (batch % 2 == 0) {
-      group0.push_back(ids[index]);
-    } else {
-      group1.push_back(ids[index]);
-    }
+  for (size_t index = 0; index + 1 < ids.size(); ++index) {
+    EXPECT_EQ(ids[index], -1) << "index " << index;
   }
-  ASSERT_EQ(group0.size(), 3u);
-  ASSERT_EQ(group1.size(), 2u);
-  EXPECT_EQ(group0[0], ids[3]);
-  EXPECT_EQ(group0[1], ids[7]);
-  EXPECT_EQ(group0[2], ids[19]);
-  EXPECT_EQ(group0[2], group0[0]);
-  EXPECT_EQ(group1[0], ids[11]);
-  EXPECT_EQ(group1[1], ids[15]);
-  EXPECT_NE(group0[0], group0[1]);
-  EXPECT_NE(group1[0], group1[1]);
-  EXPECT_NE(group0[0], group1[0]);
-  EXPECT_NE(group0[1], group1[0]);
+  EXPECT_GE(ids.back(), 1);
+  // Only 1 slot out of the 3 usable slots is consumed.
+  EXPECT_EQ(cache.num_free_blocks(), 2u);
 }
 
-// A full host prefix cache is still reusable. Two groups must be allocated by
-// evicting published checkpoints instead of collapsing onto one page.
-TEST(LinearStatePrefixCacheTest, PrefetchReclaimsCachedSlotsForBothGroups) {
+// A full host prefix cache is still reusable: allocating the single tail block
+// evicts one published checkpoint from the LRU cache.
+TEST(LinearStatePrefixCacheTest, PrefetchReclaimsCachedSlotForTailCheckpoint) {
   BlockManagerOptions options =
       linear_options(/*num_slots=*/5, /*block_size=*/128);
   options.enable_prefix_cache(true);
-  options.prefetch_batch_size(8).prefetch_valid_blocks_per_batch(2);
   LinearStateBlockManager cache(options);
   // Padding occupies slot 0. Publish the other four so the free list is empty.
   for (uint8_t tag = 1; tag <= 4; ++tag) {
@@ -347,42 +318,47 @@ TEST(LinearStatePrefixCacheTest, PrefetchReclaimsCachedSlotsForBothGroups) {
   Sequence sequence = make_prefetch_sequence(/*num_tokens=*/16 * 128);
   ASSERT_TRUE(cache.allocate_for_prefetch(&sequence, /*num_tokens=*/16 * 128));
   const std::vector<int32_t> ids = placed_ids(sequence, /*target_blocks=*/16);
-  ASSERT_GE(ids[3], 1);
-  ASSERT_GE(ids[7], 1);
-  ASSERT_GE(ids[11], 1);
+  for (size_t index = 0; index + 1 < ids.size(); ++index) {
+    EXPECT_EQ(ids[index], -1) << "index " << index;
+  }
   ASSERT_GE(ids[15], 1);
-  EXPECT_NE(ids[3], ids[7]);
-  EXPECT_NE(ids[3], ids[11]);
-  EXPECT_NE(ids[7], ids[11]);
-  EXPECT_NE(ids[3], ids[15]);
-  EXPECT_NE(ids[7], ids[15]);
-  EXPECT_NE(ids[11], ids[15]);
+  // Only one slot was evicted; the remaining 3 cached slots stay intact.
+  EXPECT_EQ(cache.num_available_blocks(), 3u);
 }
 
-// 15 KV blocks end inside a stride. Checkpoints stay on the stride grid, so
-// the last partial stride is left empty. With stride 4 that is 512 tokens.
-TEST(LinearStatePrefixCacheTest, IncompleteStrideStaysEmpty) {
+// Preserves a previously matched Host checkpoint at matched_blocks - 1 so
+// trim_prefetch_blocks(base_tokens) can cleanly revert if Phase 2 misses.
+TEST(LinearStatePrefixCacheTest, PrefetchPreservesMatchedCheckpointForRevert) {
   BlockManagerOptions options =
-      linear_options(/*num_slots=*/8, /*block_size=*/128);
+      linear_options(/*num_slots=*/4, /*block_size=*/128);
   options.enable_prefix_cache(true);
-  options.prefetch_batch_size(8).prefetch_valid_blocks_per_batch(2);
   LinearStateBlockManager cache(options);
   Sequence sequence = make_prefetch_sequence(/*num_tokens=*/15 * 128);
 
+  std::vector<Block> base = cache.allocate(1);
+  ASSERT_EQ(base.size(), 1u);
+  const int32_t base_id = base.front().id();
+  sequence.host_kv_state().replace_composite_blocks(
+      BlockType::LINEAR, std::move(base), 0, 0);
+  sequence.host_kv_state().set_kv_cache_tokens_num(3 * 128);
+
   ASSERT_TRUE(cache.allocate_for_prefetch(&sequence, /*num_tokens=*/15 * 128));
   const std::vector<int32_t> ids = placed_ids(sequence, /*target_blocks=*/15);
+  EXPECT_EQ(ids[2], base_id);
+  EXPECT_GE(ids[14], 1);
+  EXPECT_NE(ids[14], base_id);
   for (size_t index = 0; index < ids.size(); ++index) {
-    const bool checkpoint = index == 3 || index == 7 || index == 11;
-    if (!checkpoint) {
+    if (index != 2 && index != 14) {
       EXPECT_EQ(ids[index], -1) << "index " << index;
     }
   }
-  ASSERT_GE(ids[3], 1);
-  ASSERT_GE(ids[7], 1);
-  ASSERT_GE(ids[11], 1);
-  EXPECT_NE(ids[3], ids[7]);
-  EXPECT_NE(ids[3], ids[11]);
-  EXPECT_NE(ids[7], ids[11]);
+
+  // Reverting to base_tokens keeps base_id and releases the tail slot.
+  cache.trim_prefetch_blocks(&sequence, /*max_hit_tokens=*/3 * 128);
+  const Slice<Block> retained =
+      sequence.host_kv_state().blocks(BlockType::LINEAR);
+  ASSERT_EQ(retained.size(), 1u);
+  EXPECT_EQ(retained.front().id(), base_id);
 }
 
 }  // namespace xllm

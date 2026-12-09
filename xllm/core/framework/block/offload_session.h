@@ -34,6 +34,9 @@ struct OffloadBlockPair {
   Block dst;
   BlockType block_type = BlockType::KV;
   size_t checkpoint_row = 0;
+  // Token stripe index (0 .. kv_split_size - 1) for split-token KV blocks,
+  // or -1 for non-split / shared blocks (LINEAR, SWA, kv_split_size == 1).
+  int32_t token_stripe = -1;
 };
 
 // One dispatched batch keeps its device and Host blocks alive until their
@@ -48,7 +51,8 @@ class OffloadSession final {
       bool store_enabled) &&;
 
  private:
-  std::vector<BlockTransferInfo> transfer_infos_;
+  RoutedTransferBatch routed_batch_;
+  std::vector<BlockType> host_block_types_;
   std::vector<Block> device_blocks_;
   std::vector<Block> host_blocks_;
 };

@@ -830,6 +830,33 @@ TEST(CompositeBlockManagerTest, SlidingWindowPrefetchUsesConfiguredBlockSizes) {
 }
 
 TEST(CompositeBlockManagerTest,
+     SlidingWindowPrefetchAllocatesOnlyTailWindowAcrossMultipleUnits) {
+  constexpr uint32_t kKvBlockSize = 3 * kBaseBlockSize;
+  BlockManagerOptions options;
+  // Capacity = 3 (padding + 2 tail blocks): enough for a 2-block trailing
+  // window even when target spans 5 units (15 SWA blocks).
+  options.num_blocks(3)
+      .swa_block_size(kBaseBlockSize)
+      .block_type(BlockType::SWA)
+      .enable_prefix_cache(false);
+  options.kv_block_size(kKvBlockSize)
+      .sliding_window_size(2 * kBaseBlockSize)
+      .swa_blocks_per_seq(2);
+  SlidingWindowBlockManager manager(options);
+  const size_t target_tokens = 5 * kKvBlockSize;
+  Sequence sequence = MakeTestSequence(
+      /*index=*/0, std::vector<int32_t>(target_tokens + 1, 9));
+  ASSERT_TRUE(manager.allocate_for_prefetch(&sequence, target_tokens));
+  const Slice<Block> blocks = sequence.host_kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(blocks.size(), 15u);
+  for (size_t index = 0; index < blocks.size(); ++index) {
+    EXPECT_EQ(blocks[index].is_valid(), index >= 13u) << index;
+  }
+  EXPECT_EQ(manager.num_free_blocks(), 0u);
+  sequence.host_kv_state().erase_blocks(BlockType::SWA);
+}
+
+TEST(CompositeBlockManagerTest,
      SlidingWindowGrowthUsesHbmAndLeavesHostPlaceholders) {
   BlockManagerOptions device_options;
   device_options.num_blocks(8)

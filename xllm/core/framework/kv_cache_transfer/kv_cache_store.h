@@ -61,7 +61,6 @@ struct KVCacheStoreInitConfig {
   std::string model_id;
   int32_t replica_num = 1;
   size_t global_segment_size = 0;
-  int32_t kv_split_size = 1;
 };
 
 class KVCacheStore final {

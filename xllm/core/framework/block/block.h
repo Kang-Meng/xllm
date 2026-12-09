@@ -77,18 +77,6 @@ inline constexpr bool is_kv_split_cache_block_type(BlockType type) {
   return false;
 }
 
-inline constexpr bool is_prefetch_gate_block_type(BlockType type) {
-  switch (type) {
-    case BlockType::KV:
-      return true;
-    case BlockType::SWA:
-    case BlockType::EMBEDDING:
-    case BlockType::LINEAR:
-      return false;
-  }
-  return false;
-}
-
 // Canonical lowercase label for a block type, used as a monitoring-series key.
 // Declared beside the enum so every exporter shares one spelling.
 const char* block_type_label(BlockType type);

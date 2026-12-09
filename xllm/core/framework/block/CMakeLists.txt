@@ -26,6 +26,7 @@ cc_library(
     concurrent_block_manager_impl.h
     hierarchy_block_manager_pool.h
     offload_session.h
+    prefetch_session.h
     sliding_window_block_manager.h
     composite_block_manager.h
   SRCS
@@ -38,6 +39,7 @@ cc_library(
     block_manager_impl.cpp
     hierarchy_block_manager_pool.cpp
     offload_session.cpp
+    prefetch_session.cpp
     sliding_window_block_manager.cpp
     composite_block_manager.cpp
   DEPS

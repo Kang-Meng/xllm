@@ -90,8 +90,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
-| `prefetch_timeout` | `uint32` | `0` | 到期后停止下发新的 KV Cache Store 预取批次，并等待在途批次完成；`0` 表示无限等待。 |
-| `prefetch_batch_size` | `uint32` | `2` | 从 KV Cache Store 预取并拷贝的 batch size。 对于普通 KV + LINEAR 布局，Store 回读固定使用 `prefetch_batch_size=1` 和 `prefetch_valid_blocks_per_batch=1`，以逐个 KV 块检查 LINEAR checkpoint。 |
+| `prefetch_timeout` | `uint32` | `0` | 到期后停止下发新的 KV Cache Store 流式预取批次，并等待在途批次完成；`0` 表示流式 KV 不限时，但异步 `ProbeStorage` RPC 仍默认受 120000 ms 安全超时保护。 |
+| `prefetch_batch_size` | `uint32` | `2` | 从 KV Cache Store 预取并拷贝的 batch size。 |
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
 | `max_host_memory_utilization` | `double` | `0.0` | 容器总内存使用率上限，取值 [0, 1]。大于 0 时启用 Host cache。 |
 | `store_memory_utilization` | `double` | `0.0` | 基础 Host cache 之外的预算中用于贡献给 Mooncake Store 的比例，取值 [0, 1)。大于 0 时启用 Store。 |
@@ -121,6 +121,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `decode_reserved_tokens_per_request` | `int32` | `512` | 仅 PD decode 生效。准入新请求或恢复被抢占请求时，为每个已准入的 decode 请求预留的后续生成 token 数；0 表示不预留。不计入线性状态和 embedding slot。 |
 | `enable_chunked_prefill` | `bool` | `true` | 是否启用 chunked prefill。 |
 | `max_tokens_per_chunk_for_prefill` | `int32` | `-1` | prefill 阶段每个 chunk 的最大 token 数；`-1` 表示使用默认策略。 |
+| `linear_checkpoint_align_size` | `int32` | `0` | 异构 `kv_split` 实例间 LINEAR prompt-tail checkpoint 的 token 对齐粒度；`0` 表示使用本实例折叠 `kv_block_size`，非 `0` 时必须 `>=` 且整除本实例折叠 `kv_block_size`。 |
 | `chunked_match_frequency` | `int32` | `2` | sequence prefix cache 匹配频率。 |
 | `use_zero_evict` | `bool` | `false` | 是否使用 ZeroEvictionScheduler；详见 [Zero Evict Scheduler](/zh/features/zero_evict_scheduler/)。 |
 | `max_decode_token_per_sequence` | `int32` | `256` | ZeroEvictionScheduler 中每个 sequence 的最大 decode token 数。 |

@@ -110,6 +110,10 @@ class RemoteWorker : public WorkerClient {
       std::shared_ptr<PrefetchResult> result,
       size_t worker_index) override;
 
+  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      const std::vector<BlockTransferInfo>& blocks,
+      uint32_t timeout_ms = 0) override;
+
   // Run the model and return the output.
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const ForwardInput& inputs) override;
@@ -186,6 +190,10 @@ class RemoteWorker : public WorkerClient {
                          /*cpu_binding=*/false,
                          /*pool_name=*/"RemoteWorker.request"};
   // copy working thread
+  ThreadPool probe_threadpool_{/*num_threads=*/2,
+                               /*init_func=*/nullptr,
+                               /*cpu_binding=*/false,
+                               /*pool_name=*/"RemoteWorker.probe"};
   ThreadPool copy_threadpool_{/*num_threads=*/4,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"RemoteWorker.copy"};

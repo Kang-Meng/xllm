@@ -128,11 +128,47 @@ class BlockManager {
 
   // Finalize a Store prefetch on the Host tier. The leaf owns the physical
   // block accounting and prefix-cache insertion policy for its block type;
-  // `max_hit_tokens` is the common gate-derived logical boundary.
+  // `max_hit_tokens` is the accepted logical token boundary.
   virtual void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) = 0;
 
  protected:
   Options options_;
 };
+
+// Zero-copy view over prefix hashes aligned to leaf.block_size(). Borrows
+// Sequence's cached hash slice when hash_block_size == block_size, and owns a
+// sampled vector only when downsampling from a finer physical hash chain.
+class LeafBlockHashes final {
+ public:
+  LeafBlockHashes() = default;
+  explicit LeafBlockHashes(Slice<XXH3Key> view) : view_(view) {}
+  explicit LeafBlockHashes(std::vector<XXH3Key> owned)
+      : owned_(std::move(owned)), view_(owned_) {}
+
+  LeafBlockHashes(const LeafBlockHashes&) = delete;
+  LeafBlockHashes& operator=(const LeafBlockHashes&) = delete;
+  LeafBlockHashes(LeafBlockHashes&& other) noexcept
+      : owned_(std::move(other.owned_)),
+        view_(owned_.empty() ? other.view_ : Slice<XXH3Key>(owned_)) {}
+  LeafBlockHashes& operator=(LeafBlockHashes&& other) noexcept {
+    if (this != &other) {
+      owned_ = std::move(other.owned_);
+      view_ = owned_.empty() ? other.view_ : Slice<XXH3Key>(owned_);
+    }
+    return *this;
+  }
+
+  Slice<XXH3Key> slice() const { return view_; }
+  size_t size() const { return view_.size(); }
+  bool empty() const { return view_.empty(); }
+  const XXH3Key& operator[](size_t index) const { return view_[index]; }
+
+ private:
+  std::vector<XXH3Key> owned_;
+  Slice<XXH3Key> view_;
+};
+
+LeafBlockHashes compute_leaf_block_hashes(Sequence& seq,
+                                          const BlockManager& leaf);
 
 }  // namespace xllm

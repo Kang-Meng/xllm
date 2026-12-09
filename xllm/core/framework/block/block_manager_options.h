@@ -72,6 +72,13 @@ class BlockManagerOptions final {
 
   // KV block sizing (shared by Pool, Composite, KV leaf, and SWA alignment)
   PROPERTY(int32_t, kv_block_size) = 0;
+  // Number of KV token splits per folded logical HBM block. Host/Store operate
+  // at physical_kv_block_size() = kv_block_size / kv_split_size.
+  PROPERTY(int32_t, kv_split_size) = 1;
+  // Optional hash granularity override for leaves whose checkpoint stride
+  // differs from the physical Store/Host hash block size (e.g. LINEAR Host
+  // leaf with stride B_hbm hashing on physical B_phys chain boundaries).
+  PROPERTY(int32_t, hash_block_size) = 0;
 
   // SWA leaf configuration
   PROPERTY(int32_t, swa_block_size) = 0;
@@ -85,8 +92,14 @@ class BlockManagerOptions final {
   PROPERTY(int32_t, linear_checkpoint_stride) = 0;
   // Number of speculative tokens for MTP/DSpark/DFlash decode.
   PROPERTY(uint32_t, num_speculative_tokens) = 0;
-  PROPERTY(uint32_t, prefetch_batch_size) = 2;
-  PROPERTY(uint32_t, prefetch_valid_blocks_per_batch) = 1;
+
+  int32_t physical_kv_block_size() const {
+    if (kv_split_size_ > 1 && kv_block_size_ > 0 &&
+        kv_block_size_ % kv_split_size_ == 0) {
+      return kv_block_size_ / kv_split_size_;
+    }
+    return kv_block_size_;
+  }
 
   bool has_block_pool(BlockType type) const {
     return block_pools_.contains(type);
@@ -117,7 +130,6 @@ BlockManagerOptions make_host_leaf_options(
     const BlockManagerOptions& pool_options,
     BlockType type,
     uint32_t num_blocks,
-    bool has_state_checkpoint,
-    uint32_t prefetch_batch_size);
+    bool has_state_checkpoint);
 
 }  // namespace xllm

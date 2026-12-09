@@ -135,11 +135,9 @@ TEST(EngineUtilsTest, RejectsPrefetchIndicesBeforeAnyWorkerDispatch) {
   std::vector<std::shared_ptr<WorkerClient>> clients;
   clients.emplace_back(std::make_shared<RejectPrematurePrefetchWorker>());
   auto request = std::make_shared<StoragePrefetchRequest>();
-  PrefetchUnit unit;
   BlockTransferInfo info(/*src_block_id=*/0, /*dst_block_id=*/1);
   info.transfer_type = TransferType::G2H;
-  unit.gated_blocks.emplace_back(info);
-  request->units.emplace_back(std::move(unit));
+  request->blocks.emplace_back(info);
   // Index 0 is valid: the sentinel must not be contacted before index 1 fails.
   EXPECT_DEATH(dispatch_storage_prefetch(
                    clients,

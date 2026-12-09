@@ -386,4 +386,23 @@ std::vector<size_t> select_host_cache_plane_writers(
   return writers;
 }
 
+std::vector<int32_t> build_token_stripe_by_local_rank(uint32_t dp_width,
+                                                      int32_t kv_split_size,
+                                                      bool adjacent_dcp) {
+  if (dp_width == 0) {
+    return {};
+  }
+  const int32_t effective_split = std::max(kv_split_size, 1);
+  CHECK_EQ(dp_width % static_cast<uint32_t>(effective_split), 0U)
+      << "dp_width=" << dp_width
+      << " must be divisible by kv_split_size=" << effective_split;
+  std::vector<int32_t> stripes(dp_width, 0);
+  const uint32_t group_size = dp_width / static_cast<uint32_t>(effective_split);
+  for (uint32_t rank = 0; rank < dp_width; ++rank) {
+    stripes[rank] = adjacent_dcp ? static_cast<int32_t>(rank % effective_split)
+                                 : static_cast<int32_t>(rank / group_size);
+  }
+  return stripes;
+}
+
 }  // namespace xllm

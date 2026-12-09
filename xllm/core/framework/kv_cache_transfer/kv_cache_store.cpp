@@ -64,8 +64,6 @@ bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
   CHECK(!is_initialized_) << "KVCacheStore is already initialized.";
   CHECK(!config.model_id.empty())
       << "KVCacheStore requires a target model identity.";
-  CHECK_GE(config.kv_split_size, 1)
-      << "KVCacheStore requires a positive kv_split_size.";
   config_ = config;
   initialize_store_index(std::move(store_index));
 
@@ -212,11 +210,8 @@ std::string KVCacheStore::build_schema_hash(
   cache_schema.append(store_block_type_name(block_type));
   cache_schema.append("|block_size=");
   cache_schema.append(std::to_string(block_size));
-  CHECK_GT(config_.kv_split_size, 0);
-  CHECK_LE(block_size,
-           std::numeric_limits<int64_t>::max() / config_.kv_split_size);
   cache_schema.append("|slot_tokens=");
-  cache_schema.append(std::to_string(block_size * config_.kv_split_size));
+  cache_schema.append(std::to_string(block_size));
   for (const StorePlane& plane : planes) {
     const torch::Tensor& tensor = plane.tensor;
     CHECK(tensor[0].is_contiguous());

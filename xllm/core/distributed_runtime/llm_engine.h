@@ -79,18 +79,21 @@ class LLMEngine : public Engine {
 
   HostTransferDispatch transfer_kv_blocks(
       const uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& block_transfer_info) override;
+      const RoutedTransferBatch& batch) override;
 
-  void transfer_kv_blocks(
-      const uint32_t dp_rank,
-      const uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& block_transfer_info) override;
+  void transfer_kv_blocks(const uint32_t dp_rank,
+                          const uint64_t batch_id,
+                          const RoutedTransferBatch& batch) override;
 
   void prefetch_from_storage(
       const uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,
       PrefetchResult::StopPredicate stop_requested,
       PrefetchResult::DoneCallback done) override;
+
+  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      const uint32_t dp_rank,
+      const std::vector<BlockTransferInfo>& blocks) override;
 
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,
@@ -163,6 +166,7 @@ class LLMEngine : public Engine {
   // introducing an additional worker_client abstraction.
   std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
   std::vector<uint32_t> store_worker_by_dp_;
+  std::vector<int32_t> token_stripe_by_local_rank_;
 
   // config for kv cache
 

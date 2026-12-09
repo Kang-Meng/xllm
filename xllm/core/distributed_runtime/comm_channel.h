@@ -97,6 +97,10 @@ class CommChannel {
                                      std::shared_ptr<PrefetchResult> result,
                                      size_t worker_index);
 
+  virtual void probe_from_storage(const std::vector<BlockTransferInfo>& blocks,
+                                  folly::Promise<std::vector<uint8_t>>& promise,
+                                  uint32_t timeout_ms = 0);
+
   virtual bool get_last_step_result_async(
       folly::Promise<std::optional<RawForwardOutput>>& promise);
 
@@ -196,5 +200,15 @@ class TransferBlocksClosure : public google::protobuf::Closure {
   proto::TransferStatus response;
   brpc::Controller cntl;
   folly::Promise<uint32_t> promise;
+};
+
+class ProbeStorageClosure : public google::protobuf::Closure {
+ public:
+  void Run();
+
+  proto::ProbeStorageResponse response;
+  brpc::Controller cntl;
+  folly::Promise<std::vector<uint8_t>> promise;
+  size_t expected_size = 0;
 };
 }  // namespace xllm

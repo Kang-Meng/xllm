@@ -49,6 +49,7 @@ class SchedulerConfig final {
          "decode_reserved_tokens_per_request",
          "enable_chunked_prefill",
          "max_tokens_per_chunk_for_prefill",
+         "linear_checkpoint_align_size",
          "chunked_match_frequency",
          "use_zero_evict",
          "max_decode_token_per_sequence",
@@ -85,6 +86,14 @@ class SchedulerConfig final {
   PROPERTY(bool, enable_chunked_prefill) = true;
 
   PROPERTY(int32_t, max_tokens_per_chunk_for_prefill) = -1;
+
+  // Token multiple used to align LINEAR prompt-tail checkpoints across
+  // heterogeneous kv_split instances sharing a Store. 0 uses the local folded
+  // kv_block_size; non-zero must be >= folded kv_block_size and a multiple of
+  // it.
+  PROPERTY(int32_t, linear_checkpoint_align_size) = 0;
+
+  size_t resolve_linear_checkpoint_align_size(size_t kv_block_size) const;
 
   PROPERTY(int32_t, chunked_match_frequency) = 2;
 

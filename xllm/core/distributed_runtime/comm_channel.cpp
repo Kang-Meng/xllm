@@ -542,8 +542,8 @@ class ClientStreamReceiver final : public brpc::StreamInputHandler {
                            size_t size) override {
     const size_t batch_size = result_->batch_wire_size();
     // The worker pads a short final batch to the configured batch size. The
-    // result object validates the configured size and ignores padding units.
-    const size_t expected_bytes = batch_size * 2;
+    // result object validates the configured size and ignores padding bytes.
+    const size_t expected_bytes = batch_size;
     if (size != 1 || messages[0]->length() != expected_bytes) {
       LOG(ERROR) << "Invalid Mooncake prefetch result frame: worker="
                  << worker_index_ << ", messages=" << size
@@ -553,13 +553,10 @@ class ClientStreamReceiver final : public brpc::StreamInputHandler {
       return -1;
     }
 
-    std::vector<uint8_t> gated_hits(batch_size);
-    std::vector<uint8_t> non_gated_hits(batch_size);
-    messages[0]->copy_to(gated_hits.data(), gated_hits.size());
-    messages[0]->copy_to(
-        non_gated_hits.data(), non_gated_hits.size(), gated_hits.size());
+    std::vector<uint8_t> block_hits(batch_size);
+    messages[0]->copy_to(block_hits.data(), block_hits.size());
     const std::optional<PrefetchControl> control =
-        result_->record_batch_result(worker_index_, gated_hits, non_gated_hits);
+        result_->record_batch_result(worker_index_, block_hits);
     if (!control.has_value()) {
       LOG(ERROR) << "Unexpected Mooncake prefetch result: worker="
                  << worker_index_;
@@ -626,6 +623,31 @@ void CommChannel::prefetch_from_storage(const StoragePrefetchRequest& request,
     result->mark_worker_failed();
     brpc::StreamClose(stream_id);
   }
+}
+
+void CommChannel::probe_from_storage(
+    const std::vector<BlockTransferInfo>& blocks,
+    folly::Promise<std::vector<uint8_t>>& promise,
+    uint32_t timeout_ms) {
+  if (blocks.empty()) {
+    promise.setValue(std::vector<uint8_t>{});
+    return;
+  }
+  proto::BlockTransferInfos proto_request;
+  if (!block_transfer_info_to_proto(blocks, &proto_request)) {
+    LOG(ERROR) << "Failed to serialize Mooncake probe request.";
+    promise.setException(
+        std::runtime_error("Failed to serialize Mooncake probe request."));
+    return;
+  }
+  constexpr int64_t kDefaultProbeStorageTimeoutMs = 120000;
+  auto* done = new ProbeStorageClosure();
+  done->promise = std::move(promise);
+  done->expected_size = blocks.size();
+  done->cntl.set_max_retry(0);
+  done->cntl.set_timeout_ms(timeout_ms > 0 ? static_cast<int64_t>(timeout_ms)
+                                           : kDefaultProbeStorageTimeoutMs);
+  stub_->ProbeStorage(&done->cntl, &proto_request, &done->response, done);
 }
 
 bool CommChannel::get_last_step_result_async(
@@ -772,6 +794,27 @@ void TransferBlocksClosure::Run() {
     promise.setValue(response.success_cnt());
   }
   return;
+}
+
+void ProbeStorageClosure::Run() {
+  std::unique_ptr<ProbeStorageClosure> self_guard(this);
+
+  if (cntl.Failed()) {
+    LOG(ERROR) << "Mooncake ProbeStorage failed: " << cntl.ErrorText();
+    promise.setException(std::runtime_error(cntl.ErrorText()));
+    return;
+  }
+  if (!response.ok() || response.hits().size() != expected_size) {
+    const std::string err = "Mooncake ProbeStorage invalid response: ok=" +
+                            std::to_string(response.ok()) + ", hits_size=" +
+                            std::to_string(response.hits().size()) +
+                            ", expected=" + std::to_string(expected_size);
+    LOG(ERROR) << err;
+    promise.setException(std::runtime_error(err));
+    return;
+  }
+  std::vector<uint8_t> hits(response.hits().begin(), response.hits().end());
+  promise.setValue(std::move(hits));
 }
 
 folly::SemiFuture<EmbeddingReceivePreparation>

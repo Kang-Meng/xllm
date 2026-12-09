@@ -90,8 +90,8 @@ For deployments that relied on the previous 8 GiB default, set `--prefill_layerw
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
-| `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. For the flat KV + LINEAR layout, Store reads use `prefetch_batch_size=1` and `prefetch_valid_blocks_per_batch=1` so each KV block is checked for a LINEAR checkpoint. |
+| `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store streaming prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely for streaming KV, while async `ProbeStorage` RPC still defaults to a 120000 ms safety timeout. |
+| `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `max_host_memory_utilization` | `double` | `0.0` | Container memory utilization ceiling in [0, 1]. A positive value enables Host cache. |
 | `store_memory_utilization` | `double` | `0.0` | Fraction of the budget beyond base Host cache contributed to Mooncake Store, in [0, 1). A positive value enables Store. |
@@ -121,6 +121,7 @@ For deployments that relied on the previous 8 GiB default, set `--prefill_layerw
 | `decode_reserved_tokens_per_request` | `int32` | `512` | PD decode only. Tokens of growth kept free per admitted decode request when admitting new requests or restoring preempted ones; 0 disables the reserve. Linear-state and embedding slots are not counted. |
 | `enable_chunked_prefill` | `bool` | `true` | Whether to enable chunked prefill. |
 | `max_tokens_per_chunk_for_prefill` | `int32` | `-1` | Maximum number of tokens per chunk in the prefill stage. `-1` uses the default policy. |
+| `linear_checkpoint_align_size` | `int32` | `0` | Token alignment for LINEAR prompt-tail checkpoints across heterogeneous `kv_split` instances; `0` uses the local folded `kv_block_size`, non-zero must be `>=` and a multiple of the local folded `kv_block_size`. |
 | `chunked_match_frequency` | `int32` | `2` | Sequence prefix-cache match frequency. |
 | `use_zero_evict` | `bool` | `false` | Whether to use ZeroEvictionScheduler. See [Zero Evict Scheduler](/en/features/zero_evict_scheduler/). |
 | `max_decode_token_per_sequence` | `int32` | `256` | Maximum decode tokens per sequence for ZeroEvictionScheduler. |

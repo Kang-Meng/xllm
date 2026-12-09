@@ -506,6 +506,69 @@ struct BlockTransferInfo {
   }
 };
 
+class RoutedTransferBatch {
+ public:
+  // Split-token KV transfers partitioned by token_stripe (0 .. kv_split_size -
+  // 1).
+  std::vector<std::vector<BlockTransferInfo>> kv_by_stripe;
+  // Non-split transfers (LINEAR / SWA / replicated) shared across all ranks in
+  // the DP.
+  std::vector<BlockTransferInfo> shared_transfers;
+
+  bool empty() const {
+    if (!shared_transfers.empty()) {
+      return false;
+    }
+    for (const auto& stripe : kv_by_stripe) {
+      if (!stripe.empty()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  size_t total_blocks() const {
+    size_t total = shared_transfers.size();
+    for (const auto& stripe : kv_by_stripe) {
+      total += stripe.size();
+    }
+    return total;
+  }
+
+  std::vector<BlockTransferInfo> flatten() const {
+    std::vector<BlockTransferInfo> flat;
+    flat.reserve(total_blocks());
+    for (const auto& stripe : kv_by_stripe) {
+      flat.insert(flat.end(), stripe.begin(), stripe.end());
+    }
+    flat.insert(flat.end(), shared_transfers.begin(), shared_transfers.end());
+    return flat;
+  }
+
+  void set_transfer_type(TransferType type) {
+    for (auto& stripe : kv_by_stripe) {
+      for (auto& info : stripe) {
+        info.transfer_type = type;
+      }
+    }
+    for (auto& info : shared_transfers) {
+      info.transfer_type = type;
+    }
+  }
+
+  TransferType transfer_type() const {
+    for (const auto& stripe : kv_by_stripe) {
+      if (!stripe.empty()) {
+        return stripe.front().transfer_type;
+      }
+    }
+    if (!shared_transfers.empty()) {
+      return shared_transfers.front().transfer_type;
+    }
+    return TransferType::D2H;
+  }
+};
+
 struct BatchInputMeta {
   BatchForwardType batch_forward_type;
   int32_t num_sequences = 0;

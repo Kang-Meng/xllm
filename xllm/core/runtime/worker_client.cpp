@@ -141,6 +141,14 @@ void WorkerClient::prefetch_from_storage(
   NOT_IMPLEMENTED();
 }
 
+folly::SemiFuture<std::vector<uint8_t>> WorkerClient::probe_from_storage(
+    const std::vector<BlockTransferInfo>& blocks,
+    uint32_t timeout_ms) {
+  (void)blocks;
+  (void)timeout_ms;
+  return folly::makeSemiFuture(std::vector<uint8_t>{});
+}
+
 void WorkerClient::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {

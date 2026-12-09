@@ -177,15 +177,11 @@ DEFINE_COUNTER(store_prefetch_master_fetched_tokens_total,
                "Effective Store-fetched tokens retained for publication");
 DEFINE_HISTOGRAM(store_prefetch_master_latency_microseconds,
                  "Master prefetch session duration including tier queries");
+DEFINE_COUNTER(store_prefetch_probe_failed_total,
+               "Failed Store ProbeStorage RPCs in Master prefetch sessions");
 DEFINE_MULTI_COUNTER(store_prefetch_worker_sessions_total,
                      "status",
                      "Measured Worker sessions: completed or failed");
-DEFINE_COUNTER(store_prefetch_worker_requested_units_total,
-               "Units requested for measured Worker sessions");
-DEFINE_COUNTER(store_prefetch_worker_executed_units_total,
-               "Real units attempted, excluding batch wire padding");
-DEFINE_COUNTER(store_prefetch_worker_hit_units_total,
-               "Gated-hit units, including reads beyond a prefix miss");
 DEFINE_COUNTER(store_prefetch_worker_requested_blocks_total,
                "Logical blocks requested in executed GET batches");
 DEFINE_COUNTER(store_prefetch_worker_hit_blocks_total,
@@ -216,10 +212,11 @@ DEFINE_MULTI_HISTOGRAM(store_prefetch_worker_latency_microseconds,
 DEFINE_MULTI_COUNTER(store_prefetch_worker_probe_sessions_total,
                      "status",
                      "Post-close probe results: complete, invalid or skipped");
-DEFINE_COUNTER(store_prefetch_worker_probed_units_total,
-               "Tail units probed, not additional GET or reusable prefix hits");
-DEFINE_COUNTER(store_prefetch_worker_probed_present_units_total,
-               "Present tail units in valid rank-local metadata snapshots");
+DEFINE_COUNTER(
+    store_prefetch_worker_probed_blocks_total,
+    "Tail blocks probed, not additional GET or reusable prefix hits");
+DEFINE_COUNTER(store_prefetch_worker_probed_present_blocks_total,
+               "Present tail blocks in valid rank-local metadata snapshots");
 
 DEFINE_COUNTER(allocate_blocks_latency_seconds,
                "Latency of blocks allocation in seconds");

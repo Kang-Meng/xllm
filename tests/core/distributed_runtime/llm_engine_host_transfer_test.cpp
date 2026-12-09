@@ -32,6 +32,8 @@ limitations under the License.
 
 #include "core/distributed_runtime/engine_utils.h"
 #include "core/distributed_runtime/llm_engine.h"
+#include "core/framework/config/kernel_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/platform/platform.h"
 #include "framework/batch/batch.h"
@@ -42,6 +44,13 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+RoutedTransferBatch make_shared_transfer_batch(
+    std::vector<BlockTransferInfo> transfers) {
+  RoutedTransferBatch batch;
+  batch.shared_transfers = std::move(transfers);
+  return batch;
+}
 
 TEST(DraftEngineCacheTest, WorkerRanksBuildWithoutControllerClients) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -139,6 +148,18 @@ class RecordingWorker final : public WorkerClient {
     prefetch_index_ = worker_index;
   }
 
+  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      const std::vector<BlockTransferInfo>& blocks,
+      uint32_t timeout_ms = 0) override {
+    ++probe_count_;
+    probe_blocks_ = blocks;
+    probe_timeout_ms_ = timeout_ms;
+    if (probe_reply_.has_value()) {
+      return folly::makeSemiFuture(*probe_reply_);
+    }
+    return folly::makeSemiFuture(std::vector<uint8_t>(blocks.size(), 1));
+  }
+
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& infos) override {
     ++offload_count_;
@@ -155,6 +176,10 @@ class RecordingWorker final : public WorkerClient {
   }
 
   uint32_t offload_count_ = 0;
+  uint32_t probe_count_ = 0;
+  uint32_t probe_timeout_ms_ = 0;
+  std::vector<BlockTransferInfo> probe_blocks_;
+  std::optional<std::vector<uint8_t>> probe_reply_;
   uint32_t load_count_ = 0;
   uint64_t load_batch_id_ = 0;
   std::vector<BlockTransferInfo> offload_infos_;
@@ -169,6 +194,20 @@ class ClientEngine final : public LLMEngine {
   ClientEngine(runtime::Options options,
                std::vector<std::shared_ptr<WorkerClient>> clients)
       : LLMEngine(std::move(options), std::move(clients)) {}
+
+  void register_host_restore_for_test(
+      uint32_t dp_rank,
+      uint64_t batch_id,
+      const RoutedTransferBatch& batch,
+      std::span<const int32_t> token_stripe_by_local_rank) {
+    register_host_restore(worker_clients_,
+                          dp_rank,
+                          dp_size_,
+                          dp_local_size_,
+                          batch_id,
+                          batch,
+                          token_stripe_by_local_rank);
+  }
 };
 
 class RestoreAckWorker final : public WorkerClient {
@@ -202,7 +241,9 @@ TEST(EngineHostRestoreTest, SubmitsInParallelAndWaitsForEveryAck) {
   BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
   info.transfer_type = TransferType::H2D;
   auto registration = std::async(std::launch::async, [&] {
-    engine.transfer_kv_blocks(/*dp_rank=*/0, /*batch_id=*/123, {info});
+    engine.transfer_kv_blocks(/*dp_rank=*/0,
+                              /*batch_id=*/123,
+                              make_shared_transfer_batch({info}));
   });
   auto release_ack = folly::makeGuard([&] { slow_ack.set_value(); });
 
@@ -232,7 +273,9 @@ TEST(EngineHostRestoreTest, RegistrationWaitHasItsOwnDeadline) {
         ClientEngine engine(std::move(options), {worker});
         BlockTransferInfo info(/*src_block_id=*/3, /*dst_block_id=*/7);
         info.transfer_type = TransferType::H2D;
-        engine.transfer_kv_blocks(/*dp_rank=*/0, /*batch_id=*/123, {info});
+        engine.transfer_kv_blocks(/*dp_rank=*/0,
+                                  /*batch_id=*/123,
+                                  make_shared_transfer_batch({info}));
       },
       "H2D registration wait failed for batch_id=123");
 }
@@ -270,15 +313,19 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
   info.transfer_type = TransferType::D2H;
   info.block_type = BlockType::KV;
   std::fill(std::begin(info.hash_key), std::end(info.hash_key), 42);
-  auto futures = engine.transfer_kv_blocks(topology.rank_, {info});
+  auto futures = engine.transfer_kv_blocks(topology.rank_,
+                                           make_shared_transfer_batch({info}));
   EXPECT_EQ(futures.target_count, topology.expected_.size());
   EXPECT_EQ(futures.replies.size(), topology.expected_.size());
   for (auto& future : futures.replies) {
     EXPECT_EQ(std::move(future).get(), 1U);
   }
   info.transfer_type = TransferType::H2D;
-  engine.transfer_kv_blocks(topology.rank_, /*batch_id=*/123, {info});
-  engine.transfer_kv_blocks(topology.rank_, /*batch_id=*/124, {});
+  engine.transfer_kv_blocks(topology.rank_,
+                            /*batch_id=*/123,
+                            make_shared_transfer_batch({info}));
+  engine.transfer_kv_blocks(
+      topology.rank_, /*batch_id=*/124, RoutedTransferBatch{});
   std::vector<uint32_t> offloaded;
   std::vector<uint32_t> loaded;
   offloaded.reserve(topology.workers_);
@@ -313,7 +360,8 @@ TEST_P(EngineHostTransferTest, TransfersEveryShardInOnlyTheRequestedDpGroup) {
 
   info.transfer_type = TransferType::H2G;
   const std::vector<uint32_t> store_workers = {topology.expected_.front()};
-  auto puts = engine.transfer_kv_blocks(topology.rank_, {info});
+  auto puts = engine.transfer_kv_blocks(topology.rank_,
+                                        make_shared_transfer_batch({info}));
   EXPECT_EQ(puts.target_count, store_workers.size());
   ASSERT_EQ(puts.replies.size(), store_workers.size());
   for (auto& put : puts.replies) {
@@ -353,9 +401,7 @@ TEST_P(EngineHostTransferTest, PrefetchIntersectsStoreReadersAtFirstMiss) {
   for (int32_t i = 0; i < 5; ++i) {
     BlockTransferInfo info(/*src_block_id=*/i, /*dst_block_id=*/i);
     info.transfer_type = TransferType::G2H;
-    PrefetchUnit unit;
-    unit.gated_blocks.emplace_back(info);
-    request->units.emplace_back(std::move(unit));
+    request->blocks.emplace_back(info);
   }
   size_t callbacks = 0;
   size_t common_prefix = 0;
@@ -366,8 +412,8 @@ TEST_P(EngineHostTransferTest, PrefetchIntersectsStoreReadersAtFirstMiss) {
       [&](PrefetchSummary summary) {
         ++callbacks;
         common_prefix = 0;
-        while (common_prefix < summary.gated_hits.size() &&
-               summary.gated_hits[common_prefix] == summary.rank_count) {
+        while (common_prefix < summary.hits.size() &&
+               summary.hits[common_prefix] != 0) {
           ++common_prefix;
         }
       });
@@ -382,17 +428,15 @@ TEST_P(EngineHostTransferTest, PrefetchIntersectsStoreReadersAtFirstMiss) {
   ASSERT_EQ(prefetched, expected);
   for (size_t i = 0; i < expected.size(); ++i) {
     const auto& worker = *workers[expected[i]];
-    ASSERT_EQ(worker.prefetch_request_->unit_count(), request->unit_count());
+    ASSERT_EQ(worker.prefetch_request_->block_count(), request->block_count());
     EXPECT_EQ(worker.prefetch_index_, i);
     EXPECT_EQ(worker.prefetch_result_->worker_count(), expected.size());
     EXPECT_EQ(callbacks, 0U);
     const bool last = i + 1 == expected.size();
-    const std::vector<uint8_t> gated_hits =
+    const std::vector<uint8_t> block_hits =
         last ? std::vector<uint8_t>{1, 1, 1, 0, 1}
              : std::vector<uint8_t>{1, 1, 1, 1, 1};
-    const std::vector<uint8_t> non_gated_hits(5, 1);
-    EXPECT_EQ(worker.prefetch_result_->record_batch_result(
-                  i, gated_hits, non_gated_hits),
+    EXPECT_EQ(worker.prefetch_result_->record_batch_result(i, block_hits),
               PrefetchControl::STOP);
     EXPECT_EQ(callbacks, 0U);
     worker.prefetch_result_->mark_worker_ended(i, /*worker_ok=*/true);
@@ -555,6 +599,390 @@ TEST(LLMEngineOverlapOwnershipTest, CpDispatchPreservesBatchPinsUntilRelease) {
   EXPECT_EQ(kv_blocks.front().ref_count(), 2u);
   batches.clear();
   EXPECT_EQ(kv_blocks.front().ref_count(), 1u);
+}
+
+TEST(TokenStripeRoutingTest, BuildTokenStripeByLocalRank) {
+  EXPECT_TRUE(build_token_stripe_by_local_rank(0, 2, false).empty());
+  EXPECT_EQ(build_token_stripe_by_local_rank(4, 1, false),
+            (std::vector<int32_t>{0, 0, 0, 0}));
+  EXPECT_EQ(build_token_stripe_by_local_rank(4, 1, true),
+            (std::vector<int32_t>{0, 0, 0, 0}));
+  EXPECT_EQ(build_token_stripe_by_local_rank(4, 2, /*adjacent_dcp=*/false),
+            (std::vector<int32_t>{0, 0, 1, 1}));
+  EXPECT_EQ(build_token_stripe_by_local_rank(4, 2, /*adjacent_dcp=*/true),
+            (std::vector<int32_t>{0, 1, 0, 1}));
+  EXPECT_EQ(build_token_stripe_by_local_rank(8, 4, /*adjacent_dcp=*/false),
+            (std::vector<int32_t>{0, 0, 1, 1, 2, 2, 3, 3}));
+  EXPECT_EQ(build_token_stripe_by_local_rank(8, 4, /*adjacent_dcp=*/true),
+            (std::vector<int32_t>{0, 1, 2, 3, 0, 1, 2, 3}));
+
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(build_token_stripe_by_local_rank(3, 2, false),
+               "must be divisible by kv_split_size");
+}
+
+TEST(TokenStripeRoutingTest, UsesAdjacentDcpTokenStripes) {
+  EXPECT_FALSE(uses_adjacent_dcp_token_stripes(
+      /*cp_size=*/2, /*kv_split_size=*/2, "qwen3_5"));
+  EXPECT_FALSE(uses_adjacent_dcp_token_stripes(
+      /*cp_size=*/1, /*kv_split_size=*/1, "qwen3_5"));
+#if defined(USE_NPU)
+  const auto saved_model_impl = ModelConfig::get_instance().model_impl();
+  const auto saved_kernel_backend =
+      KernelConfig::get_instance().npu_kernel_backend();
+  auto restore = folly::makeGuard([&] {
+    ModelConfig::get_instance().model_impl(saved_model_impl);
+    KernelConfig::get_instance().npu_kernel_backend(saved_kernel_backend);
+  });
+
+  ModelConfig::get_instance().model_impl("python");
+  EXPECT_TRUE(uses_adjacent_dcp_token_stripes(
+      /*cp_size=*/1, /*kv_split_size=*/2, "qwen3_5"));
+  EXPECT_FALSE(uses_adjacent_dcp_token_stripes(
+      /*cp_size=*/1, /*kv_split_size=*/2, "glm_moe_dsa"));
+
+  ModelConfig::get_instance().model_impl("cpp");
+  KernelConfig::get_instance().npu_kernel_backend("TORCH");
+  EXPECT_TRUE(uses_adjacent_dcp_token_stripes(
+      /*cp_size=*/1, /*kv_split_size=*/2, "glm_moe_dsa"));
+  KernelConfig::get_instance().npu_kernel_backend("ATB");
+  EXPECT_FALSE(uses_adjacent_dcp_token_stripes(
+      /*cp_size=*/1, /*kv_split_size=*/2, "qwen3_5"));
+#endif
+}
+
+TEST(EngineHostTransferRoutingTest, MultiStripeRoutesPerWorkerForD2HAndH2G) {
+  // dp_width = 4, kv_split = 2, contiguous stripes {0, 0, 1, 1}.
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 4; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  const std::vector<uint32_t> store_workers = {0};
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(4, 2, /*adjacent_dcp=*/false);
+
+  BlockTransferInfo kv_s0(/*src_block_id=*/10, /*dst_block_id=*/100);
+  kv_s0.transfer_type = TransferType::D2H;
+  kv_s0.block_type = BlockType::KV;
+
+  BlockTransferInfo kv_s1(/*src_block_id=*/10, /*dst_block_id=*/101);
+  kv_s1.transfer_type = TransferType::D2H;
+  kv_s1.block_type = BlockType::KV;
+
+  BlockTransferInfo linear_info(/*src_block_id=*/20, /*dst_block_id=*/200);
+  linear_info.transfer_type = TransferType::D2H;
+  linear_info.block_type = BlockType::LINEAR;
+  linear_info.checkpoint_row = 3;
+
+  RoutedTransferBatch batch;
+  batch.kv_by_stripe = {{kv_s0}, {kv_s1}};
+  batch.shared_transfers = {linear_info};
+
+  auto dispatch = dispatch_host_transfer(clients,
+                                         /*dp_rank=*/0,
+                                         /*dp_size=*/1,
+                                         /*dp_width=*/4,
+                                         store_workers,
+                                         stripes,
+                                         batch);
+  EXPECT_EQ(dispatch.target_count, 4U);
+  EXPECT_EQ(dispatch.expected_counts, (std::vector<size_t>{2, 2, 2, 2}));
+  for (auto& reply : dispatch.replies) {
+    EXPECT_EQ(std::move(reply).get(), 2U);
+  }
+  for (size_t rank = 0; rank < 4; ++rank) {
+    ASSERT_EQ(workers[rank]->offload_infos_.size(), 2U);
+    EXPECT_EQ(workers[rank]->offload_infos_[0].dst_block_id,
+              rank < 2 ? 100 : 101);
+    EXPECT_EQ(workers[rank]->offload_infos_[1].block_type, BlockType::LINEAR);
+    EXPECT_EQ(workers[rank]->offload_infos_[1].checkpoint_row, 3U);
+  }
+
+  // H2G flattens all stripes and dispatches only to the store worker.
+  batch.kv_by_stripe[0][0].transfer_type = TransferType::H2G;
+  batch.kv_by_stripe[1][0].transfer_type = TransferType::H2G;
+  batch.shared_transfers[0].transfer_type = TransferType::H2G;
+  auto h2g = dispatch_host_transfer(clients,
+                                    /*dp_rank=*/0,
+                                    /*dp_size=*/1,
+                                    /*dp_width=*/4,
+                                    store_workers,
+                                    stripes,
+                                    batch);
+  EXPECT_EQ(h2g.target_count, 1U);
+  EXPECT_EQ(h2g.expected_counts, (std::vector<size_t>{3}));
+  EXPECT_EQ(std::move(h2g.replies.front()).get(), 3U);
+  EXPECT_EQ(workers[0]->offload_count_, 2U);
+  ASSERT_EQ(workers[0]->offload_infos_.size(), 3U);
+  EXPECT_EQ(workers[1]->offload_count_, 1U);
+}
+
+TEST(EngineHostTransferRoutingTest,
+     MultiStripeWithEqualWorkersAndStripesRoutesEachStripeOnly) {
+  // dp_width == kv_split == 2, adjacent stripes {0, 1}.
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 2; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  const std::vector<uint32_t> store_workers = {0};
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(2, 2, /*adjacent_dcp=*/true);
+
+  BlockTransferInfo kv_s0(/*src_block_id=*/100, /*dst_block_id=*/10);
+  kv_s0.transfer_type = TransferType::D2H;
+  kv_s0.block_type = BlockType::KV;
+
+  BlockTransferInfo kv_s1(/*src_block_id=*/101, /*dst_block_id=*/10);
+  kv_s1.transfer_type = TransferType::D2H;
+  kv_s1.block_type = BlockType::KV;
+
+  RoutedTransferBatch batch;
+  batch.kv_by_stripe = {{kv_s0}, {kv_s1}};
+
+  auto dispatch = dispatch_host_transfer(clients,
+                                         /*dp_rank=*/0,
+                                         /*dp_size=*/1,
+                                         /*dp_width=*/2,
+                                         store_workers,
+                                         stripes,
+                                         batch);
+  EXPECT_EQ(dispatch.target_count, 2U);
+  EXPECT_EQ(dispatch.expected_counts, (std::vector<size_t>{1, 1}));
+  for (auto& reply : dispatch.replies) {
+    EXPECT_EQ(std::move(reply).get(), 1U);
+  }
+  ASSERT_EQ(workers[0]->offload_infos_.size(), 1U);
+  EXPECT_EQ(workers[0]->offload_infos_[0].src_block_id, 100);
+  ASSERT_EQ(workers[1]->offload_infos_.size(), 1U);
+  EXPECT_EQ(workers[1]->offload_infos_[0].src_block_id, 101);
+}
+
+TEST(EngineHostTransferRoutingTest,
+     DispatchStorageProbeIntersectsStoreWorkers) {
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 3; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  workers[0]->probe_reply_ = std::vector<uint8_t>{1, 1, 0};
+  workers[2]->probe_reply_ = std::vector<uint8_t>{1, 0, 1};
+
+  BlockTransferInfo b0(-1, -1);
+  b0.block_type = BlockType::LINEAR;
+  std::vector<BlockTransferInfo> blocks = {b0, b0, b0};
+
+  // Single store worker forwards directly without querying other workers.
+  auto single = dispatch_storage_probe(clients, {0}, blocks).get();
+  EXPECT_EQ(single, (std::vector<uint8_t>{1, 1, 0}));
+  EXPECT_EQ(workers[0]->probe_count_, 1U);
+  EXPECT_EQ(workers[1]->probe_count_, 0U);
+  EXPECT_EQ(workers[2]->probe_count_, 0U);
+
+  // Multiple store workers intersect per-block presence with logical AND.
+  auto multi =
+      dispatch_storage_probe(clients, {0, 2}, blocks, /*timeout_ms=*/45000)
+          .get();
+  EXPECT_EQ(multi, (std::vector<uint8_t>{1, 0, 0}));
+  EXPECT_EQ(workers[0]->probe_count_, 2U);
+  EXPECT_EQ(workers[2]->probe_count_, 1U);
+  EXPECT_EQ(workers[0]->probe_timeout_ms_, 45000U);
+  EXPECT_EQ(workers[2]->probe_timeout_ms_, 45000U);
+}
+
+TEST(EngineHostTransferRoutingTest,
+     PartialStripeSingleZeroDoesNotBroadcastToOtherStripes) {
+  // dp_width = 4, kv_split = 4, stripes {0, 1, 2, 3}.
+  // Simulate offload dedup where stripes 1..3 already hit Host and only stripe
+  // 0 needs D2H, so kv_by_stripe.size() == 1.
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 4; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  const std::vector<uint32_t> store_workers = {0};
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(4, 4, /*adjacent_dcp=*/false);
+
+  BlockTransferInfo kv_s0(/*src_block_id=*/40, /*dst_block_id=*/4);
+  kv_s0.transfer_type = TransferType::D2H;
+  kv_s0.block_type = BlockType::KV;
+
+  RoutedTransferBatch batch;
+  batch.kv_by_stripe = {{kv_s0}};
+
+  auto dispatch = dispatch_host_transfer(clients,
+                                         /*dp_rank=*/0,
+                                         /*dp_size=*/1,
+                                         /*dp_width=*/4,
+                                         store_workers,
+                                         stripes,
+                                         batch);
+  EXPECT_EQ(dispatch.target_count, 1U);
+  EXPECT_EQ(dispatch.expected_counts, (std::vector<size_t>{1}));
+  ASSERT_EQ(dispatch.replies.size(), 1U);
+  EXPECT_EQ(std::move(dispatch.replies[0]).get(), 1U);
+
+  EXPECT_EQ(workers[0]->offload_count_, 1U);
+  ASSERT_EQ(workers[0]->offload_infos_.size(), 1U);
+  EXPECT_EQ(workers[0]->offload_infos_[0].src_block_id, 40);
+  EXPECT_EQ(workers[1]->offload_count_, 0U);
+  EXPECT_EQ(workers[2]->offload_count_, 0U);
+  EXPECT_EQ(workers[3]->offload_count_, 0U);
+}
+
+TEST(EngineHostTransferRoutingTest,
+     PartialStripeSparseSubsetDoesNotCrashAndDeliversShared) {
+  // dp_width = 4, kv_split = 4, stripes {0, 1, 2, 3}.
+  // Stripes 0 and 2 have KV (kv_by_stripe.size() == 3 < 4), while stripe 3 has
+  // no KV (already in Host). Must not crash on stripe 3, and shared LINEAR
+  // still goes to every rank.
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 4; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  const std::vector<uint32_t> store_workers = {0};
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(4, 4, /*adjacent_dcp=*/false);
+
+  BlockTransferInfo kv_s0(/*src_block_id=*/10, /*dst_block_id=*/1);
+  kv_s0.transfer_type = TransferType::D2H;
+  kv_s0.block_type = BlockType::KV;
+
+  BlockTransferInfo kv_s2(/*src_block_id=*/12, /*dst_block_id=*/3);
+  kv_s2.transfer_type = TransferType::D2H;
+  kv_s2.block_type = BlockType::KV;
+
+  BlockTransferInfo linear(/*src_block_id=*/99, /*dst_block_id=*/9);
+  linear.transfer_type = TransferType::D2H;
+  linear.block_type = BlockType::LINEAR;
+
+  RoutedTransferBatch batch;
+  batch.kv_by_stripe = {{kv_s0}, {}, {kv_s2}};
+  batch.shared_transfers = {linear};
+
+  auto dispatch = dispatch_host_transfer(clients,
+                                         /*dp_rank=*/0,
+                                         /*dp_size=*/1,
+                                         /*dp_width=*/4,
+                                         store_workers,
+                                         stripes,
+                                         batch);
+  EXPECT_EQ(dispatch.target_count, 4U);
+  EXPECT_EQ(dispatch.expected_counts, (std::vector<size_t>{2, 1, 2, 1}));
+  for (size_t i = 0; i < dispatch.replies.size(); ++i) {
+    EXPECT_EQ(std::move(dispatch.replies[i]).get(),
+              dispatch.expected_counts[i]);
+  }
+  ASSERT_EQ(workers[0]->offload_infos_.size(), 2U);
+  EXPECT_EQ(workers[0]->offload_infos_[0].src_block_id, 10);
+  EXPECT_EQ(workers[0]->offload_infos_[1].block_type, BlockType::LINEAR);
+
+  ASSERT_EQ(workers[1]->offload_infos_.size(), 1U);
+  EXPECT_EQ(workers[1]->offload_infos_[0].block_type, BlockType::LINEAR);
+
+  ASSERT_EQ(workers[2]->offload_infos_.size(), 2U);
+  EXPECT_EQ(workers[2]->offload_infos_[0].src_block_id, 12);
+  EXPECT_EQ(workers[2]->offload_infos_[1].block_type, BlockType::LINEAR);
+
+  ASSERT_EQ(workers[3]->offload_infos_.size(), 1U);
+  EXPECT_EQ(workers[3]->offload_infos_[0].block_type, BlockType::LINEAR);
+}
+
+TEST(EngineHostRestoreTest,
+     RegisterHostRestorePartialStripeRoutesOnlyNonEmptyWorkers) {
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 4; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  runtime::Options options;
+  options.world_size(4).dp_size(1).cp_size(1).max_host_memory_utilization(0.8);
+  ClientEngine engine(std::move(options), clients);
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(4, 4, /*adjacent_dcp=*/false);
+
+  BlockTransferInfo kv_s0(/*src_block_id=*/1, /*dst_block_id=*/10);
+  kv_s0.transfer_type = TransferType::H2D;
+  kv_s0.block_type = BlockType::KV;
+
+  BlockTransferInfo kv_s2(/*src_block_id=*/3, /*dst_block_id=*/12);
+  kv_s2.transfer_type = TransferType::H2D;
+  kv_s2.block_type = BlockType::KV;
+
+  // Case (a): partial stripes without shared_transfers -> only workers 0 & 2
+  // receive H2D registration and the call completes promptly.
+  RoutedTransferBatch partial_kv;
+  partial_kv.kv_by_stripe = {{kv_s0}, {}, {kv_s2}};
+  engine.register_host_restore_for_test(
+      /*dp_rank=*/0, /*batch_id=*/701, partial_kv, stripes);
+  EXPECT_EQ(workers[0]->load_count_, 1U);
+  EXPECT_EQ(workers[0]->load_batch_id_, 701U);
+  ASSERT_EQ(workers[0]->load_infos_.size(), 1U);
+  EXPECT_EQ(workers[0]->load_infos_[0].dst_block_id, 10);
+  EXPECT_EQ(workers[1]->load_count_, 0U);
+  EXPECT_EQ(workers[2]->load_count_, 1U);
+  EXPECT_EQ(workers[2]->load_batch_id_, 701U);
+  ASSERT_EQ(workers[2]->load_infos_.size(), 1U);
+  EXPECT_EQ(workers[2]->load_infos_[0].dst_block_id, 12);
+  EXPECT_EQ(workers[3]->load_count_, 0U);
+
+  // Case (b): partial stripes + shared LINEAR -> all 4 workers register;
+  // stripes 0 & 2 get KV+LINEAR while stripes 1 & 3 get LINEAR only.
+  BlockTransferInfo linear(/*src_block_id=*/9, /*dst_block_id=*/99);
+  linear.transfer_type = TransferType::H2D;
+  linear.block_type = BlockType::LINEAR;
+  RoutedTransferBatch with_shared = partial_kv;
+  with_shared.shared_transfers = {linear};
+  engine.register_host_restore_for_test(
+      /*dp_rank=*/0, /*batch_id=*/702, with_shared, stripes);
+  EXPECT_EQ(workers[0]->load_count_, 2U);
+  ASSERT_EQ(workers[0]->load_infos_.size(), 2U);
+  EXPECT_EQ(workers[1]->load_count_, 1U);
+  ASSERT_EQ(workers[1]->load_infos_.size(), 1U);
+  EXPECT_EQ(workers[1]->load_infos_[0].block_type, BlockType::LINEAR);
+  EXPECT_EQ(workers[2]->load_count_, 2U);
+  ASSERT_EQ(workers[2]->load_infos_.size(), 2U);
+  EXPECT_EQ(workers[3]->load_count_, 1U);
+  ASSERT_EQ(workers[3]->load_infos_.size(), 1U);
+  EXPECT_EQ(workers[3]->load_infos_[0].block_type, BlockType::LINEAR);
+}
+
+TEST(EngineHostRestoreTest, RegisterHostRestoreEmptyBatchReturnsImmediately) {
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 4; ++i) {
+    auto worker = std::make_shared<RecordingWorker>();
+    clients.emplace_back(worker);
+    workers.emplace_back(std::move(worker));
+  }
+  runtime::Options options;
+  options.world_size(4).dp_size(1).cp_size(1).max_host_memory_utilization(0.8);
+  ClientEngine engine(std::move(options), clients);
+  const std::vector<int32_t> stripes =
+      build_token_stripe_by_local_rank(4, 4, /*adjacent_dcp=*/false);
+
+  RoutedTransferBatch empty_batch;
+  empty_batch.kv_by_stripe = {{}, {}, {}};
+  engine.register_host_restore_for_test(
+      /*dp_rank=*/0, /*batch_id=*/703, empty_batch, stripes);
+  for (const auto& worker : workers) {
+    EXPECT_EQ(worker->load_count_, 0U);
+  }
 }
 
 }  // namespace

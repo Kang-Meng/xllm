@@ -141,6 +141,10 @@ class WorkerClient {
       std::shared_ptr<PrefetchResult> result,
       size_t worker_index);
 
+  virtual folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+      const std::vector<BlockTransferInfo>& blocks,
+      uint32_t timeout_ms = 0);
+
   // Run the model on the given input. async call
   // the future returns a successful status with no meaningful value
   virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(

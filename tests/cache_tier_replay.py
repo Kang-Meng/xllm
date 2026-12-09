@@ -95,9 +95,9 @@ def main() -> None:
     )
     if has_host != (args.mode != "device"):
         raise AssertionError(f"Host pool present={has_host} in {args.mode} mode")
-    stored = _metric(snapshot, "store_prefetch_worker_requested_units_total")
+    stored = _metric(snapshot, "store_prefetch_worker_requested_blocks_total")
     if (stored > 0) != (args.mode == "store"):
-        raise AssertionError(f"Store requested units={stored} in {args.mode} mode")
+        raise AssertionError(f"Store requested blocks={stored} in {args.mode} mode")
     seed_tokens = seed["usage"]["prompt_tokens"]
     blocks_per_request = (seed_tokens - 1) // args.block_size
     # On this isolated endpoint the device gauge excludes evictable prefix blocks.

@@ -31,8 +31,8 @@ namespace {
 
 const char* probe_status_name(const PrefetchSessionReport& report) {
   return report.failed ? "skipped"
-                       : (report.probed_present_units.has_value() ? "complete"
-                                                                  : "invalid");
+                       : (report.probed_present_blocks.has_value() ? "complete"
+                                                                   : "invalid");
 }
 
 void add_store_prefetch_tier_counter(
@@ -53,15 +53,11 @@ int64_t prefetch_metric_value(uint64_t value) {
 // One immutable snapshot per closed session, including failed sessions' reads.
 // Stage latencies are session sums; total excludes post-close metadata probing.
 void record_store_prefetch_worker_metrics(const PrefetchSessionReport& report,
-                                          size_t requested_units,
                                           bool diagnostics_enabled) {
   const PrefetchWorkerStats& stats = report.stats;
   MULTI_COUNTER_ADD(store_prefetch_worker_sessions_total,
                     report.failed ? "failed" : "completed",
                     1);
-  COUNTER_ADD(store_prefetch_worker_requested_units_total, requested_units);
-  COUNTER_ADD(store_prefetch_worker_executed_units_total, stats.executed_units);
-  COUNTER_ADD(store_prefetch_worker_hit_units_total, stats.hit_units);
   COUNTER_ADD(store_prefetch_worker_requested_blocks_total,
               stats.requested_blocks);
   COUNTER_ADD(store_prefetch_worker_hit_blocks_total, stats.hit_blocks);
@@ -118,10 +114,11 @@ void record_store_prefetch_worker_metrics(const PrefetchSessionReport& report,
   MULTI_COUNTER_ADD(
       store_prefetch_worker_probe_sessions_total, probe_status, 1);
   if (!report.failed) {
-    COUNTER_ADD(store_prefetch_worker_probed_units_total, report.probed_units);
-    if (report.probed_present_units.has_value()) {
-      COUNTER_ADD(store_prefetch_worker_probed_present_units_total,
-                  *report.probed_present_units);
+    COUNTER_ADD(store_prefetch_worker_probed_blocks_total,
+                report.probed_blocks);
+    if (report.probed_present_blocks.has_value()) {
+      COUNTER_ADD(store_prefetch_worker_probed_present_blocks_total,
+                  *report.probed_present_blocks);
     }
   }
 }
@@ -140,7 +137,7 @@ WorkerPrefetchSession::WorkerPrefetchSession(ThreadPool* copy_pool,
     : copy_pool_(copy_pool),
       stats_pool_(stats_pool),
       request_(std::move(request)),
-      batch_size_(request_.effective_batch_size(batch_size)),
+      batch_size_(batch_size),
       worker_rank_(worker_rank),
       callbacks_(std::move(callbacks)) {
   CHECK(copy_pool_ != nullptr);
@@ -220,8 +217,7 @@ int WorkerPrefetchSession::on_received_messages(brpc::StreamId id,
       failed = true;
     } else if (control == PrefetchControl::STOP) {
       complete = true;
-    } else if (control == PrefetchControl::CONTINUE &&
-               last_batch_gate_complete_ &&
+    } else if (control == PrefetchControl::CONTINUE && last_batch_complete_ &&
                batch_index_ + 1 < request_.batch_count(batch_size_)) {
       ++batch_index_;
       state_ = State::RUNNING_BATCH;
@@ -296,27 +292,12 @@ void WorkerPrefetchSession::run_batch() {
     batch_index = batch_index_;
     stats_.queue_wait_us += elapsed_us(batch_scheduled_at_);
   }
-  const size_t unit_begin = request_.batch_unit_begin(batch_index, batch_size_);
-  const size_t unit_count = request_.batch_unit_count(batch_index, batch_size_);
-  std::vector<BlockTransferInfo> batch_transfers;
-  batch_transfers.reserve(
-      request_.batch_transfer_count(batch_index, batch_size_));
-  std::vector<size_t> gated_offsets;
-  gated_offsets.reserve(unit_count);
-  std::vector<size_t> non_gated_offsets;
-  non_gated_offsets.reserve(unit_count);
-  for (size_t index = unit_begin; index < unit_begin + unit_count; ++index) {
-    const PrefetchUnit& unit = request_.units[index];
-    gated_offsets.emplace_back(batch_transfers.size());
-    batch_transfers.insert(batch_transfers.end(),
-                           unit.gated_blocks.begin(),
-                           unit.gated_blocks.end());
-    non_gated_offsets.emplace_back(batch_transfers.size());
-    batch_transfers.insert(batch_transfers.end(),
-                           unit.non_gated_blocks.begin(),
-                           unit.non_gated_blocks.end());
-  }
-  Slice<BlockTransferInfo> batch_slice(batch_transfers);
+  const size_t block_begin =
+      request_.batch_block_begin(batch_index, batch_size_);
+  const size_t block_count =
+      request_.batch_block_count(batch_index, batch_size_);
+  Slice<BlockTransferInfo> batch_slice(request_.blocks.data() + block_begin,
+                                       block_count);
   StoreGetStats get_stats;
   const std::chrono::steady_clock::time_point get_begin =
       std::chrono::steady_clock::now();
@@ -324,30 +305,14 @@ void WorkerPrefetchSession::run_batch() {
       batch_slice, stats_pool_ != nullptr ? &get_stats : nullptr);
   const uint64_t call_us = elapsed_us(get_begin);
   const uint64_t get_us = call_us - std::min(call_us, get_stats.tier_query_us);
-  const bool valid_result = transfer_hits.size() == batch_transfers.size();
-  std::vector<uint8_t> gated_hits(batch_size_, 0);
-  std::vector<uint8_t> non_gated_hits(batch_size_, 0);
-  bool gate_complete = valid_result;
+  const bool valid_result = transfer_hits.size() == block_count;
+  std::vector<uint8_t> block_hits(batch_size_, 0);
+  bool batch_complete = valid_result;
   if (valid_result) {
-    for (size_t local = 0; local < unit_count; ++local) {
-      const PrefetchUnit& unit = request_.units[unit_begin + local];
-      bool gated_hit = true;
-      for (size_t offset = 0; offset < unit.gated_blocks.size(); ++offset) {
-        gated_hit =
-            gated_hit && transfer_hits[gated_offsets[local] + offset] != 0;
-      }
-      bool non_gated_hit = !unit.has_non_gated;
-      if (unit.has_non_gated) {
-        non_gated_hit = !unit.non_gated_blocks.empty();
-        for (size_t offset = 0; offset < unit.non_gated_blocks.size();
-             ++offset) {
-          non_gated_hit = non_gated_hit &&
-                          transfer_hits[non_gated_offsets[local] + offset] != 0;
-        }
-      }
-      gated_hits[local] = gated_hit ? 1 : 0;
-      non_gated_hits[local] = non_gated_hit ? 1 : 0;
-      gate_complete = gate_complete && gated_hit;
+    for (size_t local = 0; local < block_count; ++local) {
+      const bool hit = transfer_hits[local] != 0;
+      block_hits[local] = hit ? 1 : 0;
+      batch_complete = batch_complete && hit;
     }
   }
   bool close_after_result = false;
@@ -356,15 +321,12 @@ void WorkerPrefetchSession::run_batch() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     ++stats_.batches;
-    stats_.executed_units += unit_count;
-    stats_.hit_units += static_cast<uint64_t>(
-        std::count(gated_hits.begin(),
-                   gated_hits.begin() + static_cast<std::ptrdiff_t>(unit_count),
-                   static_cast<uint8_t>(1)));
-    stats_.requested_blocks += batch_transfers.size();
+    stats_.requested_blocks += block_count;
     if (valid_result) {
       stats_.hit_blocks += static_cast<uint64_t>(std::count(
-          transfer_hits.begin(), transfer_hits.end(), static_cast<uint8_t>(1)));
+          block_hits.begin(),
+          block_hits.begin() + static_cast<std::ptrdiff_t>(block_count),
+          static_cast<uint8_t>(1)));
     }
     stats_.get.read_bytes += get_stats.read_bytes;
     stats_.get.memory_objects += get_stats.memory_objects;
@@ -373,15 +335,15 @@ void WorkerPrefetchSession::run_batch() {
     stats_.get.disk_bytes += get_stats.disk_bytes;
     stats_.get.tier_query_us += get_stats.tier_query_us;
     stats_.get_us += get_us;
-    stats_.probe_begin_unit =
-        PrefetchTailProbe::tail_begin(unit_begin, gated_hits, unit_count);
+    stats_.probe_begin_block =
+        PrefetchTailProbe::tail_begin(block_begin, block_hits, block_count);
     result_written_at_ = std::chrono::steady_clock::now();
     batch_running_ = false;
     session_finished = finished_;
     if (session_finished) {
       report = report_ready();
     } else {
-      last_batch_gate_complete_ = gate_complete;
+      last_batch_complete_ = batch_complete;
       close_after_result = stop_after_batch_;
       state_ = close_after_result ? State::COMPLETED : State::WAITING_DECISION;
     }
@@ -395,8 +357,7 @@ void WorkerPrefetchSession::run_batch() {
     return;
   }
   butil::IOBuf result;
-  result.append(gated_hits.data(), gated_hits.size());
-  result.append(non_gated_hits.data(), non_gated_hits.size());
+  result.append(block_hits.data(), block_hits.size());
   if (callbacks_.write(stream_id_, result) != 0) {
     finish(stream_id_, /*failed=*/true);
   } else if (close_after_result) {
@@ -448,8 +409,8 @@ void WorkerPrefetchSession::report_metrics(
   if (report.has_value()) {
     // The immutable close snapshot needs no Store query or diagnostic task.
     // All callers release mutex_ before entering bvar's internal locks.
-    record_store_prefetch_worker_metrics(
-        *report, request_.unit_count(), /*diagnostics_enabled=*/false);
+    record_store_prefetch_worker_metrics(*report,
+                                         /*diagnostics_enabled=*/false);
   }
 }
 
@@ -461,21 +422,20 @@ void WorkerPrefetchSession::report_stats() const {
     report.failed = failed_;
   }
   if (!report.failed) {
-    PrefetchTailProbe probe(request_, report.stats.probe_begin_unit);
-    report.probed_units = probe.unit_count();
+    PrefetchTailProbe probe(request_, report.stats.probe_begin_block);
+    report.probed_blocks = probe.block_count();
     if (probe.transfers().empty()) {
-      report.probed_present_units = 0;
+      report.probed_present_blocks = 0;
     } else {
       Slice<BlockTransferInfo> probe_slice(probe.transfers());
-      report.probed_present_units =
-          probe.count_present_units(callbacks_.probe(probe_slice));
+      report.probed_present_blocks =
+          probe.count_present_blocks(callbacks_.probe(probe_slice));
     }
   }
   // report_ready() schedules this once and only with the existing statistics
   // pool enabled. Export the same snapshot without another Store query, and
   // preserve both the default log sink and injected diagnostic callbacks.
-  record_store_prefetch_worker_metrics(
-      report, request_.unit_count(), /*diagnostics_enabled=*/true);
+  record_store_prefetch_worker_metrics(report, /*diagnostics_enabled=*/true);
   if (callbacks_.report != nullptr) {
     callbacks_.report(report);
   } else {
@@ -493,9 +453,8 @@ void WorkerPrefetchSession::log_stats(
   LOG(INFO) << std::fixed << std::setprecision(2)
             << "[StorePrefetch][Worker] request_id: " << request_.request_id
             << ", worker_rank: " << worker_rank_
-            << ", units: " << stats.hit_units << "/" << stats.executed_units
-            << "/" << request_.unit_count() << ", blocks: " << stats.hit_blocks
-            << "/" << stats.requested_blocks
+            << ", blocks: " << stats.hit_blocks << "/" << stats.requested_blocks
+            << "/" << request_.block_count()
             << ", read_bytes: " << bytes_to_gib(stats.get.read_bytes)
             << "GiB, memory_objects: " << stats.get.memory_objects
             << ", memory_bytes: " << bytes_to_gib(stats.get.memory_bytes)
@@ -510,10 +469,10 @@ void WorkerPrefetchSession::log_stats(
             << std::setprecision(2) << ", get_bw: " << get_bw
             << "GiB/s, status: " << (report.failed ? "failed" : "completed")
             << ", probe_status: " << probe_status
-            << ", probed_units: " << report.probed_units
-            << ", probed_present_units: "
-            << (report.probed_present_units.has_value()
-                    ? std::to_string(*report.probed_present_units)
+            << ", probed_blocks: " << report.probed_blocks
+            << ", probed_present_blocks: "
+            << (report.probed_present_blocks.has_value()
+                    ? std::to_string(*report.probed_present_blocks)
                     : "unknown");
 }
 

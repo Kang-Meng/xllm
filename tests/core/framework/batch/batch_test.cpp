@@ -827,19 +827,18 @@ class ImmediateHostEngine final : public Engine {
   }
   HostTransferDispatch transfer_kv_blocks(
       uint32_t /*dp_rank*/,
-      const std::vector<BlockTransferInfo>& infos) override {
+      const RoutedTransferBatch& batch) override {
     std::vector<folly::SemiFuture<uint32_t>> results;
     results.reserve(1);
     results.emplace_back(
-        folly::makeSemiFuture(static_cast<uint32_t>(infos.size())));
+        folly::makeSemiFuture(static_cast<uint32_t>(batch.total_blocks())));
     return {1, std::move(results)};
   }
-  void transfer_kv_blocks(
-      uint32_t dp_rank,
-      uint64_t batch_id,
-      const std::vector<BlockTransferInfo>& infos) override {
+  void transfer_kv_blocks(uint32_t dp_rank,
+                          uint64_t batch_id,
+                          const RoutedTransferBatch& batch) override {
     EXPECT_EQ(dp_rank, 0U);
-    EXPECT_EQ(infos.size(), 1U);
+    EXPECT_EQ(batch.total_blocks(), 1U);
     load_batch_id_ = batch_id;
   }
   uint64_t load_batch_id_ = 0;

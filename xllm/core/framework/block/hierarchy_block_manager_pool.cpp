@@ -16,30 +16,23 @@ limitations under the License.
 #include "hierarchy_block_manager_pool.h"
 
 #include <algorithm>
-#include <atomic>
-#include <cmath>
-#include <iomanip>
 #include <limits>
-#include <map>
 #include <numeric>
 #include <optional>
 #include <sstream>
-#include <tuple>
-#include <unordered_map>
 #include <unordered_set>
 
 #include "block_manager_impl.h"
-#include "common/metrics.h"
 #include "composite_block_manager.h"
 #include "concurrent_block_manager_impl.h"
 #include "core/framework/block/block_utils.h"
 #include "core/framework/block/offload_session.h"
+#include "core/framework/block/prefetch_session.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/util/utils.h"
 #include "linear_state_block_manager.h"
 #include "sliding_window_block_manager.h"
-#include "util/env_var.h"
 
 namespace xllm {
 
@@ -59,36 +52,6 @@ void clear_host_blocks(KVCacheState& host_state,
   }
 }
 
-int64_t prefetch_duration_from_ms(double duration_ms) {
-  if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
-    return 0;
-  }
-  const double duration_us = duration_ms * 1000.0;
-  if (duration_us >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
-    return std::numeric_limits<int64_t>::max();
-  }
-  return static_cast<int64_t>(duration_us);
-}
-
-// Recorded independently of diagnostics. Tokens are the published reusable
-// prefix, not Worker GET volume.
-void record_store_prefetch_master_metrics(size_t prompt_tokens,
-                                          size_t host_hit_tokens,
-                                          size_t target_tokens,
-                                          size_t fetched_tokens,
-                                          double latency_ms,
-                                          PrefetchStopReason stop_reason) {
-  MULTI_COUNTER_ADD(store_prefetch_master_sessions_total,
-                    prefetch_stop_reason_name(stop_reason),
-                    1);
-  COUNTER_ADD(store_prefetch_master_prompt_tokens_total, prompt_tokens);
-  COUNTER_ADD(store_prefetch_master_host_hit_tokens_total, host_hit_tokens);
-  COUNTER_ADD(store_prefetch_master_target_tokens_total, target_tokens);
-  COUNTER_ADD(store_prefetch_master_fetched_tokens_total, fetched_tokens);
-  HISTOGRAM_OBSERVE(store_prefetch_master_latency_microseconds,
-                    prefetch_duration_from_ms(latency_ms));
-}
-
 // Wrap a leaf in the concurrency adapter when the D2H offload callback frees
 // blocks off-thread. Host-offload leaves always need this wrap.
 std::unique_ptr<BlockManager> wrap_for_offload(
@@ -100,290 +63,11 @@ std::unique_ptr<BlockManager> wrap_for_offload(
   return l;
 }
 
-bool has_prefix_leaf(const CompositeBlockManager::LeafMap& leaves,
-                     BlockType type) {
-  const auto it = leaves.find(type);
-  return it != leaves.end() && it->second.supports_prefix_cache &&
-         it->second.leaf != nullptr;
-}
-
-size_t prefetch_unit_size(const CompositeBlockManager::LeafMap& leaves) {
-  // FLAT_KV_LINEAR builds one Store unit per KV block. The LINEAR checkpoint
-  // of that same block is the optional hit. Using the LINEAR stride here
-  // would skip every KV block inside a larger checkpoint.
-  const auto unit_leaf = leaves.find(BlockType::KV);
-  CHECK(unit_leaf != leaves.end());
-  CHECK_GT(unit_leaf->second.leaf->block_size(), 0u);
-  return unit_leaf->second.leaf->block_size();
-}
-
-bool append_prefetch_transfer(PrefetchUnit* unit,
-                              BlockType type,
-                              size_t block_index,
-                              const KVCacheState& host_state) {
-  CHECK(unit != nullptr);
-  const Slice<Block> blocks = host_state.blocks(type);
-  if (block_index >= blocks.size() || !blocks[block_index].is_valid()) {
-    return false;
-  }
-  std::vector<BlockTransferInfo>& transfers = is_prefetch_gate_block_type(type)
-                                                  ? unit->gated_blocks
-                                                  : unit->non_gated_blocks;
-  transfers.emplace_back(
-      /*src_id=*/-1,
-      /*dst_id=*/blocks[block_index].id(),
-      blocks[block_index].get_immutable_hash_value(),
-      TransferType::G2H,
-      type);
-  return true;
-}
-
-size_t valid_block_size(const Slice<Block>& blocks) {
-  for (const Block& block : blocks) {
-    if (block.is_valid()) {
-      return block.size();
-    }
-  }
-  return 0;
-}
-
-StoragePrefetchRequest build_flat_kv_prefetch_request(
-    const Sequence* sequence) {
-  CHECK(sequence != nullptr);
-  const KVCacheState& host_state = sequence->host_kv_state();
-  const Slice<Block> kv_blocks = host_state.blocks(BlockType::KV);
-  const size_t block_size = valid_block_size(kv_blocks);
-  if (block_size == 0 || kv_blocks.empty()) {
-    return {};
-  }
-  const size_t base_units = host_state.shared_tokens_num() / block_size;
-  if (base_units >= kv_blocks.size()) {
-    return {};
-  }
-
-  StoragePrefetchRequest request;
-  request.units.reserve(kv_blocks.size() - base_units);
-  for (size_t unit = base_units; unit < kv_blocks.size(); ++unit) {
-    PrefetchUnit prefetch_unit;
-    if (!append_prefetch_transfer(
-            &prefetch_unit, BlockType::KV, unit, host_state)) {
-      break;
-    }
-    request.units.emplace_back(std::move(prefetch_unit));
-  }
-  return request;
-}
-
-StoragePrefetchRequest build_flat_kv_linear_prefetch_request(
-    const Sequence* sequence) {
-  CHECK(sequence != nullptr);
-  const KVCacheState& host_state = sequence->host_kv_state();
-  const Slice<Block> kv_blocks = host_state.blocks(BlockType::KV);
-  const Slice<Block> linear_blocks = host_state.blocks(BlockType::LINEAR);
-  const size_t kv_block_size = valid_block_size(kv_blocks);
-  if (kv_block_size == 0 || linear_blocks.empty()) {
-    return {};
-  }
-  const size_t base_units = host_state.shared_tokens_num() / kv_block_size;
-  if (base_units >= kv_blocks.size()) {
-    return {};
-  }
-
-  StoragePrefetchRequest request;
-  request.force_single_unit_batches = true;
-  request.units.reserve(kv_blocks.size() - base_units);
-  for (size_t unit = base_units; unit < kv_blocks.size(); ++unit) {
-    PrefetchUnit prefetch_unit;
-    prefetch_unit.has_non_gated = true;
-    const bool available = append_prefetch_transfer(
-        &prefetch_unit, BlockType::KV, unit, host_state);
-    if (!available) {
-      break;
-    }
-    if (unit < linear_blocks.size() && linear_blocks[unit].is_valid()) {
-      append_prefetch_transfer(
-          &prefetch_unit, BlockType::LINEAR, unit, host_state);
-    }
-    request.units.emplace_back(std::move(prefetch_unit));
-  }
-  return request;
-}
-
-StoragePrefetchRequest build_swa_kv_prefetch_request(
-    const Sequence* sequence,
-    const BlockManagerOptions& options) {
-  CHECK(sequence != nullptr);
-  const KVCacheState& host_state = sequence->host_kv_state();
-  const BlockType checkpoint_type = BlockType::KV;
-  const Slice<Block> checkpoint_blocks = host_state.blocks(checkpoint_type);
-  const size_t swa_block_size = static_cast<size_t>(options.swa_block_size());
-  const size_t unit_size = static_cast<size_t>(options.kv_block_size());
-  const size_t swa_blocks_per_seq =
-      static_cast<size_t>(options.swa_blocks_per_seq());
-  CHECK_GT(swa_block_size, 0u);
-  CHECK_GT(unit_size, 0u);
-  CHECK_EQ(unit_size % swa_block_size, 0u);
-  const size_t base_units = host_state.shared_tokens_num() / unit_size;
-  if (base_units >= checkpoint_blocks.size()) {
-    return {};
-  }
-
-  StoragePrefetchRequest request;
-  request.units.reserve(checkpoint_blocks.size() - base_units);
-  for (size_t unit = base_units; unit < checkpoint_blocks.size(); ++unit) {
-    PrefetchUnit prefetch_unit;
-    prefetch_unit.has_non_gated = true;
-    const size_t swa_end = (unit + 1) * unit_size / swa_block_size;
-    const size_t swa_begin =
-        swa_end - swa_tail_blocks(swa_end, swa_blocks_per_seq);
-    bool complete_window = true;
-    for (size_t block_index = swa_begin; block_index < swa_end; ++block_index) {
-      complete_window =
-          append_prefetch_transfer(
-              &prefetch_unit, BlockType::SWA, block_index, host_state) &&
-          complete_window;
-    }
-    if (!complete_window) {
-      prefetch_unit.non_gated_blocks.clear();
-    }
-
-    const bool gate_available = append_prefetch_transfer(
-        &prefetch_unit, checkpoint_type, unit, host_state);
-    if (!gate_available) {
-      break;
-    }
-    request.units.emplace_back(std::move(prefetch_unit));
-  }
-  return request;
-}
-
-StoragePrefetchRequest build_prefetch_request(
-    const Sequence* sequence,
-    const CompositeBlockManager::LeafMap& leaves,
-    const BlockManagerOptions& options) {
-  if (!has_prefix_leaf(leaves, BlockType::KV)) {
-    return {};
-  }
-  const bool has_linear = has_prefix_leaf(leaves, BlockType::LINEAR);
-  const bool has_swa = leaves.contains(BlockType::SWA);
-  CHECK(!(has_linear && has_swa))
-      << "Store prefetch for KV+LINEAR+SWA is not supported yet";
-  if (has_linear) {
-    return build_flat_kv_linear_prefetch_request(sequence);
-  }
-  if (has_swa) {
-    return build_swa_kv_prefetch_request(sequence, options);
-  }
-  return build_flat_kv_prefetch_request(sequence);
-}
-
-void finalize_prefetch(Sequence* sequence,
-                       CompositeBlockManager* host_manager,
-                       size_t final_tokens,
-                       bool publish) {
-  CHECK(sequence != nullptr);
-  CHECK(host_manager);
-  KVCacheState& host_state = sequence->host_kv_state();
-  if (!publish) {
-    host_state.reset();
-    return;
-  }
-
-  // Each Host leaf releases overflow aliases, publishes the retained range and
-  // rebuilds its own cursor. The pool only commits the sequence-level token
-  // boundary after all leaves have completed that transaction.
-  host_manager->trim_prefetch_blocks(sequence, final_tokens);
-  host_state.set_kv_cache_tokens_num(final_tokens);
-  host_state.set_prefix_cache_matched();
-}
-
-size_t finalize_prefetch_tokens(const CompositeBlockManager::LeafMap& leaves,
-                                size_t base_tokens,
-                                const PrefetchSummary& summary,
-                                const Slice<Block>& linear_blocks) {
-  const bool has_linear = has_prefix_leaf(leaves, BlockType::LINEAR);
-  const bool has_swa = leaves.contains(BlockType::SWA);
-  CHECK(!(has_linear && has_swa))
-      << "Store prefetch for KV+LINEAR+SWA is not supported yet";
-  const size_t unit_size = prefetch_unit_size(leaves);
-  const uint8_t rank_count = summary.rank_count;
-  size_t gated_units = 0;
-  while (gated_units < summary.gated_hits.size() &&
-         summary.gated_hits[gated_units] == rank_count) {
-    ++gated_units;
-  }
-  if (!has_linear && !has_swa) {
-    return base_tokens + gated_units * unit_size;
-  }
-  if (has_linear) {
-    if (unit_size == 0) {
-      return base_tokens;
-    }
-    const size_t base_blocks = base_tokens / unit_size;
-    const size_t kept_blocks =
-        last_reusable_linear_checkpoint(linear_blocks,
-                                        base_blocks,
-                                        base_blocks + gated_units,
-                                        summary.non_gated_hits,
-                                        rank_count,
-                                        summary.non_gated_writes);
-    return kept_blocks * unit_size;
-  }
-
-  // SWA publishes the deepest fully hit optional unit inside the contiguous
-  // KV prefix. A missing checkpoint drops that unit.
-  size_t deepest_optional_unit = 0;
-  const size_t inspect = std::min(gated_units, summary.non_gated_hits.size());
-  for (size_t index = 0; index < inspect; ++index) {
-    if (summary.non_gated_hits[index] == rank_count) {
-      deepest_optional_unit = index + 1;
-    }
-  }
-  if (deepest_optional_unit == 0) {
-    return base_tokens;
-  }
-  return base_tokens + deepest_optional_unit * unit_size;
-}
-
-// One line per prefetched request; see XLLM_STORE_PREFETCH_STATS. Per-rank
-// read volume and tail probes are logged by each worker with the same
-// request_id. prefetch_latency includes the per-batch replica-tier queries
-// that the measurement itself adds; see tier_query_time in the worker lines.
-void log_prefetch_summary(const Request& request,
-                          const Sequence& sequence,
-                          int32_t dp_rank,
-                          size_t host_hit_tokens,
-                          size_t target_tokens,
-                          size_t fetched_tokens,
-                          const PrefetchSummary& summary) {
-  LOG(INFO) << "[StorePrefetch] request_id: " << request.request_id()
-            << ", dp_rank: " << dp_rank
-            << ", prompt_tokens: " << sequence.num_prompt_tokens()
-            << ", host_hit_tokens: " << host_hit_tokens
-            << ", target_tokens: " << target_tokens
-            << ", fetched_tokens: " << fetched_tokens << ", stop_reason: "
-            << prefetch_stop_reason_name(summary.stop_reason)
-            << ", prefetch_latency: " << std::fixed << std::setprecision(1)
-            << summary.latency_ms << "ms";
-}
-
-uint8_t prefetch_hit_count(size_t position,
-                           size_t base_blocks,
-                           const std::vector<uint8_t>& hit_counts) {
-  if (position < base_blocks) {
-    return 0;
-  }
-  const size_t unit = position - base_blocks;
-  if (unit >= hit_counts.size()) {
-    return 0;
-  }
-  return hit_counts[unit];
-}
-
 struct OffloadSource {
   const Block* block;
-  const XXH3Key* hash;
+  XXH3Key hash;
   size_t checkpoint_row = 0;
+  int32_t token_stripe = -1;
 };
 
 bool enqueue_offload_pairs(
@@ -404,34 +88,66 @@ bool enqueue_offload_pairs(
   for (size_t index = 0; index < sources.size(); ++index) {
     const OffloadSource& source = sources[index];
     Block& dst = destinations[index];
-    dst.set_hash_value(source.hash->data);
-    pairs.emplace_back(std::make_shared<OffloadBlockPair>(OffloadBlockPair{
-        *source.block, std::move(dst), type, source.checkpoint_row}));
+    dst.set_hash_value(source.hash.data);
+    pairs.emplace_back(std::make_shared<OffloadBlockPair>(
+        OffloadBlockPair{*source.block,
+                         std::move(dst),
+                         type,
+                         source.checkpoint_row,
+                         source.token_stripe}));
   }
   return queue.enqueue_bulk(pairs.begin(), pairs.size());
 }
 
-std::vector<OffloadSource> kv_offload_sources(Sequence& sequence,
-                                              const BlockManager& leaf,
-                                              Slice<Block> blocks,
-                                              size_t kv_begin,
-                                              size_t kv_limit) {
+struct KvOffloadPlan {
+  std::vector<OffloadSource> sources;
+  size_t kv_end = 0;
+};
+
+KvOffloadPlan kv_offload_sources(Sequence& sequence,
+                                 const BlockManager& leaf,
+                                 Slice<Block> blocks,
+                                 size_t kv_begin,
+                                 size_t kv_limit,
+                                 size_t kv_split) {
+  CHECK_GT(kv_split, 0u);
   const uint32_t stride = static_cast<uint32_t>(leaf.block_size());
   const Slice<XXH3Key> hashes =
       sequence.block_hashes(stride, leaf.options().num_lookahead_tokens());
-  const size_t kv_end = std::min(kv_limit, hashes.size());
+  const size_t max_hbm_blocks = hashes.size() / kv_split;
+  const size_t kv_end = std::min(kv_limit, max_hbm_blocks);
   if (kv_end <= kv_begin || kv_end > blocks.size()) {
     return {};
   }
-  std::vector<OffloadSource> sources;
-  sources.reserve(kv_end - kv_begin);
+  const bool probe_existing =
+      kv_split > 1 && leaf.options().enable_prefix_cache();
+  const size_t hash_range_begin = kv_begin * kv_split;
+  const size_t hash_range_end = kv_end * kv_split;
+  const std::vector<uint8_t> existing_hits =
+      probe_existing ? leaf.probe_prefix_hits(
+                           hashes.slice(hash_range_begin, hash_range_end))
+                     : std::vector<uint8_t>{};
+  KvOffloadPlan plan;
+  plan.kv_end = kv_end;
+  plan.sources.reserve(hash_range_end - hash_range_begin);
   for (size_t index = kv_begin; index < kv_end; ++index) {
     if (!blocks[index].is_valid()) {
       return {};
     }
-    sources.emplace_back(OffloadSource{&blocks[index], &hashes[index]});
+    for (size_t stripe = 0; stripe < kv_split; ++stripe) {
+      const size_t hash_index = index * kv_split + stripe;
+      const size_t hit_offset = hash_index - hash_range_begin;
+      if (hit_offset < existing_hits.size() && existing_hits[hit_offset] != 0) {
+        continue;
+      }
+      plan.sources.emplace_back(
+          OffloadSource{&blocks[index],
+                        hashes[hash_index],
+                        /*checkpoint_row=*/0,
+                        kv_split > 1 ? static_cast<int32_t>(stripe) : -1});
+    }
   }
-  return sources;
+  return plan;
 }
 
 std::vector<OffloadSource> swa_offload_sources(Sequence& sequence,
@@ -455,7 +171,7 @@ std::vector<OffloadSource> swa_offload_sources(Sequence& sequence,
     if (!blocks[page].is_valid()) {
       return {};
     }
-    sources.emplace_back(OffloadSource{&blocks[page], &hashes[page]});
+    sources.emplace_back(OffloadSource{&blocks[page], hashes[page]});
   }
   return sources;
 }
@@ -482,71 +198,19 @@ std::vector<OffloadSource> linear_offload_sources(Sequence& sequence,
   if (!src.is_valid() || !row.has_value()) {
     return {};
   }
-  const Slice<XXH3Key> hashes =
-      sequence.block_hashes(static_cast<uint32_t>(leaf.block_size()),
-                            leaf.options().num_lookahead_tokens());
+  const LeafBlockHashes owned_hashes =
+      compute_leaf_block_hashes(sequence, leaf);
+  const Slice<XXH3Key> hashes = owned_hashes.slice();
   if (checkpoint_index >= hashes.size() ||
       !leaf.probe_prefix_hits(
                hashes.slice(checkpoint_index, checkpoint_index + 1))
            .empty()) {
     return {};
   }
-  return {{&src, &hashes[checkpoint_index], *row}};
+  return {{&src, hashes[checkpoint_index], *row, /*token_stripe=*/-1}};
 }
 
 }  // namespace
-
-// Any hit writes that host page, including a partial hit inside the KV
-// prefix. A miss leaves the previous checkpoint in place. Incomplete tails
-// stay invalid at allocate time, so they never enter the overwrite set.
-// Indexes are absolute block positions. hit_counts covers the prefetched
-// tail and starts at base_blocks. Positions below base_blocks are the
-// existing host prefix and are not inspected.
-size_t last_reusable_linear_checkpoint(const Slice<Block>& linear_blocks,
-                                       size_t base_blocks,
-                                       size_t kv_common_blocks,
-                                       const std::vector<uint8_t>& hit_counts,
-                                       uint8_t rank_count,
-                                       const std::vector<uint8_t>& writes) {
-  if (rank_count == 0 || linear_blocks.empty()) {
-    return base_blocks;
-  }
-  const size_t common_end = std::min(kv_common_blocks, linear_blocks.size());
-  const size_t selectable_begin = std::min(base_blocks, common_end);
-  const std::vector<uint8_t>& write_status =
-      writes.empty() ? hit_counts : writes;
-  std::unordered_set<int32_t> overwritten_ids;
-  for (size_t index = linear_blocks.size(); index > common_end; --index) {
-    const size_t position = index - 1;
-    const Block& block = linear_blocks[position];
-    if (!block.is_valid()) {
-      continue;
-    }
-    if (prefetch_hit_count(position, base_blocks, write_status) == 0) {
-      continue;
-    }
-    overwritten_ids.insert(block.id());
-  }
-  for (size_t index = common_end; index > selectable_begin; --index) {
-    const size_t position = index - 1;
-    const Block& block = linear_blocks[position];
-    if (!block.is_valid()) {
-      continue;
-    }
-    const uint8_t hits = prefetch_hit_count(position, base_blocks, hit_counts);
-    if (hits < rank_count) {
-      if (prefetch_hit_count(position, base_blocks, write_status) > 0) {
-        overwritten_ids.insert(block.id());
-      }
-      continue;
-    }
-    if (overwritten_ids.find(block.id()) != overwritten_ids.end()) {
-      continue;
-    }
-    return position + 1;
-  }
-  return base_blocks;
-}
 
 HierarchyBlockManagerPool::HierarchyBlockManagerPool(
     BlockManagerPool::Options options,
@@ -617,8 +281,7 @@ HierarchyBlockManagerPool::HierarchyBlockManagerPool(
                                  composite->options(),
                                  type,
                                  num_blocks,
-                                 has_state_checkpoint,
-                                 kLinearStorePrefetchBatchSize);
+                                 has_state_checkpoint);
       const bool need_concurrent = options_.needs_concurrent_leaves();
       std::unique_ptr<BlockManagerImpl> leaf_impl;
       if (type == BlockType::SWA) {
@@ -691,8 +354,10 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const auto kv = leaves.find(BlockType::KV);
   CHECK(kv != leaves.end()) << "Host offload requires a KV leaf";
   const BlockManager& kv_leaf = *kv->second.leaf;
-  const uint32_t kv_block_size = static_cast<uint32_t>(kv_leaf.block_size());
-  CHECK_GT(kv_block_size, 0u);
+  const KvSplitGeometry geom =
+      resolve_kv_split_geometry(options_, kv_leaf.block_size());
+  const size_t kv_block_size = geom.unit_size;
+  const size_t kv_split = geom.kv_split;
   const size_t cached_tokens = hbm_state.kv_cache_tokens_num();
   const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
   const size_t kv_begin = host_cached_tokens / kv_block_size;
@@ -700,9 +365,14 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   if (cached_tokens <= hbm_state.shared_tokens_num() || kv_limit <= kv_begin) {
     return;
   }
-  const auto kv_sources = kv_offload_sources(
-      *sequence, kv_leaf, hbm_state.blocks(BlockType::KV), kv_begin, kv_limit);
-  if (kv_sources.empty()) {
+  const KvOffloadPlan kv_plan =
+      kv_offload_sources(*sequence,
+                         kv_leaf,
+                         hbm_state.blocks(BlockType::KV),
+                         kv_begin,
+                         kv_limit,
+                         kv_split);
+  if (kv_plan.kv_end <= kv_begin) {
     return;
   }
   for (const auto& [host_type, blocks] : host_state.blocks()) {
@@ -710,11 +380,11 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
     std::fill(slots.begin(), slots.end(), Block{});
   }
   auto& queue = offload_block_pair_queues_[dp_rank];
-  if (!enqueue_offload_pairs(*host_manager, queue, BlockType::KV, kv_sources)) {
+  if (!enqueue_offload_pairs(
+          *host_manager, queue, BlockType::KV, kv_plan.sources)) {
     return;
   }
-  const size_t kv_end = kv_begin + kv_sources.size();
-  const size_t offloaded_tokens = kv_end * kv_block_size;
+  const size_t offloaded_tokens = kv_plan.kv_end * kv_block_size;
   host_state.set_kv_cache_tokens_num(offloaded_tokens);
 
   // SWA and LINEAR checkpoints follow the prompt tail or the decode chunk.
@@ -726,9 +396,12 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const size_t checkpoint_size = is_decode && chunk_size > 0
                                      ? static_cast<size_t>(chunk_size)
                                      : kv_block_size;
+  const size_t tail_align =
+      SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
+          kv_block_size);
   const size_t checkpoint_tokens =
       is_decode ? offloaded_tokens / checkpoint_size * checkpoint_size
-                : sequence->num_prompt_tokens() / kv_block_size * kv_block_size;
+                : sequence->num_prompt_tokens() / tail_align * tail_align;
 
   if (checkpoint_tokens <= host_cached_tokens ||
       checkpoint_tokens > offloaded_tokens ||
@@ -832,7 +505,14 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
   CHECK(host_manager);
   KVCacheState& host_state = sequence->host_kv_state();
   KVCacheState& hbm_state = sequence->kv_state();
-  const size_t host_cached_tokens = host_state.kv_cache_tokens_num();
+  const size_t raw_host_cached_tokens = host_state.kv_cache_tokens_num();
+  const KvSplitGeometry kv_geom = resolve_kv_split_geometry(
+      options_,
+      host_manager->leaf_entries().at(BlockType::KV).leaf->block_size());
+  const size_t hbm_kv_block_size = kv_geom.unit_size;
+  // Align Host/Store restore length down to the folded HBM kv_block_size.
+  const size_t host_cached_tokens =
+      (raw_host_cached_tokens / hbm_kv_block_size) * hbm_kv_block_size;
   const size_t hbm_cached_tokens = hbm_state.kv_cache_tokens_num();
   if (host_cached_tokens <= hbm_cached_tokens) {
     return;
@@ -842,6 +522,7 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
     Block* source;
     Block* destination;
     XXH3Key hash;
+    int32_t token_stripe = -1;
   };
   std::vector<PendingLoad> pending;
   const auto& groups = host_state.blocks();
@@ -866,15 +547,44 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
         return;
       }
       const size_t checkpoint_index = host_cached_tokens / block_size - 1;
-      const Slice<XXH3Key> hashes = sequence->block_hashes(
-          static_cast<uint32_t>(block_size), num_lookahead_tokens);
+      const LeafBlockHashes hashes =
+          compute_leaf_block_hashes(*sequence, *entry.leaf);
       if (checkpoint_index >= hashes.size()) {
         return;
       }
       pending.push_back({type,
                          &host_blocks.front(),
                          &hbm_blocks.front(),
-                         hashes[checkpoint_index]});
+                         hashes[checkpoint_index],
+                         /*token_stripe=*/-1});
+      continue;
+    }
+
+    if (type == BlockType::KV && kv_geom.kv_split > 1) {
+      const size_t kv_split = kv_geom.kv_split;
+      const size_t begin_hbm = hbm_cached_tokens / hbm_kv_block_size;
+      const size_t end_hbm = host_cached_tokens / hbm_kv_block_size;
+      const Slice<XXH3Key> hashes = sequence->block_hashes(
+          static_cast<uint32_t>(block_size), num_lookahead_tokens);
+      for (size_t hbm_index = begin_hbm; hbm_index < end_hbm; ++hbm_index) {
+        if (hbm_index >= hbm_blocks.size() ||
+            !hbm_blocks[hbm_index].is_valid()) {
+          return;
+        }
+        for (size_t stripe = 0; stripe < kv_split; ++stripe) {
+          const size_t host_index = hbm_index * kv_split + stripe;
+          if (host_index >= host_blocks.size() ||
+              !host_blocks[host_index].is_valid() ||
+              host_index >= hashes.size()) {
+            return;
+          }
+          pending.push_back({type,
+                             &host_blocks[host_index],
+                             &hbm_blocks[hbm_index],
+                             hashes[host_index],
+                             static_cast<int32_t>(stripe)});
+        }
+      }
       continue;
     }
 
@@ -904,29 +614,40 @@ void HierarchyBlockManagerPool::collect_load_block_transfer_infos(
       pending.push_back({type,
                          &host_blocks[block_index],
                          &hbm_blocks[block_index],
-                         hashes[block_index]});
+                         hashes[block_index],
+                         /*token_stripe=*/-1});
     }
   }
   if (pending.empty()) {
     return;
   }
-  std::vector<BlockTransferInfo>& load_infos =
-      load_block_transfer_infos_[dp_rank];
+  RoutedTransferBatch& load_batch = load_block_transfer_infos_[dp_rank];
   std::unordered_set<const Block*> load_sources;
   load_sources.reserve(pending.size());
   for (const PendingLoad& load : pending) {
     load.source->set_hash_value(load.hash.data);
-    load.destination->set_hash_value(load.hash.data);
+    if (load.token_stripe < 0) {
+      load.destination->set_hash_value(load.hash.data);
+    }
     if (load.type == BlockType::LINEAR) {
       const auto& hbm_linear =
           block_managers_[dp_rank]->leaf_entries().at(load.type);
       hbm_linear.leaf->cache(std::vector<Block>{*load.destination});
     }
-    load_infos.emplace_back(load.source->id(),
-                            load.destination->id(),
-                            load.hash.data,
-                            TransferType::H2D,
-                            load.type);
+    BlockTransferInfo info(load.source->id(),
+                           load.destination->id(),
+                           load.hash.data,
+                           TransferType::H2D,
+                           load.type);
+    if (load.token_stripe >= 0) {
+      const size_t stripe = static_cast<size_t>(load.token_stripe);
+      if (load_batch.kv_by_stripe.size() <= stripe) {
+        load_batch.kv_by_stripe.resize(stripe + 1);
+      }
+      load_batch.kv_by_stripe[stripe].emplace_back(std::move(info));
+    } else {
+      load_batch.shared_transfers.emplace_back(std::move(info));
+    }
     load_sources.emplace(load.source);
   }
   clear_host_blocks(host_state, load_sources);
@@ -1030,9 +751,7 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
     return;
   }
 
-  const std::unique_ptr<Sequence>& prefill_sequence =
-      request->sequences().front();
-  Sequence* sequence = prefill_sequence.get();
+  Sequence* sequence = request->sequences().front().get();
   CHECK(sequence != nullptr);
   CHECK(!sequence->has_any_blocks())
       << "Mooncake prefetch admission requires an empty Sequence state.";
@@ -1044,25 +763,15 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
     done(std::move(request));
     return;
   }
-  prefetching_requests_.fetch_add(1, std::memory_order_relaxed);
-  const CompositeBlockManager::LeafMap& host_leaves =
-      host_manager->leaf_entries();
-  const size_t unit_size = prefetch_unit_size(host_leaves);
-  const size_t max_prefix_tokens =
-      sequence->tokens().empty() ? 0 : sequence->tokens().size() - 1;
-  const size_t target_tokens = (max_prefix_tokens / unit_size) * unit_size;
 
-  // Host admission owns the shared-prefix probe and cross-leaf trim. Keep
-  // that transaction in the composite so prefetch sees the same shared
-  // cursors as ordinary Host prefix-cache admission.
+  prefetching_requests_.fetch_add(1, std::memory_order_relaxed);
+  const size_t target_tokens = PrefetchSession::compute_target_tokens(
+      *host_manager, options_, *sequence);
   host_manager->allocate_shared_for_sequence(sequence,
                                              sequence->host_kv_state());
   const size_t base_tokens = sequence->host_kv_state().kv_cache_tokens_num();
-  // Length already in Host before this request's Store GET. A later publish
-  // of fetched blocks must not be counted as this hit.
   VLOG(1) << "[HostCache][PrefetchHit] sequence_id=" << sequence->seq_id()
           << " host_hit_tokens=" << base_tokens;
-  // Host already covers every cacheable token. Nothing remains to fetch.
   if (base_tokens >= target_tokens) {
     done(std::move(request));
     const size_t previous =
@@ -1071,83 +780,21 @@ void HierarchyBlockManagerPool::prefetch_from_storage(
     return;
   }
 
-  // Prefetch allocation is a Host-only transaction. Every leaf receives the
-  // full target once. The resulting state vectors carry both the shared
-  // prefix and every successfully allocated destination; request
-  // construction turns that state directly into complete Store units.
-  for (const auto& [type, entry] : host_leaves) {
-    entry.leaf->allocate_for_prefetch(sequence, target_tokens);
-  }
-
-  StoragePrefetchRequest storage_request =
-      build_prefetch_request(sequence, host_leaves, options_);
-  storage_request.request_id = request->request_id();
-  auto storage_request_ptr = std::make_shared<const StoragePrefetchRequest>(
-      std::move(storage_request));
-
-  auto finalize = [this,
-                   request,
-                   sequence,
-                   dp_rank,
-                   base_tokens,
-                   target_tokens,
-                   storage_request_ptr,
-                   done = std::move(done)](PrefetchSummary summary) mutable {
-    CHECK(!summary.unconfirmed_writes)
-        << "G2H completion unknown for request " << request->request_id()
-        << " at dp_rank=" << dp_rank;
-    const bool transfer_ok =
-        storage_request_ptr->units.empty() ||
-        summary.gated_hits.size() == storage_request_ptr->units.size();
-    const bool publish =
-        transfer_ok && !request->finished() && !request->cancelled();
-    const size_t final_tokens = finalize_prefetch_tokens(
-        host_block_managers_[dp_rank]->leaf_entries(),
-        base_tokens,
-        summary,
-        sequence->host_kv_state().blocks(BlockType::LINEAR));
-    if (!storage_request_ptr->units.empty()) {
-      const size_t fetched_tokens =
-          publish ? final_tokens - std::min(final_tokens, base_tokens) : 0;
-      request->record_store_prefetch(fetched_tokens, summary.latency_ms);
-      record_store_prefetch_master_metrics(sequence->num_prompt_tokens(),
-                                           base_tokens,
-                                           target_tokens,
-                                           fetched_tokens,
-                                           summary.latency_ms,
-                                           summary.stop_reason);
-      if (util::store_prefetch_stats_enabled()) {
-        log_prefetch_summary(*request,
-                             *sequence,
-                             dp_rank,
-                             base_tokens,
-                             target_tokens,
-                             fetched_tokens,
-                             summary);
-      }
-    }
-    finalize_prefetch(sequence,
-                      host_manager_for_dp(static_cast<size_t>(dp_rank)),
-                      final_tokens,
-                      publish);
-    done(std::move(request));
-    const size_t previous =
-        prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);
-    CHECK_GT(previous, 0u);
-  };
-
-  if (storage_request_ptr->units.empty()) {
-    finalize(PrefetchSummary{});
-    return;
-  }
-
-  CHECK(storage_request_ptr->valid());
-  CHECK(engine_ != nullptr) << "Mooncake prefetch requires an Engine.";
-  engine_->prefetch_from_storage(
+  PrefetchSession::start(
+      engine_,
+      host_manager,
+      options_,
       dp_rank,
-      storage_request_ptr,
-      [request]() { return request->finished() || request->cancelled(); },
-      std::move(finalize));
+      base_tokens,
+      target_tokens,
+      std::move(request),
+      [this,
+       done = std::move(done)](std::shared_ptr<Request> completed) mutable {
+        done(std::move(completed));
+        const size_t previous =
+            prefetching_requests_.fetch_sub(1, std::memory_order_acq_rel);
+        CHECK_GT(previous, 0u);
+      });
 }
 
 void HierarchyBlockManagerPool::transfer_blocks(std::vector<Batch>& batches) {
@@ -1160,8 +807,8 @@ void HierarchyBlockManagerPool::transfer_blocks(std::vector<Batch>& batches) {
     batches[i].set_batch_id();
     batches[i].require_host_restore();
     engine_->transfer_kv_blocks(
-        i, batches[i].batch_id(), std::move(load_block_transfer_infos_[i]));
-    load_block_transfer_infos_[i].clear();
+        i, batches[i].batch_id(), load_block_transfer_infos_[i]);
+    load_block_transfer_infos_[i] = RoutedTransferBatch{};
   }
 
   transfer_offload_blocks();

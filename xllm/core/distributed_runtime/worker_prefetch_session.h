@@ -37,8 +37,6 @@ limitations under the License.
 namespace xllm {
 
 struct PrefetchWorkerStats final {
-  uint64_t executed_units = 0;
-  uint64_t hit_units = 0;
   uint64_t requested_blocks = 0;
   uint64_t hit_blocks = 0;
   StoreGetStats get;
@@ -48,17 +46,17 @@ struct PrefetchWorkerStats final {
   uint64_t get_us = 0;
   uint64_t control_wait_us = 0;
   uint64_t total_us = 0;
-  // Tail after this rank's contiguous gated-hit prefix, including hits read
-  // after the first miss in the last batch but not usable as a prefix.
-  size_t probe_begin_unit = 0;
+  // Tail after this rank's contiguous hit prefix, including hits read after
+  // the first miss in the last batch but not usable as a prefix.
+  size_t probe_begin_block = 0;
 };
 
 struct PrefetchSessionReport final {
   PrefetchWorkerStats stats;
   bool failed = false;
-  size_t probed_units = 0;
+  size_t probed_blocks = 0;
   // Empty when probing was skipped on failure or returned an invalid size.
-  std::optional<size_t> probed_present_units;
+  std::optional<size_t> probed_present_blocks;
 };
 
 // External Store, stream and diagnostic boundaries. Empty stream/report
@@ -133,7 +131,7 @@ class WorkerPrefetchSession final
   std::chrono::steady_clock::time_point result_written_at_;
   brpc::StreamId stream_id_ = brpc::INVALID_STREAM_ID;
   size_t batch_index_ = 0;
-  bool last_batch_gate_complete_ = false;
+  bool last_batch_complete_ = false;
   bool stop_after_batch_ = false;
   bool batch_running_ = false;
   bool finished_ = false;

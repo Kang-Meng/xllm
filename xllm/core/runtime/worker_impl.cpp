@@ -108,6 +108,7 @@ limitations under the License.
 #include "framework/constraint/xgrammar_support.h"
 #include "framework/eplb/eplb_utils.h"
 #include "framework/kv_cache/cache_layout_builder.h"
+#include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache/layerwise_split_layout.h"
 #include "framework/kv_cache/linear_state_restore.h"
@@ -3349,21 +3350,14 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
   CHECK_GT(host_cache_local_world_size, 0);
   CHECK_GE(host_cache_local_rank, 0);
   CHECK_LT(host_cache_local_rank, host_cache_local_world_size);
-  std::vector<int32_t> token_stripes(dp_local_size);
-  {
-    const int32_t split_size = parallel_args.kv_split_size_effective();
-    CHECK_GT(split_size, 0);
-    CHECK_EQ(dp_local_size % split_size, 0U);
-    const bool adjacent_dcp = parallel_args.cp_size() == 1 &&
-                              (parallel_args.dcp_topology_.has_value() ||
-                               parallel_args.dcp_group_ != nullptr);
-    for (uint32_t rank = 0; rank < dp_local_size; ++rank) {
-      token_stripes[rank] = adjacent_dcp ? rank % split_size
-                                         : rank / (dp_local_size / split_size);
-    }
-    CHECK_EQ(token_stripes.at(worker_id % dp_local_size),
-             parallel_args.kv_split_rank());
-  }
+  const int32_t split_size = parallel_args.kv_split_size_effective();
+  const bool adjacent_dcp = parallel_args.cp_size() == 1 &&
+                            (parallel_args.dcp_topology_.has_value() ||
+                             parallel_args.dcp_group_ != nullptr);
+  std::vector<int32_t> token_stripes =
+      build_token_stripe_by_local_rank(dp_local_size, split_size, adjacent_dcp);
+  CHECK_EQ(token_stripes.at(worker_id % dp_local_size),
+           parallel_args.kv_split_rank());
   const std::string launch_address = options_.master_node_addr().value_or("");
   CHECK(!launch_address.empty())
       << "Shared Host cache requires the instance's launch address.";

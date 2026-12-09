@@ -18,29 +18,18 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 namespace xllm {
 namespace {
 
-// Unit u holds gated_blocks_per_unit[u] gated blocks whose dst_block_id is
-// u * 100 + block, so the flattened order can be checked.
-StoragePrefetchRequest make_request(
-    const std::vector<size_t>& gated_blocks_per_unit) {
+StoragePrefetchRequest make_request(size_t block_count) {
   StoragePrefetchRequest request;
-  request.units.reserve(gated_blocks_per_unit.size());
-  for (size_t unit = 0; unit < gated_blocks_per_unit.size(); ++unit) {
-    PrefetchUnit prefetch_unit;
-    prefetch_unit.gated_blocks.reserve(gated_blocks_per_unit[unit]);
-    for (size_t block = 0; block < gated_blocks_per_unit[unit]; ++block) {
-      prefetch_unit.gated_blocks.emplace_back(
-          /*src_block_id=*/-1,
-          /*dst_block_id=*/static_cast<int32_t>(unit * 100 + block));
-    }
-    prefetch_unit.non_gated_blocks.emplace_back(/*src_block_id=*/-1,
-                                                /*dst_block_id=*/-1);
-    request.units.emplace_back(std::move(prefetch_unit));
+  request.blocks.reserve(block_count);
+  for (size_t block = 0; block < block_count; ++block) {
+    request.blocks.emplace_back(
+        /*src_block_id=*/-1,
+        /*dst_block_id=*/static_cast<int32_t>(block * 100));
   }
   return request;
 }
@@ -54,82 +43,80 @@ std::vector<int32_t> dst_block_ids(PrefetchTailProbe& probe) {
   return ids;
 }
 
-TEST(PrefetchTailProbeTest, TailBeginsAtFirstGatedMiss) {
+TEST(PrefetchTailProbeTest, TailBeginsAtFirstMiss) {
   EXPECT_EQ(PrefetchTailProbe::tail_begin(
-                /*unit_begin=*/8, {1, 1, 0, 1}, /*unit_count=*/4),
+                /*block_begin=*/8, {1, 1, 0, 1}, /*block_count=*/4),
             10U);
   EXPECT_EQ(PrefetchTailProbe::tail_begin(
-                /*unit_begin=*/8, {0, 1, 1, 1}, /*unit_count=*/4),
+                /*block_begin=*/8, {0, 1, 1, 1}, /*block_count=*/4),
             8U);
 }
 
 TEST(PrefetchTailProbeTest, FullyHitBatchMovesTailPastBatch) {
   EXPECT_EQ(PrefetchTailProbe::tail_begin(
-                /*unit_begin=*/8, {1, 1, 1, 1}, /*unit_count=*/4),
+                /*block_begin=*/8, {1, 1, 1, 1}, /*block_count=*/4),
             12U);
 }
 
 TEST(PrefetchTailProbeTest, PaddingOfShortLastBatchIsIgnored) {
-  // Only the first two entries are real units; the zero padding is no miss.
+  // Only the first two entries are real blocks; the zero padding is no miss.
   EXPECT_EQ(PrefetchTailProbe::tail_begin(
-                /*unit_begin=*/4, {1, 1, 0, 0}, /*unit_count=*/2),
+                /*block_begin=*/4, {1, 1, 0, 0}, /*block_count=*/2),
             6U);
 }
 
-TEST(PrefetchTailProbeTest, FlattensGatedBlocksOfTailUnitsOnly) {
-  const StoragePrefetchRequest request = make_request({1, 2, 3, 1});
-  PrefetchTailProbe probe(request, /*begin_unit=*/1);
+TEST(PrefetchTailProbeTest, SlicesTailBlocksOnly) {
+  const StoragePrefetchRequest request = make_request(/*block_count=*/5);
+  PrefetchTailProbe probe(request, /*begin_block=*/2);
 
-  EXPECT_EQ(probe.unit_count(), 3U);
-  EXPECT_EQ(dst_block_ids(probe),
-            std::vector<int32_t>({100, 101, 200, 201, 202, 300}));
+  EXPECT_EQ(probe.block_count(), 3U);
+  EXPECT_EQ(dst_block_ids(probe), std::vector<int32_t>({200, 300, 400}));
 }
 
-TEST(PrefetchTailProbeTest, UnitIsPresentOnlyWhenAllGatedBlocksArePresent) {
-  const StoragePrefetchRequest request = make_request({1, 2, 3, 1});
-  PrefetchTailProbe probe(request, /*begin_unit=*/1);
+TEST(PrefetchTailProbeTest, CountsPresentTailBlocks) {
+  const StoragePrefetchRequest request = make_request(/*block_count=*/5);
+  PrefetchTailProbe probe(request, /*begin_block=*/1);
 
-  // Unit 1 fully present, unit 2 misses its last block, unit 3 present.
-  EXPECT_EQ(probe.count_present_units({1, 1, 1, 1, 0, 1}), 2U);
-  EXPECT_EQ(probe.count_present_units({0, 0, 0, 0, 0, 0}), 0U);
-  EXPECT_EQ(probe.count_present_units({1, 1, 1, 1, 1, 1}), 3U);
+  EXPECT_EQ(probe.count_present_blocks({1, 0, 1, 1}), 3U);
+  EXPECT_EQ(probe.count_present_blocks({0, 0, 0, 0}), 0U);
+  EXPECT_EQ(probe.count_present_blocks({1, 1, 1, 1}), 4U);
 }
 
 TEST(PrefetchTailProbeTest, TailAtOrPastEndIsEmpty) {
-  const StoragePrefetchRequest request = make_request({1, 2});
-  for (size_t begin_unit : {2U, 5U}) {
-    SCOPED_TRACE(begin_unit);
-    PrefetchTailProbe probe(request, begin_unit);
-    EXPECT_EQ(probe.unit_count(), 0U);
+  const StoragePrefetchRequest request = make_request(/*block_count=*/2);
+  for (size_t begin_block : {2U, 5U}) {
+    SCOPED_TRACE(begin_block);
+    PrefetchTailProbe probe(request, begin_block);
+    EXPECT_EQ(probe.block_count(), 0U);
     EXPECT_TRUE(probe.transfers().empty());
-    EXPECT_EQ(probe.count_present_units({}), 0U);
+    EXPECT_EQ(probe.count_present_blocks({}), 0U);
   }
 }
 
 TEST(PrefetchTailProbeTest, WholeRequestIsProbedWhenNothingWasFetched) {
-  const StoragePrefetchRequest request = make_request({2, 1});
-  PrefetchTailProbe probe(request, /*begin_unit=*/0);
+  const StoragePrefetchRequest request = make_request(/*block_count=*/3);
+  PrefetchTailProbe probe(request, /*begin_block=*/0);
 
-  EXPECT_EQ(probe.unit_count(), 2U);
-  EXPECT_EQ(dst_block_ids(probe), std::vector<int32_t>({0, 1, 100}));
-  EXPECT_EQ(probe.count_present_units({1, 0, 1}), 1U);
+  EXPECT_EQ(probe.block_count(), 3U);
+  EXPECT_EQ(dst_block_ids(probe), std::vector<int32_t>({0, 100, 200}));
+  EXPECT_EQ(probe.count_present_blocks({1, 0, 1}), 2U);
 }
 
 TEST(PrefetchTailProbeTest, RejectsPresenceOfWrongLengthWithoutTerminating) {
-  const StoragePrefetchRequest request = make_request({2, 1});
-  PrefetchTailProbe probe(request, /*begin_unit=*/0);
-  EXPECT_FALSE(probe.count_present_units({1, 1}).has_value());
-  EXPECT_FALSE(probe.count_present_units({1, 1, 1, 1}).has_value());
-  EXPECT_EQ(probe.count_present_units({1, 1, 1}), 2U);
+  const StoragePrefetchRequest request = make_request(/*block_count=*/3);
+  PrefetchTailProbe probe(request, /*begin_block=*/0);
+  EXPECT_FALSE(probe.count_present_blocks({1, 1}).has_value());
+  EXPECT_FALSE(probe.count_present_blocks({1, 1, 1, 1}).has_value());
+  EXPECT_EQ(probe.count_present_blocks({1, 1, 1}), 3U);
 }
 
 TEST(PrefetchTailProbeTest, TailIncludesReadHitsAfterPrefixBreak) {
-  const StoragePrefetchRequest request = make_request({1, 1, 1, 1, 1});
+  const StoragePrefetchRequest request = make_request(/*block_count=*/5);
   const size_t begin = PrefetchTailProbe::tail_begin(
-      /*unit_begin=*/0, {1, 1, 0, 1}, /*unit_count=*/4);
+      /*block_begin=*/0, {1, 1, 0, 1}, /*block_count=*/4);
   PrefetchTailProbe probe(request, begin);
   EXPECT_EQ(dst_block_ids(probe), std::vector<int32_t>({200, 300, 400}));
-  EXPECT_EQ(probe.count_present_units({0, 1, 1}), 2U);
+  EXPECT_EQ(probe.count_present_blocks({0, 1, 1}), 2U);
 }
 
 }  // namespace

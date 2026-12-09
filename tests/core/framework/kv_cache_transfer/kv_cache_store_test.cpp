@@ -291,17 +291,7 @@ TEST(KVCacheStoreDeathTest, RejectsTransportResultCountMismatch) {
   }
 }
 
-TEST(KVCacheStoreDeathTest, RejectsInvalidSplitTopologyBeforeStoreSetup) {
-  for (const int32_t size : {0, -1}) {
-    KVCacheStoreInitConfig config = make_store_config();
-    config.kv_split_size = size;
-    EXPECT_DEATH(
-        {
-          KVCacheStore store;
-          store.init(config, {});
-        },
-        "kv_split_size");
-  }
+TEST(KVCacheStoreDeathTest, RejectsEmptyHostCachesBeforeStoreSetup) {
   EXPECT_DEATH(
       {
         KVCacheStore store;
@@ -458,8 +448,7 @@ TEST(KVCacheStoreTest, CanonicalKeyUsesFullHostPrefixAndTracksSlotTokens) {
   KVCache cache = make_attention_cache(/*host_blocks=*/2, /*width=*/8);
   const std::vector<BlockTransferInfo> block_info = {make_block_info(8)};
 
-  const auto build_key = [&cache, &block_info](int32_t split_size,
-                                               int64_t block_size) {
+  const auto build_key = [&cache, &block_info](int64_t block_size) {
     KVCacheStore store;
     HostCacheStoreIndex index;
     index[BlockType::KV].emplace_back(
@@ -467,21 +456,17 @@ TEST(KVCacheStoreTest, CanonicalKeyUsesFullHostPrefixAndTracksSlotTokens) {
                             "main",
                             {canonical_store_group(cache, BlockType::KV)},
                             block_size});
-    KVCacheStoreInitConfig config =
-        make_store_config("target-model", split_size);
+    KVCacheStoreInitConfig config = make_store_config("target-model");
     initialize_store(&store, config, std::move(index));
     const auto keys = observe_keys(store, block_info);
     EXPECT_EQ(keys.size(), 1U);
     return keys.front();
   };
 
-  const std::string key_split2 = build_key(/*split_size=*/2, /*block_size=*/64);
-  const std::string key_split1 = build_key(/*split_size=*/1, /*block_size=*/64);
-  const std::string key_same_slot =
-      build_key(/*split_size=*/1, /*block_size=*/128);
-  EXPECT_EQ(key_split2.rfind("xllm-kv-full-host-v1:", 0), 0U);
-  EXPECT_NE(key_split2, key_split1);
-  EXPECT_NE(key_split2, key_same_slot);
+  const std::string key_64 = build_key(/*block_size=*/64);
+  const std::string key_128 = build_key(/*block_size=*/128);
+  EXPECT_EQ(key_64.rfind("xllm-kv-full-host-v1:", 0), 0U);
+  EXPECT_NE(key_64, key_128);
 }
 
 TEST(KVCacheStoreTest, SelectsOnlyExplicitRdmaDevices) {

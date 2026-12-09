@@ -155,24 +155,22 @@ message BlockTransferInfos {
   repeated BlockTransferInfo transfer_infos = 3;
 }
 
-message PrefetchUnit {
-  repeated BlockTransferInfo gated_blocks = 1;
-  repeated BlockTransferInfo non_gated_blocks = 2;
-  bool has_non_gated = 3;
-}
-
 message PrefetchRequest {
-  // A request is a sequence of complete semantic units. The worker expands
-  // one batch of units into a flat transfer vector locally.
-  repeated PrefetchUnit units = 1;
+  // Ordered blocks to prefetch from storage. Workers execute them in
+  // fixed-size batches and stop as soon as any block misses.
+  repeated BlockTransferInfo blocks = 4;
   // Owning request id, used only to correlate prefetch logs.
   string request_id = 2;
-  // LINEAR lookups use one KV unit per batch, regardless of worker settings.
-  bool force_single_unit_batches = 3;
+  reserved 1, 3;
 }
 
 message TransferStatus {
  uint32 success_cnt = 1;
+}
+
+message ProbeStorageResponse {
+  bool ok = 1;
+  bytes hits = 2;
 }
 
 message CacheInfo {
@@ -435,6 +433,7 @@ service DistributeWorker {
   rpc GetActiveActivationMemory (Empty) returns (ActivationMemory);
   rpc TransferBlocks(BlockTransferInfos) returns (TransferStatus) {}
   rpc PrefetchFromStorage(PrefetchRequest) returns (Status) {}
+  rpc ProbeStorage(BlockTransferInfos) returns (ProbeStorageResponse) {}
   rpc Sleep (SleepRequest)  returns (Status);
   rpc Wakeup (WakeupRequest) returns (Status);
   rpc UpdateWeights (UpdateWeightsRequest) returns (Status);

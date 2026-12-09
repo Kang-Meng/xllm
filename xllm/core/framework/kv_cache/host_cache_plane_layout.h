@@ -65,4 +65,9 @@ std::vector<size_t> select_host_cache_plane_writers(
     size_t first_rank,
     size_t end_rank);
 
+// Maps each DP-local rank to its token stripe in [0, max(kv_split_size, 1)).
+std::vector<int32_t> build_token_stripe_by_local_rank(uint32_t dp_width,
+                                                      int32_t kv_split_size,
+                                                      bool adjacent_dcp);
+
 }  // namespace xllm

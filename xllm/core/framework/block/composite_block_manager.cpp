@@ -469,8 +469,9 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
         const size_t match_tokens =
             token_limit + std::min(tokens.size() - token_limit,
                                    lookahead + (type == BlockType::LINEAR));
-        const Slice<XXH3Key> hashes =
-            seq->block_hashes(static_cast<uint32_t>(block_size), lookahead);
+        const LeafBlockHashes owned_hashes =
+            compute_leaf_block_hashes(*seq, leaf);
+        const Slice<XXH3Key> hashes = owned_hashes.slice();
         Slice<Block> existed;
         if (type != BlockType::LINEAR) {
           existed = existing_state.blocks(type).slice(
@@ -819,24 +820,6 @@ void CompositeBlockManager::cache_blocks(BlockType type,
   CHECK(leaf != nullptr) << "Missing block manager for block type "
                          << static_cast<int32_t>(type);
   leaf->cache(blocks);
-}
-
-void CompositeBlockManager::trim_prefetch_blocks(Sequence* seq,
-                                                 size_t max_hit_tokens) {
-  if (seq == nullptr) {
-    return;
-  }
-  PrefixCacheAdapterIdScope adapter_scope(seq->adapter_id());
-  // Prefetch finalization is deliberately leaf-owned. In particular, the
-  // LINEAR and SWA leaves collapse their sparse temporary vectors differently
-  // from KV leaves; the composite only fans out the
-  // same logical boundary and never interprets physical block counts.
-  for (auto& [type, entry] : leaves_) {
-    if (type == BlockType::EMBEDDING) {
-      continue;
-    }
-    entry.leaf->trim_prefetch_blocks(seq, max_hit_tokens);
-  }
 }
 
 std::vector<Block> CompositeBlockManager::allocate_blocks(BlockType type,

@@ -30,19 +30,6 @@ namespace xllm {
 
 class Engine;
 
-// Last LINEAR checkpoint that every rank still holds. Indexes are absolute
-// block positions. hit_counts covers the prefetched tail and starts at
-// base_blocks. The host prefix below base_blocks is not inspected. Returns
-// the exclusive block count to retain. Any successful GET writes its host
-// row, so a partial hit marks that page overwritten even inside the KV
-// prefix. A miss does not. Incomplete tails stay invalid at allocate time.
-size_t last_reusable_linear_checkpoint(const Slice<Block>& linear_blocks,
-                                       size_t base_blocks,
-                                       size_t kv_common_blocks,
-                                       const std::vector<uint8_t>& hit_counts,
-                                       uint8_t rank_count,
-                                       const std::vector<uint8_t>& writes = {});
-
 class HierarchyBlockManagerPool : public BlockManagerPool {
  public:
   using OffloadBlockPairQueue =
@@ -91,7 +78,7 @@ class HierarchyBlockManagerPool : public BlockManagerPool {
   std::vector<std::shared_ptr<CompositeBlockManager>> host_block_managers_;
 
   // Per-DP H2D descriptions pending dispatch with the first prefill forward.
-  std::vector<std::vector<BlockTransferInfo>> load_block_transfer_infos_;
+  std::vector<RoutedTransferBatch> load_block_transfer_infos_;
 
   std::vector<OffloadBlockPairQueue> offload_block_pair_queues_;
 

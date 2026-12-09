@@ -85,77 +85,40 @@ bool LinearStateBlockManager::allocate_for_prefetch(Sequence* seq,
   KVCacheState& host_state = seq->host_kv_state();
   const size_t target_blocks = num_tokens / block_size();
   const size_t matched_blocks = host_state.kv_cache_tokens_num() / block_size();
-  // The caller only reaches here when the host hit is shorter than the target.
-  CHECK_LT(matched_blocks, target_blocks);
+  if (target_blocks <= matched_blocks) {
+    return false;
+  }
+
+  const LeafBlockHashes owned_hashes = compute_leaf_block_hashes(*seq, *this);
+  const Slice<XXH3Key> hashes = owned_hashes.slice();
+  CHECK_GE(hashes.size(), target_blocks);
+
+  std::vector<Block> allocated = allocate(/*num_blocks=*/1);
+  if (allocated.size() != 1 || !allocated.front().is_valid()) {
+    return false;
+  }
+  Block tail = std::move(allocated.front());
+  tail.set_hash_value(hashes[target_blocks - 1].data);
 
   std::vector<Block> blocks = host_state.take_blocks(BlockType::LINEAR);
   if (matched_blocks == 0) {
     CHECK(blocks.empty());
   } else {
-    // Host admission keeps one restore source. It stays at its logical
-    // position and is not part of the reused prefetch pool.
+    // Preserve the matched Host restore source at its logical position so
+    // trim_prefetch_blocks(seq, base_tokens) can cleanly revert on Phase 2
+    // miss.
     CHECK_EQ(blocks.size(), 1u);
     CHECK(blocks.front().is_valid());
     blocks.insert(blocks.begin(), matched_blocks - 1, Block());
   }
   blocks.resize(target_blocks);
-
-  const size_t prefetch_blocks = target_blocks - matched_blocks;
-  const uint32_t batch_size = std::max(options_.prefetch_batch_size(), 1u);
-  uint32_t valid_per_batch =
-      std::min(options_.prefetch_valid_blocks_per_batch(), batch_size);
-  // Published LINEAR checkpoints are evictable. Counting only the free list
-  // shrinks to one group once earlier requests fill the host prefix cache,
-  // and the next batch then overwrites the only copy of the previous batch.
-  const uint32_t reusable_slots = static_cast<uint32_t>(num_available_blocks());
-  // Keep the largest valid count that divides the batch. Use two groups when
-  // they fit; otherwise keep one group and leave later batches empty.
-  while (valid_per_batch > 0 && (batch_size % valid_per_batch != 0 ||
-                                 valid_per_batch > reusable_slots)) {
-    --valid_per_batch;
-  }
-  const uint32_t groups =
-      valid_per_batch == 0 ? 0 : (reusable_slots < valid_per_batch * 2 ? 1 : 2);
-
-  const uint32_t stride =
-      valid_per_batch == 0 ? 0 : batch_size / valid_per_batch;
-  const size_t pool_size = static_cast<size_t>(groups) * valid_per_batch;
-  std::vector<Block> pool = block_allocator()->allocate(pool_size);
-  if (pool.size() != pool_size) {
-    pool.clear();
-  }
-
-  const Slice<XXH3Key> hashes = seq->block_hashes(
-      static_cast<uint32_t>(block_size()), options_.num_lookahead_tokens());
-  CHECK_GE(hashes.size(), target_blocks);
-
-  size_t placed = 0;
-  if (!pool.empty() && stride > 0) {
-    const size_t placeable = prefetch_blocks / stride * stride;
-    for (size_t offset = 0; offset < placeable; ++offset) {
-      const size_t batch = (matched_blocks + offset) / batch_size;
-      const size_t group = groups == 0 ? 0 : batch % groups;
-      const size_t in_batch = offset % batch_size;
-      if ((in_batch + 1) % stride != 0) {
-        continue;
-      }
-      const size_t slot = group * valid_per_batch + in_batch / stride;
-      Block alias = pool[slot];
-      alias.set_hash_value(hashes[matched_blocks + offset].data);
-      blocks[matched_blocks + offset] = std::move(alias);
-      ++placed;
-    }
-    // A partial stride has no LINEAR checkpoint. Store writes one checkpoint
-    // per full stride (batch_size / V KV blocks). Pinning the last KV block
-    // onto that page asks for a hash the prefill never published.
-  }
+  blocks[target_blocks - 1] = std::move(tail);
 
   host_state.replace_composite_blocks(BlockType::LINEAR,
                                       std::move(blocks),
                                       /*num_shared_blocks=*/0,
                                       /*cache_publish_cursor=*/0);
-  const size_t aligned = stride == 0 ? 0 : prefetch_blocks / stride;
-  return placed == aligned;
+  return true;
 }
 
 void LinearStateBlockManager::trim_prefetch_blocks(Sequence* seq,
@@ -182,7 +145,7 @@ void LinearStateBlockManager::trim_prefetch_blocks(Sequence* seq,
   }
 
   // A Linear checkpoint vector is a logical index space. Keep only the
-  // deepest valid checkpoint in the accepted gate range; all other physical
+  // deepest valid checkpoint in the accepted range; all other physical
   // aliases, including valid blocks after the range, are temporary Store
   // state and must be released by this leaf.
   size_t source_index = keep;
@@ -214,8 +177,8 @@ void LinearStateBlockManager::trim_prefetch_blocks(Sequence* seq,
   // accepted range are released with the temporary vector below.
   // LinearStatePrefixCache needs the absolute checkpoint index to derive the
   // chained key, so the published vector stays sparse up to that index.
-  const Slice<XXH3Key> hashes = seq->block_hashes(
-      static_cast<uint32_t>(block_size()), options_.num_lookahead_tokens());
+  const LeafBlockHashes owned_hashes = compute_leaf_block_hashes(*seq, *this);
+  const Slice<XXH3Key> hashes = owned_hashes.slice();
   CHECK_GT(hashes.size(), source_index);
   std::vector<Block> publish(source_index + 1);
   publish[source_index] = std::move(source);
@@ -272,8 +235,9 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
     const size_t cached_tokens = seq->kv_cache_tokens_num();
     if (cached_tokens != 0 && cached_tokens % stride == 0) {
       const size_t checkpoint_index = cached_tokens / stride;
-      const Slice<XXH3Key> hashes = seq->block_hashes(
-          static_cast<uint32_t>(stride), options_.num_lookahead_tokens());
+      const LeafBlockHashes owned_hashes =
+          compute_leaf_block_hashes(*seq, *this);
+      const Slice<XXH3Key> hashes = owned_hashes.slice();
       if (checkpoint_index > hashes.size()) {
         return allocated;
       }

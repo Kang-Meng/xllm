@@ -58,6 +58,13 @@ DEFINE_int32(max_tokens_per_chunk_for_prefill,
              -1,
              "Max number of token per chunk in prefill stage.");
 
+DEFINE_int32(
+    linear_checkpoint_align_size,
+    0,
+    "Token alignment for LINEAR prompt-tail checkpoints across heterogeneous "
+    "kv_split instances. 0 uses the local folded kv_block_size; non-zero must "
+    "be >= folded kv_block_size and a multiple of it.");
+
 DEFINE_int32(chunked_match_frequency,
              2,
              "Number of sequence prefix cache match frequency.");
@@ -116,6 +123,7 @@ void SchedulerConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_reserved_tokens_per_request);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_chunked_prefill);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_tokens_per_chunk_for_prefill);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(linear_checkpoint_align_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(chunked_match_frequency);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_zero_evict);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_decode_token_per_sequence);
@@ -140,6 +148,7 @@ void SchedulerConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(decode_reserved_tokens_per_request);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_chunked_prefill);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_tokens_per_chunk_for_prefill);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(linear_checkpoint_align_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(chunked_match_frequency);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_zero_evict);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_decode_token_per_sequence);
@@ -178,6 +187,8 @@ void SchedulerConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_tokens_per_chunk_for_prefill);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, linear_checkpoint_align_size);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, chunked_match_frequency);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, use_zero_evict);
@@ -210,10 +221,28 @@ void SchedulerConfig::initialize() {
     from_json(*json_config);
   }
   CHECK_GE(dp_balance_abs_threshold(), 0);
+  CHECK_GE(linear_checkpoint_align_size(), 0);
   CHECK(std::isfinite(dp_balance_rel_threshold()) &&
         dp_balance_rel_threshold() >= 1.0);
   CHECK(std::isfinite(dp_cache_threshold()) && dp_cache_threshold() >= 0.0 &&
         dp_cache_threshold() <= 1.0);
+}
+
+size_t SchedulerConfig::resolve_linear_checkpoint_align_size(
+    size_t kv_block_size) const {
+  CHECK_GT(kv_block_size, 0u);
+  if (linear_checkpoint_align_size_ == 0) {
+    return kv_block_size;
+  }
+  CHECK_GE(linear_checkpoint_align_size_, static_cast<int32_t>(kv_block_size))
+      << "linear_checkpoint_align_size (" << linear_checkpoint_align_size_
+      << ") must be >= folded kv_block_size (" << kv_block_size << ").";
+  CHECK_EQ(static_cast<size_t>(linear_checkpoint_align_size_) % kv_block_size,
+           0u)
+      << "linear_checkpoint_align_size (" << linear_checkpoint_align_size_
+      << ") must be a multiple of folded kv_block_size (" << kv_block_size
+      << ").";
+  return static_cast<size_t>(linear_checkpoint_align_size_);
 }
 
 }  // namespace xllm

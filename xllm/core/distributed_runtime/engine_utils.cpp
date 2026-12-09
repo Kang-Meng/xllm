@@ -30,6 +30,8 @@ limitations under the License.
 #include "core/distributed_runtime/dist_manager.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/kernel_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/platform/platform.h"
@@ -373,36 +375,148 @@ void Engine::init_host_restore_threadpool(const runtime::Options& options,
   }
 }
 
+std::vector<uint32_t> storage_worker_indices(
+    uint32_t dp_rank,
+    size_t worker_count,
+    std::span<const uint32_t> store_worker_by_dp) {
+  CHECK_LT(dp_rank, store_worker_by_dp.size());
+  const uint32_t owner = store_worker_by_dp[dp_rank];
+  CHECK_LT(owner, worker_count);
+  return {owner};
+}
+
+namespace {
+
+size_t resolve_routed_stripe_count(
+    const RoutedTransferBatch& batch,
+    std::span<const int32_t> token_stripe_by_local_rank) {
+  int32_t max_rank_stripe = -1;
+  for (const int32_t stripe : token_stripe_by_local_rank) {
+    CHECK_GE(stripe, 0);
+    max_rank_stripe = std::max(max_rank_stripe, stripe);
+  }
+  const size_t rank_stripes =
+      max_rank_stripe >= 0 ? static_cast<size_t>(max_rank_stripe) + 1 : 0;
+  for (size_t s = rank_stripes; s < batch.kv_by_stripe.size(); ++s) {
+    CHECK(batch.kv_by_stripe[s].empty())
+        << "RoutedTransferBatch carries KV transfers for unmapped stripe " << s;
+  }
+  return rank_stripes;
+}
+
+std::vector<std::vector<BlockTransferInfo>> build_payloads_by_stripe(
+    const RoutedTransferBatch& batch,
+    size_t num_stripes) {
+  std::vector<std::vector<BlockTransferInfo>> payloads_by_stripe(num_stripes);
+  for (size_t stripe = 0; stripe < num_stripes; ++stripe) {
+    auto& payload = payloads_by_stripe[stripe];
+    const size_t kv_count = stripe < batch.kv_by_stripe.size()
+                                ? batch.kv_by_stripe[stripe].size()
+                                : 0;
+    payload.reserve(kv_count + batch.shared_transfers.size());
+    if (kv_count > 0) {
+      payload.insert(payload.end(),
+                     batch.kv_by_stripe[stripe].begin(),
+                     batch.kv_by_stripe[stripe].end());
+    }
+    payload.insert(payload.end(),
+                   batch.shared_transfers.begin(),
+                   batch.shared_transfers.end());
+  }
+  return payloads_by_stripe;
+}
+
+}  // namespace
+
+bool uses_adjacent_dcp_token_stripes(int32_t cp_size,
+                                     int32_t kv_split_size,
+                                     std::string_view model_type) {
+  if (cp_size != 1 || kv_split_size <= 1) {
+    return false;
+  }
+  if constexpr (Platform::is_mlu()) {
+    return true;
+  }
+#if defined(USE_NPU)
+  const bool python_impl = ModelConfig::is_python_model_impl(
+      ModelConfig::get_instance().model_impl());
+  if (python_impl) {
+    return is_qwen3_5_target_model_type(model_type);
+  }
+  return KernelConfig::get_instance().npu_kernel_backend() == "TORCH";
+#else
+  (void)model_type;
+  return false;
+#endif
+}
+
 void Engine::register_host_restore(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     uint32_t dp_rank,
     uint32_t dp_size,
     uint32_t dp_width,
     uint64_t batch_id,
-    const std::vector<BlockTransferInfo>& block_transfer_info) {
-  if (block_transfer_info.empty()) {
+    const RoutedTransferBatch& batch,
+    std::span<const int32_t> token_stripe_by_local_rank) {
+  if (batch.empty()) {
     return;
   }
   CHECK(host_restore_threadpool_) << "Host restore thread pool is unavailable";
-
   const auto worker_indices = dp_group_worker_indices(
       dp_rank, dp_size, dp_width, worker_clients.size());
-  const auto blocks = std::make_shared<const std::vector<BlockTransferInfo>>(
-      block_transfer_info);
+
+  using PayloadPtr = std::shared_ptr<const std::vector<BlockTransferInfo>>;
+  std::vector<std::pair<uint32_t, PayloadPtr>> dispatches;
+  dispatches.reserve(worker_indices.size());
+
+  if (batch.kv_by_stripe.empty() || token_stripe_by_local_rank.empty()) {
+    PayloadPtr blocks =
+        std::make_shared<const std::vector<BlockTransferInfo>>(batch.flatten());
+    for (const uint32_t worker_rank : worker_indices) {
+      dispatches.emplace_back(worker_rank, blocks);
+    }
+  } else {
+    CHECK_EQ(token_stripe_by_local_rank.size(), worker_indices.size());
+    const size_t num_stripes =
+        resolve_routed_stripe_count(batch, token_stripe_by_local_rank);
+    auto raw_payloads = build_payloads_by_stripe(batch, num_stripes);
+    std::vector<PayloadPtr> payloads_by_stripe;
+    payloads_by_stripe.reserve(num_stripes);
+    for (auto& payload : raw_payloads) {
+      payloads_by_stripe.emplace_back(
+          std::make_shared<const std::vector<BlockTransferInfo>>(
+              std::move(payload)));
+    }
+    for (size_t local_rank = 0; local_rank < worker_indices.size();
+         ++local_rank) {
+      const int32_t stripe = token_stripe_by_local_rank[local_rank];
+      CHECK_GE(stripe, 0);
+      CHECK_LT(static_cast<size_t>(stripe), num_stripes);
+      const PayloadPtr& payload =
+          payloads_by_stripe[static_cast<size_t>(stripe)];
+      if (!payload->empty()) {
+        dispatches.emplace_back(worker_indices[local_rank], payload);
+      }
+    }
+  }
+  if (dispatches.empty()) {
+    return;
+  }
+
   const auto deadline =
       std::chrono::steady_clock::now() +
       std::chrono::milliseconds(kHostRestoreRegistrationTimeoutMs);
   std::vector<folly::SemiFuture<folly::Unit>> registrations;
-  registrations.reserve(worker_indices.size());
-  for (const uint32_t worker_rank : worker_indices) {
+  registrations.reserve(dispatches.size());
+  for (const auto& [worker_rank, payload] : dispatches) {
     auto [promise, future] = folly::makePromiseContract<folly::Unit>();
     registrations.emplace_back(std::move(future));
     host_restore_threadpool_->schedule([client = worker_clients[worker_rank],
                                         batch_id,
-                                        blocks,
+                                        payload,
                                         promise =
                                             std::move(promise)]() mutable {
-      promise.setWith([&] { client->transfer_kv_blocks(batch_id, *blocks); });
+      promise.setWith([&] { client->transfer_kv_blocks(batch_id, *payload); });
     });
   }
 
@@ -420,19 +534,9 @@ void Engine::register_host_restore(
   for (size_t i = 0; i < results.size(); ++i) {
     CHECK(results[i].hasValue())
         << "H2D registration failed for batch_id=" << batch_id
-        << ", worker_rank=" << worker_indices[i] << ": "
+        << ", worker_rank=" << dispatches[i].first << ": "
         << results[i].exception().what();
   }
-}
-
-std::vector<uint32_t> storage_worker_indices(
-    uint32_t dp_rank,
-    size_t worker_count,
-    std::span<const uint32_t> store_worker_by_dp) {
-  CHECK_LT(dp_rank, store_worker_by_dp.size());
-  const uint32_t owner = store_worker_by_dp[dp_rank];
-  CHECK_LT(owner, worker_count);
-  return {owner};
 }
 
 HostTransferDispatch dispatch_host_transfer(
@@ -441,20 +545,54 @@ HostTransferDispatch dispatch_host_transfer(
     uint32_t dp_size,
     uint32_t dp_width,
     std::span<const uint32_t> store_worker_by_dp,
-    const std::vector<BlockTransferInfo>& transfers) {
-  CHECK(!transfers.empty());
+    std::span<const int32_t> token_stripe_by_local_rank,
+    const RoutedTransferBatch& batch) {
+  CHECK(!batch.empty());
   const size_t worker_count = worker_clients.size();
-  const auto worker_indices =
-      transfers.front().transfer_type == TransferType::H2G
-          ? storage_worker_indices(dp_rank, worker_count, store_worker_by_dp)
-          : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
-  std::vector<folly::SemiFuture<uint32_t>> futures;
-  futures.reserve(worker_indices.size());
-  for (const uint32_t worker_rank : worker_indices) {
-    futures.emplace_back(
-        worker_clients[worker_rank]->transfer_kv_blocks(transfers));
+  if (batch.transfer_type() == TransferType::H2G ||
+      batch.kv_by_stripe.empty() || token_stripe_by_local_rank.empty()) {
+    const std::vector<BlockTransferInfo> flat = batch.flatten();
+    const auto worker_indices =
+        batch.transfer_type() == TransferType::H2G
+            ? storage_worker_indices(dp_rank, worker_count, store_worker_by_dp)
+            : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
+    std::vector<folly::SemiFuture<uint32_t>> futures;
+    futures.reserve(worker_indices.size());
+    for (const uint32_t worker_rank : worker_indices) {
+      futures.emplace_back(
+          worker_clients[worker_rank]->transfer_kv_blocks(flat));
+    }
+    std::vector<size_t> expected_counts(worker_indices.size(), flat.size());
+    return {
+        worker_indices.size(), std::move(futures), std::move(expected_counts)};
   }
-  return {worker_indices.size(), std::move(futures)};
+  const auto worker_indices =
+      dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
+  CHECK_EQ(token_stripe_by_local_rank.size(), worker_indices.size());
+
+  const size_t num_stripes =
+      resolve_routed_stripe_count(batch, token_stripe_by_local_rank);
+  const auto payloads_by_stripe = build_payloads_by_stripe(batch, num_stripes);
+
+  std::vector<folly::SemiFuture<uint32_t>> futures;
+  std::vector<size_t> expected_counts;
+  futures.reserve(worker_indices.size());
+  expected_counts.reserve(worker_indices.size());
+  for (size_t local_rank = 0; local_rank < worker_indices.size();
+       ++local_rank) {
+    const int32_t stripe = token_stripe_by_local_rank[local_rank];
+    CHECK_GE(stripe, 0);
+    CHECK_LT(static_cast<size_t>(stripe), num_stripes);
+    const auto& payload = payloads_by_stripe[static_cast<size_t>(stripe)];
+    if (payload.empty()) {
+      continue;
+    }
+    const uint32_t worker_rank = worker_indices[local_rank];
+    futures.emplace_back(
+        worker_clients[worker_rank]->transfer_kv_blocks(payload));
+    expected_counts.emplace_back(payload.size());
+  }
+  return {futures.size(), std::move(futures), std::move(expected_counts)};
 }
 
 void dispatch_storage_prefetch(
@@ -488,6 +626,51 @@ void dispatch_storage_prefetch(
     worker_clients[worker_rank]->prefetch_from_storage(
         request, result, local_rank);
   }
+}
+
+folly::SemiFuture<std::vector<uint8_t>> dispatch_storage_probe(
+    const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
+    const std::vector<uint32_t>& worker_indices,
+    const std::vector<BlockTransferInfo>& blocks,
+    uint32_t timeout_ms) {
+  if (blocks.empty() || worker_indices.empty()) {
+    return folly::makeSemiFuture(std::vector<uint8_t>{});
+  }
+  CHECK_LT(*std::max_element(worker_indices.begin(), worker_indices.end()),
+           worker_clients.size())
+      << "Probe worker index exceeds client count";
+  if (worker_indices.size() == 1) {
+    return worker_clients[worker_indices.front()]->probe_from_storage(
+        blocks, timeout_ms);
+  }
+  const size_t expected_size = blocks.size();
+  std::vector<folly::SemiFuture<std::vector<uint8_t>>> futures;
+  futures.reserve(worker_indices.size());
+  for (const uint32_t worker_rank : worker_indices) {
+    futures.emplace_back(
+        worker_clients[worker_rank]->probe_from_storage(blocks, timeout_ms));
+  }
+  return folly::collectAll(std::move(futures))
+      .deferValue([expected_size](
+                      std::vector<folly::Try<std::vector<uint8_t>>> results) {
+        std::vector<uint8_t> combined(expected_size, 1);
+        for (const auto& item : results) {
+          if (item.hasException()) {
+            item.throwUnlessValue();
+          }
+          if (item.value().size() != expected_size) {
+            throw std::runtime_error(
+                "ProbeStorage returned mismatched hits size: got " +
+                std::to_string(item.value().size()) + ", expected " +
+                std::to_string(expected_size));
+          }
+          const auto& hits = item.value();
+          for (size_t i = 0; i < expected_size; ++i) {
+            combined[i] = (combined[i] != 0 && hits[i] != 0) ? 1 : 0;
+          }
+        }
+        return combined;
+      });
 }
 
 int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size) {
