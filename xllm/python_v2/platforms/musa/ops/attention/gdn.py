@@ -104,17 +104,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if metadata is None:
             raise RuntimeError("Qwen3.5 GDN metadata is unavailable")
         cache = metadata.state_caches[self.layer_id]
-        if quantized_input is None:
-            projected = self.in_proj(hidden)
-        else:
-            if not isinstance(self.in_proj, MusaMixedGDNProjection):
-                raise ValueError("Quantized GDN input requires mixed FP8/BF16 projections")
-            projected = self.in_proj.forward_quantized(hidden, *quantized_input)
         if isinstance(self.in_proj, MusaMixedGDNProjection):
+            verify_query_width = metadata.query_width if isinstance(metadata, GdnSpecVerifyMetadata) else 1
+            if quantized_input is None:
+                projected = self.in_proj(hidden, verify_query_width=verify_query_width)
+            else:
+                projected = self.in_proj.forward_quantized(
+                    hidden, *quantized_input, verify_query_width=verify_query_width
+                )
             mixed_qkv, z = projected[0].split((self.conv_dim, self.value_dim), dim=-1)
             b, a = projected[1].split(self.num_v_heads, dim=-1)
         else:
-            mixed_qkv, z, b, a = projected.split(self._projection_sizes, dim=-1)
+            if quantized_input is not None:
+                raise ValueError("Quantized GDN input requires mixed FP8/BF16 projections")
+            mixed_qkv, z, b, a = self.in_proj(hidden).split(self._projection_sizes, dim=-1)
         z = z.view(-1, self.num_v_heads, self.value_head_dim)
         if isinstance(metadata, GdnSpecVerifyMetadata):
             output = self._spec_verify(mixed_qkv, a, b, metadata, cache)
@@ -193,13 +196,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         requests, width = metadata.read_state_indices.numel(), metadata.query_width
         read, write = metadata.read_state_indices, metadata.write_state_indices
-        copy_gdn_state_rows(cache.conv_state, read, write, read > 0)
+        copy_gdn_state_rows(cache.conv_state, read, write, metadata.has_initial_state)
         mixed_qkv = causal_conv1d_spec_verify(
             mixed_qkv.reshape(requests, width, self.conv_dim),
             self.conv1d_weight,
             cache.conv_state,
-            torch.where(write > 0, write, -1),
-            metadata.num_accepted_tokens,
+            metadata.conv_state_indices,
+            metadata.conv_num_accepted_tokens,
         )
         return gated_delta_rule_spec_verify(
             mixed_qkv,
@@ -208,8 +211,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.A_log,
             self.dt_bias,
             cache.ssm_state,
-            read,
+            metadata.checkpoint_read_indices,
             write,
-            metadata.num_accepted_tokens,
             self.key_head_dim**-0.5,
         )

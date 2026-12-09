@@ -37,6 +37,9 @@ struct FusedSigmoidGatingDeltaRuleUpdateParams;
 
 namespace musa {
 
+torch::Tensor gdn_gate_projection(const torch::Tensor& input,
+                                  const torch::Tensor& weight);
+
 bool gdn_spec_verify_supported(int64_t query_heads,
                                int64_t value_heads,
                                int64_t seq_len,

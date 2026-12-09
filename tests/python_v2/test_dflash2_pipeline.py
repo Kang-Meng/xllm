@@ -17,12 +17,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib import import_module
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from scripts.logger import logger
+from xllm.python_v2.model_executor.execution_context import ExecutionMetadataBuilder
 from xllm.python_v2.model_executor.execution_pipeline import PipelineBuildContext
 from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
@@ -126,6 +126,7 @@ def _pipeline(
     *,
     graph_capture_sizes: tuple[int, ...] = (),
     platform: str = "npu",
+    decoder_builders: tuple[ExecutionMetadataBuilder, ...] = (),
 ) -> DFlash2ExecutionPipeline:
     candidate_module = import_module(
         f"xllm.python_v2.platforms.{platform}.execution_metadatas.dflash2_candidate_metadata"
@@ -138,7 +139,7 @@ def _pipeline(
         PipelineBuildContext(
             config={"draft_query_width": 4, "dflash2_selector_top_k": 2},
             models={"draft": model},
-            model_builders={"draft": ()},
+            model_builders={"draft": decoder_builders},
             pipeline_builders=(candidate_builder,),
             runner_config=RunnerConfig(
                 torch.device("cpu"),
@@ -238,7 +239,7 @@ def test_dflash2_rejects_non_greedy_draft_sampling() -> None:
 
 
 @pytest.mark.parametrize("platform", ("npu", "musa"))
-def test_dflash2_proposal_graph_executes_independently_of_eager_decoder(platform: str) -> None:
+def test_dflash2_decoder_graph_requirement_matches_platform_policy(platform: str) -> None:
     model = _DraftModel()
 
     def capture(forward: Callable[[], StageOutput]) -> tuple[_CpuCapturedGraph, StageOutput]:
@@ -255,29 +256,78 @@ def test_dflash2_proposal_graph_executes_independently_of_eager_decoder(platform
     assert output.draft_proposal.token_ids.shape == (2, 3)
 
 
+def test_dflash2_validates_capture_coverage_after_graph_warmup() -> None:
+    def capture(forward: Callable[[], StageOutput]) -> tuple[_CpuCapturedGraph, StageOutput]:
+        return _CpuCapturedGraph(), forward()
+
+    pipeline = _pipeline(_DraftModel(), capture, graph_capture_sizes=(8, 16), platform="musa")
+    pipeline.warmup_one(_inputs())
+    assert pipeline.decoder_runner.execution_mode == "eager"
+    with pytest.raises(RuntimeError, match=r"missing=\[12\] captured=\[6\]"):
+        pipeline.validate_graph_capture()
+
+
+def test_dflash2_rejects_non_draft_blocks_before_attention_routing() -> None:
+    metadata_module = import_module("xllm.python_v2.platforms.musa.attention_metadata_view")
+    model = _DraftModel()
+    pipeline = _pipeline(model, platform="musa")
+    inputs = _inputs()
+    metadata = metadata_module.AttentionMetadataView(
+        slot_mapping=torch.arange(8, dtype=torch.int32), block_table=None, kv_seq_lens=None
+    )
+    inputs = replace(inputs, metadata=metadata)
+    uneven = replace(
+        inputs, input_batch=replace(inputs.input_batch, num_scheduled_tokens=(3, 5), query_start_loc=(0, 3, 8))
+    )
+    with pytest.raises(ValueError, match="one complete query block per request"):
+        pipeline.execute(uneven)
+    with pytest.raises(ValueError, match="target verification metadata"):
+        pipeline.execute(replace(inputs, metadata=replace(metadata, is_spec_verify=True)))
+    assert model.calls == []
+    assert not metadata.use_dflash_proposal_attention
+
+
 def test_dflash2_graph_trims_decoder_blocks_marked_as_chunked_prefill() -> None:
+    metadata_module = import_module("xllm.python_v2.platforms.musa.attention_metadata_view")
+    planned_module = import_module("xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata")
+    cache_module = import_module("xllm.python_v2.platforms.musa.ops.cache")
+
     class GraphDraftModel(_DraftModel):
         def can_execute_graph(self, inputs: ModelInput) -> bool:
-            return True
+            return bool(inputs.metadata.use_dflash_proposal_attention)
 
     def capture(forward: Callable[[], StageOutput]) -> tuple[_CpuCapturedGraph, StageOutput]:
         return _CpuCapturedGraph(), forward()
 
-    pipeline = _pipeline(GraphDraftModel(), capture, graph_capture_sizes=(16,), platform="musa")
+    builder = planned_module.PlannedPagedAttentionMetadataBuilder.from_config(_dflash2_config())
+    builder.bind_kv_caches(
+        [
+            cache_module.LayerCache(
+                key=torch.zeros(4, 4, 1, 4, dtype=torch.bfloat16),
+                value=torch.zeros(4, 4, 1, 4, dtype=torch.bfloat16),
+            )
+        ]
+    )
+    pipeline = _pipeline(
+        GraphDraftModel(), capture, graph_capture_sizes=(16,), platform="musa", decoder_builders=(builder,)
+    )
     inputs = _inputs()
     inputs = replace(
         inputs,
         input_batch=replace(inputs.input_batch, is_prefilling=(True, True)),
-        metadata=SimpleNamespace(is_chunked_prefill=True, use_dflash_proposal_attention=True),
+        metadata=metadata_module.AttentionMetadataView(
+            slot_mapping=torch.arange(8, dtype=torch.int32),
+            block_table=torch.tensor([[0], [1]], dtype=torch.int32),
+            kv_seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+            is_chunked_prefill=True,
+        ),
     )
-    decoded = pipeline.decoder_runner.warmup(inputs)
-    assert decoded.hidden_states.shape == (8, 4)
-    assert decoded.candidates.token_ids.shape == (2, 3, 2)
     pipeline.warmup(inputs)
     output = pipeline.execute(inputs)
     assert output.draft_proposal.token_ids.shape == (2, 3)
     assert pipeline.decoder_runner.execution_mode == "graph"
     assert pipeline.proposal_runner.execution_mode == "graph"
+    assert not inputs.metadata.use_dflash_proposal_attention
 
 
 def _dflash2_config() -> dict[str, object]:

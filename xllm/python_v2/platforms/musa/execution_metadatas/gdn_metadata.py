@@ -44,8 +44,35 @@ class GdnMetadata:
 
 @dataclass(frozen=True, slots=True)
 class GdnSpecVerifyMetadata(GdnMetadata):
-    num_accepted_tokens: torch.Tensor
     query_width: int
+    checkpoint_read_indices: torch.Tensor  # int32 physical rows for MATE recurrence.
+    conv_state_indices: torch.Tensor  # int64 slot IDs for native Conv.
+    conv_num_accepted_tokens: torch.Tensor  # int64 counts for native Conv.
+
+
+def _spec_verify_metadata(
+    caches: Mapping[int, GdnStateCache],
+    read: torch.Tensor,
+    write: torch.Tensor,
+    accepted: torch.Tensor,
+    width: int,
+) -> GdnSpecVerifyMetadata:
+    # Verify validity follows its checkpoint source; prefill uses the upstream warm/cold mask.
+    has_initial = read > 0
+    active = write > 0
+    checkpoint_read = torch.where(active, torch.where(has_initial, read * width + accepted - 1, 0), -1)
+    return GdnSpecVerifyMetadata(
+        state_caches=caches,
+        read_state_indices=read,
+        write_state_indices=write,
+        has_initial_state=has_initial,
+        cu_seqlens=torch.arange(read.numel() + 1, device=read.device, dtype=torch.int32) * width,
+        is_prefill=False,
+        query_width=width,
+        checkpoint_read_indices=checkpoint_read,
+        conv_state_indices=torch.where(active, write, -1).to(torch.int64),
+        conv_num_accepted_tokens=accepted.to(torch.int64),
+    )
 
 
 class GdnMetadataBuilder:
@@ -191,16 +218,7 @@ class GdnMetadataBuilder:
         read, write, accepted = (
             value.to(device=device, dtype=torch.int32).contiguous() for value in (read, write, accepted)
         )
-        return GdnSpecVerifyMetadata(
-            self._caches,
-            read,
-            write,
-            read > 0,
-            torch.arange(rows + 1, device=device, dtype=torch.int32) * width,
-            False,
-            accepted,
-            width,
-        )
+        return _spec_verify_metadata(self._caches, read, write, accepted, width)
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
         current = self.build(input_batch, metadata)
@@ -214,15 +232,8 @@ class GdnMetadataBuilder:
                 raise ValueError("GDN verify graph capacities must contain complete queries")
             requests = rows // current.query_width
             indices = torch.zeros(requests, dtype=torch.int32, device=device)
-            return GdnSpecVerifyMetadata(
-                self._caches,
-                indices,
-                indices.clone(),
-                indices.bool(),
-                torch.arange(requests + 1, dtype=torch.int32, device=device) * current.query_width,
-                False,
-                torch.ones_like(indices),
-                current.query_width,
+            return _spec_verify_metadata(
+                self._caches, indices, indices.clone(), torch.ones_like(indices), current.query_width
             )
         return GdnMetadata(
             self._caches,
@@ -257,7 +268,10 @@ class GdnMetadataBuilder:
             destination.zero_()
             destination[: source.numel()].copy_(source)
         if isinstance(persistent_metadata, GdnSpecVerifyMetadata):
-            persistent_metadata.num_accepted_tokens.fill_(1)
-            persistent_metadata.num_accepted_tokens[: current.num_accepted_tokens.numel()].copy_(
-                current.num_accepted_tokens
-            )
+            for destination, source, padding in (
+                (persistent_metadata.checkpoint_read_indices, current.checkpoint_read_indices, -1),
+                (persistent_metadata.conv_state_indices, current.conv_state_indices, -1),
+                (persistent_metadata.conv_num_accepted_tokens, current.conv_num_accepted_tokens, 1),
+            ):
+                destination.fill_(padding)
+                destination[: source.numel()].copy_(source)

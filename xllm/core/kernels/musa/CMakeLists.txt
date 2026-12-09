@@ -111,6 +111,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
 set(_TORCH_MUSA_KERNEL_SRCS
   attention_decode.cpp
   gdn_decode.cu
+  gdn_gate_projection.cu
   gdn_prefill.cpp
   causal_conv1d.cu
   gdn_conv_prefill.cu

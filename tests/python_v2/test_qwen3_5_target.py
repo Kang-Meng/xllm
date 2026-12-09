@@ -18,6 +18,7 @@ import importlib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -57,6 +58,14 @@ from xllm.python_v2.registry import build_metadata_builders, get_pipeline_regist
 from xllm.python_v2.runtime import initialize_runtime
 
 qwen3_5_attention = importlib.import_module("xllm.python_v2.platforms.npu.ops.attention.fia")
+
+if TYPE_CHECKING:
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+        GdnMetadataBuilder as MusaGdnMetadataBuilder,
+    )
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+        GdnSpecVerifyMetadata as MusaGdnSpecVerifyMetadata,
+    )
 
 
 def _config(**overrides: object) -> dict[str, object]:
@@ -253,6 +262,225 @@ def test_gdn_prefill_fused_convolution_preserves_precision_and_state() -> None:
         if owner < 0:
             torch.testing.assert_close(mixed, torch.zeros_like(mixed), rtol=0, atol=0)
             torch.testing.assert_close(reference_state, initial, rtol=0, atol=0)
+
+
+def test_gdn_gate_projection_keeps_cpu_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.ops.fp8_linear import MusaMixedGDNProjection
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear
+
+    def _unexpected_native(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        raise AssertionError("CPU gates must stay on the original projection")
+
+    monkeypatch.setattr(torch.ops.xllm_ops, "gdn_gate_projection", _unexpected_native, raising=False)
+    ba = ColumnParallelLinear(5120, 48, 2, dtype=torch.bfloat16, device="cpu")
+    with torch.no_grad():
+        ba.weight.normal_(std=0.01)
+    projection = MusaMixedGDNProjection(torch.nn.Identity(), ba)
+    hidden = torch.randn(4, 5120, dtype=torch.bfloat16)
+    _, actual = projection(hidden, verify_query_width=4)
+    torch.testing.assert_close(actual, ba(hidden), rtol=0, atol=0)
+    assert set(projection.state_dict()) == {"ba.weight"}
+
+
+def _musa_verify_builder(
+    width: int, device: torch.device, *, key_heads: int = 1, value_heads: int = 1
+) -> MusaGdnMetadataBuilder:
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+
+    conv_dim = (2 * key_heads + value_heads) * 128
+    builder = GdnMetadataBuilder((0,), conv_dim, value_heads, 128, 128, query_width=width)
+    builder.bind_kv_caches(
+        [
+            LayerCache(
+                conv=torch.zeros(4, width + 2, conv_dim, dtype=torch.bfloat16, device=device),
+                ssm=torch.zeros(4 * width, value_heads, 128, 128, dtype=torch.float32, device=device),
+            )
+        ]
+    )
+    return builder
+
+
+def test_gdn_verify_shared_indices_refresh_padded_graph_capacity() -> None:
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+
+    for width in (4, 8):
+        builder = _musa_verify_builder(width, torch.device("cpu"))
+        batch = _batch(num_tokens=3 * width, query_widths=(width,) * 3)
+        metadata = AttentionMetadataView(
+            slot_mapping=torch.zeros(3 * width, dtype=torch.int32),
+            block_table=None,
+            kv_seq_lens=None,
+            linear_state_read_indices=torch.tensor([1, 0, 2], dtype=torch.int32),
+            linear_state_write_indices=torch.tensor([2, 3, 0], dtype=torch.int32),
+            has_initial_state=torch.tensor([False, True, False]),
+            num_accepted_tokens=torch.tensor([width, 1, 2], dtype=torch.int32),
+            is_spec_verify=True,
+        )
+        current = builder.build(batch, metadata)
+        assert current.has_initial_state.tolist() == [True, False, True]
+        assert current.checkpoint_read_indices.tolist() == [2 * width - 1, 0, -1]
+        assert current.checkpoint_read_indices.dtype == torch.int32
+        assert current.conv_state_indices.tolist() == [2, 3, -1]
+        assert current.conv_num_accepted_tokens.tolist() == [width, 1, 2]
+        assert current.conv_state_indices.dtype == current.conv_num_accepted_tokens.dtype == torch.int64
+
+        persistent = builder.allocate_persistent(batch, metadata)
+        buffers = (
+            persistent.checkpoint_read_indices,
+            persistent.conv_state_indices,
+            persistent.conv_num_accepted_tokens,
+        )
+        pointers = tuple(value.data_ptr() for value in buffers)
+        builder.update_persistent(persistent, batch, metadata)
+        for actual, expected in zip(
+            buffers,
+            (current.checkpoint_read_indices, current.conv_state_indices, current.conv_num_accepted_tokens),
+            strict=True,
+        ):
+            torch.testing.assert_close(actual, expected)
+
+        smaller = _batch(num_tokens=width, query_widths=(width,), capacity=3 * width)
+        metadata = replace(
+            metadata,
+            linear_state_read_indices=torch.tensor([2], dtype=torch.int32),
+            linear_state_write_indices=torch.tensor([1], dtype=torch.int32),
+            num_accepted_tokens=torch.tensor([2], dtype=torch.int32),
+        )
+        builder.update_persistent(persistent, smaller, metadata)
+        assert persistent.checkpoint_read_indices.tolist() == [2 * width + 1, -1, -1]
+        assert persistent.conv_state_indices.tolist() == [1, -1, -1]
+        assert persistent.conv_num_accepted_tokens.tolist() == [2, 1, 1]
+        assert tuple(value.data_ptr() for value in buffers) == pointers
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+@pytest.mark.parametrize("width", (4, 8))
+def test_gdn_verify_shared_indices_replay_changed_acceptance_and_slots(width: int) -> None:
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
+
+    torch.manual_seed(42)
+    device = torch.device("musa")
+    cfg = SimpleNamespace(**_config(linear_num_key_heads=8, linear_num_value_heads=24, weight_quant_method=""))
+    layer = Qwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
+    with torch.no_grad():
+        layer.conv1d_weight.normal_(std=0.1)
+        layer.dt_bias.zero_()
+        layer.A_log.zero_()
+    builder = _musa_verify_builder(width, device, key_heads=8, value_heads=24)
+    batch = _batch(num_tokens=4 * width, query_widths=(width,) * 4)
+    batch = replace(batch, input_ids=batch.input_ids.to(device), positions=batch.positions.to(device))
+    metadata = AttentionMetadataView(
+        slot_mapping=torch.zeros(4 * width, dtype=torch.int32, device=device),
+        block_table=None,
+        kv_seq_lens=None,
+        linear_state_read_indices=torch.tensor([1, 2, 0, 0], dtype=torch.int32, device=device),
+        linear_state_write_indices=torch.tensor([2, 1, 0, 0], dtype=torch.int32, device=device),
+        num_accepted_tokens=torch.tensor([1, width, 1, 1], dtype=torch.int32, device=device),
+        is_spec_verify=True,
+    )
+    persistent = builder.allocate_persistent(batch, metadata)
+    builder.update_persistent(persistent, batch, metadata)
+    cache = persistent.state_caches[0]
+    initial_conv, initial_ssm = torch.randn_like(cache.conv_state), torch.randn_like(cache.ssm_state)
+    qkv = torch.randn(4, width, layer.conv_dim, dtype=torch.bfloat16, device=device) * 0.1
+    a = torch.zeros(4, width, layer.num_v_heads, dtype=torch.bfloat16, device=device)
+    b = torch.zeros_like(a)
+
+    def run(indices: MusaGdnSpecVerifyMetadata) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cache.conv_state.copy_(initial_conv)
+        cache.ssm_state.copy_(initial_ssm)
+        output = layer._spec_verify(qkv, a, b, indices, cache)
+        return output, cache.conv_state.clone(), cache.ssm_state.clone()
+
+    with torch.no_grad():
+        expected = run(builder.build(batch, metadata))
+        run(persistent)
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            actual = run(persistent)
+        graph.replay()
+        for value, baseline in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, baseline, rtol=0, atol=0)
+        metadata.linear_state_read_indices.copy_(torch.tensor([2, 0, 0, 0], dtype=torch.int32, device=device))
+        metadata.linear_state_write_indices.copy_(torch.tensor([3, 1, 0, 0], dtype=torch.int32, device=device))
+        metadata.num_accepted_tokens.copy_(torch.tensor([width - 1, 1, 1, 1], dtype=torch.int32, device=device))
+        qkv.add_(0.125)
+        builder.update_persistent(persistent, batch, metadata)
+        expected = run(builder.build(batch, metadata))
+        graph.replay()
+        for value, baseline in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, baseline, rtol=0, atol=0)
+        torch.testing.assert_close(actual[1][0], initial_conv[0], rtol=0, atol=0)
+        torch.testing.assert_close(actual[2][:width], initial_ssm[:width], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+def test_gdn_gate_projection_selects_only_qualified_verify_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.ops.fp8_linear import MusaMixedGDNProjection
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+
+    class _Qkv(torch.nn.Module):
+        def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+            return hidden
+
+        def forward_quantized(self, quantized: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+            return quantized
+
+    device = torch.device("musa", 0)
+    calls: list[tuple[int, int]] = []
+    for tp, columns in ((2, 48), (4, 24)):
+        ba = ColumnParallelLinear(5120, columns, tp, dtype=torch.bfloat16, device=device)
+        with torch.no_grad():
+            ba.weight.normal_(std=0.01)
+            ba.weight.data = prepare_column_parallel_weight(ba.weight.data)
+        projection = MusaMixedGDNProjection(_Qkv(), ba)
+
+        def _native(value: torch.Tensor, weight: torch.Tensor, gate: ColumnParallelLinear = ba) -> torch.Tensor:
+            assert weight.is_contiguous()
+            torch.testing.assert_close(weight, gate.weight, rtol=0, atol=0)
+            calls.append((weight.shape[0], value.shape[0]))
+            return gate(value)
+
+        monkeypatch.setattr(torch.ops.xllm_ops, "gdn_gate_projection", _native)
+        for width, rows in ((1, 4), (2, 4), (4, 65), (4, 128), (4, 4), (8, 64)):
+            hidden = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device)
+            _, actual = projection(hidden, verify_query_width=width)
+            torch.testing.assert_close(actual, ba(hidden), rtol=0, atol=0)
+        hidden = torch.randn(4, 10240, dtype=torch.bfloat16, device=device)[:, ::2]
+        projection(hidden, verify_query_width=4)
+        hidden = hidden.contiguous()
+        _, actual = projection.forward_quantized(hidden, hidden, torch.ones(1, device=device), verify_query_width=4)
+        torch.testing.assert_close(actual, ba(hidden), rtol=0, atol=0)
+        assert set(projection.state_dict()) == {"ba.weight"}
+    assert calls == [(48, 4), (48, 64), (48, 4), (24, 4), (24, 4)]
+
+
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")
+def test_gdn_gate_projection_matches_oracle_and_replays_on_current_stream() -> None:
+    torch.manual_seed(1207)
+    device = torch.device("musa", 0)
+    stream = torch.musa.Stream(device=device)
+    for columns, rows in ((48, 4), (48, 64), (24, 128)):
+        hidden = torch.randn(rows, 5120, dtype=torch.bfloat16, device=device) * 0.3
+        weight = torch.randn(columns, 5120, dtype=torch.bfloat16, device=device) * 0.03
+        stream.wait_stream(torch.musa.current_stream(device))
+        with torch.musa.stream(stream):
+            torch.ops.xllm_ops.gdn_gate_projection(hidden, weight)
+            graph = torch.musa.MUSAGraph()
+            with torch.musa.graph(graph, stream=stream):
+                actual = torch.ops.xllm_ops.gdn_gate_projection(hidden, weight)
+            hidden.neg_()
+            graph.replay()
+        stream.synchronize()
+        oracle = (hidden.cpu().double() @ weight.cpu().double().t()).to(torch.bfloat16)
+        # BF16 rounding at a tie may differ by one ULP from the FP64 oracle.
+        torch.testing.assert_close(actual.cpu(), oracle, rtol=0.008, atol=1e-5)
+        with torch.musa.stream(stream):
+            eager = torch.ops.xllm_ops.gdn_gate_projection(hidden, weight)
+        stream.synchronize()
+        torch.testing.assert_close(actual, eager, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="MUSA device required")

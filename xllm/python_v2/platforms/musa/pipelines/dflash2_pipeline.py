@@ -35,6 +35,7 @@ from xllm.python_v2.model_executor.model_output import (
     StageOutput,
 )
 from xllm.python_v2.model_executor.runner import RunnerBackendFactory, RunnerConfig
+from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.execution_metadatas.dflash2_candidate_metadata import (
     DFlash2CandidateMetadata,
     DFlash2CandidateMetadataBuilder,
@@ -212,11 +213,6 @@ class DFlash2ExecutionPipeline(ExecutionPipeline):
             graph_capture_sizes=proposal_capture_sizes,
         )
 
-    def validate_graph_capture(self) -> None:
-        # Speculative decoders may intentionally stay eager; the greedy proposal
-        # stage must cover every configured capture bucket.
-        self.proposal_runner.validate_graph_capture()
-
     def execute(self, inputs: ModelInput) -> StageOutput:
         return self._run_chain(inputs, self.decoder_runner.execute, self.proposal_runner.execute)
 
@@ -230,6 +226,8 @@ class DFlash2ExecutionPipeline(ExecutionPipeline):
         run_proposal: Callable[[ModelInput], StageOutput],
     ) -> StageOutput:
         has_proposal = self._validate_inputs(inputs)
+        if isinstance(inputs.metadata, AttentionMetadataView):
+            inputs = replace(inputs, metadata=replace(inputs.metadata, use_dflash_proposal_attention=True))
         output = run_decoder(inputs)
         if not isinstance(output, DraftDecoderOutput):
             raise TypeError("DFlash2 decoder must return hidden states and optional candidates")
@@ -240,14 +238,19 @@ class DFlash2ExecutionPipeline(ExecutionPipeline):
         return run_proposal(self._prepare_proposal_inputs(inputs, output.candidates))
 
     def _validate_inputs(self, inputs: ModelInput) -> bool:
-        sampling = inputs.input_batch.sampling
+        batch = inputs.input_batch
+        sampling = batch.sampling
         has_proposal = sampling is not None
         if has_proposal and not sampling.is_unconstrained_greedy:
             raise ValueError("DFlash2 draft sampling supports only unconstrained greedy")
         if has_proposal and sampling.return_draft_logits:
             raise ValueError("DFlash2 draft sampling does not support draft logits")
-        if inputs.input_ids.numel() % self._query_width:
-            raise ValueError("DFlash2 input must contain complete query blocks")
+        if inputs.input_ids.numel() % self._query_width or (
+            not batch.is_dummy and batch.num_scheduled_tokens != (self._query_width,) * batch.num_reqs
+        ):
+            raise ValueError("DFlash2 draft input requires one complete query block per request")
+        if getattr(inputs.metadata, "is_spec_verify", False):
+            raise ValueError("DFlash2 draft input cannot use target verification metadata")
         return has_proposal
 
     def _prepare_proposal_inputs(self, inputs: ModelInput, candidates: DraftCandidates) -> ModelInput:

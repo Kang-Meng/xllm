@@ -137,9 +137,8 @@ def gated_delta_rule_spec_verify(
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
     state: torch.Tensor,
-    read_indices: torch.Tensor,
+    checkpoint_read_indices: torch.Tensor,
     write_indices: torch.Tensor,
-    num_accepted_tokens: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
     from mate.gdn_kernels.tilelang.gdn_mtp import run_gated_delta_rule_mtp_vk_fp32
@@ -153,12 +152,6 @@ def gated_delta_rule_spec_verify(
     q, k, v = mixed_qkv.split((key_features, key_features, value_heads * value_dim), dim=-1)
     intermediate = torch.empty((requests, width, *state.shape[1:]), dtype=state.dtype, device=state.device)
     output = torch.empty((requests, width, value_heads, value_dim), dtype=mixed_qkv.dtype, device=state.device)
-    # Read accepted checkpoints before publishing any of this step's candidates.
-    accepted_indices = torch.where(
-        write_indices > 0,
-        torch.where(read_indices > 0, read_indices * width + num_accepted_tokens - 1, 0),
-        -1,
-    )
     run_gated_delta_rule_mtp_vk_fp32(
         q.reshape(requests, width, key_heads, key_dim),
         k.reshape(requests, width, key_heads, key_dim),
@@ -168,7 +161,7 @@ def gated_delta_rule_spec_verify(
         a,
         dt_bias,
         b,
-        state_indices=accepted_indices.to(torch.int32).contiguous(),
+        state_indices=checkpoint_read_indices,
         output=output,
         intermediate_states_buffer=intermediate,
         scale=scale,

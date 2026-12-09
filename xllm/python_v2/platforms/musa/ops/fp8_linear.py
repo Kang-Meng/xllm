@@ -23,6 +23,10 @@ from xllm.python_v2.platforms.musa.ops.distributed import communication as distr
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import fp8_linear, fp8_linear_quantized
 
+_GDN_GATE_PROJECTION_WEIGHT_SHAPES = ((2, (48, 5120)), (4, (24, 5120)))
+# Model/performance acceptance limit; the native kernel supports 128 rows.
+_GDN_GATE_PROJECTION_MAX_ACCEPTED_ROWS = 64
+
 
 def reserve_fp8_weight_storage(module: ColumnParallelLinear | RowParallelLinear) -> None:
     """Replace an unloaded projection's storage, avoiding a full BF16 model allocation."""
@@ -136,11 +140,41 @@ class MusaMixedGDNProjection(nn.Module):
         super().__init__()
         self.qkv_z = qkv_z
         self.ba = ba
+        weight = ba.weight
+        supported = (
+            weight.device.type == "musa"
+            and weight.dtype == torch.bfloat16
+            and (ba.tp_size, tuple(weight.shape)) in _GDN_GATE_PROJECTION_WEIGHT_SHAPES
+            and ba.bias is None
+            and not ba.gather_output
+        )
+        self.register_buffer("_gate_weight", weight.detach().contiguous() if supported else None, persistent=False)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.qkv_z(x), self.ba(x)
+    def forward(self, x: torch.Tensor, *, verify_query_width: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.qkv_z(x), self._forward_ba(x, verify_query_width)
 
     def forward_quantized(
-        self, hidden: torch.Tensor, quantized: torch.Tensor, scales: torch.Tensor
+        self,
+        hidden: torch.Tensor,
+        quantized: torch.Tensor,
+        scales: torch.Tensor,
+        *,
+        verify_query_width: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.qkv_z.forward_quantized(quantized, scales), self.ba(hidden)
+        return self.qkv_z.forward_quantized(quantized, scales), self._forward_ba(hidden, verify_query_width)
+
+    def _forward_ba(self, hidden: torch.Tensor, verify_query_width: int) -> torch.Tensor:
+        weight = self._gate_weight
+        if (
+            weight is not None
+            # TP4 DFlash2 width 8 has not passed reference model acceptance.
+            and (verify_query_width == 4 or (verify_query_width == 8 and self.ba.tp_size == 2))
+            and hidden.ndim == 2
+            and 1 <= hidden.shape[0] <= _GDN_GATE_PROJECTION_MAX_ACCEPTED_ROWS
+            and hidden.shape[1] == weight.shape[1]
+            and hidden.dtype == weight.dtype
+            and hidden.device == weight.device
+            and hidden.is_contiguous()
+        ):
+            return torch.ops.xllm_ops.gdn_gate_projection(hidden, weight)
+        return self.ba(hidden)

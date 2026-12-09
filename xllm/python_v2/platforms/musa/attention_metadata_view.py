@@ -58,7 +58,7 @@ class AttentionMetadataView:
     is_prefill: bool = False
     is_chunked_prefill: bool = False
     is_spec_verify: bool = False
-    use_dflash_proposal_attention: bool = False
+    use_dflash_proposal_attention: bool = False  # Draft-block attention semantics, also required for graph eligibility.
     q_cu_seq_lens_host_values: tuple[int, ...] | None = None
     kv_seq_lens_host_values: tuple[int, ...] | None = None
     slot_mapping_host_values: tuple[int, ...] | None = None
