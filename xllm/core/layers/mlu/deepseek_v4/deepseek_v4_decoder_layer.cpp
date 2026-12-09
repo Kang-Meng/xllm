@@ -229,12 +229,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
                                          cp_context->cp_group);
   } else {
     std::optional<torch::Tensor> ids = route_input_ids(ffn_input, input_ids);
-    FusedMoEImpl::RouteInfo route_info =
-        sparse_moe_->prep_route(ffn_input, ids);
-    ffn_output = sparse_moe_->forward_selected(ffn_input,
-                                               route_info.reduce_weight,
-                                               route_info.expert_id,
-                                               input_params);
+    ffn_output = sparse_moe_->forward(ffn_input, input_params, ids);
   }
   if (mhc_plan.defer_post) {
     pending_mhc->emplace(

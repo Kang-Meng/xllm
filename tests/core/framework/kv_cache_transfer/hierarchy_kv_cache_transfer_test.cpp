@@ -118,12 +118,15 @@ TEST_P(CompressedKVHostTransferTest, LogicalRequestRestoresAllPhysicalGroups) {
       .host_block_counts({{BlockType::KV, 16}, {BlockType::SWA, 16}})
       .layers_wise_copy_batchs(1);
   std::unique_ptr<Stream> compute_stream = device.current_stream();
+  const auto tensor_layout = make_single_rank_layout(
+      model_args, cache_shape, create_options.block_size());
   HierarchyKVCacheTransfer transfer(transfer_options,
                                     device.unwrap(),
                                     compute_stream.get(),
                                     &caches,
                                     cache_shape,
-                                    create_options);
+                                    create_options,
+                                    tensor_layout);
   ASSERT_TRUE(transfer.supports_block_type(BlockType::KV));
   ASSERT_TRUE(transfer.supports_block_type(
       HierarchyKVCacheTransfer::CacheRole::TARGET, BlockType::KV));
@@ -414,6 +417,8 @@ TEST_P(V41HierarchyTransferTest, TokenSourceLayersRoundTripAllRoles) {
                 std::chrono::steady_clock::now().time_since_epoch().count()));
   }
   std::unique_ptr<Stream> compute_stream = device.current_stream();
+  const auto tensor_layout =
+      make_single_rank_layout(args, shape, options.block_size());
   auto make_transfer = [&]() {
     HierarchyKVCacheTransfer::Options instance_options = transfer_options;
     instance_options.host_cache_token_stripe_by_rank({0})
@@ -423,7 +428,8 @@ TEST_P(V41HierarchyTransferTest, TokenSourceLayersRoundTripAllRoles) {
                                                       compute_stream.get(),
                                                       &caches,
                                                       shape,
-                                                      options);
+                                                      options,
+                                                      tensor_layout);
   };
   auto transfer = make_transfer();
   ASSERT_TRUE(transfer->supports_block_type(BlockType::KV));
@@ -559,9 +565,8 @@ TEST_P(V41HierarchyTransferTest,
         }
         auto transfer = std::make_unique<HierarchyKVCacheTransfer>(
             role_options, device.unwrap());
-        CacheTensorLayoutContext grouped_layout;
-        grouped_layout.block_token_capacity = 128;
-        apply_cache_shape_layout(shape, &grouped_layout);
+        const auto grouped_layout =
+            make_single_rank_layout(args, shape, target_options.block_size());
         HierarchyKVCacheTransfer::CacheRegistration registration;
         registration.role = HierarchyKVCacheTransfer::CacheRole::DRAFT;
         registration.device_kv_caches = &draft_caches;

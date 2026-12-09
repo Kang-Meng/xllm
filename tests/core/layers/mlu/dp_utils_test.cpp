@@ -321,47 +321,17 @@ TEST(DpUtilsTest, GatherGlobalTokensHandlesEqualDpTokens) {
                             torch::tensor({{204.0f}, {205.0f}, {206.0f}}));
 }
 
-TEST(DpUtilsTest, GatherSelectedMoeInputsReturnsOriginalTensorsWhenNotNeeded) {
+TEST(DpUtilsTest, IdleMoeRankPreservesPeerRowsPerToken) {
   std::unique_ptr<xllm::ProcessGroup> dp_group;
   ParallelArgs args = make_selected_moe_args(
-      dp_group, /*dp_rank=*/0, /*dp_size=*/1, /*ep_size=*/2);
-  torch::Tensor hidden = torch::arange(6, torch::kFloat32).reshape({3, 2});
-  torch::Tensor weights = torch::arange(6, torch::kFloat16).reshape({3, 2});
-  torch::Tensor ids = torch::arange(6, torch::kLong).reshape({3, 2});
+      dp_group, /*dp_rank=*/0, /*dp_size=*/2, /*ep_size=*/2);
+  ModelInputParams input;
+  input.parallel.dp_global_token_nums = {0, 3};
 
-  SelectedMoeInputs inputs =
-      gather_selected_moe_inputs(hidden, weights, ids, {}, args);
-
-  EXPECT_FALSE(inputs.need_slice);
-  EXPECT_TRUE(torch::equal(inputs.hidden_states, hidden));
-  EXPECT_TRUE(torch::equal(inputs.topk_weights, weights));
-  EXPECT_TRUE(torch::equal(inputs.topk_ids, ids));
-  EXPECT_EQ(inputs.topk_weights.dtype(), torch::kFloat16);
-  EXPECT_EQ(inputs.topk_ids.dtype(), torch::kLong);
-}
-
-TEST(DpUtilsTest, GatherSelectedMoeInputsGathersEachSelectedTensor) {
-  std::unique_ptr<xllm::ProcessGroup> dp_group;
-  ParallelArgs args = make_selected_moe_args(
-      dp_group, /*dp_rank=*/1, /*dp_size=*/2, /*ep_size=*/2);
-  torch::Tensor hidden = torch::tensor({{10.0f}, {11.0f}});
-  torch::Tensor weights =
-      torch::tensor({{0.1f, 0.2f}, {0.3f, 0.4f}}, torch::kFloat16);
-  torch::Tensor ids = torch::tensor({{1, 2}, {3, 4}}, torch::kLong);
-
-  SelectedMoeInputs inputs =
-      gather_selected_moe_inputs(hidden, weights, ids, {2, 2}, args);
-
-  EXPECT_TRUE(inputs.need_slice);
-  EXPECT_EQ(inputs.hidden_states.size(0), 4);
-  EXPECT_EQ(inputs.topk_weights.size(0), 4);
-  EXPECT_EQ(inputs.topk_ids.size(0), 4);
-  EXPECT_EQ(inputs.topk_weights.dtype(), torch::kFloat16);
-  EXPECT_EQ(inputs.topk_ids.dtype(), torch::kLong);
-  EXPECT_TRUE(torch::equal(inputs.hidden_states, torch::cat({hidden, hidden})));
-  EXPECT_TRUE(
-      torch::equal(inputs.topk_weights, torch::cat({weights, weights})));
-  EXPECT_TRUE(torch::equal(inputs.topk_ids, torch::cat({ids, ids})));
+  EXPECT_EQ(moe_dp_row_counts(torch::empty({1, 0, 8}), input, args),
+            std::vector<int32_t>({0, 3}));
+  EXPECT_EQ(moe_dp_row_counts(torch::empty({0, 2, 8}), input, args),
+            std::vector<int32_t>({0, 6}));
 }
 
 TEST(DpUtilsTest, SliceSelectedMoeOutputDoesNotNormalizeZeroRows) {
@@ -380,29 +350,6 @@ TEST(DpUtilsTest, SliceSelectedMoeOutputDoesNotNormalizeZeroRows) {
 
   test::verify_tensor_close(strict_zero, strict_output.slice(0, 2, 5));
   test::verify_tensor_close(normalized_zero, normalized_output.slice(0, 3, 6));
-}
-
-TEST(DpUtilsTest, GatherSelectedMoeInputsRejectsEmptyTokenNumsWhenRequired) {
-  std::unique_ptr<xllm::ProcessGroup> dp_group;
-  ParallelArgs args = make_selected_moe_args(
-      dp_group, /*dp_rank=*/0, /*dp_size=*/2, /*ep_size=*/2);
-  torch::Tensor hidden = torch::zeros({1, 2}, torch::kFloat32);
-  torch::Tensor weights = torch::zeros({1, 2}, torch::kFloat32);
-  torch::Tensor ids = torch::zeros({1, 2}, torch::kLong);
-
-  EXPECT_DEATH(gather_selected_moe_inputs(hidden, weights, ids, {}, args),
-               "must be less than dp_token_nums size");
-}
-
-TEST(DpUtilsTest, GatherSelectedMoeInputsRejectsMissingDpGroupWhenRequired) {
-  ParallelArgs args(/*rank=*/0, /*world_size=*/2, /*dp_size=*/2, nullptr);
-  args.ep_size_ = 2;
-  torch::Tensor hidden = torch::zeros({1, 2}, torch::kFloat32);
-  torch::Tensor weights = torch::zeros({1, 2}, torch::kFloat32);
-  torch::Tensor ids = torch::zeros({1, 2}, torch::kLong);
-
-  EXPECT_DEATH(gather_selected_moe_inputs(hidden, weights, ids, {1, 1}, args),
-               "dp_local_process_group_ is not initialized");
 }
 
 TEST(DpUtilsTest, SliceSelectedMoeOutputRejectsMissingRankTokenNum) {

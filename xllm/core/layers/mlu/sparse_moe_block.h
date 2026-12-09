@@ -72,22 +72,15 @@ class SparseMoEBlockImpl final : public torch::nn::Module {
                            ProcessGroup* cp_group);
 
  private:
-  bool use_decode_all2all(const ModelInputParams& input) const;
   // DP>1 sequence-parallel EP: each rank routes a unique token shard, one EP
   // AllGather carries tokens and routes, ReduceScatter returns the shard and a
   // TP AllGather restores the DP-local rows.
   bool use_dp_shard(const ModelInputParams& input_params) const;
-  torch::Tensor forward_dp_shard(const torch::Tensor& hidden_rows,
+  torch::Tensor forward_dp_shard(const torch::Tensor& hidden_states,
                                  const ModelInputParams& input_params,
                                  const std::optional<torch::Tensor>& input_ids);
   bool need_gather() const;
   ProcessGroup* routed_pg() const;
-  FusedMoEImpl::RouteInfo make_route(const torch::Tensor& topk_weights,
-                                     const torch::Tensor& topk_ids,
-                                     int64_t hidden_rows) const;
-  std::vector<int32_t> get_row_dp_tokens(
-      int64_t hidden_rows,
-      const ModelInputParams& input_params) const;
 
   ParallelArgs parallel_args_;
   bool use_hash_ = false;

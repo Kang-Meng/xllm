@@ -24,6 +24,7 @@ limitations under the License.
 #include "framework/parallel_state/parallel_state.h"
 #include "fused_moe.h"
 #include "kernels/ops_api.h"
+#include "layers/common/dp_utils.h"
 #include "util/tensor_helper.h"
 
 namespace xllm {
@@ -139,7 +140,7 @@ torch::Tensor FusedMoEImpl::forward_gathered_experts(
   }
   CHECK_LE(total_rows, std::numeric_limits<int32_t>::max());
   if (use_a8_quant_) {
-    CHECK(cp_input_quantization_ready_)
+    CHECK(input_smooth_checked_)
         << "INT8 CP AllGather input smooth must be validated during weight "
            "loading";
   }
@@ -148,8 +149,7 @@ torch::Tensor FusedMoEImpl::forward_gathered_experts(
   }
 
   // Preserve other supported input dtypes on the unquantized transport path.
-  const bool use_int8_gather =
-      cp_int8_gather_ && hidden_states.scalar_type() == torch::kBFloat16;
+  const bool use_int8_gather = shared_input_smooth_;
 
   // Pack routing metadata into one collective. Reinterpret IDs to preserve
   // every INT32 bit; the collective performs no floating-point arithmetic.
@@ -166,17 +166,8 @@ torch::Tensor FusedMoEImpl::forward_gathered_experts(
         .slice(1, topk_, 2 * topk_)
         .copy_(route.expert_id);
     if (use_int8_gather) {
-      kernel::ScaledQuantizeParams quantize_params;
-      quantize_params.x = local_hidden;
-      if (input_smooth_.defined()) {
-        quantize_params.smooth = input_smooth_.select(0, 0);
-      }
-      quantize_params.act_mode = "none";
-      quantize_params.active_coef = 1.0;
-      quantize_params.is_gated = false;
-      quantize_params.quant_type = torch::kChar;
-      quantize_params.output_scale = metadata.select(1, 2 * topk_);
-      gathered_input = std::get<0>(kernel::scaled_quantize(quantize_params));
+      gathered_input = std::get<0>(quantize_rows(
+          local_hidden, std::nullopt, metadata.select(1, 2 * topk_)));
     }
   } else if (use_int8_gather) {
     gathered_input = torch::empty({0, hidden_size_},
@@ -234,7 +225,8 @@ torch::Tensor FusedMoEImpl::forward_gathered_experts(
 
 void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
                                         const torch::Tensor& hidden_states,
-                                        torch::Tensor& shared_expert_output) {
+                                        const std::vector<int32_t>& dp_rows) {
+  torch::Tensor shared_expert_output;
   // Communication Step 3: AllReduce for non-all2all communication
   // shared experts can be parallelized with the final communication step
   // during moe computation.
@@ -251,19 +243,23 @@ void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
     }
   }
 
-  if (n_shared_experts_ > 0) {
+  if (n_shared_experts_ > 0 && hidden_states.numel() > 0) {
     shared_stream_->wait_stream(*current_stream);
     torch::StreamGuard stream_guard = shared_stream_->set_stream_guard();
     // for non all2all, we compute the shared experts parallelized with the
     // final communication step
-    shared_expert_output = shared_experts_(hidden_states);
+    shared_expert_output = forward_shared(hidden_states);
     shared_expert_output =
         shared_expert_output.reshape({-1, shared_expert_output.size(-1)});
   }
 
   // join for parallelization
   current_stream->wait_stream(*routed_stream_);
-  if (n_shared_experts_ > 0) {
+  if (!dp_rows.empty()) {
+    final_hidden_states = slice_selected_moe_output(
+        std::move(final_hidden_states), dp_rows, parallel_args_);
+  }
+  if (shared_expert_output.defined()) {
     current_stream->wait_stream(*shared_stream_);
     final_hidden_states += shared_expert_output;
   }
@@ -327,8 +323,15 @@ torch::Tensor FusedMoEImpl::forward_experts_base(
                               route_info,
                               input_ids);
 
-  torch::Tensor final_hidden_states =
-      forward_routed_experts_base(hidden_states_2d, route, hidden_states_dtype);
+  torch::Tensor final_hidden_states;
+  if (shared_input_smooth_) {
+    auto [values, scales] = quantize_rows(hidden_states_2d);
+    final_hidden_states =
+        forward_routed_experts_base(values, route, hidden_states_dtype, scales);
+  } else {
+    final_hidden_states = forward_routed_experts_base(
+        hidden_states_2d, route, hidden_states_dtype);
+  }
 
   // reshape the final hidden states to the original shape
   final_hidden_states = final_hidden_states.reshape(hidden_states_shape);
@@ -337,9 +340,7 @@ torch::Tensor FusedMoEImpl::forward_experts_base(
     return final_hidden_states;
   }
 
-  torch::Tensor shared_expert_output;
-  final_comm_allreduce(
-      final_hidden_states, hidden_states, shared_expert_output);
+  final_comm_allreduce(final_hidden_states, hidden_states);
 
   return final_hidden_states;
 }

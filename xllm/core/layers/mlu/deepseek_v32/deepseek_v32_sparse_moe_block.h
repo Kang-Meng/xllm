@@ -94,16 +94,26 @@ class DeepseekV32SparseMoEBlockImpl : public torch::nn::Module {
   torch::Tensor merge_out(torch::Tensor x,
                           const PrepOut& prep,
                           const ModelInputParams& input_params) const;
-  bool has_shared() const;
-
-  ForwardResult forward(torch::Tensor x,
-                        bool enable_moe_all2all,
-                        const CommFns& comm_fns);
+  ForwardResult forward_prepared(const PrepOut& prep,
+                                 const ModelInputParams& params,
+                                 const CommFns& comm_fns);
+  ForwardResult forward(
+      torch::Tensor x,
+      const CommFns& comm_fns,
+      const std::optional<FusedMoEImpl::RouteInfo>& route = std::nullopt);
   ForwardResult forward_cp(torch::Tensor x,
                            const v32_cp::DeepseekV32CPContext& cp_ctx,
-                           const CommFns& comm_fns);
+                           const CommFns& comm_fns,
+                           const ModelInputParams& params);
 
  private:
+  torch::Tensor valid_tp_rows(const PrepOut& prep) const;
+  FusedMoEImpl::RouteInfo route_input(const PrepOut& prep,
+                                      const ModelInputParams& input_params);
+  torch::Tensor forward_quantized_dp(const PrepOut& prep,
+                                     const ModelInputParams& params,
+                                     const FusedMoEImpl::RouteInfo& route);
+  torch::Tensor forward_decode(const PrepOut& prep);
   std::pair<torch::Tensor, PaddingInfo> shard_attn_out(
       torch::Tensor x,
       const torch::Tensor& residual,

@@ -16,6 +16,7 @@ limitations under the License.
 #include "dp_utils.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 
 #include "framework/parallel_state/parallel_state.h"
@@ -176,6 +177,51 @@ torch::Tensor unpad_tokens(torch::Tensor x, const PaddingInfo& pad_info) {
   return x.slice(0, 0, pad_info.original_tokens);
 }
 
+std::vector<int32_t> moe_dp_row_counts(const torch::Tensor& hidden_states,
+                                       const ModelInputParams& input,
+                                       const ParallelArgs& args) {
+  const auto& counts = input.parallel.dp_global_token_nums;
+  const auto* dp = args.dp_local_process_group_;
+  CHECK(dp != nullptr) << "dp_local_process_group_ is not initialized";
+  CHECK(!counts.empty()) << "dp_global_token_nums is empty";
+  CHECK_EQ(counts.size(), args.dp_size());
+  CHECK_EQ(dp->world_size(), args.dp_size());
+  CHECK_GE(dp->rank(), 0);
+  CHECK_LT(dp->rank(), counts.size());
+  CHECK_GE(hidden_states.dim(), 2);
+  const int64_t hidden_size = hidden_states.size(-1);
+  CHECK_GT(hidden_size, 0);
+  const int64_t local_rows = hidden_states.numel() / hidden_size;
+  const int32_t local_tokens = counts[dp->rank()];
+  CHECK_GE(local_tokens, 0);
+  int64_t rows_per_token = 1;
+  if (local_tokens > 0) {
+    CHECK_GT(local_rows, 0);
+    CHECK_EQ(local_rows % local_tokens, 0)
+        << "Expert rows must be divisible by the local DP token count";
+    rows_per_token = local_rows / local_tokens;
+  } else {
+    CHECK_EQ(local_rows, 0) << "Idle DP rank must have no expert rows";
+    // An idle rank retains its per-token expansion after the empty token axis.
+    for (int64_t dim = hidden_states.dim() - 2; hidden_states.size(dim) > 0;
+         --dim) {
+      const int64_t extent = hidden_states.size(dim);
+      CHECK_LE(rows_per_token, std::numeric_limits<int32_t>::max() / extent);
+      rows_per_token *= extent;
+    }
+  }
+  std::vector<int32_t> rows;
+  rows.reserve(counts.size());
+  for (const int32_t count : counts) {
+    CHECK_GE(count, 0);
+    if (count > 0) {
+      CHECK_LE(rows_per_token, std::numeric_limits<int32_t>::max() / count);
+    }
+    rows.emplace_back(static_cast<int32_t>(count * rows_per_token));
+  }
+  return rows;
+}
+
 bool need_dp_moe_gather(const ParallelArgs& args, bool enable_moe_all2all) {
   return args.dp_size() > 1 && args.ep_size() > 1 && !enable_moe_all2all;
 }
@@ -194,35 +240,6 @@ torch::Tensor gather_dp_tokens(const torch::Tensor& input,
   return parallel_state::gather(input,
                                 args.dp_local_process_group_,
                                 params.parallel.dp_global_token_nums);
-}
-
-SelectedMoeInputs gather_selected_moe_inputs(
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& topk_weights,
-    const torch::Tensor& topk_ids,
-    const std::vector<int32_t>& dp_token_nums,
-    const ParallelArgs& args) {
-  if (!need_selected_moe_dp_gather(args)) {
-    return {hidden_states, topk_weights, topk_ids, false};
-  }
-
-  CHECK(args.dp_local_process_group_ != nullptr)
-      << "dp_local_process_group_ is not initialized";
-  const int64_t rank = args.dp_local_process_group_->rank();
-  CHECK_LT(rank, static_cast<int64_t>(dp_token_nums.size()))
-      << "rank " << rank << " must be less than dp_token_nums size "
-      << dp_token_nums.size();
-  CHECK_EQ(hidden_states.size(0), static_cast<int64_t>(dp_token_nums[rank]))
-      << "selected MoE local rows " << hidden_states.size(0)
-      << " must match dp_token_nums[" << rank << "] " << dp_token_nums[rank];
-
-  return {parallel_state::gather(
-              hidden_states, args.dp_local_process_group_, dp_token_nums),
-          parallel_state::gather(
-              topk_weights, args.dp_local_process_group_, dp_token_nums),
-          parallel_state::gather(
-              topk_ids, args.dp_local_process_group_, dp_token_nums),
-          true};
 }
 
 torch::Tensor slice_selected_moe_output(

@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "framework/parallel_state/parallel_state.h"
 #include "framework/state_dict/utils.h"
 #include "layers/common/moe_weight_loader_helper.h"
 
@@ -189,43 +188,13 @@ void Qwen3_5FusedMoEImpl::load_state_dict(const StateDict& state_dict) {
   }
   gate_->load_state_dict(state_dict.get_dict_with_prefix("gate."));
   load_experts(state_dict.get_dict_with_prefix("experts."));
+  prepare_expert_weights();
 }
 
-void Qwen3_5FusedMoEImpl::final_comm_allreduce(
-    torch::Tensor& final_hidden_states,
+torch::Tensor Qwen3_5FusedMoEImpl::weight_shared_output(
     const torch::Tensor& hidden_states,
-    torch::Tensor& shared_expert_output) {
-  auto current_stream = device_.current_stream();
-  routed_stream_->wait_stream(*current_stream);
-  {
-    torch::StreamGuard stream_guard = routed_stream_->set_stream_guard();
-    if (tp_pg_->world_size() > 1) {
-      final_hidden_states = parallel_state::reduce(final_hidden_states, tp_pg_);
-    }
-    if (parallel_args_.ep_size() > 1) {
-      final_hidden_states = parallel_state::reduce(
-          final_hidden_states, parallel_args_.moe_ep_group_);
-    }
-  }
-
-  if (n_shared_experts_ > 0) {
-    shared_stream_->wait_stream(*current_stream);
-    torch::StreamGuard stream_guard = shared_stream_->set_stream_guard();
-    shared_expert_output = shared_experts_(hidden_states);
-    if (shared_expert_gate_) {
-      auto gate = torch::sigmoid(shared_expert_gate_->forward(hidden_states));
-      shared_expert_output = gate * shared_expert_output;
-    }
-    shared_expert_output =
-        shared_expert_output.reshape({-1, shared_expert_output.size(-1)});
-  }
-
-  // join for parallelization
-  current_stream->wait_stream(*routed_stream_);
-  if (n_shared_experts_ > 0) {
-    current_stream->wait_stream(*shared_stream_);
-    final_hidden_states += shared_expert_output;
-  }
+    const torch::Tensor& output) {
+  return torch::sigmoid(shared_expert_gate_->forward(hidden_states)) * output;
 }
 
 }  // namespace layer

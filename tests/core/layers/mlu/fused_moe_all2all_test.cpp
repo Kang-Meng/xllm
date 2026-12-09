@@ -31,12 +31,16 @@ limitations under the License.
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quant_args.h"
 #include "framework/state_dict/state_dict.h"
+#include "kernels/ops_api.h"
+#include "layers/mlu/deepseek_v32/deepseek_v32_sparse_moe_block.h"
 #include "layers/mlu/fused_moe.h"
+#include "layers/mlu/sparse_moe_block.h"
 #include "layers/mlu/tests_utils.h"
 #include "platform/device.h"
 #include "platform/model_stream_registry.h"
 #include "platform/platform.h"
 #include "tests/core/forked_rank_session.h"
+#include "tests/core/layers/mlu/deepseek_v32/multi_device_test_utils.h"
 #include "util/net.h"
 #include "util/tensor_helper.h"
 
@@ -92,6 +96,7 @@ struct All2AllTestParams {
   bool is_smoothquant;
   int64_t moe_weight_bits = 8;
   int64_t group_size = 0;
+  bool shared_smooth = false;
 };
 
 // Helper to create model args
@@ -239,6 +244,27 @@ std::unordered_map<std::string, torch::Tensor> create_all2all_test_weights(
   return weight_dict;
 }
 
+void set_shared_smooth(
+    std::unordered_map<std::string, torch::Tensor>& weight_dict,
+    const All2AllTestParams& params,
+    const torch::TensorOptions& options) {
+  const auto smooth = torch::linspace(
+      0.5, 2.0, params.hidden_size, options.dtype(torch::kFloat32));
+  for (int32_t expert = 0; expert < params.num_experts; ++expert) {
+    const std::string prefix = "experts." + std::to_string(expert);
+    weight_dict[prefix + ".gate_proj.smooth"] = smooth;
+    weight_dict[prefix + ".up_proj.smooth"] = smooth;
+  }
+}
+
+// Exercise the original per-expert gather-and-quantize kernel as the oracle,
+// including when the checkpoint happens to have identical input smooth rows.
+class ReferenceMoE final : public FusedMoEImpl {
+ public:
+  using FusedMoEImpl::forward_routed_experts_base;
+  using FusedMoEImpl::FusedMoEImpl;
+};
+
 // No EP/TP sharding or collective in this reference: it runs every expert.
 // It validates distributed routing/orchestration, not independent GEMM math.
 torch::Tensor reference_ep_one(const ModelArgs& model_args,
@@ -251,7 +277,7 @@ torch::Tensor reference_ep_one(const ModelArgs& model_args,
   ParallelArgs args(0, 1, &single);
   args.tp_group_ = &single;
   args.single_rank_group_ = &single;
-  FusedMoE reference(
+  ReferenceMoE reference(
       model_args,
       FusedMoEArgs{.is_gated = true, .enable_result_reduction = false},
       quant_args,
@@ -259,8 +285,14 @@ torch::Tensor reference_ep_one(const ModelArgs& model_args,
       options,
       streams.get(ExecutionStreamRole::COMMUNICATION),
       streams.get(ExecutionStreamRole::AUXILIARY_COMPUTE));
-  reference->load_state_dict(weights);
-  const auto output = reference->forward_experts(input, false);
+  reference.load_state_dict(weights);
+  auto rows = input;
+  const auto route = reference.prep_route(rows);
+  auto output =
+      reference.forward_routed_experts_base(rows, route, rows.scalar_type());
+  if (reference.has_shared()) {
+    output.add_(reference.forward_shared(rows));
+  }
   Device(options.device()).synchronize_default_stream();
   return output;
 }
@@ -297,6 +329,7 @@ int32_t run_all2all_basic_test_child(All2AllTestParams params) {
     ProcessGroup single_rank(0, 1, device);
     ParallelArgs parallel_args(
         params.rank, params.world_size, params.world_size, process_group);
+    parallel_args.dp_local_process_group_ = process_group;
     parallel_args.tp_group_ = &single_rank;
     parallel_args.single_rank_group_ = &single_rank;
     parallel_args.moe_ep_group_ = process_group;
@@ -336,6 +369,9 @@ int32_t run_all2all_basic_test_child(All2AllTestParams params) {
                                                    params.group_size,
                                                    /*tp_size=*/1,
                                                    device);
+    if (params.shared_smooth) {
+      set_shared_smooth(weight_dict, params, options);
+    }
     StateDict state_dict(weight_dict);
     fused_moe->load_state_dict(state_dict);
 
@@ -373,6 +409,108 @@ int32_t run_all2all_basic_test_child(All2AllTestParams params) {
     CHECK_GT(expected.abs().max().item<float>(), 1e-4);
     CHECK(torch::allclose(output, expected, 0.02, 2e-4))
         << "All2All output differs from the unsharded reference";
+
+    if (params.shared_smooth) {
+      CHECK(fused_moe->has_shared_input_smooth());
+      // Uneven DP AllGather must preserve each token's individual scale.
+      const int64_t count = num_tokens - params.rank;
+      auto rows = hidden_states.narrow(0, 0, count) * (params.rank + 1);
+      ModelInputParams batch;
+      batch.meta.batch_forward_type = BatchForwardType::PREFILL;
+      batch.parallel.dp_global_token_nums = {
+          static_cast<int32_t>(num_tokens),
+          static_cast<int32_t>(num_tokens - 1)};
+      auto dp_result = fused_moe->forward(rows, batch);
+      // EP reduces BF16 partial expert sums. Use the same rank partition in
+      // the oracle to isolate the input quantization and transport exactly.
+      ReferenceMoE legacy(
+          model_args,
+          FusedMoEArgs{.is_gated = true, .enable_result_reduction = false},
+          quant_args,
+          parallel_args,
+          options,
+          stream_registry.get(ExecutionStreamRole::COMMUNICATION),
+          stream_registry.get(ExecutionStreamRole::AUXILIARY_COMPUTE));
+      legacy.load_state_dict(state_dict);
+      auto global_rows = parallel_state::gather(
+          rows, process_group, batch.parallel.dp_global_token_nums);
+      auto global_route = legacy.prep_route(global_rows);
+      auto legacy_partial = legacy.forward_routed_experts_base(
+          global_rows, global_route, rows.scalar_type());
+      auto dp_expected = get_dp_local_slice(
+          parallel_state::reduce(legacy_partial, process_group),
+          batch,
+          parallel_args);
+      CHECK(torch::allclose(dp_result, dp_expected, 1e-3, 1e-4))
+          << "max error " << (dp_result - dp_expected).abs().max().item<float>()
+          << ", reference max " << dp_expected.abs().max().item<float>();
+      // The V3/JoyAI block receives attention shards on its DP path and packed
+      // local rows on its CP path. Both must restore the original local rows.
+      DeepseekV32SparseMoEBlock block(
+          model_args,
+          quant_args,
+          parallel_args,
+          options,
+          stream_registry.get(ExecutionStreamRole::COMMUNICATION),
+          stream_registry.get(ExecutionStreamRole::AUXILIARY_COMPUTE));
+      block->load_state_dict(state_dict);
+      auto prep = block->prep_in(rows,
+                                 torch::zeros_like(rows),
+                                 batch,
+                                 {.need_dp_gather = true},
+                                 PostAttnLayout::REPLICATED);
+      auto dp_output = block->forward_prepared(prep, batch, {});
+      CHECK(dp_output.keep_local_output);
+      CHECK(torch::allclose(dp_output.output, dp_expected, 0.02, 2e-4));
+      v32_cp::DeepseekV32CPContext cp;
+      cp.rank = params.rank;
+      cp.process_group = process_group;
+      cp.comm_plan.tokens_per_rank = batch.parallel.dp_global_token_nums;
+      cp.comm_plan.token_num_offset = params.rank == 0 ? 0 : num_tokens;
+      auto result = block->forward_cp(
+          rows,
+          cp,
+          {.can_keep_local = [](ProcessGroup*) { return false; },
+           .reduce =
+               [](torch::Tensor x, ProcessGroup* pg) {
+                 return parallel_state::reduce(x, pg);
+               }},
+          batch);
+      CHECK(result.keep_local_output);
+      CHECK(torch::allclose(result.output, dp_expected, 1e-3, 1e-4));
+      auto ag_rs = legacy.forward_partitioned_experts(
+          rows, batch.parallel.dp_global_token_nums);
+      CHECK(torch::allclose(ag_rs, dp_expected, 1e-3, 1e-4));
+      // Compare the actual transport record byte-for-byte against standalone
+      // per-token quantization, including the FP32 row scale at its tail.
+      auto packet = fused_moe->pack_quantized_input(rows);
+      kernel::ScaledQuantizeParams quant;
+      quant.x = rows;
+      quant.smooth = weight_dict.at("experts.0.up_proj.smooth");
+      quant.act_mode = "none";
+      quant.quant_type = torch::kChar;
+      quant.active_coef = 1.0;
+      quant.is_gated = false;
+      auto [values, scales] = kernel::scaled_quantize(quant);
+      CHECK(torch::equal(
+          packet,
+          torch::cat(
+              {values, view_as_dtype(scales.reshape({count, 1}), torch::kInt8)},
+              1)));
+      // In a replicated TP batch, only the owner holds the right values.
+      // Include a single row so one rank participates with an empty shard.
+      for (const int64_t total : {int64_t{1}, num_tokens - 1}) {
+        auto replicated = hidden_states.narrow(0, 0, total);
+        auto owner = torch::zeros_like(replicated);
+        const int64_t width = (total + 1) / 2;
+        const int64_t start = std::min(total, params.rank * width);
+        const int64_t valid = std::min(width, total - start);
+        owner.narrow(0, start, valid).copy_(replicated.narrow(0, start, valid));
+        CHECK(
+            torch::equal(fused_moe->pack_quantized_input(owner, process_group),
+                         fused_moe->pack_quantized_input(replicated)));
+      }
+    }
 
     return 0;
 
@@ -547,6 +685,40 @@ std::vector<::xllm::test::ForkedRankSession::Case> all2all_cases() {
          params.host = "127.0.0.1";
          return run_all2all_smoothquant_test_child(params);
        }},
+      {"SharedSmoothW8A8",
+       [](int32_t rank, int32_t port) {
+         All2AllTestParams params{.rank = rank,
+                                  .world_size = 2,
+                                  .port = port,
+                                  .host = "127.0.0.1",
+                                  .hidden_size = 512,
+                                  .intermediate_size = 256,
+                                  .num_experts = 4,
+                                  .top_k = 3,
+                                  .batch_size = 2,
+                                  .seq_len = 4,
+                                  .is_smoothquant = true,
+                                  .shared_smooth = true};
+         return run_all2all_basic_test_child(params);
+       }},
+      {"SharedSmoothW4A8",
+       [](int32_t rank, int32_t port) {
+         All2AllTestParams params{.rank = rank,
+                                  .world_size = 2,
+                                  .port = port,
+                                  .host = "127.0.0.1",
+                                  .hidden_size = 512,
+                                  .intermediate_size = 256,
+                                  .num_experts = 4,
+                                  .top_k = 3,
+                                  .batch_size = 2,
+                                  .seq_len = 4,
+                                  .is_smoothquant = true,
+                                  .moe_weight_bits = 4,
+                                  .group_size = 128,
+                                  .shared_smooth = true};
+         return run_all2all_basic_test_child(params);
+       }},
       {"SelectedRouteMatchesGateRouteAll2All",
        [](int32_t rank, int32_t port) {
          torch::manual_seed(0);
@@ -594,6 +766,94 @@ class FusedMoEAll2AllMultiDeviceTest : public ::testing::Test {
   inline static std::unique_ptr<::xllm::test::ForkedRankSession> session_;
 };
 
+TEST(QuantizedMoEGatherTest, PrefillRestoresDpTpAndCpTpRows) {
+  ::xllm::test::run_multi_device(/*ranks=*/4, [](int32_t rank, int32_t port) {
+    torch::InferenceMode inference_mode;
+    Device device(rank);
+    device.set_device();
+    EPLBConfig::get_instance().expert_parallel_degree(1);
+    auto world = create_process_group(
+        rank, 4, 4, port, false, "127.0.0.1", "ag_rs_ep", device.unwrap());
+    auto tp = create_process_group(rank,
+                                   4,
+                                   2,
+                                   port + 1 + rank / 2,
+                                   false,
+                                   "127.0.0.1",
+                                   "ag_rs_tp",
+                                   device.unwrap());
+    auto peers = create_process_group(rank,
+                                      4,
+                                      2,
+                                      port + 3 + rank % 2,
+                                      true,
+                                      "127.0.0.1",
+                                      "ag_rs_outer",
+                                      device.unwrap());
+    ProcessGroup single(0, 1, device.unwrap());
+    ModelStreamRegistry streams(device.unwrap());
+    auto options =
+        torch::TensorOptions().dtype(torch::kBFloat16).device(device.unwrap());
+    All2AllTestParams params{.hidden_size = 512,
+                             .intermediate_size = 256,
+                             .num_experts = 4,
+                             .top_k = 3,
+                             .is_smoothquant = true};
+    auto model = create_model_args(params);
+    model.n_shared_experts() = 1;
+    auto quant = create_quant_args(params);
+    auto weights = create_all2all_test_weights(params.num_experts,
+                                               params.hidden_size,
+                                               params.intermediate_size,
+                                               params.is_smoothquant,
+                                               params.moe_weight_bits,
+                                               params.group_size,
+                                               /*world_size=*/1,
+                                               device.unwrap());
+    set_shared_smooth(weights, params, options);
+    for (const std::string proj : {"gate_proj.", "up_proj.", "down_proj."}) {
+      for (const std::string suffix :
+           {"qweight", "smooth", "per_channel_scale"}) {
+        weights["shared_experts." + proj + suffix] =
+            weights.at("experts.0." + proj + suffix);
+      }
+    }
+    StateDict checkpoint(weights);
+    ModelInputParams batch;
+    batch.meta.batch_forward_type = BatchForwardType::PREFILL;
+    const std::vector<int32_t> counts{5, 1};
+    batch.parallel.dp_global_token_nums = counts;
+    auto rows = seeded_tensor("ag_rs.rows",
+                              {counts.at(peers->rank()), 512},
+                              torch::kBFloat16,
+                              device.unwrap()) *
+                (1 + peers->rank());
+    auto expected =
+        reference_ep_one(model, quant, options, checkpoint, rows, streams);
+    for (const bool cp : {false, true}) {
+      ParallelArgs args(rank, 4, cp ? 1 : 2, cp ? 2 : 1, world.get(), 4);
+      args.tp_group_ = tp.get();
+      args.tp_size_ = 2;
+      args.moe_tp_group_ = &single;
+      args.moe_ep_group_ = world.get();
+      args.single_rank_group_ = &single;
+      args.cp_group_ = cp ? peers.get() : &single;
+      args.dp_local_process_group_ = cp ? &single : peers.get();
+      SparseMoEBlock block(model,
+                           quant,
+                           args,
+                           options,
+                           false,
+                           streams.get(ExecutionStreamRole::COMMUNICATION),
+                           streams.get(ExecutionStreamRole::AUXILIARY_COMPUTE));
+      block->load_state_dict(checkpoint);
+      auto out = cp ? block->forward_cp(rows, std::nullopt, counts, peers.get())
+                    : block->forward(rows, batch);
+      ASSERT_TRUE(torch::allclose(out, expected, 0.02, 2e-4)) << "CP=" << cp;
+    }
+  });
+}
+
 TEST_F(FusedMoEAll2AllMultiDeviceTest, UnquantizedAll2AllMatchesEpOne) {
   run_case("UnquantizedAll2AllMatchesEpOne");
 }
@@ -604,6 +864,13 @@ TEST_F(FusedMoEAll2AllMultiDeviceTest, SmoothQuantAll2AllMatchesEpOne) {
 
 TEST_F(FusedMoEAll2AllMultiDeviceTest, W4A8All2AllMatchesEpOne) {
   run_case("W4A8All2AllMatchesEpOne");
+}
+
+TEST_F(FusedMoEAll2AllMultiDeviceTest, SharedSmoothW8A8) {
+  run_case("SharedSmoothW8A8");
+}
+TEST_F(FusedMoEAll2AllMultiDeviceTest, SharedSmoothW4A8) {
+  run_case("SharedSmoothW4A8");
 }
 
 TEST_F(FusedMoEAll2AllMultiDeviceTest, SelectedRouteMatchesGateRouteAll2All) {

@@ -137,12 +137,13 @@ class SparseMoEBlockTest : public ::testing::TestWithParam<std::string> {
   void set_dp_ep_ctx(int64_t dp_size,
                      bool with_dp_group,
                      int64_t ep_size = 2,
-                     int64_t dp_rank = 0) {
-    const int64_t world_size = dp_size;
+                     int64_t dp_rank = 0,
+                     int64_t tp_size = 1) {
+    const int64_t world_size = dp_size * tp_size;
     global_pg_ = std::make_unique<RecordingProcessGroup>(
         options_.device(), /*rank=*/0, world_size);
     tp_pg_ = std::make_unique<RecordingProcessGroup>(
-        options_.device(), /*rank=*/0, /*world_size=*/1);
+        options_.device(), /*rank=*/0, tp_size);
     ep_pg_ = std::make_unique<RecordingProcessGroup>(
         options_.device(), /*rank=*/0, ep_size);
     single_rank_pg_ = std::make_unique<RecordingProcessGroup>(
@@ -164,7 +165,8 @@ class SparseMoEBlockTest : public ::testing::TestWithParam<std::string> {
         with_dp_group ? dp_pg_.get() : nullptr;
     parallel_args_.ep_size_ = ep_size;
     parallel_args_.moe_ep_group_ = ep_pg_.get();
-    parallel_args_.moe_tp_group_ = tp_pg_.get();
+    parallel_args_.tp_size_ = tp_size;
+    parallel_args_.moe_tp_group_ = single_rank_pg_.get();
   }
 
   std::unordered_map<std::string, torch::Tensor> create_fp_weights() const {
@@ -286,6 +288,43 @@ class SparseMoEBlockTest : public ::testing::TestWithParam<std::string> {
   std::unique_ptr<RecordingProcessGroup> single_rank_pg_;
 };
 
+TEST_P(SparseMoEBlockTest, ReplicatedRouterGathersOnlyOwnedRoutes) {
+  set_tp_ctx(/*world_size=*/2, /*ep_size=*/2);
+  FusedMoE moe = create_raw_moe();
+  moe->load_state_dict(StateDict(create_fp_weights()));
+  const auto hidden = make_hidden({3, model_args_.hidden_size()});
+  auto local = hidden.narrow(0, 0, 2);
+  const auto local_route = moe->prep_route(local);
+  // The mock peer returns rank zero's two routes. Only its first row is valid.
+  const auto actual = moe->route_replicated(hidden);
+  EXPECT_TRUE(
+      torch::equal(actual.expert_id,
+                   torch::cat({local_route.expert_id,
+                               local_route.expert_id.narrow(0, 0, 1)})));
+  EXPECT_TRUE(
+      torch::equal(actual.reduce_weight,
+                   torch::cat({local_route.reduce_weight,
+                               local_route.reduce_weight.narrow(0, 0, 1)})));
+  EXPECT_EQ(tp_pg_->allgather_input_rows(), std::vector<int64_t>({2}));
+}
+
+TEST_P(SparseMoEBlockTest, DpPrefillGathersOwnedRoutesDirectly) {
+  set_dp_ep_ctx(/*dp_size=*/2,
+                /*with_dp_group=*/true,
+                /*ep_size=*/4,
+                /*dp_rank=*/0,
+                /*tp_size=*/2);
+  FusedMoE moe = create_raw_moe();
+  moe->load_state_dict(StateDict(create_fp_weights()));
+  ModelInputParams batch;
+  batch.meta.batch_forward_type = BatchForwardType::PREFILL;
+  batch.parallel.dp_global_token_nums = {4, 4};
+  const auto rows = make_hidden({4, model_args_.hidden_size()});
+  EXPECT_EQ(moe->forward(rows, batch).sizes(), rows.sizes());
+  EXPECT_TRUE(tp_pg_->allgather_input_rows().empty());
+  EXPECT_EQ(global_pg_->allgather_input_rows(), std::vector<int64_t>({2, 2}));
+}
+
 TEST_P(SparseMoEBlockTest, CpPrefillUsesAllGatherAtDegreeOne) {
   set_tp_ctx(/*world_size=*/2, /*ep_size=*/2);
   parallel_args_.cp_size_ = 2;
@@ -356,7 +395,7 @@ TEST_P(SparseMoEBlockTest, SelectedRouteGathersAndConvertsRowsOnlyForDpEp) {
     sync_dev();
 
     EXPECT_EQ(output.sizes(), hidden_states.sizes());
-    EXPECT_EQ(dp_pg_->allgather_input_rows(), std::vector<int64_t>({6, 6, 6}));
+    EXPECT_EQ(dp_pg_->allgather_input_rows(), std::vector<int64_t>({6, 6}));
   }
 
   // DP without EP must keep local rows and must not require DP token metadata.
@@ -379,6 +418,24 @@ TEST_P(SparseMoEBlockTest, SelectedRouteGathersAndConvertsRowsOnlyForDpEp) {
     EXPECT_EQ(output.sizes(), hidden_states.sizes());
     EXPECT_TRUE(dp_pg_->allgather_input_rows().empty());
   }
+}
+
+TEST_P(SparseMoEBlockTest, DpSelectedRoutePreservesBatchedTokens) {
+  set_dp_ep_ctx(/*dp_size=*/2, /*with_dp_group=*/true, /*ep_size=*/2);
+  SparseMoEBlock block = create_block();
+  block->load_state_dict(StateDict(create_fp_weights()));
+  ModelInputParams input;
+  input.parallel.dp_global_token_nums = {2, 3};
+  auto rows = make_hidden({2, model_args_.hidden_size()});
+  const auto route = block->prep_route(rows);
+  const auto expected = block->forward_selected(
+      rows, route.reduce_weight, route.expert_id, input);
+
+  const auto batched = rows.unsqueeze(0);
+  const auto output = block->forward_selected(
+      batched, route.reduce_weight, route.expert_id, input);
+  sync_dev();
+  test::verify_tensor_close(output, expected.unsqueeze(0));
 }
 
 TEST_P(SparseMoEBlockTest, SelectedRouteMergesSharedAndRouted) {
@@ -449,16 +506,25 @@ TEST_P(SparseMoEBlockTest, SelectedRouteRejectsInvalidTopkShape) {
       hidden_states, topk_weights, topk_ids, ModelInputParams()));
 }
 
-TEST_P(SparseMoEBlockTest, SelectedRouteRequiresDpTokensForGather) {
+TEST_P(SparseMoEBlockTest, SelectedRouteRequiresDpCountsAndGroupForGather) {
   set_dp_ep_ctx(/*dp_size=*/2, /*with_dp_group=*/true);
   SparseMoEBlock block = create_block();
   torch::Tensor hidden_states = make_hidden({2, model_args_.hidden_size()});
-  torch::Tensor topk_weights = torch::ones({2, 2}, options_);
+  torch::Tensor topk_weights =
+      torch::ones({2, 2}, options_.dtype(torch::kFloat32));
   torch::Tensor topk_ids = torch::zeros({2, 2}, options_.dtype(torch::kInt64));
 
   EXPECT_DEATH(block->forward_selected(
                    hidden_states, topk_weights, topk_ids, ModelInputParams()),
                "dp_global_token_nums is empty");
+
+  parallel_args_.dp_local_process_group_ = nullptr;
+  SparseMoEBlock block_without_dp = create_block();
+  ModelInputParams batch;
+  batch.parallel.dp_global_token_nums = {2, 2};
+  EXPECT_DEATH(block_without_dp->forward_selected(
+                   hidden_states, topk_weights, topk_ids, batch),
+               "dp_local_process_group_ is not initialized");
 }
 
 INSTANTIATE_TEST_SUITE_P(ModelConfigs,

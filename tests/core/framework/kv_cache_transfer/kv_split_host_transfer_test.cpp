@@ -90,12 +90,23 @@ class KvSplitSizeGuard final {
   int32_t old_value_ = 1;
 };
 
+CacheTensorLayoutContext make_pool_layout(const ModelArgs& model_args,
+                                          const KVCacheShape& shape) {
+  const ParallelArgs parallel(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  auto layout = make_cache_tensor_layout_context(
+      parallel, model_args, kBlockSize, LinearAttentionPolicy());
+  apply_cache_shape_layout(shape, &layout);
+  return layout;
+}
+
 // An indexed target pool: K/V carry one physical row per logical block while
 // the INDEX cache carries kv_split replicated rows per logical block.
 class IndexedPool final {
  public:
   std::vector<KVCache> caches;
   KVCacheShape cache_shape;
+  CacheTensorLayoutContext tensor_layout;
   KVCacheCreateOptions create_options;
 
   explicit IndexedPool(const Device& device) {
@@ -110,6 +121,7 @@ class IndexedPool final {
         .index_n_heads(4)
         .index_head_dim(6);
     cache_shape = KVCacheShape(capacity, model_args, /*world_size=*/1);
+    tensor_layout = make_pool_layout(model_args, cache_shape);
     create_options.device(device.unwrap())
         .dtype(torch::kFloat32)
         .block_size(kBlockSize)
@@ -127,6 +139,7 @@ class PlainPool final {
  public:
   std::vector<KVCache> caches;
   KVCacheShape cache_shape;
+  CacheTensorLayoutContext tensor_layout;
   KVCacheCreateOptions create_options;
 
   PlainPool(const Device& device,
@@ -143,6 +156,7 @@ class PlainPool final {
         .n_kv_heads(1)
         .head_dim(8);
     cache_shape = KVCacheShape(capacity, model_args, /*world_size=*/1);
+    tensor_layout = make_pool_layout(model_args, cache_shape);
     create_options.device(device.unwrap())
         .dtype(torch::kFloat32)
         .block_size(kBlockSize)
@@ -161,14 +175,6 @@ HierarchyKVCacheTransfer::Options make_transfer_options() {
       .host_cache_instance_key("kv-split-test:" + std::to_string(::getpid()) +
                                ":" + std::to_string(counter.fetch_add(1)));
   return transfer_options;
-}
-
-CacheTensorLayoutContext make_pool_layout(const KVCacheShape& shape) {
-  CacheTensorLayoutContext layout;
-  layout.block_token_capacity = kBlockSize;
-  layout.kv_head_count = 1;
-  apply_cache_shape_layout(shape, &layout);
-  return layout;
 }
 
 void run_kv_round_trip(HierarchyKVCacheTransfer& transfer, uint64_t batch_id) {
@@ -221,7 +227,7 @@ TEST(KvSplitHostTransferTest, BuildsIndexedLayoutUnderKvSplit) {
                                     &pool.caches,
                                     pool.cache_shape,
                                     pool.create_options,
-                                    make_pool_layout(pool.cache_shape));
+                                    pool.tensor_layout);
   EXPECT_TRUE(transfer.registration_finalized());
   EXPECT_TRUE(transfer.supports_block_type(BlockType::KV));
 }
@@ -261,7 +267,7 @@ TEST(KvSplitHostTransferTest, RoundTripCopiesAllIndexPagesPerBlock) {
                                     &pool.caches,
                                     pool.cache_shape,
                                     pool.create_options,
-                                    make_pool_layout(pool.cache_shape));
+                                    pool.tensor_layout);
   run_kv_round_trip(transfer, /*batch_id=*/11);
 
   for (KVCache& cache : pool.caches) {
@@ -311,7 +317,7 @@ TEST(KvSplitHostTransferTest, RoundTripReplicatedDraftPool) {
   target_registration.device_kv_caches = &target_pool.caches;
   target_registration.kv_cache_shape = target_pool.cache_shape;
   target_registration.create_options = target_pool.create_options;
-  target_registration.tensor_layout = make_pool_layout(target_pool.cache_shape);
+  target_registration.tensor_layout = target_pool.tensor_layout;
   target_registration.producer_stream = compute_stream.get();
   target_registration.store_key_component = "main";
   transfer.register_cache(std::move(target_registration));
@@ -321,7 +327,7 @@ TEST(KvSplitHostTransferTest, RoundTripReplicatedDraftPool) {
   draft_registration.device_kv_caches = &draft_pool.caches;
   draft_registration.kv_cache_shape = draft_pool.cache_shape;
   draft_registration.create_options = draft_pool.create_options;
-  draft_registration.tensor_layout = make_pool_layout(draft_pool.cache_shape);
+  draft_registration.tensor_layout = draft_pool.tensor_layout;
   draft_registration.producer_stream = compute_stream.get();
   draft_registration.store_key_component = "draft";
   transfer.register_cache(std::move(draft_registration));

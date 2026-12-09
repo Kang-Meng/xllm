@@ -475,6 +475,9 @@ class ContextPolicyMTPWorker final : public MTPWorkerImpl {
     impl_ = std::move(target);
     draft_impl_ = std::move(draft);
     dtype_ = impl_->dtype();
+    // The injected target has already completed the target-loading phase.
+    context_ = impl_->context_;
+    on_target_model_loaded();
   }
 
   std::shared_ptr<EmbeddingCache> embedding_cache() const {
@@ -694,16 +697,6 @@ TEST_F(MTPContextPolicyTest, QwenPythonTargetKeepsTailContext) {
       torch::tensor({1.0f, 2.0f}));
   const auto states = cache->read_decode_states({0}, {"request"});
   EXPECT_TRUE(states.front().replay_token_ids.empty());
-}
-
-TEST_F(MTPContextPolicyTest, RejectsCacheAllocationBeforeDraftInitialization) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(
-      {
-        auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND);
-        worker->allocate_kv_cache(cache_shape());
-      },
-      "Draft context replay policy is not initialized");
 }
 
 TEST_F(MTPContextPolicyTest,

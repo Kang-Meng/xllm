@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/util/utils.h"
 
 namespace {
+using xllm::BlockType;
 using xllm::mlu::GraphLayout;
 
 // Producer steps have no shared state and use the reserved empty schema. Reuse

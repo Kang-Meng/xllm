@@ -23,6 +23,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/config/eplb_config.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/model_context.h"
@@ -482,10 +483,14 @@ TEST_F(DeepseekV4DecoderLayerTest, DpEpMoeRequiresDpTokenNums) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   use_dp_ep_parallel_args();
 
-  EXPECT_DEATH(run_case(/*layer_id=*/1,
-                        /*pass_input_ids=*/false,
-                        /*use_ffn_alias=*/false),
-               "dp_global_token_nums is empty");
+  EXPECT_DEATH(
+      {
+        // Mock ranks cannot initialize a DeepEP all-to-all channel.
+        EPLBConfig::get_instance().expert_parallel_degree(1);
+        run_case(
+            /*layer_id=*/1, /*pass_input_ids=*/false, /*use_ffn_alias=*/false);
+      },
+      "dp_global_token_nums is empty");
 }
 
 }  // namespace layer

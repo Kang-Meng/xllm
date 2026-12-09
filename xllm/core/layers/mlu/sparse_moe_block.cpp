@@ -103,46 +103,13 @@ FusedMoEImpl::RouteInfo SparseMoEBlockImpl::prep_route(
   return moe_->prep_route(hidden_states, input_ids);
 }
 
-bool SparseMoEBlockImpl::use_decode_all2all(
-    const ModelInputParams& input) const {
-  if (!moe_->has_decode_all2all()) {
-    return false;
-  }
-  const auto& flags = input.parallel.dp_is_decode;
-  if (parallel_args_.dp_size() == 1) {
-    return input.meta.batch_forward_type.is_decode() ||
-           has_device_rewritten_tokens(input) ||
-           (!flags.empty() && flags.front() == 1);
-  }
-  // Use the same scheduler vote on every EP rank, including idle ranks.
-  // Draft and verify inputs inherit it even when attention uses chunked
-  // prefill.
-  const auto& rows = input.parallel.raw_dp_global_token_nums.empty()
-                         ? input.parallel.dp_global_token_nums
-                         : input.parallel.raw_dp_global_token_nums;
-  if (flags.size() != static_cast<size_t>(parallel_args_.dp_size()) ||
-      rows.size() != flags.size()) {
-    return false;
-  }
-  bool any_decode = false;
-  for (size_t rank = 0; rank < flags.size(); ++rank) {
-    if (rows[rank] > 0) {
-      if (flags[rank] != 1) {
-        return false;
-      }
-      any_decode = true;
-    }
-  }
-  return any_decode;
-}
-
 bool SparseMoEBlockImpl::use_dp_shard(
     const ModelInputParams& input_params) const {
   if (use_hash_ || parallel_args_.dp_size() <= 1 ||
       parallel_args_.cp_size() != 1 || !moe_->has_shared()) {
     return false;
   }
-  if (use_decode_all2all(input_params)) {
+  if (moe_->use_decode_all2all(input_params)) {
     return false;
   }
   ProcessGroup* ep_group = routed_pg();
@@ -162,16 +129,17 @@ bool SparseMoEBlockImpl::use_dp_shard(
 }
 
 torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
-    const torch::Tensor& hidden_rows,
+    const torch::Tensor& hidden_states,
     const ModelInputParams& input_params,
     const std::optional<torch::Tensor>& input_ids) {
   ProcessGroup* ep_group = routed_pg();
   ProcessGroup* tp_group = parallel_args_.tp_group_;
   const int64_t tp_size = tp_group->world_size();
-  const int64_t hidden_size = hidden_rows.size(-1);
+  const auto row_tokens =
+      moe_dp_row_counts(hidden_states, input_params, parallel_args_);
+  const int64_t hidden_size = hidden_states.size(-1);
+  auto hidden_rows = hidden_states.reshape({-1, hidden_size}).contiguous();
   const int64_t local_rows = hidden_rows.size(0);
-  const std::vector<int32_t> row_tokens =
-      get_row_dp_tokens(local_rows, input_params);
   int64_t shard_rows = 1;
   int64_t total_rows = 0;
   for (int32_t rows : row_tokens) {
@@ -187,7 +155,11 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
 
   // Pack this rank's unique shard as [hidden | weights | ids].
   CHECK_EQ(hidden_size % 2, 0);
-  const int64_t hidden_words = hidden_size / 2;
+  const bool quantized = moe_->has_shared_input_smooth();
+  const int64_t payload_bytes = quantized
+                                    ? hidden_size + sizeof(float)
+                                    : hidden_size * hidden_rows.element_size();
+  const int64_t hidden_words = (payload_bytes + 3) / 4;
   torch::Tensor packed =
       torch::empty({shard_rows, hidden_words + 2 * topk_},
                    hidden_rows.options().dtype(torch::kFloat32));
@@ -212,8 +184,12 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
     CHECK(local.reduce_weight.scalar_type() == torch::kFloat32)
         << "DP shard routing expects FP32 route weights";
     torch::Tensor valid_packed = packed.narrow(/*dim=*/0, 0, valid_rows);
-    valid_packed.narrow(/*dim=*/1, 0, hidden_words)
-        .copy_(view_as_dtype(shard_hidden.contiguous(), torch::kFloat32));
+    auto payload = quantized
+                       ? moe_->pack_quantized_input(shard_hidden)
+                       : view_as_dtype(shard_hidden.contiguous(), torch::kInt8);
+    view_as_dtype(valid_packed, torch::kInt8)
+        .narrow(1, 0, payload_bytes)
+        .copy_(payload);
     valid_packed.narrow(/*dim=*/1, hidden_words, topk_)
         .copy_(local.reduce_weight);
     valid_packed.narrow(/*dim=*/1, hidden_words + topk_, topk_)
@@ -224,9 +200,10 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
     packed.narrow(/*dim=*/0, valid_rows, shard_rows - valid_rows).zero_();
   }
   // One EP gather carries every token and its route.
-  torch::Tensor gathered =
-      ep_group->allgather_base_sync(packed).flatten(/*start_dim=*/0,
-                                                    /*end_dim=*/1);
+  // Transport the quantized record as bytes, including its scale and route.
+  auto wire = quantized ? view_as_dtype(packed, torch::kInt8) : packed;
+  auto gathered = view_as_dtype(
+      ep_group->allgather_base_sync(wire).flatten(0, 1), torch::kFloat32);
   const int64_t gathered_rows = gathered.size(0);
   const int64_t padded_dp_rows = tp_size * shard_rows;
   if (total_rows < gathered_rows) {
@@ -241,9 +218,9 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
     }
     gathered = torch::cat(prefixes, /*dim=*/0);
   }
-  torch::Tensor all_hidden =
-      view_as_dtype(gathered.narrow(/*dim=*/1, 0, hidden_words).contiguous(),
-                    hidden_rows.scalar_type());
+  auto payload = view_as_dtype(gathered, torch::kInt8)
+                     .narrow(1, 0, payload_bytes)
+                     .contiguous();
   FusedMoEImpl::RouteInfo route;
   route.reduce_weight =
       gathered.narrow(/*dim=*/1, hidden_words, topk_).contiguous();
@@ -251,8 +228,13 @@ torch::Tensor SparseMoEBlockImpl::forward_dp_shard(
       gathered.narrow(/*dim=*/1, hidden_words + topk_, topk_).contiguous(),
       torch::kInt32);
 
-  torch::Tensor routed_out = moe_->forward_experts(
-      all_hidden, /*enable_all2all_communication=*/false, route);
+  torch::Tensor routed_out =
+      quantized ? moe_->forward_packed_input(
+                      payload, route, hidden_rows.scalar_type())
+                : moe_->forward_experts(
+                      view_as_dtype(payload, hidden_rows.scalar_type()),
+                      /*enable_all2all_communication=*/false,
+                      route);
   if (total_rows < gathered_rows) {
     torch::Tensor padded_out =
         torch::zeros({gathered_rows, hidden_size}, routed_out.options());
@@ -291,13 +273,19 @@ torch::Tensor SparseMoEBlockImpl::forward(
        hidden_states.scalar_type() == torch::kFloat16) &&
       hidden_states.size(-1) % 2 == 0;
   if (packed_hidden_supported && use_dp_shard(input_params)) {
-    torch::Tensor hidden_rows =
-        hidden_states.reshape({-1, hidden_states.size(-1)}).contiguous();
-    return forward_dp_shard(hidden_rows, input_params, input_ids)
+    return forward_dp_shard(hidden_states, input_params, input_ids)
         .reshape(hidden_states.sizes());
   }
-  torch::Tensor route_input = hidden_states;
-  FusedMoEImpl::RouteInfo route = prep_route(route_input, input_ids);
+  torch::Tensor rows = hidden_states.reshape({-1, hidden_states.size(-1)});
+  if (moe_->use_decode_all2all(input_params)) {
+    return moe_->forward_decode_shard(rows, std::nullopt, input_ids)
+        .reshape(hidden_states.sizes());
+  }
+  if (need_gather()) {
+    return moe_->forward_dp(
+        hidden_states, input_params, std::nullopt, input_ids);
+  }
+  FusedMoEImpl::RouteInfo route = moe_->route_replicated(rows, input_ids);
   return forward_selected(
       hidden_states, route.reduce_weight, route.expert_id, input_params);
 }
@@ -311,138 +299,37 @@ ProcessGroup* SparseMoEBlockImpl::routed_pg() const {
                                       : parallel_args_.tp_group_;
 }
 
-FusedMoEImpl::RouteInfo SparseMoEBlockImpl::make_route(
-    const torch::Tensor& topk_weights,
-    const torch::Tensor& topk_ids,
-    int64_t hidden_rows) const {
-  const int64_t topk = topk_weights.size(-1);
-  CHECK_EQ(topk_ids.size(-1), topk)
-      << "topk_ids last dim must match topk_weights last dim";
-
-  FusedMoEImpl::RouteInfo route;
-  route.reduce_weight = topk_weights.reshape({hidden_rows, topk});
-  route.expert_id = topk_ids.reshape({hidden_rows, topk});
-  if (route.expert_id.scalar_type() != torch::kInt) {
-    route.expert_id = route.expert_id.to(torch::kInt);
-  }
-  return route;
-}
-
-std::vector<int32_t> SparseMoEBlockImpl::get_row_dp_tokens(
-    int64_t hidden_rows,
-    const ModelInputParams& input_params) const {
-  const std::vector<int32_t>& token_nums =
-      input_params.parallel.dp_global_token_nums;
-  CHECK(!token_nums.empty()) << "dp_global_token_nums is empty";
-
-  CHECK(parallel_args_.dp_local_process_group_ != nullptr)
-      << "dp_local_process_group_ is not initialized";
-  const int64_t dp_rank = parallel_args_.dp_local_process_group_->rank();
-  CHECK_GE(dp_rank, 0) << "invalid dp rank " << dp_rank;
-  CHECK_LT(dp_rank, static_cast<int64_t>(token_nums.size()))
-      << "dp rank " << dp_rank << " exceeds dp_global_token_nums size "
-      << token_nums.size();
-  const int32_t local_token_num = token_nums[dp_rank];
-  CHECK_GT(local_token_num, 0)
-      << "local dp token num must be positive for row-level conversion";
-  CHECK_EQ(hidden_rows % local_token_num, 0)
-      << "hidden rows " << hidden_rows
-      << " must be divisible by local dp token num " << local_token_num;
-  const int64_t row_factor = hidden_rows / local_token_num;
-
-  std::vector<int32_t> row_token_nums;
-  row_token_nums.reserve(token_nums.size());
-  for (int32_t token_num : token_nums) {
-    const int64_t row_token_num = static_cast<int64_t>(token_num) * row_factor;
-    row_token_nums.emplace_back(static_cast<int32_t>(row_token_num));
-  }
-  return row_token_nums;
-}
-
 torch::Tensor SparseMoEBlockImpl::forward_selected(
     const torch::Tensor& hidden_states,
     const torch::Tensor& topk_weights,
     const torch::Tensor& topk_ids,
     const ModelInputParams& input_params) {
-  std::vector<int64_t> hidden_shape = hidden_states.sizes().vec();
-  torch::Tensor hidden_rows =
-      hidden_states.reshape({-1, hidden_states.size(-1)}).contiguous();
-  const int64_t row_count = hidden_rows.size(0);
-  torch::Tensor topk_weights_2d = reshape_topk(topk_weights, row_count);
-  torch::Tensor topk_ids_2d = reshape_topk(topk_ids, row_count);
-
-  if (use_decode_all2all(input_params)) {
-    ProcessGroup* tp_group = parallel_args_.tp_group_;
-    const int64_t tp_size = tp_group ? tp_group->world_size() : 1;
-    PaddingInfo pad_info{row_count, row_count, false};
-    int64_t valid_rows = row_count;
-    if (tp_size > 1 || row_count == 0) {
-      // Attention outputs are replicated within TP. Give DeepEP each row only
-      // once, as in the DeepSeek V2 sparse MoE input preparation path.
-      const int64_t padded_rows = std::max(
-          tp_size, get_reduce_scatter_tokens(row_count, parallel_args_));
-      auto padded_hidden = pad_tokens(hidden_rows, padded_rows);
-      hidden_rows = padded_hidden.first;
-      pad_info = padded_hidden.second;
-      topk_weights_2d = pad_tokens(topk_weights_2d, padded_rows).first;
-      topk_ids_2d = pad_tokens(topk_ids_2d, padded_rows).first;
-      const int64_t shard_rows = padded_rows / tp_size;
-      const int64_t offset = tp_size > 1 ? tp_group->rank() * shard_rows : 0;
-      valid_rows = std::clamp(row_count - offset, int64_t{0}, shard_rows);
-      hidden_rows = hidden_rows.narrow(/*dim=*/0, offset, shard_rows);
-      topk_weights_2d = topk_weights_2d.narrow(/*dim=*/0, offset, shard_rows);
-      topk_ids_2d = topk_ids_2d.narrow(/*dim=*/0, offset, shard_rows);
-    }
-    FusedMoEImpl::RouteInfo route =
-        make_route(topk_weights_2d, topk_ids_2d, hidden_rows.size(0));
-    fill_padding_route(route, valid_rows);
-    torch::Tensor output = moe_->forward_experts(
-        hidden_rows, /*enable_all2all_communication=*/true, route);
-    if (tp_size > 1) {
-      output = parallel_state::gather(output, tp_group, /*dim=*/0);
-    }
-    output = unpad_tokens(std::move(output), pad_info);
-    return output.reshape(hidden_shape);
+  auto rows = hidden_states.reshape({-1, hidden_states.size(-1)}).contiguous();
+  FusedMoEImpl::RouteInfo route{reshape_topk(topk_weights, rows.size(0)),
+                                reshape_topk(topk_ids, rows.size(0))};
+  const bool decode_all2all = moe_->use_decode_all2all(input_params);
+  if (!decode_all2all && need_gather()) {
+    return moe_->forward_dp(hidden_states, input_params, route);
   }
-
-  std::vector<int32_t> row_token_nums;
-  if (need_gather()) {
-    row_token_nums = get_row_dp_tokens(row_count, input_params);
+  moe_->check_route(rows, route);
+  route.expert_id = route.expert_id.to(torch::kInt32);
+  if (decode_all2all) {
+    return moe_->forward_decode_shard(rows, route, std::nullopt)
+        .reshape(hidden_states.sizes());
   }
-
-  SelectedMoeInputs moe_inputs = gather_selected_moe_inputs(hidden_rows,
-                                                            topk_weights_2d,
-                                                            topk_ids_2d,
-                                                            row_token_nums,
-                                                            parallel_args_);
-
-  const int64_t gathered_rows = moe_inputs.hidden_states.size(0);
-  FusedMoEImpl::RouteInfo route = make_route(moe_inputs.topk_weights,
-                                             moe_inputs.topk_ids,
-                                             /*hidden_rows=*/gathered_rows);
-  torch::Tensor routed_out =
-      moe_->forward_experts(moe_inputs.hidden_states,
-                            /*enable_all2all_communication=*/false,
-                            route);
-  ProcessGroup* reduce_group = routed_pg();
-  CHECK(reduce_group != nullptr) << "routed process group is not initialized";
-
-  // CNCL owns the communication stream and its producer dependency. Defer the
-  // consumer wait until shared computation is enqueued; the context retains the
-  // routed tensor until communication rejoins the current stream. Single-rank
-  // groups pass through without launching communication.
-  auto reduction =
-      parallel_state::launch_reduce(std::move(routed_out), reduce_group);
-  torch::Tensor shared_out = moe_->forward_shared(moe_inputs.hidden_states);
-  torch::Tensor output = parallel_state::finish_reduce(std::move(reduction));
-  if (shared_out.defined()) {
-    output.add_(shared_out);
+  auto routed = moe_->has_shared_input_smooth()
+                    ? moe_->forward_quantized_rows(rows, route)
+                    : moe_->forward_experts(
+                          rows, /*enable_all2all_communication=*/false, route);
+  ProcessGroup* group = routed_pg();
+  CHECK(group != nullptr) << "routed process group is not initialized";
+  auto reduction = parallel_state::launch_reduce(std::move(routed), group);
+  auto shared = moe_->forward_shared(rows);
+  auto output = parallel_state::finish_reduce(std::move(reduction));
+  if (shared.defined()) {
+    output.add_(shared);
   }
-  if (moe_inputs.need_slice) {
-    output = slice_selected_moe_output(
-        std::move(output), row_token_nums, parallel_args_);
-  }
-  return output.reshape(hidden_shape);
+  return output.reshape(hidden_states.sizes());
 }
 
 torch::Tensor SparseMoEBlockImpl::forward_cp(

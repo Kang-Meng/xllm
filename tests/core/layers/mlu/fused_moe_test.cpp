@@ -38,6 +38,7 @@ limitations under the License.
 #include "framework/state_dict/state_dict.h"
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
+#include "layers/mlu/sparse_moe_block.h"
 #include "layers/mlu/tests_utils.h"
 #include "platform/device.h"
 #include "platform/model_stream_registry.h"
@@ -256,6 +257,16 @@ class FusedMoETest : public ::testing::Test {
     parallel_args_.process_group_ = mock_process_group_.get();
     parallel_args_.tp_group_ = mock_process_group_.get();
     parallel_args_.single_rank_group_ = single_rank_pg_.get();
+  }
+
+  void set_dp_ep_ctx() {
+    set_tp_ctx(/*world_size=*/2);
+    parallel_args_.dp_size_ = 2;
+    parallel_args_.ep_size_ = 2;
+    parallel_args_.tp_group_ = single_rank_pg_.get();
+    parallel_args_.moe_tp_group_ = single_rank_pg_.get();
+    parallel_args_.moe_ep_group_ = mock_process_group_.get();
+    parallel_args_.dp_local_process_group_ = mock_process_group_.get();
   }
   // format)
   std::unordered_map<std::string, torch::Tensor> create_test_weights(
@@ -743,6 +754,67 @@ TEST_F(FusedMoETest, SelectedRouteMatchesGateRouteWith3DInput) {
   EXPECT_EQ(actual.size(1), seq_len);
   EXPECT_EQ(actual.size(2), hidden_size);
   verify_tensor_close(actual, expected, 1e-3, 1e-4);
+}
+
+TEST_F(FusedMoETest, SharedSmoothRequiresDpCountsBeforeCollectives) {
+  set_dp_ep_ctx();
+  auto moe = create_fused_moe(/*num_experts=*/4,
+                              /*top_k=*/2,
+                              /*num_expert_group=*/1,
+                              /*topk_group=*/1,
+                              /*route_scale=*/1.0,
+                              /*hidden_size=*/256,
+                              /*intermediate_size=*/256,
+                              /*n_shared_experts=*/0);
+  moe->load_state_dict(StateDict(create_default_test_weights(4, 256, 256)));
+  ASSERT_TRUE(moe->has_shared_input_smooth());
+  auto rows = torch::ones({1, 256}, options_);
+  ModelInputParams batch;
+  batch.meta.batch_forward_type = BatchForwardType::PREFILL;
+  EXPECT_DEATH(moe->forward(rows, batch), "dp_global_token_nums is empty");
+}
+
+TEST_F(FusedMoETest, DpGatherRejectsCallerOwnedReduction) {
+  set_dp_ep_ctx();
+  auto moe = create_fused_moe(/*num_experts=*/2,
+                              /*top_k=*/1,
+                              /*num_expert_group=*/1,
+                              /*topk_group=*/1,
+                              /*route_scale=*/1.0,
+                              /*hidden_size=*/256,
+                              /*intermediate_size=*/256,
+                              /*n_shared_experts=*/0,
+                              /*is_gated=*/true,
+                              /*renormalize=*/0,
+                              /*enable_result_reduction=*/false);
+  auto rows = torch::ones({1, 256}, options_);
+  ModelInputParams batch;
+  batch.meta.batch_forward_type = BatchForwardType::PREFILL;
+  batch.parallel.dp_global_token_nums = {1, 1};
+  EXPECT_DEATH(
+      moe->forward(rows, batch),
+      "DP MoE gather requires result reduction before slicing local rows");
+}
+
+TEST_F(FusedMoETest, QuantizedSelectedRouteRejectsWrongExpertCount) {
+  model_args_.n_routed_experts() = 4;
+  model_args_.num_experts_per_tok() = 2;
+  model_args_.hidden_size() = 256;
+  model_args_.moe_intermediate_size() = 256;
+  model_args_.scoring_func() = "sigmoid";
+  SparseMoEBlock block(model_args_,
+                       quant_args_,
+                       parallel_args_,
+                       options_,
+                       /*use_hash=*/false,
+                       routed_comm_stream_,
+                       shared_compute_stream_);
+  block->load_state_dict(StateDict(create_default_test_weights(4, 256, 256)));
+  auto rows = torch::ones({1, 256}, options_);
+  auto weights = torch::ones({1, 3}, options_.dtype(torch::kFloat32));
+  auto ids = torch::zeros({1, 3}, options_.dtype(torch::kInt32));
+  EXPECT_DEATH(block->forward_selected(rows, weights, ids, ModelInputParams{}),
+               "topk mismatch");
 }
 
 TEST_F(FusedMoETest, SelectedRouteRejectsInvalidRouteShape) {

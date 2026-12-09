@@ -35,9 +35,8 @@ class Qwen3_5FusedMoEImpl final : public FusedMoEImpl {
   void load_state_dict(const StateDict& state_dict) override;
 
  protected:
-  void final_comm_allreduce(torch::Tensor& final_hidden_states,
-                            const torch::Tensor& hidden_states,
-                            torch::Tensor& shared_expert_output) override;
+  torch::Tensor weight_shared_output(const torch::Tensor& hidden_states,
+                                     const torch::Tensor& output) override;
 
  private:
   void load_experts(const StateDict& state_dict);

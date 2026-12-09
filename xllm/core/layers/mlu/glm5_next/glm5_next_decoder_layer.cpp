@@ -262,9 +262,7 @@ torch::Tensor Glm5NextDecoderLayerImpl::forward(
   if (dense_mlp_) {
     ffn_output = dense_mlp_->forward(ffn_input);
   } else {
-    FusedMoEImpl::RouteInfo route = sparse_moe_->prep_route(ffn_input);
-    ffn_output = sparse_moe_->forward_selected(
-        ffn_input, route.reduce_weight, route.expert_id, input_params);
+    ffn_output = sparse_moe_->forward(ffn_input, input_params);
   }
   // Auxiliary hidden capture needs the post-mHC residual streams at this
   // layer boundary. Keep fusion within the layer and consume any pending input.

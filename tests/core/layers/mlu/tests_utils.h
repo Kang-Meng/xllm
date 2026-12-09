@@ -22,6 +22,7 @@ limitations under the License.
 #include <numeric>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "framework/model/model_args.h"
@@ -221,11 +222,14 @@ class MockProcessGroup : public xllm::ProcessGroup {
     CHECK_EQ(output.size(0), this->world_size())
         << "mock allgather_base_async world_size mismatch";
 
-    if (!allgather_outputs_.empty()) {
-      CHECK_EQ(allgather_outputs_.size(), static_cast<size_t>(output.size(0)))
+    auto next_outputs = std::exchange(next_allgather_outputs_, {});
+    const auto& outputs =
+        next_outputs.empty() ? allgather_outputs_ : next_outputs;
+    if (!outputs.empty()) {
+      CHECK_EQ(outputs.size(), static_cast<size_t>(output.size(0)))
           << "mock allgather_base outputs size mismatch";
       for (int64_t i = 0; i < output.size(0); ++i) {
-        output[i].copy_(allgather_outputs_[i]);
+        output[i].copy_(outputs[i]);
       }
       return make_completed_work();
     }
@@ -244,12 +248,17 @@ class MockProcessGroup : public xllm::ProcessGroup {
     output.copy_(input.slice(0, start, start + chunk_size));
   }
 
+  void set_next_allgather_outputs(std::vector<torch::Tensor> outputs) {
+    next_allgather_outputs_ = std::move(outputs);
+  }
+
   void set_allgather_outputs(std::vector<torch::Tensor> outputs) {
     allgather_outputs_ = std::move(outputs);
   }
 
  private:
   std::vector<torch::Tensor> allgather_outputs_;
+  std::vector<torch::Tensor> next_allgather_outputs_;
 };
 
 // Helper function to create custom input tensor for precision testing

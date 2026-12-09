@@ -102,7 +102,17 @@ void FusedMoEImpl::select_experts_all2all(
       channel.buffer.dispatch_send_token_tensor.slice(0, 0, dispatch_bytes)
           .view({num_token_expand, channel.params.dispatch_token_size});
 
-  if (use_a8_quant_) {
+  if (shared_input_smooth_) {
+    // Expand complete (INT8 row, scale) records directly into the DeepEP
+    // buffer.
+    kernel::MoeExpandInputParams expand;
+    expand.input = pack_quantized_input(hidden_states_2d);
+    expand.gather_index = gather_idx;
+    expand.start_expert_id = 0;
+    expand.expert_size = num_total_experts_;
+    expand.output = view_as_dtype(dispatch_send_token_tensor, torch::kInt8);
+    kernel::moe_expand_input(expand);
+  } else if (use_a8_quant_) {
     xllm::kernel::ScaledQuantizeParams scaled_quantize_params;
     scaled_quantize_params.x = hidden_states_2d;
     // use dispatch_send_token_tensor buffer for input to reduce memory
@@ -153,9 +163,6 @@ void FusedMoEImpl::select_experts_all2all(
   // collect the selected tensor
   selected_expert_info.reduce_weight = reduce_weight;
   selected_expert_info.combine_idx = combine_idx;
-  if (use_a8_quant_) {
-    selected_expert_info.input_scale = hidden_states_scale;
-  }
 }
 
 FusedMoEImpl::CombineResult FusedMoEImpl::combine_step(
@@ -163,7 +170,7 @@ FusedMoEImpl::CombineResult FusedMoEImpl::combine_step(
     const torch::Tensor& gather_by_rank_index,
     const torch::Tensor& token_sum,
     const torch::Tensor& shared_gate_up,
-    torch::ScalarType hidden_states_dtype,
+    const torch::Tensor& hidden_states,
     int64_t num_token_expand,
     All2AllChannel& channel) {
   // Delegate pack, layout generation and combine to DeepEP
@@ -172,7 +179,7 @@ FusedMoEImpl::CombineResult FusedMoEImpl::combine_step(
                                          gather_by_rank_index,
                                          token_sum,
                                          hidden_size_,
-                                         hidden_states_dtype);
+                                         hidden_states.scalar_type());
 
   // create a wait event for the current stream to finish computation
   auto current_stream = device_.current_stream();
@@ -185,7 +192,7 @@ FusedMoEImpl::CombineResult FusedMoEImpl::combine_step(
     output = channel.deep_ep->combine_step_comm(combine_send_layout,
                                                 num_token_expand,
                                                 hidden_size_,
-                                                hidden_states_dtype);
+                                                hidden_states.scalar_type());
   }
 
   // pure computation kernel: shared experts
@@ -193,7 +200,8 @@ FusedMoEImpl::CombineResult FusedMoEImpl::combine_step(
   if (n_shared_experts_ > 0) {
     shared_stream_->wait_stream(*current_stream);
     torch::StreamGuard stream_guard = shared_stream_->set_stream_guard();
-    shared_expert_output = shared_experts_->forward_down(shared_gate_up);
+    shared_expert_output = weight_shared_output(
+        hidden_states, shared_experts_->forward_down(shared_gate_up));
   }
 
   // join for parallelization
@@ -277,7 +285,7 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
                                               gather_by_rank_index,
                                               token_sum,
                                               shared_gate_up,
-                                              hidden_states_dtype,
+                                              hidden_states,
                                               num_token_expand,
                                               channel);
   gemm2_out = combine_result.output;

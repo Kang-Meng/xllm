@@ -641,7 +641,6 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardReducePathCombinesSharedAndRouted) {
   int reduce_calls = 0;
   auto result = block->forward(
       hidden_states,
-      /*enable_moe_all2all=*/false,
       DeepseekV32SparseMoEBlockImpl::CommFns{
           .can_keep_local = std::function<bool(ProcessGroup*)>(
               [](ProcessGroup*) { return false; }),
@@ -692,7 +691,6 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardReduceOverlapUsesAsyncReduceFns) {
   int finish_reduce_calls = 0;
   auto result = block->forward(
       hidden_states,
-      /*enable_moe_all2all=*/false,
       DeepseekV32SparseMoEBlockImpl::CommFns{
           .can_keep_local = std::function<bool(ProcessGroup*)>(
               [](ProcessGroup*) { return false; }),
@@ -756,7 +754,6 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardKeepLocalUsesCommPath) {
   int reduce_calls = 0;
   auto result = block->forward(
       hidden_states,
-      /*enable_moe_all2all=*/false,
       DeepseekV32SparseMoEBlockImpl::CommFns{
           .can_keep_local = std::function<bool(ProcessGroup*)>(
               [](ProcessGroup*) { return true; }),
@@ -811,7 +808,6 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardIgnoresSharedLocalGate) {
   int reduce_calls = 0;
   auto result = block->forward(
       hidden_states,
-      /*enable_moe_all2all=*/false,
       DeepseekV32SparseMoEBlockImpl::CommFns{
           .can_keep_local = std::function<bool(ProcessGroup*)>(
               [&](ProcessGroup* pg) { return pg == routed_pg; }),
@@ -863,7 +859,6 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardWithoutSharedIgnoresNullSharedPg) {
   int reduce_calls = 0;
   auto result = block->forward(
       hidden_states,
-      /*enable_moe_all2all=*/false,
       DeepseekV32SparseMoEBlockImpl::CommFns{
           .can_keep_local = std::function<bool(ProcessGroup*)>(
               [&](ProcessGroup* pg) { return pg == routed_pg; }),
@@ -906,6 +901,9 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardCPAddsLocalSharedAfterRoutedComm) {
                                     {2, model_args_.hidden_size()},
                                     torch::kBFloat16,
                                     options_.device());
+  tp_pg_->set_next_allgather_outputs(
+      {FusedMoEImpl::pack_route(raw_moe->prep_route(local)),
+       FusedMoEImpl::pack_route(raw_moe->prep_route(remote))});
   tp_pg_->set_allgather_outputs({local, remote});
   auto cp_ctx = moe_make_cp_ctx(tp_pg_);
 
@@ -937,7 +935,8 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardCPAddsLocalSharedAfterRoutedComm) {
                 ++reduce_calls;
                 return moe_run_reduce(tp_pg_, std::move(x), pg);
               }),
-      });
+      },
+      ModelInputParams{});
 
   moe_sync_dev(options_);
 
@@ -970,6 +969,9 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardCPFallsBackWhenLocalKeepOff) {
                           {2, model_args_.hidden_size()},
                           torch::kBFloat16,
                           options_.device());
+  tp_pg_->set_next_allgather_outputs(
+      {FusedMoEImpl::pack_route(raw_moe->prep_route(local)),
+       FusedMoEImpl::pack_route(raw_moe->prep_route(remote))});
   tp_pg_->set_allgather_outputs({local, remote});
   auto cp_ctx = moe_make_cp_ctx(tp_pg_);
 
@@ -997,7 +999,8 @@ TEST_F(DeepseekV2SparseMoEBlockTest, ForwardCPFallsBackWhenLocalKeepOff) {
                 ++reduce_calls;
                 return moe_run_reduce(tp_pg_, std::move(x), pg);
               }),
-      });
+      },
+      ModelInputParams{});
 
   moe_sync_dev(options_);
 

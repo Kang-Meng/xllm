@@ -21,7 +21,6 @@ limitations under the License.
 
 #include "common/global_flags.h"
 #include "core/framework/config/eplb_config.h"
-#include "layers/common/dp_utils.h"
 
 namespace xllm {
 namespace layer {
@@ -44,12 +43,6 @@ MoEModule create_fused_moe_from_context(const ModelContext& context,
   }
 }
 
-#if defined(USE_MLU)
-bool use_moe_all2all(bool enable_deep_ep,
-                     const ModelInputParams& input_params) {
-  return enable_deep_ep && all_dp_ranks_are_decode(input_params);
-}
-#endif
 bool is_moe_layer(const ModelArgs& model_args, int32_t layer_id) {
   const auto& mlp_only_layers = model_args.mlp_only_layers();
   return std::count(mlp_only_layers.begin(), mlp_only_layers.end(), layer_id) ==
@@ -68,16 +61,16 @@ Qwen3MoeDecoderLayerImpl::Qwen3MoeDecoderLayerImpl(const ModelContext& context,
   const auto& options = context.get_tensor_options();
   const bool use_moe = is_moe_layer(model_args, layer_id);
 
-  // Qwen3 only support deep ep all2all
-  //  when dp_size == ep_size && dp_size == world_size for now
-  enable_deep_ep_ =
+  const bool enable_deep_ep =
       use_moe &&
       ::xllm::EPLBConfig::get_instance().expert_parallel_degree() == 2;
-  if (enable_deep_ep_) {
+  if (enable_deep_ep) {
+#if !defined(USE_MLU)
     CHECK_EQ(parallel_args_.dp_size(), parallel_args_.world_size())
         << "Qwen3 MoE only support deep ep all2all when dp_size == world_size";
-    CHECK_EQ(parallel_args_.dp_size(), parallel_args_.ep_size())
-        << "Qwen3 MoE only support deep ep all2all when dp_size == ep_size";
+#endif
+    CHECK_EQ(parallel_args_.ep_size(), parallel_args_.world_size())
+        << "DeepEP dispatch requires all ranks in the expert group";
   }
 
   // Initialize attention layers
@@ -113,23 +106,6 @@ Qwen3MoeDecoderLayerImpl::Qwen3MoeDecoderLayerImpl(const ModelContext& context,
                                     options,
                                     mlp_module_prefix));
   }
-}
-
-torch::Tensor Qwen3MoeDecoderLayerImpl::run_moe(
-    torch::Tensor x,
-    const ModelInputParams& input_params) {
-#if defined(USE_MLU)
-  const bool enable_moe_all2all =
-      use_moe_all2all(enable_deep_ep_, input_params);
-  if (need_dp_moe_gather(parallel_args_, enable_moe_all2all)) {
-    x = gather_dp_tokens(x, input_params, parallel_args_);
-    x = moe_mlp_->forward_experts(x, enable_moe_all2all);
-    return get_dp_local_slice(x, input_params, parallel_args_);
-  }
-  return moe_mlp_->forward_experts(x, enable_moe_all2all);
-#else
-  return moe_mlp_(x, input_params);
-#endif
 }
 
 void Qwen3MoeDecoderLayerImpl::load_state_dict(const StateDict& state_dict) {
@@ -168,7 +144,7 @@ torch::Tensor Qwen3MoeDecoderLayerImpl::forward(
 
   // MLP forward
   if (moe_mlp_) {
-    x = run_moe(x, input_params);
+    x = moe_mlp_(x, input_params);
   } else {
     x = mlp_(x);
   }

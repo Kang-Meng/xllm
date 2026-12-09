@@ -58,8 +58,6 @@ class Qwen3_5DecoderLayerImpl final : public Qwen3HybridDecoderLayerModule {
       torch::Tensor& input,
       std::optional<torch::Tensor>& residual);
 
-  torch::Tensor run_moe(torch::Tensor x, const ModelInputParams& input_params);
-
   std::string layer_type_;
   Qwen3_5Attention full_attention_{nullptr};
   Qwen3_5GatedDeltaNet linear_attention_{nullptr};
@@ -68,7 +66,6 @@ class Qwen3_5DecoderLayerImpl final : public Qwen3HybridDecoderLayerModule {
   Qwen3NextRMSNormMlu input_norm_{nullptr};
   Qwen3NextRMSNormMlu post_norm_{nullptr};
   ParallelArgs parallel_args_;
-  bool enable_deep_ep_ = false;
 };
 
 TORCH_MODULE(Qwen3_5DecoderLayer);

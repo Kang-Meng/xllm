@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "core/framework/parallel_state/process_group.h"
@@ -206,6 +207,7 @@ TEST(DFlash2MluModelTest, DraftGraphReplaysFreshBlocksForBfloat16AndInt8) {
     graph_caches.emplace_back(
         KVCacheTensors{initial_k.clone(), initial_v.clone()});
     torch::Tensor previous;
+    std::unordered_set<int32_t> captured_request_counts;
     for (const int32_t history : {1, 7, 17, 3}) {
       const int32_t requests = history == 7 ? 4 : 3;
       ModelInputParams params;
@@ -252,7 +254,9 @@ TEST(DFlash2MluModelTest, DraftGraphReplaysFreshBlocksForBfloat16AndInt8) {
       const int32_t before_graph = causal.calls();
       const auto actual = executor.run(tokens, positions, graph_caches, params)
                               .hidden_states.clone();
-      EXPECT_EQ(causal.calls(), before_graph + (history == 1 ? 1 : 0));
+      const bool first_capture =
+          captured_request_counts.insert(requests).second;
+      EXPECT_EQ(causal.calls(), before_graph + (first_capture ? 1 : 0));
       EXPECT_TRUE(torch::allclose(actual, expected, 0.002, 0.002))
           << "history=" << history
           << " max_error=" << (actual - expected).abs().max().item<float>();

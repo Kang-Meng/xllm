@@ -60,6 +60,13 @@ torch::Tensor gather_global_tokens(const torch::Tensor& input,
 // Simply slice out the original length
 torch::Tensor unpad_tokens(torch::Tensor x, const PaddingInfo& pad_info);
 
+// Convert scheduler token counts to flattened expert rows. On an idle rank,
+// keep per-token dimensions after the empty token axis, e.g. [1, 0, H] for
+// one row per token or [0, R, H] for R rows per token.
+std::vector<int32_t> moe_dp_row_counts(const torch::Tensor& hidden_states,
+                                       const ModelInputParams& input,
+                                       const ParallelArgs& args);
+
 // check if decoder should gather dp tokens before moe
 bool need_dp_moe_gather(const ParallelArgs& args, bool enable_moe_all2all);
 
@@ -68,24 +75,9 @@ torch::Tensor gather_dp_tokens(const torch::Tensor& input,
                                const ModelInputParams& params,
                                const ParallelArgs& args);
 
-struct SelectedMoeInputs {
-  torch::Tensor hidden_states;
-  torch::Tensor topk_weights;
-  torch::Tensor topk_ids;
-  bool need_slice = false;
-};
-
-// Selected-experts DP-local path: dp_token_nums are explicit first-dimension
-// row counts for hidden/topk tensors, and are used without normalization.
 bool need_selected_moe_dp_gather(const ParallelArgs& args);
 
-SelectedMoeInputs gather_selected_moe_inputs(
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& topk_weights,
-    const torch::Tensor& topk_ids,
-    const std::vector<int32_t>& dp_token_nums,
-    const ParallelArgs& args);
-
+// Slice by the exact row counts, including zero rows for idle ranks.
 torch::Tensor slice_selected_moe_output(
     torch::Tensor output,
     const std::vector<int32_t>& dp_token_nums,

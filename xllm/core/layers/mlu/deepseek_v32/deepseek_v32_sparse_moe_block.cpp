@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/layers/mlu/deepseek_v32/deepseek_v32_sparse_moe_block.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "common/global_flags.h"
@@ -69,7 +70,9 @@ DeepseekV32SparseMoEBlockImpl::ExecCfg DeepseekV32SparseMoEBlockImpl::plan_exec(
     bool enable_deep_ep,
     const ModelInputParams& input_params) {
   ExecCfg cfg;
-  cfg.enable_all2all = enable_deep_ep && all_dp_ranks_are_decode(input_params);
+  cfg.enable_all2all =
+      enable_deep_ep &&
+      is_decode_all2all_batch(input_params, parallel_args.dp_size());
   cfg.need_dp_gather = need_dp_moe_gather(parallel_args, cfg.enable_all2all);
   return cfg;
 }
@@ -138,6 +141,30 @@ torch::Tensor DeepseekV32SparseMoEBlockImpl::gather_in(
       prep.ffn_in, input_params.parallel.dp_global_token_nums, parallel_args_);
 }
 
+torch::Tensor DeepseekV32SparseMoEBlockImpl::valid_tp_rows(
+    const PrepOut& prep) const {
+  // The local TP shard can end in padding when DP ranks have uneven batches.
+  const int64_t width = prep.ffn_in.size(0);
+  const int64_t offset = parallel_args_.tp_group_->rank() * width;
+  const int64_t valid =
+      std::clamp(prep.skip_local.size(0) - offset, int64_t{0}, width);
+  return prep.ffn_in.narrow(/*dim=*/0, /*start=*/0, valid);
+}
+
+FusedMoEImpl::RouteInfo DeepseekV32SparseMoEBlockImpl::route_input(
+    const PrepOut& prep,
+    const ModelInputParams& input_params) {
+  if (!prep.need_dp_gather) {
+    return moe_->route_replicated(prep.ffn_in);
+  }
+  const auto route =
+      moe_->route_within_group(valid_tp_rows(prep), /*replicas=*/nullptr);
+  torch::Tensor packed =
+      pad_tokens(FusedMoEImpl::pack_route(route), prep.ffn_in.size(0)).first;
+  return FusedMoEImpl::unpack_route(gather_global_tokens(
+      packed, input_params.parallel.dp_global_token_nums, parallel_args_));
+}
+
 torch::Tensor DeepseekV32SparseMoEBlockImpl::merge_out(
     torch::Tensor x,
     const PrepOut& prep,
@@ -156,10 +183,6 @@ torch::Tensor DeepseekV32SparseMoEBlockImpl::merge_out(
   }
 
   return x + prep.skip_local;
-}
-
-bool DeepseekV32SparseMoEBlockImpl::has_shared() const {
-  return moe_->has_shared();
 }
 
 std::pair<torch::Tensor, PaddingInfo>
@@ -202,22 +225,73 @@ ProcessGroup* DeepseekV32SparseMoEBlockImpl::routed_pg() const {
                                       : parallel_args_.tp_group_;
 }
 
-DeepseekV32SparseMoEBlockImpl::ForwardResult
-DeepseekV32SparseMoEBlockImpl::forward(torch::Tensor x,
-                                       bool enable_moe_all2all,
-                                       const CommFns& comm_fns) {
-  if (enable_moe_all2all) {
-    return ForwardResult{
-        .output =
-            moe_->forward_experts(x, /*enable_all2all_communication=*/true),
-        .keep_local_output = false,
-    };
-  }
+torch::Tensor DeepseekV32SparseMoEBlockImpl::forward_decode(
+    const PrepOut& prep) {
+  // Attention already scattered TP rows. Only orthogonal CP lanes can
+  // still have copies; merge_out restores TP order after the residual add.
+  ProcessGroup* replicas =
+      parallel_args_.cp_size() > 1 &&
+              parallel_args_.cp_group_ != parallel_args_.tp_group_
+          ? parallel_args_.cp_group_
+          : nullptr;
+  return moe_->dispatch_and_gather(prep.ffn_in, replicas);
+}
 
+torch::Tensor DeepseekV32SparseMoEBlockImpl::forward_quantized_dp(
+    const PrepOut& prep,
+    const ModelInputParams& params,
+    const FusedMoEImpl::RouteInfo& route) {
+  const auto& rows = prep.ffn_in;
+  auto packed =
+      pad_tokens(moe_->pack_quantized_input(valid_tp_rows(prep)), rows.size(0))
+          .first;
+  auto global = gather_global_tokens(
+      packed, params.parallel.dp_global_token_nums, parallel_args_);
+  auto partial = moe_->forward_packed_input(global, route, rows.scalar_type());
+  auto reduction =
+      parallel_state::launch_reduce(std::move(partial), routed_pg());
+  auto shared = moe_->forward_shared(rows);
+  if (shared.defined()) {
+    shared = parallel_state::gather(shared, parallel_args_.tp_group_, 0)
+                 .narrow(0, 0, prep.skip_local.size(0));
+  }
+  auto local =
+      get_dp_local_slice(parallel_state::finish_reduce(std::move(reduction)),
+                         params,
+                         parallel_args_);
+  return shared.defined() ? local + shared : local;
+}
+
+DeepseekV32SparseMoEBlockImpl::ForwardResult
+DeepseekV32SparseMoEBlockImpl::forward_prepared(const PrepOut& prep,
+                                                const ModelInputParams& params,
+                                                const CommFns& comm_fns) {
+  if (prep.need_tp_pad) {
+    return {forward_decode(prep), false};
+  }
+  auto route = route_input(prep, params);
+  if (prep.need_dp_gather && moe_->has_shared_input_smooth()) {
+    return {forward_quantized_dp(prep, params, route), true};
+  }
+  return forward(gather_in(prep, params), comm_fns, route);
+}
+
+DeepseekV32SparseMoEBlockImpl::ForwardResult
+DeepseekV32SparseMoEBlockImpl::forward(
+    torch::Tensor x,
+    const CommFns& comm_fns,
+    const std::optional<FusedMoEImpl::RouteInfo>& route) {
   ProcessGroup* routed_group = routed_pg();
   ProcessGroup* shared_group = moe_->shared_pg();
   const bool keep_local_output = comm_fns.can_keep_local(routed_group);
 
+  const auto forward_routed = [this, &x, &route] {
+    if (moe_->has_shared_input_smooth() && route.has_value()) {
+      return moe_->forward_quantized_rows(x, *route);
+    }
+    return moe_->forward_experts(
+        x, /*enable_all2all_communication=*/false, route);
+  };
   const bool can_overlap_reduce = !keep_local_output && moe_->has_shared() &&
                                   static_cast<bool>(comm_fns.launch_reduce) &&
                                   static_cast<bool>(comm_fns.finish_reduce);
@@ -227,8 +301,7 @@ DeepseekV32SparseMoEBlockImpl::forward(torch::Tensor x,
 
     Device device(x.device());
     auto current_stream = device.current_stream();
-    torch::Tensor routed_out =
-        moe_->forward_experts(x, /*enable_all2all_communication=*/false);
+    torch::Tensor routed_out = forward_routed();
 
     parallel_state::ReduceAsyncCtx reduce_handle;
     comm_stream->wait_stream(*current_stream);
@@ -258,8 +331,7 @@ DeepseekV32SparseMoEBlockImpl::forward(torch::Tensor x,
     shared_out = comm_fns.comm(shared_out, shared_group);
   }
 
-  x = moe_->forward_experts(std::move(x),
-                            /*enable_all2all_communication=*/false);
+  x = forward_routed();
   x = keep_local_output ? comm_fns.comm(x, routed_group)
                         : comm_fns.reduce(x, routed_group);
   if (shared_out.defined()) {
@@ -275,16 +347,37 @@ DeepseekV32SparseMoEBlockImpl::ForwardResult
 DeepseekV32SparseMoEBlockImpl::forward_cp(
     torch::Tensor x,
     const v32_cp::DeepseekV32CPContext& cp_ctx,
-    const CommFns& comm_fns) {
-  CHECK(has_shared()) << "forward_cp requires shared experts";
+    const CommFns& comm_fns,
+    const ModelInputParams& params) {
+  const auto exec = plan_exec(params);
+  auto* tp = cp_ctx.process_group == parallel_args_.tp_group_
+                 ? nullptr
+                 : parallel_args_.tp_group_;
+  if (exec.enable_all2all) {
+    return {moe_->dispatch_and_gather(x, tp), true};
+  }
+  const auto local_route = moe_->route_within_group(x, tp);
+  const auto route = FusedMoEImpl::unpack_route(v32_cp::all_gather_across_ranks(
+      FusedMoEImpl::pack_route(local_route), cp_ctx));
+  if (moe_->has_shared_input_smooth()) {
+    auto packed = moe_->pack_quantized_input(x, tp);
+    auto pending = v32_cp::launch_all_gather_across_ranks(packed, cp_ctx);
+    auto shared = moe_->forward_shared(x);
+    auto gathered = v32_cp::finish_all_gather_across_ranks(std::move(pending));
+    auto routed = moe_->forward_packed_input(gathered, route, x.scalar_type());
+    auto* group = routed_pg();
+    auto local = comm_fns.can_keep_local(group)
+                     ? comm_fns.comm(routed, group)
+                     : v32_cp::slice_local_packed(
+                           comm_fns.reduce(routed, group), cp_ctx);
+    return {shared.defined() ? local + shared : local, true};
+  }
   ProcessGroup* routed_group = routed_pg();
   const bool keep_local_output = comm_fns.can_keep_local(routed_group);
-  if (!keep_local_output) {
+  if (!keep_local_output || !moe_->has_shared()) {
     auto gathered = v32_cp::finish_all_gather_across_ranks(
         v32_cp::launch_all_gather_across_ranks(x, cp_ctx));
-    return forward(std::move(gathered),
-                   /*enable_moe_all2all=*/false,
-                   comm_fns);
+    return forward(std::move(gathered), comm_fns, route);
   }
 
   Stream* comm_stream = moe_->shared_stream();
@@ -307,7 +400,8 @@ DeepseekV32SparseMoEBlockImpl::forward_cp(
       v32_cp::finish_all_gather_across_ranks(std::move(gather_handle));
   torch::Tensor routed_out =
       moe_->forward_experts(std::move(gathered),
-                            /*enable_all2all_communication=*/false);
+                            /*enable_all2all_communication=*/false,
+                            route);
   routed_out = comm_fns.comm(std::move(routed_out), routed_group);
   return ForwardResult{
       .output = routed_out + shared_out,

@@ -98,8 +98,6 @@ class DeepseekV32DecoderLayerImpl : public torch::nn::Module {
     torch::Tensor ffn_in;
     std::optional<PostAttnCarrier> carrier;
     std::optional<DeepseekV32SparseMoEBlockImpl::PrepOut> moe_prep;
-    std::optional<DeepseekV32SparseMoEBlockImpl::ExecCfg> exec_cfg;
-    bool use_cp_moe_overlap = false;
   };
 
   PostAttnCarrier build_post_attn_carrier(torch::Tensor x,

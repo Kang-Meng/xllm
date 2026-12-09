@@ -200,34 +200,15 @@ DeepseekV32DecoderLayerImpl::prepare_moe_inputs(
     return result;
   }
 
-  result.exec_cfg = sparse_moe_->plan_exec(input_params);
-  result.use_cp_moe_overlap = attn_layout == PostAttnLayout::PACKED_LOCAL &&
-                              !result.exec_cfg->enable_all2all &&
-                              !result.exec_cfg->need_dp_gather &&
-                              sparse_moe_->has_shared();
-  if (result.use_cp_moe_overlap) {
+  if (attn_layout == PostAttnLayout::PACKED_LOCAL) {
     result.carrier = build_post_attn_local(std::move(x), residual);
     result.ffn_in = result.carrier->ffn_in;
     return result;
   }
-
-  if (attn_layout == PostAttnLayout::PACKED_LOCAL) {
-    result.carrier =
-        build_post_attn_carrier(std::move(x), residual, attn_layout);
-    result.ffn_in = result.carrier->ffn_in;
-    result.moe_prep = DeepseekV32SparseMoEBlockImpl::PrepOut{
-        .ffn_in = result.carrier->ffn_in,
-        .skip_local = result.carrier->skip_local,
-    };
-    return result;
-  }
-
-  if (result.exec_cfg->enable_all2all || result.exec_cfg->need_dp_gather) {
-    result.moe_prep = sparse_moe_->prep_in(std::move(x),
-                                           residual,
-                                           input_params,
-                                           result.exec_cfg.value(),
-                                           attn_layout);
+  const auto exec = sparse_moe_->plan_exec(input_params);
+  if (exec.enable_all2all || exec.need_dp_gather) {
+    result.moe_prep = sparse_moe_->prep_in(
+        std::move(x), residual, input_params, exec, attn_layout);
     result.ffn_in = result.moe_prep->ffn_in;
     return result;
   }
@@ -397,7 +378,6 @@ torch::Tensor DeepseekV32DecoderLayerImpl::forward_impl(
       std::move(x), residual.value(), input_params, attention_result.layout);
   auto& carrier = prep.carrier;
   auto& moe_prep = prep.moe_prep;
-  auto& exec_cfg = prep.exec_cfg;
   x = prep.ffn_in;
 
   if (!carrier.has_value() || carrier->mode != PostAttnMode::kPackedLocal) {
@@ -409,11 +389,6 @@ torch::Tensor DeepseekV32DecoderLayerImpl::forward_impl(
       carrier->ffn_in = x;
     }
   }
-  if (moe_prep.has_value()) {
-    x = sparse_moe_->gather_in(*moe_prep, input_params);
-  }
-
-  // MLP forward
   bool keep_local_output = false;
   if (sparse_moe_) {
     auto can_keep_local = [&](ProcessGroup* pg) {
@@ -440,10 +415,11 @@ torch::Tensor DeepseekV32DecoderLayerImpl::forward_impl(
             },
     };
     auto moe_result =
-        prep.use_cp_moe_overlap
-            ? sparse_moe_->forward_cp(
-                  x, *context_parallel_context_, moe_comm_fns)
-            : sparse_moe_->forward(x, exec_cfg->enable_all2all, moe_comm_fns);
+        moe_prep.has_value()
+            ? sparse_moe_->forward_prepared(
+                  *moe_prep, input_params, moe_comm_fns)
+            : sparse_moe_->forward_cp(
+                  x, *context_parallel_context_, moe_comm_fns, input_params);
     x = std::move(moe_result.output);
     keep_local_output = moe_result.keep_local_output;
   } else {

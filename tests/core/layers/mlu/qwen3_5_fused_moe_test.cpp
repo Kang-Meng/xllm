@@ -120,7 +120,9 @@ TEST_F(Qwen3_5FusedMoETest, LoadsFusedWeightsAcrossStateDicts) {
   StateDict gate_up_dict = create_gate_up_dict();
   StateDict down_dict = create_down_dict();
 
+  EXPECT_FALSE(moe->has_shared_input_smooth());
   moe->load_state_dict(gate_up_dict);
+  EXPECT_TRUE(moe->has_shared_input_smooth());
   moe->load_state_dict(down_dict);
 
   moe->verify_loaded_weights();

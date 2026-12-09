@@ -242,6 +242,7 @@ void configure_block_diffusion_draft(ModelArgs& args,
         args.num_speculative_tokens();
     CHECK_GT(trained_num_speculative_tokens, 0)
         << "DFlash2 requires a positive checkpoint token budget.";
+    CHECK_GT(num_speculative_tokens, 0) << "DFlash2 requires candidate tokens.";
     if (Platform::is_mlu()) {
       CHECK_LE(num_speculative_tokens, trained_num_speculative_tokens)
           << "DFlash2 runtime token count must not exceed the trained budget.";

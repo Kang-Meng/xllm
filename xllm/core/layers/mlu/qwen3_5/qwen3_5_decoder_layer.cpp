@@ -19,15 +19,10 @@ limitations under the License.
 
 #include "common/global_flags.h"
 #include "core/framework/config/eplb_config.h"
-#include "layers/common/dp_utils.h"
 
 namespace xllm {
 namespace layer {
 namespace {
-bool use_moe_all2all(bool enable_deep_ep,
-                     const ModelInputParams& input_params) {
-  return enable_deep_ep && all_dp_ranks_are_decode(input_params);
-}
 
 bool is_moe_layer(const ModelArgs& model_args, int32_t layer_id) {
   const auto& mlp_only_layers = model_args.mlp_only_layers();
@@ -47,15 +42,14 @@ Qwen3_5DecoderLayerImpl::Qwen3_5DecoderLayerImpl(const ModelContext& context,
 
   const bool use_moe = is_moe_layer(model_args, layer_id);
 
-  enable_deep_ep_ =
+  const bool enable_deep_ep =
       use_moe &&
       ::xllm::EPLBConfig::get_instance().expert_parallel_degree() == 2;
-  if (enable_deep_ep_) {
+  if (enable_deep_ep) {
     CHECK_EQ(parallel_args_.dp_size(), parallel_args_.world_size())
-        << "Qwen3.5 MoE only support deep ep all2all when dp_size == "
-           "world_size";
+        << "Qwen3.5 MoE DeepEP requires dp_size == world_size";
     CHECK_EQ(parallel_args_.dp_size(), parallel_args_.ep_size())
-        << "Qwen3.5 MoE only support deep ep all2all when dp_size == ep_size";
+        << "Qwen3.5 MoE DeepEP requires dp_size == ep_size";
   }
 
   auto layer_types = model_args.layer_types();
@@ -147,19 +141,6 @@ void Qwen3_5DecoderLayerImpl::verify_loaded_weights(
   }
 }
 
-torch::Tensor Qwen3_5DecoderLayerImpl::run_moe(
-    torch::Tensor x,
-    const ModelInputParams& input_params) {
-  const bool enable_moe_all2all =
-      use_moe_all2all(enable_deep_ep_, input_params);
-  if (need_dp_moe_gather(parallel_args_, enable_moe_all2all)) {
-    x = gather_dp_tokens(x, input_params, parallel_args_);
-    x = moe_mlp_->forward_experts(x, enable_moe_all2all);
-    return get_dp_local_slice(x, input_params, parallel_args_);
-  }
-  return moe_mlp_->forward_experts(x, enable_moe_all2all);
-}
-
 std::tuple<torch::Tensor, std::optional<torch::Tensor>>
 Qwen3_5DecoderLayerImpl::apply_norm(Qwen3NextRMSNormMlu& norm,
                                     torch::Tensor& input,
@@ -199,7 +180,7 @@ torch::Tensor Qwen3_5DecoderLayerImpl::forward(
 
   // MLP/MoE
   if (moe_mlp_) {
-    x = run_moe(x, input_params);
+    x = moe_mlp_(x, input_params);
   } else {
     x = mlp_->forward(x);
   }
