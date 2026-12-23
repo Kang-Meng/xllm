@@ -33,6 +33,10 @@ class LLMWorkerImpl : public DecoderWorkerImpl {
                         const torch::Tensor& slots,
                         const ModelParams& params);
 
+  bool supports_device_only_decode_inputs() const;
+  void set_device_only_decode_inputs(bool enabled);
+  bool requires_host_kv_lengths() const;
+
 #if defined(USE_NPU)
   void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
                                   const Stream& signal_stream);

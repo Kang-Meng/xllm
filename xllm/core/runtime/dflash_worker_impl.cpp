@@ -527,9 +527,8 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
                                                        embedding.request_ids);
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
-    input_params.num_accepted_tokens =
-        torch::tensor(accepted_prefix_lengths,
-                      validate_input.token_ids.options().dtype(torch::kInt32));
+    input_params.num_accepted_tokens = async_h2d_tensor(
+        accepted_prefix_lengths, validate_input.token_ids.device());
   }
   validate_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();

@@ -285,6 +285,7 @@ class ModelExecutor:
         first_parameter = next(model.parameters())
         device = first_parameter.device
         model_type = config.get("model_type")
+        self._num_decode_tokens_per_req = num_decode_tokens_per_req
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
@@ -420,6 +421,33 @@ class ModelExecutor:
 
         runner = self.decode_graph_runner
         return isinstance(runner, DecodeAclGraphRunner) and runner.has_prepared_slots
+
+    @property
+    def requires_host_kv_lengths(self) -> bool:
+        """Whether decode execution requires host-provided exact KV lengths."""
+        backend = getattr(self, "attention_backend", None)
+        if backend is not None and hasattr(backend, "requires_host_kv_lengths"):
+            return bool(backend.requires_host_kv_lengths)
+        return True
+
+    @property
+    def supports_device_only_decode_inputs(self) -> bool:
+        """Whether decode graph execution can consume device-resident KV lengths."""
+        from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+
+        runner = self.decode_graph_runner
+        if not isinstance(runner, DecodeAclGraphRunner):
+            return False
+        if getattr(runner, "_device_kv_lengths", False) or getattr(runner, "captures_kv_writes", False):
+            return True
+        return not self.requires_host_kv_lengths
+
+    def set_device_only_decode_inputs(self, enabled: bool) -> None:
+        """Toggle device-only decode inputs on attention backends that support it."""
+        backend = getattr(self, "attention_backend", None)
+        setter = getattr(backend, "set_device_only_decode_inputs", None)
+        if setter is not None:
+            setter(enabled, self._num_decode_tokens_per_req)
 
     @torch.inference_mode()
     def prepare_graph_input(

@@ -68,6 +68,12 @@ class ExecutorImpl {
 
   virtual void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
                                           const Stream& signal_stream);
+
+  // Whether decode execution can consume device-resident KV lengths without
+  // host-side length readback or host attention task updates.
+  virtual bool supports_device_only_decode_inputs() const { return false; }
+  virtual void set_device_only_decode_inputs(bool /*enabled*/) {}
+  virtual bool requires_host_kv_lengths() const { return true; }
 };
 
 }  // namespace xllm

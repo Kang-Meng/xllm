@@ -9,6 +9,13 @@ cc_test(
 
 cc_test(
   NO_NPU_RUNTIME
+  NAME spec_async_foundation_test
+  SRCS spec_async_foundation_test.cpp
+  DEPS :runtime GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
   NAME executor_impl_factory_test
   SRCS executor_impl_factory_test.cpp
   DEPS :runtime GTest::gtest_main

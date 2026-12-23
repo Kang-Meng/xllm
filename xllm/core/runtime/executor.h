@@ -57,6 +57,10 @@ class Executor final {
   void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
                                   const Stream& signal_stream);
 
+  bool supports_device_only_decode_inputs() const;
+  void set_device_only_decode_inputs(bool enabled);
+  bool requires_host_kv_lengths() const;
+
  private:
   CausalLM& model_;
   std::unique_ptr<ExecutorImpl> impl_;

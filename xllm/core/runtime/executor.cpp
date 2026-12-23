@@ -99,4 +99,16 @@ void Executor::prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
   impl_->prepare_decode_graph_tasks(signal, signal_stream);
 }
 
+bool Executor::supports_device_only_decode_inputs() const {
+  return impl_->supports_device_only_decode_inputs();
+}
+
+void Executor::set_device_only_decode_inputs(bool enabled) {
+  impl_->set_device_only_decode_inputs(enabled);
+}
+
+bool Executor::requires_host_kv_lengths() const {
+  return impl_->requires_host_kv_lengths();
+}
+
 }  // namespace xllm

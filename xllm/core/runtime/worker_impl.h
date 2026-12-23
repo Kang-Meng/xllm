@@ -339,6 +339,11 @@ class WorkerImpl {
     return false;
   }
 
+  // Return true when the worker manages its own cross-step synchronization
+  // between the previous step output and the current step on compute_stream_,
+  // so ScheduleOverlap must not inject a redundant wait on prior ready_event.
+  virtual bool owns_decode_continuation_dependency() const { return false; }
+
   // Map shard-local selections to the rows consumed by the LM head.
   torch::Tensor remap_logits_indices(const torch::Tensor& logits_indices,
                                      const ParallelInput& parallel_input,
@@ -357,6 +362,9 @@ class WorkerImpl {
       const KVCacheCreateOptions& kv_cache_create_options);
 
   virtual bool can_prepare_without_compute_stream_wait() const;
+  virtual bool needs_compute_stream_wait_before_prepare() const {
+    return !can_prepare_without_compute_stream_wait();
+  }
   bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
   bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
 

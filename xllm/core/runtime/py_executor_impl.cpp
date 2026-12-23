@@ -270,6 +270,25 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =
       py_executor_.attr("supports_layerwise_kv_load").cast<bool>();
+  if (py::hasattr(py_executor_, "supports_device_only_decode_inputs")) {
+    supports_device_only_decode_inputs_ =
+        py_executor_.attr("supports_device_only_decode_inputs").cast<bool>();
+  }
+  if (py::hasattr(py_executor_, "requires_host_kv_lengths")) {
+    requires_host_kv_lengths_ =
+        py_executor_.attr("requires_host_kv_lengths").cast<bool>();
+  }
+}
+
+void PyExecutorImpl::set_device_only_decode_inputs(bool enabled) {
+  py::gil_scoped_acquire gil;
+  if (py::hasattr(py_executor_, "set_device_only_decode_inputs")) {
+    py_executor_.attr("set_device_only_decode_inputs")(enabled);
+  }
+  if (py::hasattr(py_executor_, "requires_host_kv_lengths")) {
+    requires_host_kv_lengths_ =
+        py_executor_.attr("requires_host_kv_lengths").cast<bool>();
+  }
 }
 
 PyExecutorImpl::~PyExecutorImpl() {
