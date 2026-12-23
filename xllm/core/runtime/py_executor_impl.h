@@ -63,6 +63,14 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                            std::vector<KVCache>& kv_caches,
                            ModelParams& params) override;
 
+  bool supports_device_only_decode_inputs() const override {
+    return supports_device_only_decode_inputs_;
+  }
+  void set_device_only_decode_inputs(bool enabled) override;
+  bool requires_host_kv_lengths() const override {
+    return requires_host_kv_lengths_;
+  }
+
  private:
   // Caller holds the GIL.
   void bind_kv_caches(const std::vector<KVCache>& kv_caches);
@@ -86,6 +94,8 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   std::shared_ptr<layer::AttentionMetadata> prepared_attn_metadata_;
   int64_t prepared_batch_id_ = -1;
   bool supports_layerwise_kv_load_ = false;
+  bool supports_device_only_decode_inputs_ = false;
+  bool requires_host_kv_lengths_ = true;
   std::unique_ptr<EncoderCache> encoder_cache_;
   bool kv_bound_ = false;
 };

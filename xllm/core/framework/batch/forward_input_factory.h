@@ -73,6 +73,8 @@ class ForwardInputFactory final {
     std::vector<int32_t> dp_sequence_counts;
     std::vector<int32_t> dp_kv_max_seq_lens;
     std::vector<int32_t> dp_is_decode;
+    std::vector<int32_t> dp_kv_block_headroom;
+    std::vector<uint32_t> dp_spec_async_flags;
     BatchForwardType batch_forward_type;
     bool all_non_empty_batches_are_decode = true;
     bool is_graph_warmup = false;

@@ -101,4 +101,20 @@ bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
       target_hidden, positions, slots, kv_caches_, params);
 }
 
+bool LLMWorkerImpl::supports_device_only_decode_inputs() const {
+  return model_executor_ != nullptr &&
+         model_executor_->supports_device_only_decode_inputs();
+}
+
+void LLMWorkerImpl::set_device_only_decode_inputs(bool enabled) {
+  if (model_executor_ != nullptr) {
+    model_executor_->set_device_only_decode_inputs(enabled);
+  }
+}
+
+bool LLMWorkerImpl::requires_host_kv_lengths() const {
+  return model_executor_ == nullptr ||
+         model_executor_->requires_host_kv_lengths();
+}
+
 }  // namespace xllm

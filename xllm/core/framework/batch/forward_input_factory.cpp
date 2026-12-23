@@ -69,6 +69,78 @@ std::vector<int32_t> decoder_replay_dp_token_counts(
   return counts;
 }
 
+int32_t compute_kv_block_headroom(const Batch& batch,
+                                  const ForwardInput& input,
+                                  int32_t kv_split_size) {
+  const auto& params = input.input_params;
+  if (params.meta.num_sequences == 0) {
+    return std::numeric_limits<int32_t>::max();
+  }
+  if (input.uses_mrope() || !params.multi_block_tables.empty() ||
+      !params.attention.host.block_tables.defined() ||
+      params.attention.host.block_tables.dim() != 2) {
+    return 0;
+  }
+  const size_t num_seqs = static_cast<size_t>(params.meta.num_sequences);
+  if (batch.size() < num_seqs ||
+      params.attention.host.kv_seq_lens.size() < num_seqs) {
+    return 0;
+  }
+  const int64_t split = std::max<int64_t>(1, kv_split_size);
+  int32_t min_headroom = std::numeric_limits<int32_t>::max();
+  for (size_t seq_idx = 0; seq_idx < num_seqs; ++seq_idx) {
+    const Sequence* seq = batch[seq_idx];
+    if (seq == nullptr) {
+      return 0;
+    }
+    const auto blocks = seq->kv_state().blocks(BlockType::KV);
+    if (blocks.empty() || blocks.front().size() == 0) {
+      return 0;
+    }
+    const int64_t allocated_tokens =
+        static_cast<int64_t>(blocks.size()) *
+        static_cast<int64_t>(blocks.front().size()) * split;
+    const int64_t used_tokens =
+        static_cast<int64_t>(params.attention.host.kv_seq_lens[seq_idx]);
+    const int64_t headroom = std::clamp<int64_t>(
+        allocated_tokens - used_tokens, 0, std::numeric_limits<int32_t>::max());
+    min_headroom = std::min(min_headroom, static_cast<int32_t>(headroom));
+  }
+  return min_headroom;
+}
+
+uint32_t compute_spec_async_flags(const ForwardInput& input) {
+  uint32_t flags = kSpecAsyncBlockNone;
+  const auto& params = input.input_params;
+  if (!input.json_object_states.empty() ||
+      !input.json_object_state_snapshots.empty()) {
+    flags |= kSpecAsyncBlockJsonObjectActive;
+  }
+  if (input.uses_mrope()) {
+    flags |= kSpecAsyncBlockUsesMrope;
+  }
+  if (!params.multi_block_tables.empty()) {
+    flags |= kSpecAsyncBlockMultiBlockTables;
+  }
+  if (params.meta.is_graph_warmup) {
+    flags |= kSpecAsyncBlockGraphWarmup;
+  }
+  bool has_unsupported_sync =
+      params.parallel.layer_wise_load_synchronizer != nullptr ||
+      !input.transfer_kv_infos.empty() || !params.meta.host_writeback.empty();
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+  has_unsupported_sync =
+      has_unsupported_sync || (params.parallel.layer_synchronizer != nullptr);
+#endif
+  if (has_unsupported_sync) {
+    flags |= kSpecAsyncBlockUnsupportedSync;
+  }
+  if (input.sampling_params.seeds().defined()) {
+    flags |= kSpecAsyncBlockUnsupportedSampling;
+  }
+  return flags;
+}
+
 }  // namespace
 
 ForwardInputFactory::ForwardInputFactory(ForwardInputFactoryOptions options)
@@ -118,6 +190,8 @@ bool ForwardInputFactory::create_inputs(BatchGroup& batches,
   state.dp_sequence_counts.resize(options_.dp_size);
   state.dp_kv_max_seq_lens.resize(options_.dp_size);
   state.dp_is_decode.resize(options_.dp_size);
+  state.dp_kv_block_headroom.resize(options_.dp_size);
+  state.dp_spec_async_flags.resize(options_.dp_size);
   prepare_rank_inputs(batches, model_args, state);
   finalize_inputs(state);
 
@@ -193,6 +267,9 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
     }
     state.is_graph_warmup = state.is_graph_warmup || meta.is_graph_warmup;
     state.dp_is_decode[dp_rank] = is_decode && meta.q_max_seq_len == 1;
+    state.dp_kv_block_headroom[dp_rank] = compute_kv_block_headroom(
+        batches[dp_rank], input, options_.input_options.kv_split_size);
+    state.dp_spec_async_flags[dp_rank] = compute_spec_async_flags(input);
   }
 }
 
@@ -231,12 +308,18 @@ void ForwardInputFactory::finalize_inputs(PreparationState& state) {
     parallel.raw_dp_global_token_nums = state.dp_token_counts;
     parallel.dp_global_kv_max_seq_lens = state.dp_kv_max_seq_lens;
     parallel.dp_is_decode = state.dp_is_decode;
+    parallel.dp_global_kv_block_headroom = state.dp_kv_block_headroom;
+    parallel.dp_global_spec_async_flags = state.dp_spec_async_flags;
   }
   auto& last_parallel = state.inputs.back().input_params.parallel;
   last_parallel.dp_global_sequence_nums = std::move(state.dp_sequence_counts);
   last_parallel.raw_dp_global_token_nums = std::move(state.dp_token_counts);
   last_parallel.dp_global_kv_max_seq_lens = std::move(state.dp_kv_max_seq_lens);
   last_parallel.dp_is_decode = std::move(state.dp_is_decode);
+  last_parallel.dp_global_kv_block_headroom =
+      std::move(state.dp_kv_block_headroom);
+  last_parallel.dp_global_spec_async_flags =
+      std::move(state.dp_spec_async_flags);
 }
 
 void ForwardInputFactory::annotate_eplb_inputs(PreparationState& state) {

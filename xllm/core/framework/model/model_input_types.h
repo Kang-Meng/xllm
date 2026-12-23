@@ -345,6 +345,19 @@ class VlmVisionInput final {
   }
 };
 
+// Bitmask flags broadcast per DP rank to gate speculative async scheduling.
+// A zero mask across all DP ranks indicates no rank-local blocker prevents
+// device-side Step-N async draft preparation.
+enum SpecAsyncBlockFlag : uint32_t {
+  kSpecAsyncBlockNone = 0,
+  kSpecAsyncBlockJsonObjectActive = 1u << 0,
+  kSpecAsyncBlockUsesMrope = 1u << 1,
+  kSpecAsyncBlockMultiBlockTables = 1u << 2,
+  kSpecAsyncBlockGraphWarmup = 1u << 3,
+  kSpecAsyncBlockUnsupportedSync = 1u << 4,
+  kSpecAsyncBlockUnsupportedSampling = 1u << 5,
+};
+
 class ParallelInput final {
  public:
   // num tokens of all workers, mainly used for dp case
@@ -363,6 +376,13 @@ class ParallelInput final {
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
   std::vector<int32_t> dp_is_decode;
+  // Per-DP-rank minimum remaining KV token headroom within already-allocated
+  // blocks (INT32_MAX for empty ranks, 0 when tables are missing or
+  // unsupported). Used for symmetric multi-DP async speculative scheduling.
+  std::vector<int32_t> dp_global_kv_block_headroom;
+  // Per-DP-rank SpecAsyncBlockFlag bitmask. Any non-zero entry forces all DP
+  // ranks to symmetrically fall back to host-synchronized speculative decode.
+  std::vector<uint32_t> dp_global_spec_async_flags;
   // Persistent int8 mask for real MegaMoE rows in a captured graph bucket.
   torch::Tensor mega_active_mask;
 
@@ -395,6 +415,8 @@ class ParallelInput final {
     out.decoder_replay_dp_token_counts = decoder_replay_dp_token_counts;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
     out.dp_is_decode = dp_is_decode;
+    out.dp_global_kv_block_headroom = dp_global_kv_block_headroom;
+    out.dp_global_spec_async_flags = dp_global_spec_async_flags;
     out.mega_active_mask = mega_active_mask;
     out.dp_ep_padding_data = dp_ep_padding_data;
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)

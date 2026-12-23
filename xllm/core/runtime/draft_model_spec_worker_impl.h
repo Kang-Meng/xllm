@@ -29,6 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
+class AttentionDeviceInput;
 class LLMWorkerImpl;
 class ForwardInput;
 
@@ -111,6 +112,89 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;
 
+  torch::Tensor acquire_accepted_tokens_host_buffer(
+      const torch::Tensor& accepted_tokens);
+
+  static void set_decode_cache_slots(AttentionDeviceInput& attention,
+                                     const torch::Tensor& cache_positions,
+                                     int32_t block_size);
+
+  // Three-tier degradation levels for unified Step-N speculative scheduling:
+  //   kHostFallback       : synchronize prior host output before draft
+  //   kTwoStageAsyncDraft : launch draft on device before host sync, then sync
+  //                         host metadata in draft shadow before target
+  //   kFullAsyncStepN     : launch draft, target, verify, and commit without
+  //                         blocking on prior host output
+  enum class SpecAsyncLevel : uint8_t {
+    kHostFallback = 0,
+    kTwoStageAsyncDraft = 1,
+    kFullAsyncStepN = 2,
+  };
+
+  // Device-resident state retained across steps for Step-N async scheduling.
+  struct PriorStepDeviceState {
+    std::vector<std::string> request_ids;
+    std::vector<int32_t> embedding_ids;
+    std::vector<std::string> sample_sequence_ids;
+    torch::Tensor accepted_tokens;
+    torch::Tensor accepted_counts;
+    torch::Tensor last_accepted_token_ids;
+    torch::Tensor next_positions;
+    torch::Tensor next_kv_seq_lens;
+    torch::Tensor target_aux_hidden;
+    torch::Tensor accepted_tokens_host;
+    StreamEventPtr host_tokens_ready;
+    StreamEventPtr device_state_ready;
+  };
+
+  // Three-state row mapping from Step N sequences to PriorStepDeviceState rows
+  // (continuing decode) or static host/prefill rows appended after prior rows.
+  struct PendingBatchMapping {
+    // Index into concat(prior_rows, static_rows) for each Step N sequence.
+    std::vector<int64_t> rows;
+    std::vector<int32_t> static_anchor_tokens;
+    std::vector<int32_t> static_positions;
+    std::vector<int32_t> static_kv_seq_lens;
+    bool has_pending_rows = false;
+  };
+
+  virtual SpecAsyncLevel supported_spec_async_level() const {
+    return SpecAsyncLevel::kHostFallback;
+  }
+
+  bool needs_compute_stream_wait_before_prepare() const override {
+    return !(supported_spec_async_level() != SpecAsyncLevel::kHostFallback &&
+             is_spec_async_draft_enabled());
+  }
+
+  bool owns_decode_continuation_dependency() const override {
+    return supported_spec_async_level() != SpecAsyncLevel::kHostFallback &&
+           is_spec_async_draft_enabled();
+  }
+
+  bool is_spec_async_draft_enabled() const;
+  static bool has_active_dp_tokens(const ForwardInput& input);
+  static bool all_dp_ranks_pure_decode(const ForwardInput& input);
+  static bool dp_spec_async_flags_clear(
+      const ForwardInput& input,
+      uint32_t allowed_flags_mask = kSpecAsyncBlockNone);
+  static bool dp_max_kv_within_position_limit(const ForwardInput& input,
+                                              int32_t max_position,
+                                              int32_t margin);
+  static bool dp_kv_block_headroom_sufficient(const ForwardInput& input,
+                                              int32_t required_tokens);
+  static bool is_dp_spec_async_eligible(
+      const ForwardInput& input,
+      int32_t required_kv_headroom,
+      int32_t max_position,
+      int32_t margin,
+      uint32_t allowed_flags_mask = kSpecAsyncBlockNone);
+
+  static PendingBatchMapping build_pending_batch_mapping(
+      const ForwardInput& input,
+      const PriorStepDeviceState& prior,
+      const EmbeddingCache* embedding_cache);
+
   std::unique_ptr<LLMWorkerImpl> draft_impl_;
 
 #if defined(USE_NPU)
@@ -121,6 +205,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   std::unique_ptr<EmbeddingCache> embedding_cache_;
 
   DraftVocabMapping draft_vocab_;
+  std::vector<torch::Tensor> accepted_tokens_host_pool_;
+  torch::Tensor accepted_tokens_host_buffer_;
 
  private:
   void allocate_draft_kv_cache(const KVCacheAllocation& allocation,

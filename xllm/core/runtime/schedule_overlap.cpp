@@ -104,7 +104,8 @@ void ScheduleOverlap::prepare_continuation_impl(WorkerImpl& worker,
       has_prior_tokens ? cached_output : empty_output;
   // JSON continuation owns its prior-output dependency. Wait here only for
   // plain token replacement to avoid enqueueing the same event twice.
-  if (reuse_tokens && input.json_object_states.empty()) {
+  if (reuse_tokens && input.json_object_states.empty() &&
+      !worker.owns_decode_continuation_dependency()) {
     CHECK(compute_stream.wait_event(prior_output.ready_event))
         << "failed to wait last step output before overlap continuation";
   }
